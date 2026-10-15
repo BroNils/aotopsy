@@ -34,6 +34,9 @@ type LiftState struct {
 	// cmpFloatA64, cmpFloatX64): a condition code means different things
 	// after each. See cond.go.
 	CmpKind int
+	// DivDividend is {RAX value, RDX value} right after an x86 CQO/CDQ: an
+	// IDIV whose operands still read exactly that has RAX as its dividend.
+	DivDividend [2]string
 	// Pool resolves an object-pool index to its display text. Set by the
 	// emitter, which is the only layer that has the deserialized pool; nil
 	// in unit tests that lift instructions in isolation, in which case a
@@ -118,7 +121,7 @@ func newLiftState(nullReg string) *LiftState {
 func (s *LiftState) Clone() *LiftState {
 	// spillSeq is carried before the copy loop below: it decides whether an
 	// over-long value survives the clone as a name or is dropped.
-	c := &LiftState{Regs: make(map[string]string, len(s.Regs)), Locals: s.Locals, RegClass: make(map[string]int, len(s.RegClass)), LastCmp: s.LastCmp, HasCmp: s.HasCmp, CmpBits: s.CmpBits, CmpKind: s.CmpKind, Pool: s.Pool, spillSeq: s.spillSeq}
+	c := &LiftState{Regs: make(map[string]string, len(s.Regs)), Locals: s.Locals, RegClass: make(map[string]int, len(s.RegClass)), LastCmp: s.LastCmp, HasCmp: s.HasCmp, CmpBits: s.CmpBits, CmpKind: s.CmpKind, DivDividend: s.DivDividend, Pool: s.Pool, spillSeq: s.spillSeq}
 	for k, v := range s.Regs {
 		c.setReg(k, v)
 	}
@@ -822,7 +825,13 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 					}
 				}
 			}
-			s.setReg(dst, operandExpr(fir, s, ops[1]))
+			if v, ok := gprView(dst); ok && v.zeroExtendWrite && parseOperand(ops[1]).isMem && mnemonic == "mov" {
+				// `mov eax, [m]` loads a 32-bit field and zero-extends it: the
+				// field already is the 64-bit value (see the ARM64 LDR case).
+				s.setReg(canonReg(dst), operandExpr(fir, s, ops[1]))
+			} else {
+				s.setReg(dst, operandExpr(fir, s, ops[1]))
+			}
 			// A register-to-register move carries the source's tracked class to
 			// the destination (the class was cleared for dst just before this).
 			if cid, ok := s.RegClass[canonReg(ops[1])]; ok && cid > 0 {
@@ -936,7 +945,12 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				lhs = operandExpr(fir, s, ops[1])
 				idx = 2
 			}
-			s.setReg(dst, fmt.Sprintf("(%s %s %s)", lhs, op, operandExpr(fir, s, ops[idx])))
+			amount := operandExpr(fir, s, ops[idx])
+			if obj, ok := tagWordClassID(fir, mnemonic, lhs, amount, regBits(dst)); ok {
+				s.setReg(dst, fmt.Sprintf("classId(%s)", obj))
+				break
+			}
+			s.setReg(dst, fmt.Sprintf("(%s %s %s)", lhs, op, amount))
 		}
 		// The three flag-setting compares. dart-lang/sdk's
 		// runtime/vm/compiler/assembler/assembler_arm64.h at 3.9.2 defines each
@@ -952,7 +966,8 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 	case "cmp":
 		if len(ops) >= 2 {
 			rhs, ok := shiftedOperand(fir, s, ops, 1)
-			s.setCmp(operandExpr(fir, s, ops[0]), rhs, ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
+			lhs, rhs := foldTaggedClassIDCompare(operandExpr(fir, s, ops[0]), rhs)
+			s.setCmp(lhs, rhs, ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
 		}
 	case "test", "tst":
 		// The condition is `(a & b) == 0`, not `a == 0`. Storing [a, "0"]

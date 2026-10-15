@@ -218,6 +218,14 @@ func x86JccCondCode(op x86asm.Op) string {
 
 func liftX86Instr(in x86.Decoded, k branchKind, tgt uint64, hasTgt bool, prev *x86.Decoded) Instr {
 	src := strings.ToLower(x86.InstText(in.Inst))
+	// The operand text of MOVZX/MOVSX does not carry the source width
+	// (`movzx eax, [rdi+0x1]` is both the byte and the halfword form), so the
+	// width is folded into the mnemonic the way ARM64 spells LDRB/LDRH.
+	if w := x86ExtendSourceWidth(in.Inst); w != "" {
+		if mn, rest, ok := strings.Cut(src, " "); ok {
+			src = mn + w + " " + rest
+		}
+	}
 	ir := Instr{Addr: in.VA, Src: src, PoolIndex: -1}
 	for _, reg := range x86.DstRegsOfInst(in.Inst) {
 		if name := sdk.X86RegName(reg); name != "" {
@@ -279,6 +287,33 @@ func liftX86Instr(in x86.Decoded, k branchKind, tgt uint64, hasTgt bool, prev *x
 		}
 	}
 	return ir
+}
+
+// x86ExtendSourceWidth returns "b" or "w" for a MOVZX/MOVSX whose source is
+// 8 or 16 bits wide, "" for anything else.
+func x86ExtendSourceWidth(inst x86asm.Inst) string {
+	if inst.Op != x86asm.MOVZX && inst.Op != x86asm.MOVSX {
+		return ""
+	}
+	if len(inst.Args) < 2 || inst.Args[1] == nil {
+		return ""
+	}
+	bytes := 0
+	switch a := inst.Args[1].(type) {
+	case x86asm.Mem:
+		bytes = inst.MemBytes
+	case x86asm.Reg:
+		if v, ok := gprView(strings.ToLower(a.String())); ok {
+			bytes = int(v.width / 8)
+		}
+	}
+	switch bytes {
+	case 1:
+		return "b"
+	case 2:
+		return "w"
+	}
+	return ""
 }
 
 // x86IndirectTargetText renders an indirect call/jump target operand as
@@ -491,24 +526,71 @@ func x86CondRegBitFromTest(prev *x86.Decoded, jccOp x86asm.Op) (string, int) {
 // (handled=false) if it should fall through to the shared/ARM64 cases.
 func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line string, hasLine, handled bool) {
 	switch mnemonic {
-	case "movzx":
+	case "movzxb", "movzxw":
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
+			// The zero-extended 8/16-bit value fits any 32/64-bit destination.
+			if v, ok := gprView(dst); ok && v.zeroExtendWrite {
+				dst = canonReg(dst)
+			}
+			if mnemonic == "movzxw" {
+				if obj, ok := halfwordClassIDLoad(fir, s, ops[1]); ok {
+					s.setReg(dst, fmt.Sprintf("classId(%s)", obj))
+					return "", false, true
+				}
+			}
 			s.setReg(dst, operandExpr(fir, s, ops[1]))
 		}
 		return "", false, true
-	case "movsxd":
-		// movsxd sign-extends a 32-bit value to 64-bit — needs a cast
-		// to preserve sign-extension semantics in the pseudocode.
+	case "movsxd", "movsxb", "movsxw":
+		// Sign extension of a 32/8/16-bit source: int.toSigned. A memory source
+		// already has its declared width (as for ARM64 LDRSW), so only a
+		// register source is converted.
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
-			s.setReg(dst, fmt.Sprintf("(int64)(%s)", operandExpr(fir, s, ops[1])))
+			src := operandExpr(fir, s, ops[1])
+			if parseOperand(ops[1]).isMem {
+				s.setReg(dst, src)
+				return "", false, true
+			}
+			bits := map[string]int64{"movsxd": 32, "movsxb": 8, "movsxw": 16}[mnemonic]
+			s.setReg(dst, signExtendExpr(src, bits))
 		}
 		return "", false, true
-	case "movsx":
-		if len(ops) >= 2 {
-			dst := strings.ToLower(ops[0])
-			s.setReg(dst, fmt.Sprintf("(int)(%s)", operandExpr(fir, s, ops[1])))
+	case "cqo", "cdq":
+		// RDX:RAX (EDX:EAX) = sign extension of RAX (EAX): the dividend set-up
+		// the SDK emits before every IDIV (EmitInt64ModTruncDiv,
+		// BinarySmiOp `~/`/`%`, il_x64.cc).
+		ax, dx, bits := "rax", "rdx", int64(64)
+		if mnemonic == "cdq" {
+			ax, dx, bits = "eax", "edx", 32
+		}
+		v := s.lookupReg(ax)
+		sign := fmt.Sprintf("(%s >> %d)", signExtendExpr(v, bits), bits-1)
+		s.setReg(dx, sign)
+		s.DivDividend = [2]string{v, s.lookupReg(dx)}
+		return "", false, true
+	case "idiv":
+		// Signed RDX:RAX / src -> RAX quotient, RDX remainder. Only lifted when
+		// RDX still holds the sign extension of RAX from CQO/CDQ, which makes the
+		// dividend just RAX: then it is Dart `~/` and int.remainder (truncating,
+		// like IDIV). Anything else is not a Dart operation and is dropped.
+		if len(ops) == 1 {
+			src := operandExpr(fir, s, ops[0])
+			ax, dx, bits := "rax", "rdx", int64(64)
+			if regBits(ops[0]) == 32 {
+				ax, dx, bits = "eax", "edx", 32
+			}
+			v := s.lookupReg(ax)
+			if s.DivDividend != [2]string{v, s.lookupReg(dx)} {
+				s.clobberReg(ax)
+				s.clobberReg(dx)
+				return "", false, true
+			}
+			a, d := signExtendExpr(v, bits), signExtendExpr(src, bits)
+			s.setReg(ax, fmt.Sprintf("(%s ~/ %s)", a, d))
+			s.setReg(dx, fmt.Sprintf("%s.remainder(%s)", receiver(a), d))
+			s.DivDividend = [2]string{}
 		}
 		return "", false, true
 	case "push":

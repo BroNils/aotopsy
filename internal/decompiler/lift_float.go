@@ -70,6 +70,22 @@ func applyFloat(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line 
 		}
 		return "", false, true
 
+	// --- zeroing -----------------------------------------------------
+	//
+	// `xorps x, x` is how x86 writes 0.0 (LoadDImmediate's zero case, and the
+	// false-dependency break before CVTSI2SD). With two different registers it
+	// is a bit-pattern XOR (the DoubleNegate sign mask), not a Dart operation.
+	case "xorps", "xorpd", "pxor":
+		if len(ops) >= 2 {
+			dst := strings.ToLower(ops[0])
+			if canonReg(dst) == canonReg(ops[1]) {
+				s.setReg(dst, "0.0")
+			} else {
+				s.clobberReg(dst)
+			}
+		}
+		return "", false, true
+
 	// --- unary -------------------------------------------------------
 	case "fneg":
 		if len(ops) >= 2 {

@@ -334,9 +334,9 @@ func TestApplyOther_NewMnemonics(t *testing.T) {
 		{"not", "not x0, x1", "x0", "(~x1)"},
 		{"adr", "adr x0, #0x100", "x0", "256"},
 		{"adrp", "adrp x0, #0x100000", "x0", "1048576"},
-		{"movzx", "movzx x0, x1", "x0", "x1"},
-		{"movsxd", "movsxd x0, x1", "x0", "(int64)(x1)"},
-		{"movsx", "movsx x0, x1", "x0", "(int)(x1)"},
+		{"movzxb", "movzxb x0, x1", "x0", "x1"},
+		{"movsxd", "movsxd x0, x1", "x0", "x1.toSigned(32)"},
+		{"movsxb", "movsxb x0, x1", "x0", "x1.toSigned(8)"},
 		{"cmove", "cmove rax, rbx", "rax", "(/* e */ ? rbx : rax)"},
 	}
 

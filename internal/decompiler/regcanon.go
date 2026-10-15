@@ -180,10 +180,20 @@ func truncateRegExpr(expr string, width uint) string {
 	if v, ok := parseImm(expr); ok {
 		return strconv.FormatUint(uint64(v)&mask, 10)
 	}
-	if isObjectLiteralExpr(expr) || alreadyMaskedWithin(expr, mask) {
+	if isObjectLiteralExpr(expr) || alreadyMaskedWithin(expr, mask) || fitsClassID(expr, width) {
 		return expr
 	}
 	return fmt.Sprintf("(%s & 0x%x)", expr, mask)
+}
+
+// fitsClassID reports whether expr is a bare class id, which is at most
+// kClassIdTagSize (20) bits wide in every supported version, so a view of 32 or
+// more bits holds it unchanged.
+func fitsClassID(expr string, width uint) bool {
+	if width < 32 || !strings.HasPrefix(expr, "classId(") || !strings.HasSuffix(expr, ")") {
+		return false
+	}
+	return matchingParen(expr[len("classId"):]) == len(expr)-len("classId")-1
 }
 
 // isObjectLiteralExpr reports whether expr is a Dart literal that denotes an
