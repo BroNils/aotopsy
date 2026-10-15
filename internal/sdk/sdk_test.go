@@ -132,7 +132,7 @@ func TestSuspendableStubRoleVersionBoundaries(t *testing.T) {
 
 func TestIsWriteBarrierCond(t *testing.T) {
 	cases := map[string]bool{
-		"(x17 & HEAP_BITS >> 32) == 0":      true,
+		"(x17 & HEAP_BITS >>> 32) == 0":     true,
 		"(x17 & BARRIER_MASK) == 0":         true,
 		"(v & THR.write_barrier_mask) == 0": true,
 		"(obj + (HEAP_BITS << 32)) != null": false,
@@ -155,7 +155,7 @@ func TestIsStackOverflowCond(t *testing.T) {
 	if IsStackOverflowCond("x0 < THR.stack_limit") {
 		t.Error("stack_limit without stack pointer must NOT be elided")
 	}
-	if IsStackOverflowCond("(x17 & HEAP_BITS >> 32) == 0") {
+	if IsStackOverflowCond("(x17 & HEAP_BITS >>> 32) == 0") {
 		t.Error("write-barrier condition must not be a stack-overflow check")
 	}
 }

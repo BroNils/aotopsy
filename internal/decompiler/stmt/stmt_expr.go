@@ -336,12 +336,29 @@ func foldInt(op string, a, b int64) (int64, bool) {
 			return 0, false
 		}
 		return a >> uint(b), true
+	case ">>>":
+		if b < 0 || b >= 63 {
+			return 0, false
+		}
+		return int64(uint64(a) >> uint(b)), true
 	case "%", "~/":
 		if b == 0 {
 			return 0, false // a runtime error, not a constant
 		}
 		if op == "%" {
-			return a % b, true
+			// Dart's `%` is Euclidean: the result is never negative
+			// (int.operator% in sdk/lib/core/int.dart; the VM's BinarySmiOp/
+			// BinaryInt64Op add |b| back when the remainder is negative). Go's
+			// `%` truncates, so -7 % 3 is -1 in Go and 2 in Dart.
+			r := a % b
+			if r < 0 {
+				if b < 0 {
+					r -= b
+				} else {
+					r += b
+				}
+			}
+			return r, true
 		}
 		return a / b, true
 	}

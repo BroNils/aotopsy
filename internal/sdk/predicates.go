@@ -25,7 +25,7 @@ import (
 //
 // On Dart 2.10-2.13 ARM64 the mask lives in BARRIER_MASK (R28). Dart 2.14+
 // folds that mask together with the compressed-pointer heap base in HEAP_BITS:
-// the barrier reads HEAP_BITS >> 32, while pointer decompression reads
+// the barrier reads HEAP_BITS >>> 32 (LSR), while pointer decompression reads
 // HEAP_BITS << 32. On x86_64 the compiler ANDs against the dedicated
 // THR.write_barrier_mask field.
 //
@@ -54,9 +54,10 @@ func containsWriteBarrierMask(s string) bool {
 	}
 	// HEAP_BITS itself is not barrier-only: `HEAP_BITS << 32` is compressed
 	// pointer decompression. Only the SDK's right-shifted high half is the
-	// write-barrier mask.
+	// write-barrier mask; the shift is an LSR, which the decompiler prints as
+	// `>>>`.
 	compact := strings.NewReplacer(" ", "", "\t", "", "\r", "", "\n", "").Replace(s)
-	return strings.Contains(compact, SymHeapBits+">>32")
+	return strings.Contains(compact, SymHeapBits+">>>32")
 }
 
 // ── Stack-overflow detection ──────────────────────────────────────────

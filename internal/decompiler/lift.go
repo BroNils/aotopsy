@@ -517,7 +517,9 @@ func shiftedOperand(fir *FuncIR, s *LiftState, ops []string, i int) (string, boo
 	}
 	amt := strings.TrimSpace(spec[idx+1:])
 	switch {
-	case strings.HasPrefix(spec, "lsr"), strings.HasPrefix(spec, "asr"):
+	case strings.HasPrefix(spec, "lsr"):
+		return fmt.Sprintf("(%s >>> %s)", expr, amt), true
+	case strings.HasPrefix(spec, "asr"):
 		return fmt.Sprintf("(%s >> %s)", expr, amt), true
 	case strings.HasPrefix(spec, "lsl"):
 		return fmt.Sprintf("(%s << %s)", expr, amt), true
@@ -853,9 +855,12 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				// (lsl) or right shift (lsr/asr/ror).
 				if idx := strings.Index(shiftSpec, "#"); idx >= 0 {
 					shiftAmt := strings.TrimSpace(shiftSpec[idx+1:])
-					if strings.HasPrefix(shiftSpec, "lsr") || strings.HasPrefix(shiftSpec, "asr") {
+					switch {
+					case strings.HasPrefix(shiftSpec, "lsr"):
+						rhs = fmt.Sprintf("(%s >>> %s)", rhs, shiftAmt)
+					case strings.HasPrefix(shiftSpec, "asr"):
 						rhs = fmt.Sprintf("(%s >> %s)", rhs, shiftAmt)
-					} else {
+					default:
 						rhs = fmt.Sprintf("(%s << %s)", rhs, shiftAmt)
 					}
 				}
@@ -917,6 +922,12 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			s.setReg(dst, fmt.Sprintf("(%s << %s)", lhs, operandExpr(fir, s, ops[idx])))
 		}
 	case "lsr", "asr", "shr", "sar":
+		// LSR/SHR shift in zeros: that is Dart's `>>>`. `>>` on an int is
+		// arithmetic (ASR/SAR) and differs for every negative value.
+		op := ">>"
+		if mnemonic == "lsr" || mnemonic == "shr" {
+			op = ">>>"
+		}
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
 			idx := 1
@@ -925,7 +936,7 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				lhs = operandExpr(fir, s, ops[1])
 				idx = 2
 			}
-			s.setReg(dst, fmt.Sprintf("(%s >> %s)", lhs, operandExpr(fir, s, ops[idx])))
+			s.setReg(dst, fmt.Sprintf("(%s %s %s)", lhs, op, operandExpr(fir, s, ops[idx])))
 		}
 		// The three flag-setting compares. dart-lang/sdk's
 		// runtime/vm/compiler/assembler/assembler_arm64.h at 3.9.2 defines each

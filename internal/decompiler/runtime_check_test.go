@@ -12,10 +12,10 @@ import (
 func TestIsWriteBarrierCond(t *testing.T) {
 	barrier := []string{
 		// ARM64: HEAP_BITS (R28) mask test.
-		"(x17 & THR.stack_limit & HEAP_BITS >> 32) == 0",
-		"(x17 & sentinel & HEAP_BITS >> 32) == 0",
-		"(x17 & x16 & HEAP_BITS >> 32) <= 0",
-		"(false & local_m40 & HEAP_BITS >> 32) >= 0",
+		"(x17 & THR.stack_limit & HEAP_BITS >>> 32) == 0",
+		"(x17 & sentinel & HEAP_BITS >>> 32) == 0",
+		"(x17 & x16 & HEAP_BITS >>> 32) <= 0",
+		"(false & local_m40 & HEAP_BITS >>> 32) >= 0",
 		// Dart <=2.13: R28 is the dedicated BARRIER_MASK register.
 		"(x17 & BARRIER_MASK) == 0",
 		// x86_64: THR.write_barrier_mask, when the scratch is forwarded into the
@@ -48,7 +48,7 @@ func TestIsWriteBarrierStmt(t *testing.T) {
 	drop := []string{
 		"accumulator.f47 = r11l >> 2 & THR.write_barrier_mask;",
 		"local_m40 = (r11l >> 2 & THR.write_barrier_mask) >> 2 & THR.write_barrier_mask;",
-		"x16 = x17 & HEAP_BITS >> 32;",
+		"x16 = x17 & HEAP_BITS >>> 32;",
 		"x16 = x17 & BARRIER_MASK;",
 	}
 	for _, l := range drop {

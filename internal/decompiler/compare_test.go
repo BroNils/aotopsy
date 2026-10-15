@@ -47,14 +47,14 @@ func TestTstSelfTestStaysSimple(t *testing.T) {
 
 // The shifted-register operand form, which is the majority of TST on this
 // corpus (468 of 878). `TST X16, X28, LSR #32` is the write-barrier check:
-// HEAP_BITS >> 32 is the write_barrier_mask.
+// HEAP_BITS >>> 32 (an LSR) is the write_barrier_mask.
 func TestTstAppliesShiftedOperand(t *testing.T) {
 	got, ok := lastCmpOf(t, "tst x16, x28, lsr #32")
 	if !ok {
 		t.Fatal("HasCmp = false for a shifted tst")
 	}
-	if got[0] != "(x16 & (x28 >> 32))" {
-		t.Errorf("tst x16, x28, lsr #32 -> %q, want %q", got[0], "(x16 & (x28 >> 32))")
+	if got[0] != "(x16 & (x28 >>> 32))" {
+		t.Errorf("tst x16, x28, lsr #32 -> %q, want %q", got[0], "(x16 & (x28 >>> 32))")
 	}
 }
 
