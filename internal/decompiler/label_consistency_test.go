@@ -15,7 +15,7 @@ func TestNonLastBranchGotoHasLabel(t *testing.T) {
 	fir.ThreadReg = sdk.ARM64ThreadRegStr
 	fir.PoolReg = sdk.ARM64PoolRegStr
 	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{
-		{Addr: 0x1000, Op: OpBranch, CondKind: "cmp", CondOp: "eq"},
+		{Addr: 0x1000, Op: OpBranch, CondKind: "cmp", CondCode: "eq"},
 		{Addr: 0x1004, Op: OpReturn, Src: "ret"},
 	}, Succs: []Succ{{BlockID: 1, Cond: "T"}, {BlockID: 2, Cond: "F"}}})
 	fir.addBlock(Block{ID: 1, StartVA: 0x1008, Instrs: []Instr{{Addr: 0x1008, Op: OpReturn, Src: "ret"}}})

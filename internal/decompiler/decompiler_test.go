@@ -28,7 +28,7 @@ func TestEmitSimpleBranch(t *testing.T) {
 		StartVA: 0x1000,
 		Instrs: []Instr{
 			{Addr: 0x1000, Op: OpOther, Src: "cmp x0, x1"},
-			{Addr: 0x1004, Op: OpBranch, Src: "b.eq 0x1010", Target: "0x1010", CondKind: "cmp", CondOp: "=="},
+			{Addr: 0x1004, Op: OpBranch, Src: "b.eq 0x1010", Target: "0x1010", CondKind: "cmp", CondCode: "eq"},
 		},
 		Succs: []Succ{{BlockID: 1, Cond: "T"}, {BlockID: 2, Cond: "F"}},
 	})

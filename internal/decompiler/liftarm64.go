@@ -141,9 +141,7 @@ func liftARM64Instr(inst disasm.Inst, scalarPoolLoad *disasm.ARM64PoolAccess) In
 		ir.Op = OpBranch
 		ir.Target = fmt.Sprintf("0x%x", bi.Target)
 		ir.CondKind = "cmp"
-		cc := strings.ToLower(firstOperandToken(inst.Operands))
-		ir.CondOp = arm64CondOp(cc)
-		ir.CondUnsigned = arm64CondUnsigned(cc)
+		ir.CondCode = arm64CondCode(firstOperandToken(inst.Operands))
 	case mnemonic == "br":
 		// P6: br xN — indirect branch (jump table, tail call, or computed goto).
 		// Mark as OpJump with the register as target so the emitter can
@@ -197,48 +195,6 @@ func firstOperandReg(operands string) string {
 // splitARM64Operands splits a top-level comma list.
 func splitARM64Operands(operands string) []string {
 	return splitTopLevelCommas(strings.TrimSpace(operands))
-}
-
-// arm64CondOp maps a B.cc condition-code suffix to a Dart comparison
-// operator. Unsigned variants (hi/ls/lo/hs) map to the same operators as
-// their signed counterparts -- a known, documented simplification also
-// present in flutterdec's own cond_from_cmp (it loses the signed/unsigned
-// distinction identically).
-func arm64CondOp(cc string) string {
-	switch cc {
-	case "eq":
-		return "=="
-	case "ne":
-		return "!="
-	case "lt", "lo", "cc":
-		return "<"
-	case "le", "ls":
-		return "<="
-	case "gt", "hi":
-		return ">"
-	case "ge", "hs", "cs":
-		return ">="
-	}
-	// AL/NV are handled before this point: DecodeBranch reports them as
-	// unconditional, so they never become an OpBranch. They used to map to
-	// the string "true", which buildCondition then spliced into its
-	// "%s %s %s" comparison template, emitting `lhs true rhs`. Falling
-	// through to "?" here means that shape is not reachable even if a caller
-	// classifies one as conditional by mistake.
-	// mi/pl/vs/vc (sign/overflow-flag-only conditions) have no direct
-	// Dart comparison-operator equivalent without knowing the specific
-	// arithmetic op that set the flags -- left unresolved on purpose
-	// (renders as a placeholder "/* cond */" via the emitter's existing
-	// "no CondOp match" fallback) rather than emitting a wrong operator.
-	return "?"
-}
-
-func arm64CondUnsigned(cc string) bool {
-	switch cc {
-	case "lo", "cc", "ls", "hi", "hs", "cs":
-		return true
-	}
-	return false
 }
 
 // firstOperandToken extracts the first comma-separated token from an
@@ -344,9 +300,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 		// cmp path, as this used to, reported the wrong sign.
 		if len(ops) >= 2 {
 			rhs, ok := shiftedOperand(fir, s, ops, 1)
-			s.LastCmp = [2]string{operandExpr(fir, s, ops[0]), negateExpr(rhs)}
-			s.HasCmp = ok
-			s.CmpBits = cmpBitWidthFromOperand(ops[0])
+			s.setCmp(operandExpr(fir, s, ops[0]), negateExpr(rhs), ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
 		}
 		return "", false, true
 	case "str", "stur":
@@ -427,12 +381,6 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			dst := strings.ToLower(ops[0])
 			src1 := operandExpr(fir, s, ops[1])
 			src2 := operandExpr(fir, s, ops[2])
-			cc := strings.ToLower(strings.TrimSpace(ops[3]))
-			condOp := arm64CondOp(cc)
-			condStr := fmt.Sprintf("/* %s */", strings.ToLower(ops[3]))
-			if rendered, ok := rememberedCmpCondition(s, condOp, arm64CondUnsigned(cc)); ok {
-				condStr = rendered
-			}
 			var elseExpr string
 			switch mnemonic {
 			case "csel":
@@ -444,23 +392,17 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			case "csneg":
 				elseExpr = fmt.Sprintf("(-%s)", src2)
 			}
-			s.setReg(dst, fmt.Sprintf("(%s ? %s : %s)", condStr, src1, elseExpr))
+			s.setReg(dst, conditionalSelect(s, arm64CondCode(ops[3]), ops[3], src1, elseExpr))
 		}
 		return "", false, true
 	case "cset", "csetm":
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
-			cc := strings.ToLower(strings.TrimSpace(ops[1]))
-			condOp := arm64CondOp(cc)
-			condStr := fmt.Sprintf("/* %s */", strings.ToLower(ops[1]))
-			if rendered, ok := rememberedCmpCondition(s, condOp, arm64CondUnsigned(cc)); ok {
-				condStr = rendered
+			one := "1"
+			if mnemonic == "csetm" {
+				one = "-1"
 			}
-			if mnemonic == "cset" {
-				s.setReg(dst, fmt.Sprintf("(%s ? 1 : 0)", condStr))
-			} else {
-				s.setReg(dst, fmt.Sprintf("(%s ? -1 : 0)", condStr))
-			}
+			s.setReg(dst, conditionalSelect(s, arm64CondCode(ops[1]), ops[1], one, "0"))
 		}
 		return "", false, true
 		// SIMD&FP mnemonics are handled by applyFloat, shared with x86_64.

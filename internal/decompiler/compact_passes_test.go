@@ -203,29 +203,6 @@ func TestReturnTypeIsNeverInferredFromName(t *testing.T) {
 	}
 }
 
-// --- A4: invertCondition tests ---
-
-func TestInvertCondition(t *testing.T) {
-	tests := []struct {
-		cond string
-		want string
-	}{
-		{"x == 0", "x != 0"},
-		{"x != 0", "x == 0"},
-		{"x < 10", "x >= 10"},
-		{"x >= 10", "x < 10"},
-		{"x > 10", "x <= 10"},
-		{"x <= 10", "x > 10"},
-		{"complex expr", "!(complex expr)"},
-	}
-	for _, tt := range tests {
-		got := invertCondition(tt.cond)
-		if got != tt.want {
-			t.Errorf("invertCondition(%q) = %q, want %q", tt.cond, got, tt.want)
-		}
-	}
-}
-
 // --- Regression tests for the correctness fixes in the readability passes ---
 
 // constantFold must not eat a call's own parentheses: `foo(1 + 2)` was folded
@@ -289,20 +266,6 @@ func TestParametersKeepNeutralNames(t *testing.T) {
 	for _, bad := range []string{"str0", "flag1"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("invented parameter name %q in:\n%s", bad, got)
-		}
-	}
-}
-
-// invertCondition must be deterministic and must not flip one operator of a
-// compound condition.
-func TestInvertConditionCompound(t *testing.T) {
-	got := invertCondition("a == b || c != d")
-	if got != "!(a == b || c != d)" {
-		t.Errorf("compound negation = %q", got)
-	}
-	for i := 0; i < 20; i++ {
-		if invertCondition("x <= 10") != "x > 10" {
-			t.Fatal("invertCondition is not deterministic")
 		}
 	}
 }

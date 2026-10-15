@@ -111,15 +111,24 @@ func applyFloat(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line 
 		// an FP comparison produced `if (/* cond */)` -- the placeholder seen
 		// throughout x86_64 pseudocode for Rect/Offset geometry code.
 	case "fcmp", "fcmpe", "comisd", "comiss", "ucomisd", "ucomiss":
+		// The flags mean different things on the two architectures for an
+		// unordered result (NZCV=0011 vs ZF=PF=CF=1), so the family is recorded
+		// with the operands; cond.go renders each code from it.
+		kind := cmpFloatX64
+		if strings.HasPrefix(mnemonic, "fcmp") {
+			kind = cmpFloatA64
+		}
 		if len(ops) >= 2 {
-			s.LastCmp = [2]string{operandExpr(fir, s, ops[0]), operandExpr(fir, s, ops[1])}
-			s.HasCmp = true
-			s.CmpBits = 0
+			rhs := operandExpr(fir, s, ops[1])
+			if v, ok := parseImm(strings.TrimSpace(ops[1])); ok && v == 0 {
+				rhs = "0.0"
+			} else if strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ops[1]), "#")) == "0.0" {
+				rhs = "0.0"
+			}
+			s.setCmp(operandExpr(fir, s, ops[0]), rhs, true, 0, kind)
 		} else if len(ops) == 1 {
 			// ARM64 `fcmp d0, #0.0` renders with the zero folded away.
-			s.LastCmp = [2]string{operandExpr(fir, s, ops[0]), "0.0"}
-			s.HasCmp = true
-			s.CmpBits = 0
+			s.setCmp(operandExpr(fir, s, ops[0]), "0.0", true, 0, kind)
 		}
 		return "", false, true
 

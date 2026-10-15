@@ -2,7 +2,6 @@ package decompiler
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"aotopsy/internal/sdk"
@@ -213,12 +212,12 @@ func (e *emitter) extractLoopCondition(id int) string {
 		return ""
 	}
 	// Build the condition expression
-	cond, ok := e.buildCondition(lastInst)
-	if !ok || cond == "" || cond == "/* cond */" {
+	c, ok := e.buildCondition(lastInst)
+	if !ok || c.Pos == "" {
 		return ""
 	}
 	// Skip stack overflow checks — they are not real loop conditions.
-	if sdk.IsStackOverflowCond(cond) {
+	if sdk.IsStackOverflowCond(c.Pos) {
 		return ""
 	}
 
@@ -239,58 +238,15 @@ func (e *emitter) extractLoopCondition(id int) string {
 	takenIsBackEdge := dominates(e.idom, takenID, blk.ID)
 
 	if takenIsBackEdge {
-		// Taken = back-edge (exit loop), fall-through = continue.
-		// Invert the condition: while(!cond) means "continue while cond is false"
-		// → emit while(invert(cond))
-		return invertCondition(cond)
+		// Taken = back-edge (exit loop), fall-through = continue: the loop
+		// runs while the branch is NOT taken. Condition.Neg is that exact
+		// negation, built from the flags (cond.go) rather than by flipping an
+		// operator in the text, which is wrong for floating-point compares.
+		return c.Neg
 	}
 
 	// Taken = continue loop (forward edge). Condition is as-is.
-	return cond
-}
-
-// invertCondition negates a Dart boolean condition expression.
-// Handles simple comparisons by flipping the operator, and wraps
-// complex expressions with !(...).
-// A single comparison, and nothing else: `<operand> <op> <operand>`. Operands
-// may contain parentheses, so `f() == null` flips, but never spaces or
-// logical operators, so a compound condition never matches.
-//
-// The `-` MUST stay last in the right-hand class. Written as `'-()` it is a
-// RANGE from `'` (0x27) to `(` (0x28) rather than a literal hyphen, and
-// negative literals silently stopped matching: `x != -1` flipped to
-// `x == -1` before, and degraded to `!(x != -1)` after. Both are correct
-// Dart; one is readable. 41 such comparisons on the 3.12 x86_64 sample.
-//
-// Note this still cannot match `(a + b) > 10` -- the spaces inside the
-// parentheses put it outside the class -- which an earlier version of this
-// comment gave as the reason for allowing parentheses. Grouped
-// sub-expressions containing operators go to the `!(...)` fallback, as they
-// always did.
-var singleCmpRe = regexp.MustCompile(`^([A-Za-z0-9_.$\[\]'()]+) (>=|<=|==|!=|>|<) ([A-Za-z0-9_.$\[\]'()-]+)$`)
-
-var cmpFlips = map[string]string{
-	"==": "!=",
-	"!=": "==",
-	"<":  ">=",
-	">=": "<",
-	">":  "<=",
-	"<=": ">",
-}
-
-func invertCondition(cond string) string {
-	// Flip the operator only when the WHOLE condition is one comparison.
-	//
-	// The previous version scanned an unordered map for the first operator
-	// found anywhere in the string. That made the result depend on Go's map
-	// iteration order, and on a compound condition like `a == b || c != d`
-	// it flipped a single operator -- which is not the negation of the
-	// expression. Anything that is not one bare comparison is wrapped.
-	if m := singleCmpRe.FindStringSubmatch(strings.TrimSpace(cond)); m != nil {
-		return m[1] + " " + cmpFlips[m[2]] + " " + m[3]
-	}
-	// Can't flip — wrap with !()
-	return "!(" + cond + ")"
+	return c.Pos
 }
 
 func isAllDigits(s string) bool {

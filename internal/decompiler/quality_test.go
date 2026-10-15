@@ -25,7 +25,7 @@ func TestCFGVerificationCoverageCorrectness(t *testing.T) {
 		StartVA: 0x1000,
 		Instrs: []Instr{
 			{Addr: 0x1000, Op: OpOther, Src: "cmp x0, #0"},
-			{Addr: 0x1004, Op: OpBranch, Src: "b.eq 0x1010", Target: "0x1010", CondKind: "cmp", CondOp: "=="},
+			{Addr: 0x1004, Op: OpBranch, Src: "b.eq 0x1010", Target: "0x1010", CondKind: "cmp", CondCode: "eq"},
 		},
 		Succs: []Succ{{BlockID: 1, Cond: "T"}, {BlockID: 2, Cond: "F"}},
 	})
@@ -124,7 +124,7 @@ func TestLoopStructuringQuality(t *testing.T) {
 		StartVA: 0x6000,
 		Instrs: []Instr{
 			{Addr: 0x6000, Op: OpOther, Src: "cmp x0, #10"},
-			{Addr: 0x6004, Op: OpBranch, Src: "b.ge 0x6020", Target: "0x6020", CondKind: "cmp", CondOp: ">="},
+			{Addr: 0x6004, Op: OpBranch, Src: "b.ge 0x6020", Target: "0x6020", CondKind: "cmp", CondCode: "ge"},
 		},
 		Succs: []Succ{{BlockID: 2, Cond: "T"}, {BlockID: 1, Cond: "F"}},
 	})
@@ -178,7 +178,7 @@ func TestStackOverflowElision(t *testing.T) {
 		Instrs: []Instr{
 			{Addr: 0x7000, Op: OpOther, Src: "ldr ip0, [x26, #0x58]"},
 			{Addr: 0x7004, Op: OpOther, Src: "cmp x15, THR.stack_limit"},
-			{Addr: 0x7008, Op: OpBranch, Src: "b.ls 0x7030", Target: "0x7030", CondKind: "cmp", CondOp: "<="},
+			{Addr: 0x7008, Op: OpBranch, Src: "b.ls 0x7030", Target: "0x7030", CondKind: "cmp", CondCode: "ls"},
 		},
 		Succs: []Succ{{BlockID: 2, Cond: "T"}, {BlockID: 1, Cond: "F"}},
 	})

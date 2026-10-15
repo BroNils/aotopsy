@@ -202,11 +202,10 @@ func joinStates(states []*LiftState) *LiftState {
 	out.HasCmp = base.HasCmp
 	out.LastCmp = base.LastCmp
 	out.CmpBits = base.CmpBits
+	out.CmpKind = base.CmpKind
 	for _, s := range states[1:] {
-		if !s.HasCmp || s.LastCmp != out.LastCmp || s.CmpBits != out.CmpBits {
-			out.HasCmp = false
-			out.LastCmp = [2]string{}
-			out.CmpBits = 0
+		if !s.HasCmp || s.LastCmp != out.LastCmp || s.CmpBits != out.CmpBits || s.CmpKind != out.CmpKind {
+			out.clearCmp()
 			break
 		}
 	}
@@ -336,7 +335,7 @@ func liftStatesEqual(a, b *LiftState) bool {
 	if a.HasCmp != b.HasCmp {
 		return false
 	}
-	return !a.HasCmp || (a.LastCmp == b.LastCmp && a.CmpBits == b.CmpBits)
+	return !a.HasCmp || (a.LastCmp == b.LastCmp && a.CmpBits == b.CmpBits && a.CmpKind == b.CmpKind)
 }
 
 // rawRegTokenRe matches a bare physical-register token (ARM64 w/x, x86 named +
@@ -582,7 +581,6 @@ func (e *emitter) seedFromFixpoint(id int) {
 	// Additive here too: only supply a comparison the walk does not
 	// already have, so the emission's own path value always wins.
 	if !e.state.HasCmp && st.HasCmp {
-		e.state.HasCmp = true
-		e.state.LastCmp = st.LastCmp
+		e.state.setCmp(st.LastCmp[0], st.LastCmp[1], true, st.CmpBits, st.CmpKind)
 	}
 }

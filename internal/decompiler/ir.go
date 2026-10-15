@@ -64,17 +64,17 @@ type Instr struct {
 	// OpBranch condition classification -- the emitter builds the actual
 	// condition expression at walk time (against the live LiftState), so
 	// only the raw shape is captured here at lift time:
-	//   CondKind "cmp"      -> use the block's last cmp operands + CondOp
+	//   CondKind "cmp"      -> the flags of the last compare, read through CondCode
 	//   CondKind "eqz"/"nez" -> CondReg == 0 / != 0
-	//   CondKind "bittest0"/"bittest1" -> ((CondReg >> CondBit) & 1) == 0 / != 0
+	//   CondKind "bittest0"/"bittest1" -> bit CondBit of CondReg is 0 / 1
 	CondKind string
-	CondOp   string // Dart comparison operator, e.g. "==", "!=", "<", "<=", ">", ">="
-	// CondUnsigned distinguishes carry/unsigned conditions (ARM64 HI/HS/LO/LS,
-	// x86 A/AE/B/BE) from signed comparisons. Collapsing the two changes branch
-	// semantics for values with the high bit set.
-	CondUnsigned bool
-	CondReg      string
-	CondBit      int
+	// CondCode is the machine condition code normalized across architectures
+	// (see cond.go). It is kept raw rather than translated to an operator here
+	// because its meaning depends on the comparison that set the flags: `lt`
+	// after FCMP is also taken for NaN, `eq` after COMISD likewise.
+	CondCode string
+	CondReg  string
+	CondBit  int
 
 	// IsDispatchCall marks an OpCall as a DispatchTable call, with
 	// DispatchSelector holding its selector offset. The two are separate

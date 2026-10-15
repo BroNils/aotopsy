@@ -30,6 +30,10 @@ type LiftState struct {
 	LastCmp  [2]string
 	HasCmp   bool
 	CmpBits  int // operand width for integer comparison; 0 when unknown/non-integer
+	// CmpKind records which instruction family set the flags (cmpInt,
+	// cmpFloatA64, cmpFloatX64): a condition code means different things
+	// after each. See cond.go.
+	CmpKind int
 	// Pool resolves an object-pool index to its display text. Set by the
 	// emitter, which is the only layer that has the deserialized pool; nil
 	// in unit tests that lift instructions in isolation, in which case a
@@ -114,7 +118,7 @@ func newLiftState(nullReg string) *LiftState {
 func (s *LiftState) Clone() *LiftState {
 	// spillSeq is carried before the copy loop below: it decides whether an
 	// over-long value survives the clone as a name or is dropped.
-	c := &LiftState{Regs: make(map[string]string, len(s.Regs)), Locals: s.Locals, RegClass: make(map[string]int, len(s.RegClass)), LastCmp: s.LastCmp, HasCmp: s.HasCmp, CmpBits: s.CmpBits, Pool: s.Pool, spillSeq: s.spillSeq}
+	c := &LiftState{Regs: make(map[string]string, len(s.Regs)), Locals: s.Locals, RegClass: make(map[string]int, len(s.RegClass)), LastCmp: s.LastCmp, HasCmp: s.HasCmp, CmpBits: s.CmpBits, CmpKind: s.CmpKind, Pool: s.Pool, spillSeq: s.spillSeq}
 	for k, v := range s.Regs {
 		c.setReg(k, v)
 	}
@@ -161,10 +165,11 @@ func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
 		}
 	}
 	// LastCmp: if both branches agree, keep it; otherwise clear.
-	if taken.HasCmp && fall.HasCmp && taken.LastCmp == fall.LastCmp && taken.CmpBits == fall.CmpBits {
+	if taken.HasCmp && fall.HasCmp && taken.LastCmp == fall.LastCmp && taken.CmpBits == fall.CmpBits && taken.CmpKind == fall.CmpKind {
 		merged.LastCmp = taken.LastCmp
 		merged.HasCmp = true
 		merged.CmpBits = taken.CmpBits
+		merged.CmpKind = taken.CmpKind
 	} else {
 		merged.HasCmp = false
 	}
@@ -184,6 +189,15 @@ func (s *LiftState) clearCmp() {
 	s.HasCmp = false
 	s.LastCmp = [2]string{}
 	s.CmpBits = 0
+	s.CmpKind = cmpInt
+}
+
+// setCmp records the operands of a flag-setting comparison.
+func (s *LiftState) setCmp(a, b string, ok bool, bits, kind int) {
+	s.LastCmp = [2]string{a, b}
+	s.HasCmp = ok
+	s.CmpBits = bits
+	s.CmpKind = kind
 }
 
 func cmpBitWidthFromOperand(op string) int {
@@ -217,30 +231,6 @@ func cmpBitWidthFromOperand(op string) int {
 		return 8
 	}
 	return 0
-}
-
-func rememberedCmpCondition(s *LiftState, op string, unsigned bool) (string, bool) {
-	if s == nil || !s.HasCmp || op == "?" {
-		return "", false
-	}
-	if !unsigned || op == "==" || op == "!=" {
-		return fmt.Sprintf("%s %s %s", s.LastCmp[0], op, s.LastCmp[1]), true
-	}
-	mask := ""
-	switch s.CmpBits {
-	case 8:
-		mask = "0xff"
-	case 16:
-		mask = "0xffff"
-	case 32:
-		mask = "0xffffffff"
-	case 64:
-		mask = "0xffffffffffffffff"
-	default:
-		// Unknown width is not enough evidence to choose unsigned semantics.
-		return "", false
-	}
-	return fmt.Sprintf("((%s) & %s) %s ((%s) & %s)", s.LastCmp[0], mask, op, s.LastCmp[1], mask), true
 }
 
 // instructionClobbersCmp reports instructions whose architectural flag writes
@@ -951,9 +941,7 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 	case "cmp":
 		if len(ops) >= 2 {
 			rhs, ok := shiftedOperand(fir, s, ops, 1)
-			s.LastCmp = [2]string{operandExpr(fir, s, ops[0]), rhs}
-			s.HasCmp = ok
-			s.CmpBits = cmpBitWidthFromOperand(ops[0])
+			s.setCmp(operandExpr(fir, s, ops[0]), rhs, ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
 		}
 	case "test", "tst":
 		// The condition is `(a & b) == 0`, not `a == 0`. Storing [a, "0"]
@@ -974,12 +962,10 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			rhs, ok := shiftedOperand(fir, s, ops, 1)
 			if rhs == lhs {
 				// `x & x` is zero exactly when x is; say that instead.
-				s.LastCmp = [2]string{lhs, "0"}
+				s.setCmp(lhs, "0", ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
 			} else {
-				s.LastCmp = [2]string{fmt.Sprintf("(%s & %s)", lhs, rhs), "0"}
+				s.setCmp(fmt.Sprintf("(%s & %s)", lhs, rhs), "0", ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
 			}
-			s.HasCmp = ok
-			s.CmpBits = cmpBitWidthFromOperand(ops[0])
 		}
 	// P3-feasible-1: Unary operations — common in Dart AOT compiled code.
 	case "mvn", "not":

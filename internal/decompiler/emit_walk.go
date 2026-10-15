@@ -286,7 +286,8 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 				// A3: Non-last branch — emit real if/else when possible.
 				// If the taken successor has only this block as predecessor,
 				// inline its body. Otherwise fall back to goto.
-				cond, ok := e.buildCondition(ins)
+				c, ok := e.buildCondition(ins)
+				cond := c.Pos
 				if !ok {
 					cond = "/* cond */"
 				}
@@ -302,6 +303,9 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 						fallID = s.BlockID
 					}
 				}
+				// No side swap here: the `if (cond) { goto taken; }` fallback
+				// leaves the not-taken path as the code that follows, so the
+				// exact taken condition (with its NaN term) is printed as is.
 				// Check if taken successor can be inlined (only 1 pred = this block, not yet visited)
 				canInlineTaken := takenID >= 0 && takenID < len(e.fir.Blocks) &&
 					len(e.fir.Blocks[takenID].Preds) == 1 && e.visits[takenID] == 0
@@ -332,7 +336,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 					// Fall back to goto
 					e.emit(indent, "if (%s) { goto block_%d; }", cond, takenID)
 				} else {
-					e.emit(indent, "// non-last branch (cond=%s %s)", ins.CondKind, ins.CondOp)
+					e.emit(indent, "// non-last branch (cond=%s %s)", ins.CondKind, ins.CondCode)
 				}
 				e.stats.NonLastBranch++
 			}
@@ -558,7 +562,7 @@ func (e *emitter) emitOmittedPath(id, indent int) {
 // one path or resurrecting the pre-branch value. Loop-carried phis are handled
 // separately by the bounded SSA pass.
 func (e *emitter) emitBranch(blk *Block, ins Instr, indent, depth int) {
-	cond, ok := e.buildCondition(ins)
+	c, ok := e.buildCondition(ins)
 	var takenID, fallID = -1, -1
 	for _, s := range blk.Succs {
 		switch s.Cond {
@@ -568,6 +572,7 @@ func (e *emitter) emitBranch(blk *Block, ins Instr, indent, depth int) {
 			fallID = s.BlockID
 		}
 	}
+	cond := c.Pos
 	if !ok {
 		e.stats.PlaceholderIfs++
 		cond = "/* cond */"
@@ -613,16 +618,24 @@ func (e *emitter) emitBranch(blk *Block, ins Instr, indent, depth int) {
 		}
 	}
 
+	// The side that needs no NaN term is printed first (Condition.PreferNeg),
+	// with the two successors exchanged to match.
+	firstID, secondID := takenID, fallID
+	if ok && c.PreferNeg {
+		cond = c.Neg
+		firstID, secondID = fallID, takenID
+	}
+
 	savedState := e.state
 
 	e.emit(indent, "if (%s) {", cond)
 	takenState := e.state.Clone()
 	e.state = takenState
-	e.emitSuccessor(takenID, indent+1, depth)
+	e.emitSuccessor(firstID, indent+1, depth)
 	e.emit(indent, "} else {")
 	fallState := savedState.Clone()
 	e.state = fallState
-	e.emitSuccessor(fallID, indent+1, depth)
+	e.emitSuccessor(secondID, indent+1, depth)
 	// Item 7: Merge branch states instead of restoring pre-branch state.
 	e.state = savedState.MergeJoin(takenState, fallState)
 	e.emit(indent, "}")
@@ -753,24 +766,41 @@ func (e *emitter) markElidedSlowPath(takenID, fallID, normalID int) {
 // shared with disasm, typetrack, and signal. The SDK ground-truth comments
 // moved with them.
 
-func (e *emitter) buildCondition(ins Instr) (string, bool) {
+// buildCondition renders a branch's condition against the live state, both as
+// the exact taken condition and its exact negation.
+func (e *emitter) buildCondition(ins Instr) (Condition, bool) {
 	switch ins.CondKind {
 	case "cmp":
-		cond, ok := rememberedCmpCondition(e.state, ins.CondOp, ins.CondUnsigned)
+		c, ok := flagCondition(e.state, ins.CondCode)
 		if ok {
-			cond = annotateClassIDCondition(e.fir, cond)
+			c.Pos = annotateClassIDCondition(e.fir, c.Pos)
+			c.Neg = annotateClassIDCondition(e.fir, c.Neg)
 		}
-		return cond, ok
-	case "eqz":
-		return e.state.lookupReg(ins.CondReg) + " == 0", true
-	case "nez":
-		return e.state.lookupReg(ins.CondReg) + " != 0", true
-	case "bittest0":
-		return fmt.Sprintf("((%s >> %d) & 1) == 0", e.state.lookupReg(ins.CondReg), ins.CondBit), true
-	case "bittest1":
-		return fmt.Sprintf("((%s >> %d) & 1) != 0", e.state.lookupReg(ins.CondReg), ins.CondBit), true
+		return c, ok
+	case "eqz", "nez":
+		v := e.state.lookupReg(ins.CondReg)
+		c := plainCond(v+" == 0", v+" != 0")
+		if ins.CondKind == "nez" {
+			c.Pos, c.Neg = c.Neg, c.Pos
+		}
+		return c, true
+	case "bittest0", "bittest1":
+		v := e.state.lookupReg(ins.CondReg)
+		var c Condition
+		if ins.CondBit == 63 && cmpBitWidthFromOperand(ins.CondReg) == 64 {
+			// TBZ/TBNZ on bit 63 of an X register is the SDK's compare-with-zero
+			// for `x >= 0` / `x < 0` (CanGenerateCbzTbz in il_arm64.cc), and a
+			// Smi keeps the sign of its value in the same bit.
+			c = plainCond(v+" >= 0", v+" < 0")
+		} else {
+			c = plainCond(fmt.Sprintf("((%s >> %d) & 1) == 0", v, ins.CondBit), fmt.Sprintf("((%s >> %d) & 1) != 0", v, ins.CondBit))
+		}
+		if ins.CondKind == "bittest1" {
+			c.Pos, c.Neg = c.Neg, c.Pos
+		}
+		return c, true
 	}
-	return "", false
+	return Condition{}, false
 }
 
 // emitJump resolves an unconditional direct jump to a known block

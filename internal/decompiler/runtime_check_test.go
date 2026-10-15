@@ -80,7 +80,7 @@ func TestHeapBitsLeftShiftBranchIsNotElidedAsWriteBarrier(t *testing.T) {
 	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{
 		{Addr: 0x1000, Op: OpOther, Src: "sub x2, x1, x28, lsl #32"},
 		{Addr: 0x1004, Op: OpOther, Src: "cmp x2, #0"},
-		{Addr: 0x1008, Op: OpBranch, CondKind: "cmp", CondOp: "!="},
+		{Addr: 0x1008, Op: OpBranch, CondKind: "cmp", CondCode: "ne"},
 	}, Succs: []Succ{{BlockID: 1, Cond: "T"}, {BlockID: 2, Cond: "F"}}})
 	fir.addBlock(Block{ID: 1, StartVA: 0x1010, Instrs: []Instr{
 		{Addr: 0x1010, Op: OpOther, Src: "mov x0, #1"},

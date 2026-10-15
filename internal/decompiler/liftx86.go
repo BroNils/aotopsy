@@ -206,35 +206,14 @@ func classifyX86Branch(in x86.Decoded) (branchKind, uint64, bool) {
 	return branchNone, 0, false
 }
 
-// x86CondOp maps a Jcc opcode to a Dart comparison operator, applied
-// against the block's last CMP/TEST operands (same lastCmp mechanism as
-// ARM64's B.cc). Unsigned variants (A/AE/B/BE) map to the same operators
-// as their signed counterparts (G/GE/L/LE), the same known simplification
-// flutterdec's own cond_from_cmp makes.
-func x86CondOp(op x86asm.Op) string {
-	switch op {
-	case x86asm.JE:
-		return "=="
-	case x86asm.JNE:
-		return "!="
-	case x86asm.JL, x86asm.JB:
-		return "<"
-	case x86asm.JLE, x86asm.JBE:
-		return "<="
-	case x86asm.JG, x86asm.JA:
-		return ">"
-	case x86asm.JGE, x86asm.JAE:
-		return ">="
+// x86JccCondCode normalizes a Jcc opcode to the shared condition code
+// (cond.go); JCXZ/JECXZ/JRCXZ test a register, not the flags, and have none.
+func x86JccCondCode(op x86asm.Op) string {
+	name := strings.ToLower(op.String())
+	if !strings.HasPrefix(name, "j") || strings.HasSuffix(name, "cxz") {
+		return ""
 	}
-	return "?"
-}
-
-func x86CondUnsigned(op x86asm.Op) bool {
-	switch op {
-	case x86asm.JB, x86asm.JBE, x86asm.JA, x86asm.JAE:
-		return true
-	}
-	return false
+	return x86CondCodeFromSuffix(name[1:])
 }
 
 func liftX86Instr(in x86.Decoded, k branchKind, tgt uint64, hasTgt bool, prev *x86.Decoded) Instr {
@@ -264,8 +243,7 @@ func liftX86Instr(in x86.Decoded, k branchKind, tgt uint64, hasTgt bool, prev *x
 		ir.Target = x86IndirectTargetText(in)
 	case k == branchCond:
 		ir.Op = OpBranch
-		ir.CondOp = x86CondOp(in.Inst.Op)
-		ir.CondUnsigned = x86CondUnsigned(in.Inst.Op)
+		ir.CondCode = x86JccCondCode(in.Inst.Op)
 		if hasTgt {
 			ir.Target = fmt.Sprintf("0x%x", tgt)
 		}
@@ -559,16 +537,7 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 			dst := strings.ToLower(ops[0])
 			src := operandExpr(fir, s, ops[1])
 			suf := strings.TrimPrefix(mnemonic, "cmov")
-			condOp := x86CondOpFromSuffix(suf)
-			condStr := fmt.Sprintf("/* %s */", suf)
-			if rendered, ok := rememberedCmpCondition(s, condOp, x86SuffixUnsigned(suf)); ok {
-				condStr = rendered
-			}
-			old := s.lookupReg(dst)
-			if old == "" {
-				old = dst
-			}
-			s.setReg(dst, fmt.Sprintf("(%s ? %s : %s)", condStr, src, old))
+			s.setReg(dst, conditionalSelect(s, x86CondCodeFromSuffix(suf), suf, src, s.lookupReg(dst)))
 		}
 		return "", false, true
 	}
@@ -577,41 +546,10 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 		if len(ops) >= 1 {
 			dst := strings.ToLower(ops[0])
 			suf := strings.TrimPrefix(mnemonic, "set")
-			condOp := x86CondOpFromSuffix(suf)
-			condStr := fmt.Sprintf("/* %s */", suf)
-			if rendered, ok := rememberedCmpCondition(s, condOp, x86SuffixUnsigned(suf)); ok {
-				condStr = rendered
-			}
-			s.setReg(dst, fmt.Sprintf("(%s ? 1 : 0)", condStr))
+			s.setReg(dst, conditionalSelect(s, x86CondCodeFromSuffix(suf), suf, "1", "0"))
 		}
 		return "", false, true
 	}
 
 	return "", false, false
-}
-
-func x86CondOpFromSuffix(suf string) string {
-	switch suf {
-	case "e", "z":
-		return "=="
-	case "ne", "nz":
-		return "!="
-	case "l", "b", "c", "nae", "nge":
-		return "<"
-	case "le", "be", "na", "ng":
-		return "<="
-	case "g", "a", "nbe", "nle":
-		return ">"
-	case "ge", "ae", "nb", "nc", "nl":
-		return ">="
-	}
-	return "?"
-}
-
-func x86SuffixUnsigned(suf string) bool {
-	switch suf {
-	case "b", "c", "nae", "be", "na", "a", "nbe", "ae", "nb", "nc":
-		return true
-	}
-	return false
 }
