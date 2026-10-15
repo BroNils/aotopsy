@@ -30,9 +30,6 @@ func TestFpuCallingConvention(t *testing.T) {
 			t.Errorf("ARM64 FPU arg[%d] = %s, want %s", i, armFpu[i], w)
 		}
 	}
-	if armCC.FPUReturn != "v0" {
-		t.Errorf("ARM64 FPU return = %s, want v0", armCC.FPUReturn)
-	}
 
 	x64CC, ok := DartRegisterCallingConvention("3.12.2", ArchX86)
 	if !ok {
@@ -48,9 +45,6 @@ func TestFpuCallingConvention(t *testing.T) {
 		if x64Fpu[i] != w {
 			t.Errorf("x86_64 FPU arg[%d] = %s, want %s", i, x64Fpu[i], w)
 		}
-	}
-	if x64CC.FPUReturn != "xmm0" {
-		t.Errorf("x86_64 FPU return = %s, want xmm0", x64CC.FPUReturn)
 	}
 
 	if _, ok := DartRegisterCallingConvention("3.3.0", ArchX86); ok {

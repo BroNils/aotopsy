@@ -51,7 +51,7 @@ func BuildARM64IR(name, dartVersion string, compressedPointers bool, insts []dis
 	fir.ArgsDescReg = sdk.ARM64ArgsDescStr
 	fir.ICDataReg = sdk.ARM64ICDataStr
 	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
-	fir.FpuReturnReg = cc.FPUReturn
+	fir.FpuReturnReg = sdk.ARM64FpuReturnRegStr
 	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, true)
 
 	for _, bb := range cfg.Blocks {

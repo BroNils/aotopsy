@@ -70,7 +70,7 @@ func BuildX86IR(name, dartVersion string, insts []x86.Decoded, cc sdk.RegisterCa
 	fir.ArgsDescReg = sdk.X86ArgsDescStr
 	fir.ICDataReg = sdk.X86ICDataStr
 	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
-	fir.FpuReturnReg = cc.FPUReturn
+	fir.FpuReturnReg = sdk.X86FpuReturnRegStr
 	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, false)
 
 	addrToIdx := make(map[uint64]int, len(insts))

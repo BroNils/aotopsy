@@ -133,6 +133,12 @@ const (
 	ARM64FrameRegStr       = "x29"
 	ARM64LinkRegStr        = "x30"
 	ARM64ReturnRegStr      = "x0"
+	// ARM64FpuReturnRegStr is CallingConventions::kReturnFpuReg (V0), where
+	// Instruction::MakeCallSummary puts an unboxed double result
+	// (il_arm64.cc, `case kUnboxedDouble`; same register in every supported
+	// version). It belongs to every Dart function, not to the register-argument
+	// convention that starts at 3.4.3.
+	ARM64FpuReturnRegStr = "v0"
 	// ARM64ICDataStr is IC_DATA_REG (constants_arm64.h: R5). EmitInstanceCallAOT
 	// loads the UnlinkedCall into it together with the SwitchableCallMiss stub
 	// in LR (one LDP from the pool; order flips at 3.10.7, see switchable.go).
@@ -166,6 +172,9 @@ const (
 	X86StackRegStr  = "rsp"
 	X86FrameRegStr  = "rbp"
 	X86ReturnRegStr = "rax"
+	// X86FpuReturnRegStr is CallingConventions::kReturnFpuReg (XMM0) on x86_64;
+	// see ARM64FpuReturnRegStr.
+	X86FpuReturnRegStr = "xmm0"
 	// X86ICDataStr is IC_DATA_REG (constants_x64.h: RBX). EmitInstanceCallAOT
 	// (flow_graph_compiler_x64.cc, identical shape 2.10.0..3.13.0) loads the stub
 	// into RCX, the UnlinkedCall into RBX and the receiver into RDX, then `call RCX`.
@@ -230,11 +239,13 @@ const firstSupportedRegisterCallingConventionVersion = "3.4.3"
 // for that.
 const RegisterCallingConventionReferenceVersion = firstSupportedRegisterCallingConventionVersion
 
+// RegisterCallingConvention is the argument-register layout only. The return
+// registers are not part of it: every Dart function returns in them, in every
+// version (ARM64FpuReturnRegStr / X86FpuReturnRegStr).
 type RegisterCallingConvention struct {
-	GPR       []int
-	GPRNames  []string
-	FPUName   []string
-	FPUReturn string
+	GPR      []int
+	GPRNames []string
+	FPUName  []string
 }
 
 // DartRegisterCallingConvention returns the SDK register layout for versions
@@ -246,17 +257,15 @@ func DartRegisterCallingConvention(dartVersion string, isARM64 bool) (cc Registe
 	}
 	if isARM64 {
 		return RegisterCallingConvention{
-			GPR:       []int{1, 2, 3, 5, 6, 7},
-			GPRNames:  []string{"x1", "x2", "x3", "x5", "x6", "x7"},
-			FPUName:   []string{"v0", "v1", "v2", "v3", "v4", "v5"},
-			FPUReturn: "v0",
+			GPR:      []int{1, 2, 3, 5, 6, 7},
+			GPRNames: []string{"x1", "x2", "x3", "x5", "x6", "x7"},
+			FPUName:  []string{"v0", "v1", "v2", "v3", "v4", "v5"},
 		}, true
 	}
 	return RegisterCallingConvention{
-		GPR:       []int{7, 6, 2, 3, 8, 9},
-		GPRNames:  []string{"rdi", "rsi", "rdx", "rbx", "r8", "r9"},
-		FPUName:   []string{"xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6"},
-		FPUReturn: "xmm0",
+		GPR:      []int{7, 6, 2, 3, 8, 9},
+		GPRNames: []string{"rdi", "rsi", "rdx", "rbx", "r8", "r9"},
+		FPUName:  []string{"xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6"},
 	}, true
 }
 
