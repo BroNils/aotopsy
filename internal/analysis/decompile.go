@@ -50,7 +50,7 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 	symbolSizes := ctx.SymbolSizes
 
 	symbolLookup := func(va uint64) (string, bool) {
-		if n, ok := symbolNames[va]; ok && n != "" {
+		if n, ok := ctx.SymbolLookup(va); ok && n != "" {
 			return n, true
 		}
 		return "", false

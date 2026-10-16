@@ -64,6 +64,12 @@ type AnalysisContext struct {
 	SymbolSizes map[uint64]uint32
 	// StubVAs marks the entries of VM and isolate stubs (SymbolNameSet.Stubs).
 	StubVAs map[uint64]bool
+	// EntryOffsets maps a function's payload start to the offset of its entry
+	// point when that is not the start: past the monomorphic checked-entry
+	// prefix (sdk.PolymorphicEntryOffsetAOT). EntryAliases maps the entry and
+	// unchecked-entry addresses calls target back to the payload start.
+	EntryOffsets map[uint64]uint64
+	EntryAliases map[uint64]uint64
 
 	// SymbolNamesVMForm carries the VM's OWN spelling for the addresses
 	// where it differs from the display name -- currently type-testing
@@ -180,6 +186,7 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 	if err != nil {
 		return nil, err
 	}
+	entryOffsets, entryAliases := buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.IsARM64)
 
 	return &AnalysisContext{
 		EF:                sc.EF,
@@ -196,6 +203,8 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 		SymbolNamesVMForm: syms.VMForm,
 		SymbolSizes:       syms.Sizes,
 		StubVAs:           syms.Stubs,
+		EntryOffsets:      entryOffsets,
+		EntryAliases:      entryAliases,
 		IsARM64:           sc.IsARM64,
 		DartVersion:       sc.Info.Version.DartVersion,
 	}, nil
@@ -206,10 +215,49 @@ func (c *AnalysisContext) Close() error {
 }
 
 // SymbolLookup adapts Context.SymbolNames to the func(uint64)(string,bool)
-// shape internal/decompiler/internal/disasm callers expect.
+// shape internal/decompiler/internal/disasm callers expect. A call to a
+// function with a monomorphic entry lands past its payload start (EntryAliases),
+// and is named after the function all the same.
 func (c *AnalysisContext) SymbolLookup(va uint64) (string, bool) {
-	name, ok := c.SymbolNames[va]
-	return name, ok
+	if name, ok := c.SymbolNames[va]; ok {
+		return name, ok
+	}
+	if start, ok := c.EntryAliases[va]; ok {
+		name, ok := c.SymbolNames[start]
+		return name, ok
+	}
+	return "", false
+}
+
+// buildCodeEntries finds, for every Code whose entry is not its payload start,
+// the entry offset (EntryOffsets, by payload start) and the addresses calls may
+// target -- entry and unchecked entry -- mapped back to the payload start
+// (EntryAliases). From each Code's payload_info (sdk.CodeEntryOffsets).
+func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result *cluster.Result, dartVersion string, isARM64 bool) (offsets map[uint64]uint64, aliases map[uint64]uint64) {
+	offsets, aliases = map[uint64]uint64{}, map[uint64]uint64{}
+	payloadInfo := make(map[int]int64, len(result.Codes))
+	for _, ce := range result.Codes {
+		payloadInfo[ce.RefID] = ce.PayloadInfo
+	}
+	for _, r := range ranges {
+		pi, ok := payloadInfo[r.RefID]
+		if r.RefID < 0 || !ok {
+			continue
+		}
+		start, ok := img.FuncVA(r)
+		if !ok {
+			continue
+		}
+		entry, unchecked := sdk.CodeEntryOffsets(dartVersion, isARM64, pi)
+		if entry > 0 && entry < int64(r.Size) {
+			offsets[start] = uint64(entry)
+			aliases[start+uint64(entry)] = start
+		}
+		if unchecked > 0 && unchecked < int64(r.Size) {
+			aliases[start+uint64(unchecked)] = start
+		}
+	}
+	return offsets, aliases
 }
 
 // PoolLookup adapts Context.PoolDisplay to the func(int)(string,bool)
@@ -286,6 +334,12 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 			out[va] = decompiler.CalleeInfo{MustUseStackCC: true}
 		case ci.MayUseRegisterCC && ci.ParamCountKnown:
 			out[va] = decompiler.CalleeInfo{FixedParams: ci.FixedParamsWithReceiver, OptionalParams: ci.OptionalParams}
+		}
+	}
+	// Calls land on the entry or the unchecked entry, not the payload start.
+	for alias, start := range c.EntryAliases {
+		if info, ok := out[start]; ok {
+			out[alias] = info
 		}
 	}
 	return out
@@ -516,7 +570,7 @@ func (c *AnalysisContext) buildAccessorFieldNames() {
 	c.Enrichment.AccessorFieldNames = map[int]map[int64]string{}
 	identRe := regexp.MustCompile(`^[A-Za-z_]\w*$`)
 	fieldDispRe := regexp.MustCompile(`\.f(\d+)\b`)
-	symLk := func(va uint64) (string, bool) { s, ok := c.SymbolNames[va]; return s, ok && s != "" }
+	symLk := func(va uint64) (string, bool) { s, ok := c.SymbolLookup(va); return s, ok && s != "" }
 	poolLk := func(idx int) (string, bool) { s, ok := c.PoolDisplay[idx]; return s, ok }
 
 	for _, r := range c.Ranges {
@@ -593,6 +647,15 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 	name := c.SymbolNames[fs.VA]
 	if name == "" {
 		name = fs.Name
+	}
+	// The function begins at its entry point. With a monomorphic entry, the
+	// bytes before it are the checked-entry prefix (the switchable-call miss
+	// trampoline and the receiver class-id check, MonomorphicCheckedEntryAOT)
+	// that only a switchable call enters; decompiled as the function's code it
+	// buried the real body in the `else` of an orphan class-id test (F-029).
+	if off := c.EntryOffsets[fs.VA]; off > 0 && off < uint64(len(fs.Code)) {
+		fs.VA += off
+		fs.Code = fs.Code[off:]
 	}
 
 	// A register table existing in this SDK version does not prove that this
@@ -815,12 +878,16 @@ func (c *AnalysisContext) wireInlineFrames(fir *decompiler.FuncIR, r cluster.Cod
 	if !ok || len(csm.Entries) == 0 {
 		return
 	}
-	// For each block, find the inline stack at the block's start VA (relative
-	// to the function entry). The CSM entries use PC offsets relative to the
-	// Code's entry point.
+	// For each block, find the inline stack at the block's start VA. The CSM
+	// entries use PC offsets relative to the payload start -- which is not the
+	// entry point when the Code has a monomorphic entry.
+	payloadVA, ok := c.Image().FuncVA(r)
+	if !ok {
+		return
+	}
 	for bi := range fir.Blocks {
 		blockVA := fir.Blocks[bi].StartVA
-		pcOffset := uint32(blockVA - fir.EntryVA)
+		pcOffset := uint32(blockVA - payloadVA)
 		frames, _, ok := csm.InlineStackAt(pcOffset)
 		if !ok || len(frames) <= 1 {
 			continue // frames[0] is the root function; >1 means inlined
@@ -908,9 +975,9 @@ func (c *AnalysisContext) wireTryCatch(fir *decompiler.FuncIR, r cluster.CodeRan
 //	  addq TMP, offset_reg
 //	  jmp  TMP
 //
-// So element i of that Int32Array is the byte offset from the function's entry
-// to case i's block, and recovery is exact: find the pool-loaded Int32Array,
-// add each element to EntryVA, look up the block.
+// So element i of that Int32Array is the byte offset from the start of the
+// function's code to case i's block, and recovery is exact: find the pool-loaded Int32Array,
+// add each element to the payload start, look up the block.
 //
 // This replaces a fabrication. The previous version was ARM64-only and, when it
 // fired, took *every block after the indirect jump, in address order* and
@@ -925,6 +992,12 @@ func (c *AnalysisContext) wireTryCatch(fir *decompiler.FuncIR, r cluster.CodeRan
 // tables in the whole binary against 270 indirect jumps in 400 functions.
 func (c *AnalysisContext) wireSwitchCases(fir *decompiler.FuncIR, r cluster.CodeRange) {
 	if len(fir.Blocks) == 0 || len(c.Result.Int32Arrays) == 0 {
+		return
+	}
+	// The offsets are from the start of the code the assembler emitted, the
+	// payload start (not the entry point past a monomorphic prefix).
+	payloadVA, ok := c.Image().FuncVA(r)
+	if !ok {
 		return
 	}
 	blockByVA := make(map[uint64]int, len(fir.Blocks))
@@ -947,7 +1020,7 @@ func (c *AnalysisContext) wireSwitchCases(fir *decompiler.FuncIR, r cluster.Code
 			cases := make([]decompiler.SwitchCase, 0, len(table)/4)
 			for i := 0; i+4 <= len(table); i += 4 {
 				off := uint64(binary.LittleEndian.Uint32(table[i:]))
-				id, ok := blockByVA[fir.EntryVA+off]
+				id, ok := blockByVA[payloadVA+off]
 				if !ok {
 					// One unmapped target invalidates the whole table: a
 					// partially recovered switch would silently renumber the
@@ -981,7 +1054,7 @@ func (c *AnalysisContext) BuildArgRegMasks() {
 	if _, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64); !ok {
 		return
 	}
-	symLk := func(va uint64) (string, bool) { s, ok := c.SymbolNames[va]; return s, ok && s != "" }
+	symLk := func(va uint64) (string, bool) { s, ok := c.SymbolLookup(va); return s, ok && s != "" }
 	var thrFields map[int]string
 	if c.Info != nil {
 		if target, ok := vmtables.TargetProfileFromVersion(c.Info.Version, c.IsARM64); ok {
