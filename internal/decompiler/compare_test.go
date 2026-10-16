@@ -194,8 +194,10 @@ func TestFlagClobberInvalidatesRememberedComparison(t *testing.T) {
 		t.Fatal("plain ARM64 ADD incorrectly clobbered NZCV comparison state")
 	}
 	ApplyOther(arm, sa, Instr{Src: "adds x2, x2, #1"})
-	if sa.HasCmp {
-		t.Fatal("ARM64 ADDS left stale comparison state live")
+	// ADDS sets the flags of `cmn x2, #1` (F-011): its own comparison, never
+	// the stale `x0 vs x1`. x2 is the value the plain ADD above left.
+	if !sa.HasCmp || sa.LastCmp != [2]string{"(x2 + 1)", "-1"} {
+		t.Fatalf("ARM64 ADDS comparison = %v (has=%v), want (x2 + 1) vs -1", sa.LastCmp, sa.HasCmp)
 	}
 }
 

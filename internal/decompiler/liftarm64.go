@@ -214,8 +214,54 @@ func firstOperandToken(operands string) string {
 // (handled=false) if it should fall through to the shared/x86 cases.
 // Mnemonics are arch-disjoint: an ARM64 mnemonic never appears in an
 // x86 binary and vice versa, so the handled flag is sufficient.
+// applyFlagSettingARM64 lifts ADDS/SUBS/ANDS/BICS/NEGS: the flags are taken
+// from the operands before the destination is written (it may be one of them).
+func applyFlagSettingARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (string, bool, bool) {
+	if mnemonic == "negs" {
+		if len(ops) < 2 {
+			return "", false, true
+		}
+		o, ok := shiftedOperand(fir, s, ops, 1)
+		line, hasLine := applyOther(fir, s, Instr{Op: OpOther, Src: "neg " + strings.Join(ops, ", ")})
+		s.setCmp("0", o, ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
+		return line, hasLine, true
+	}
+	if len(ops) < 3 {
+		return "", false, true
+	}
+	n := operandExpr(fir, s, ops[1])
+	o, ok := shiftedOperand(fir, s, ops, 2)
+	bits := cmpBitWidthFromOperand(ops[0])
+	var lhs, rhs string
+	switch mnemonic {
+	case "subs":
+		lhs, rhs = n, o
+	case "adds":
+		lhs, rhs = n, negateExpr(o)
+	case "ands":
+		lhs, rhs = fmt.Sprintf("(%s & %s)", n, o), "0"
+	case "bics":
+		lhs, rhs = fmt.Sprintf("(%s & ~%s)", n, o), "0"
+	}
+	line, hasLine := "", false
+	// A ZR destination is the compare alias itself: only the flags change.
+	if !isZeroReg(strings.ToLower(strings.TrimSpace(ops[0]))) {
+		line, hasLine = applyOther(fir, s, Instr{Op: OpOther, Src: strings.TrimSuffix(mnemonic, "s") + " " + strings.Join(ops, ", ")})
+	}
+	s.setCmp(lhs, rhs, ok, bits, cmpInt)
+	return line, hasLine, true
+}
+
 func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line string, hasLine, handled bool) {
 	switch mnemonic {
+	case "adds", "subs", "ands", "bics", "negs":
+		// The flag-setting forms are the plain operation that also sets the
+		// flags the ZR-destination aliases are defined by (assembler_arm64.h:
+		// cmp = subs ZR, cmn = adds ZR, tst = ands ZR). With a real destination
+		// they were left unlifted, so it kept a stale value: BoxInt64 on
+		// uncompressed arm64 is `adds out, in, in` (SmiTag), and the Smi
+		// arithmetic with an overflow check is `adds/subs` + `b.vs` (F-011).
+		return applyFlagSettingARM64(fir, s, mnemonic, ops)
 	case "movk":
 		// MOVK inserts a 16-bit immediate at a shifted position and keeps the
 		// other bits: `movz x0, #0x79b9; movk x0, #0x9e37, lsl #16` is how
