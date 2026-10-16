@@ -67,6 +67,28 @@ func TestScratchSpillIsIdentityX64(t *testing.T) {
 	}
 }
 
+// The argument drop pops into RCX even when RCX is what was pushed: around a
+// Dart call nothing is saved by push/pop (`push rcx; call _interpolate; pop
+// rcx` printed `_interpolate()`). Around a stub the same pair is a register
+// save and restore.
+func TestPopIntoPushedRegisterAfterDartCallIsADrop(t *testing.T) {
+	code := []byte{
+		0x48, 0x89, 0xF9, // mov rcx, rdi
+		0x51,                         // push rcx
+		0xE8, 0xFB, 0x00, 0x00, 0x00, // call 0x1104
+		0x59,             // pop rcx
+		0x48, 0x89, 0xC8, // mov rax, rcx
+		0xC3, // ret
+	}
+	got := emitX64With(t, "2.16.0", 0x1000, binaryFacts{symbols: map[uint64]string{0x1104: "_StringBase._interpolate"}}, code)
+	wantIn(t, "dart call", got, "_StringBase._interpolate(rdi)")
+	got = emitX64With(t, "2.16.0", 0x1000, binaryFacts{
+		symbols: map[uint64]string{0x1104: "AllocateArray"},
+		callees: map[uint64]CalleeInfo{0x1104: {Stub: true}},
+	}, code)
+	wantIn(t, "stub call", got, "AllocateArray()", "return rdi;")
+}
+
 // x64 <= 2.19 drops up to four pushed arguments with `pop rcx`
 // (Assembler::Drop): the call bound none of them and the pushes stayed as
 // statements.

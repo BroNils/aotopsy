@@ -168,12 +168,9 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 			calleeName = cleanCalleeName(sym)
 		}
 	}
-	// A stub -- named like one, or a runtime stub entered through a
-	// Thread-cached entry point -- is not a Dart call; its registers are the
-	// stub's own ABI.
-	_, thrStub := e.thrStubTarget(ins.Target)
+	// A stub is not a Dart call; its registers are the stub's own ABI.
 	stackArgs := e.takeOutgoingStackArgs(calleeName)
-	args := e.callArgs(calleeVA, thrStub || isStubLikeCallee(calleeName), stackArgs)
+	args := e.callArgs(calleeVA, e.isStubCall(ins), stackArgs)
 	boundArgs := stackArgs // stack/pushed arguments bound to this call (switchable.go)
 	if pushed := e.takePushedArgs(calleeName); len(pushed) > 0 {
 		// <= 2.19.0: every argument is pushed.
@@ -247,6 +244,28 @@ func (e *emitter) clobberReturnReg() {
 		return
 	}
 	delete(e.state.Regs, canonReg(rr))
+}
+
+// isStubCall reports whether a call enters a stub rather than a Dart
+// function: by the callee table (a Code without a Function owner), by its
+// symbol's name, or through a Thread-cached stub entry point.
+func (e *emitter) isStubCall(ins Instr) bool {
+	va, direct := parseHexVA(ins.Target)
+	if !direct {
+		_, thr := e.thrStubTarget(ins.Target)
+		return thr
+	}
+	if e.fir.CalleeAt != nil {
+		if ci, ok := e.fir.CalleeAt(va); ok {
+			return ci.Stub
+		}
+	}
+	if e.symbols != nil {
+		if name, ok := e.symbols(va); ok {
+			return isStubLikeCallee(cleanCalleeName(name))
+		}
+	}
+	return false
 }
 
 // thrStubTarget names the runtime stub an indirect call enters through a

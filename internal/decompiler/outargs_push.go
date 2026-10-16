@@ -17,8 +17,13 @@ package decompiler
 // top argc of them.
 
 // callDrop returns the bytes the caller releases right after the call at index
-// i of instrs, given the stack model at the call.
-func callDrop(fir *FuncIR, instrs []Instr, i int, pushed []stackEntry) int64 {
+// i of instrs, given the stack model at the call. stub says the call enters a
+// stub: registers are saved and restored around those (SaveLiveRegisters), so
+// a pop back into the register that was pushed is a restore there. Around a
+// Dart call nothing is saved that way -- every register is clobbered and live
+// values go to frame slots -- so `push rcx; call f; pop rcx` passes rcx as the
+// argument and drops it.
+func callDrop(fir *FuncIR, instrs []Instr, i int, pushed []stackEntry, stub bool) int64 {
 	if i+1 >= len(instrs) {
 		return 0
 	}
@@ -36,8 +41,7 @@ func callDrop(fir *FuncIR, instrs []Instr, i int, pushed []stackEntry) int64 {
 			break
 		}
 		depth := len(pushed) - 1 - int(drop/8)
-		// A pop back into the register that was pushed is a restore, not a drop.
-		if depth < 0 || pushed[depth].reg == dst {
+		if depth < 0 || (stub && pushed[depth].reg == dst) {
 			break
 		}
 		drop += 8

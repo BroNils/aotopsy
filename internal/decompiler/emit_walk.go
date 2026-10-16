@@ -261,7 +261,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		}
 		switch ins.Op {
 		case OpCall:
-			e.dropAfterCall = callDrop(e.fir, blk.Instrs, i, e.state.Pushed)
+			e.dropAfterCall = callDrop(e.fir, blk.Instrs, i, e.state.Pushed, e.isStubCall(ins))
 			e.emitCall(ins, indent)
 			e.state.ICSite = nil
 		case OpLoadPool:
