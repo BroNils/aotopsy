@@ -86,6 +86,25 @@ func TestPoolMagicModuloIsPercent(t *testing.T) {
 	wantIn(t, "pool magic % 10", got, "return arg0 % 10;")
 }
 
+// F-002. A compressed 2.15 arm64 build had no Thread table, so the throw's
+// runtime entry was `THR.f1056` and the zero check stayed as code
+// (`push(local_24); push(local_16); dynamicCall(dispatchTarget, [])`).
+// Real code: bwModVar, 2.15.0 arm64 ground-truth build (stack-passed
+// parameters, `cmp x1, xzr; b.eq` zero check).
+func TestCompressedPre218ArmHasThreadNames(t *testing.T) {
+	got := emitA64With(t, "2.15.0", 0x2ba370, binaryFacts{thread: true},
+		0xA9BF79FD, 0xAA0F03FD, 0xF9400FA2, 0xF9400BA1, 0xEB1F003F, 0x54000100, 0x9AC10C43, 0x9B018860,
+		0xEB1F001F, 0x5400014B, 0xAA1D03EF, 0xA8C179FD, 0xD65F03C0, 0xA9BF09E1, 0xF9421345, 0xD2800004,
+		0xF9410B5E, 0xD63F03C0, 0xD4200000, 0xEB1F003F, 0xCB010003, 0x8B010000, 0x9A80B060, 0x17FFFFF3,
+	)
+	wantIn(t, "2.15 arm64 a % b", got, "return local_24 % local_16;")
+	for _, junk := range []string{"if (", "push(", "dynamicCall", "THR.f"} {
+		if strings.Contains(got, junk) {
+			t.Errorf("%q left in:\n%s", junk, got)
+		}
+	}
+}
+
 // A call into the runtime is named by its entry, with its stack arguments
 // (the top argc words); the registers saved before a throw are not
 // statements.

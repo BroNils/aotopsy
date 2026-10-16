@@ -61,10 +61,25 @@ func TestEverySupportedVersionHasProductTHRTargets(t *testing.T) {
 	}
 }
 
-func TestDart2176ARM64NonCompressedUsesExactCommittedName(t *testing.T) {
-	const want = "thrV2176_nocompress"
-	if got := mapName("2.17.6", "arm64", false, true); got != want {
-		t.Fatalf("mapName(2.17.6 arm64 uncompressed product) = %q, want %q", got, want)
+// Every version 2.14.0..2.17.6 has both an uncompressed and a compressed ARM64
+// table, so the generated names must differ by the compression suffix alone:
+// the uncompressed 2.10-2.16 tables used to be committed without it, which
+// left no name for the compressed ones (F-002).
+func TestARM64TableNamesCarryTheCompressionMode(t *testing.T) {
+	for _, c := range []struct {
+		tag        string
+		compressed bool
+		want       string
+	}{
+		{"2.10.0", false, "thrV2100_nocompress"},
+		{"2.15.0", false, "thrV2150_nocompress"},
+		{"2.15.0", true, "thrV2150"},
+		{"2.17.6", false, "thrV2176_nocompress"},
+		{"2.17.6", true, "thrV2176"},
+	} {
+		if got := mapName(c.tag, "arm64", c.compressed, true); got != c.want {
+			t.Errorf("mapName(%s arm64 compressed=%v product) = %q, want %q", c.tag, c.compressed, got, c.want)
+		}
 	}
 }
 

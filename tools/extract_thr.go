@@ -84,6 +84,11 @@ var allTargets = []extractTarget{
 	{"3.11.0", "arm64", true, true},
 	{"3.12.2", "arm64", true, true},
 	{"3.13.0", "arm64", true, true},
+	// ARM64 + compressed + PRODUCT (v2.14-2.17; Flutter arm64 from 2.15.0)
+	{"2.14.0", "arm64", true, true},
+	{"2.15.0", "arm64", true, true},
+	{"2.16.0", "arm64", true, true},
+	{"2.17.6", "arm64", true, true},
 	// ARM64 + non-compressed + PRODUCT (v2.x)
 	{"2.10.0", "arm64", false, true},
 	// 3.x desktop AOT (uncompressed) -- same reason as the x64 entry below.
@@ -1550,23 +1555,6 @@ var thrTableFiles = []string{
 	"internal/vmtables/thrfieldsx86.go",
 }
 
-// committedNameOverrides maps a generated variable name to the name actually
-// used in internal/vmtables. The older ARM64 v2.x tables predate the naming
-// convention generateGoMap follows and omit the "_nocompress" suffix because
-// those versions have no compressed variant at all. Dart 2.17.6 was later
-// committed under the exact generated name, thrV2176_nocompress, so it must
-// not be aliased here.
-// Without these, -check would report the tables as "NOT CHECKED" -- i.e.
-// silently unverified, which is the failure mode this tool exists to prevent.
-var committedNameOverrides = map[string]string{
-	"thrV2100_nocompress": "thrV2100",
-	"thrV2120_nocompress": "thrV2120",
-	"thrV2130_nocompress": "thrV2130",
-	"thrV2140_nocompress": "thrV2140",
-	"thrV2150_nocompress": "thrV2150",
-	"thrV2160_nocompress": "thrV2160",
-}
-
 // mapName mirrors generateGoMap's naming so a target can be matched to the
 // committed variable it is supposed to equal.
 func mapName(tag, arch string, compressed, product bool) string {
@@ -1579,9 +1567,6 @@ func mapName(tag, arch string, compressed, product bool) string {
 	}
 	if !product {
 		name += "_nonproduct"
-	}
-	if override, ok := committedNameOverrides[name]; ok {
-		return override
 	}
 	return name
 }

@@ -228,8 +228,10 @@ flowchart TD
 | Dart Version Range | Object Tagging | Pointer Mode | Key Architecture Characteristics |
 |---|---|---|---|
 | **2.10 – 2.13** | CID-Int32 | Uncompressed | 4–5 header fields, per-subclass / shared String ROData, receiver on stack frame |
-| **2.14 – 2.17** | CID-Shift1 | Uncompressed | CID shifted into uint64 tag, 1-based `code_index` (0=LazyCompile) |
+| **2.14 – 2.17** | CID-Shift1 | Either (Flutter mobile builds compressed from 2.15) | CID shifted into uint64 tag, 1-based `code_index` (0=LazyCompile) |
 | **2.18 – 3.3** | CID-Shift1 | Compressed | Signed refs, 32-bit compressed pointers, prologue receiver recovery active |
 | **3.4 – 3.13+** | ObjectHeader | Compressed | New tag encoding, record types, register-based DartCallingConvention |
 
 Snapshot version detection matches the 32-byte git snapshot hash against version profiles derived from the Dart SDK source.
+
+Pointer mode is a property of the build, not of the version: it is read from the snapshot's feature string, and the Thread offset tables (`internal/vmtables`) exist per (version, architecture, pointer mode). `runtime_offsets_extracted.h` carries a compressed variant from 2.13.0; desktop 3.x AOT builds are uncompressed.
