@@ -192,23 +192,92 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 		}
 	}
 
+	// Each block's net definitions: the last definition of every register it
+	// changes, with an id per defining instruction. A register pushed and
+	// popped back is unchanged (stackmodel.go: a save/restore around a stub
+	// call or a scratch spill), whatever the block did with it in between.
+	gen := make([]map[string]int, n)
+	id := defFirst
+	for bi := range fir.Blocks {
+		gen[bi] = map[string]int{}
+		type saved struct {
+			reg   string // "" for a value that is not a register
+			bytes int64
+			def   int
+			had   bool
+		}
+		var stack []saved
+		for ii, ef := range effects[bi] {
+			op := classifyStackOp(fir, fir.Blocks[bi].Instrs[ii].Src)
+			switch op.kind {
+			case stackPush:
+				for _, r := range op.regs {
+					c := ""
+					if isRegisterToken(r) {
+						c = canonReg(r)
+					}
+					d, had := gen[bi][c]
+					stack = append(stack, saved{c, op.bytes, d, had})
+				}
+				id++
+				continue
+			case stackPop:
+				for _, r := range op.regs {
+					c := canonReg(r)
+					if len(stack) > 0 && stack[len(stack)-1].reg == c && stack[len(stack)-1].bytes == op.bytes {
+						top := stack[len(stack)-1]
+						if top.had {
+							gen[bi][c] = top.def
+						} else {
+							delete(gen[bi], c)
+						}
+					} else {
+						gen[bi][c] = id
+					}
+					if len(stack) > 0 {
+						stack = stack[:len(stack)-1]
+					}
+				}
+				id++
+				continue
+			case stackReset:
+				stack = nil
+			case stackDrop:
+				for left := op.bytes; left > 0 && len(stack) > 0; stack = stack[:len(stack)-1] {
+					left -= stack[len(stack)-1].bytes
+				}
+			}
+			for _, k := range ef.kills {
+				gen[bi][k] = defUndef
+			}
+			for _, d := range ef.defs {
+				gen[bi][d] = id
+			}
+			id++
+		}
+	}
+
 	// Liveness: use/def per block, then the backward fixpoint.
 	use := make([]map[string]bool, n)
 	def := make([]map[string]bool, n)
 	for bi := range fir.Blocks {
 		use[bi], def[bi] = map[string]bool{}, map[string]bool{}
+		seen := map[string]bool{}
 		for _, ef := range effects[bi] {
 			for _, r := range ef.reads {
-				if !def[bi][r] {
+				if !seen[r] {
 					use[bi][r] = true
 				}
 			}
 			for _, d := range ef.defs {
-				def[bi][d] = true
+				seen[d] = true
 			}
 			for _, k := range ef.kills {
-				def[bi][k] = true
+				seen[k] = true
 			}
+		}
+		for r := range gen[bi] {
+			def[bi][r] = true
 		}
 	}
 	liveIn := make([]map[string]bool, n)
@@ -252,15 +321,9 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 	df := dominanceFrontiers(fir, idom, reachable)
 	defSites := map[string][]int{}
 	for bi := range fir.Blocks {
-		seen := map[string]bool{}
-		for _, ef := range effects[bi] {
-			for _, regs := range [][]string{ef.defs, ef.kills} {
-				for _, d := range regs {
-					if !pinned[d] && !seen[d] {
-						seen[d] = true
-						defSites[d] = append(defSites[d], bi)
-					}
-				}
+		for d := range gen[bi] {
+			if !pinned[d] {
+				defSites[d] = append(defSites[d], bi)
 			}
 		}
 	}
@@ -292,21 +355,7 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 		return nil
 	}
 
-	// Each instruction's definitions, and an id per join variable.
-	gen := make([]map[string]int, n)
-	id := defFirst
-	for bi := range fir.Blocks {
-		gen[bi] = map[string]int{}
-		for _, ef := range effects[bi] {
-			for _, k := range ef.kills {
-				gen[bi][k] = defUndef
-			}
-			for _, d := range ef.defs {
-				gen[bi][d] = id
-			}
-			id++
-		}
-	}
+	// An id per join variable.
 	phiID := map[[2]string]int{}
 	phiDef := func(b int, r string) int {
 		k := [2]string{fmt.Sprint(b), r}

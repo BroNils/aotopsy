@@ -1,74 +1,86 @@
 package decompiler
 
-import (
-	"fmt"
-	"strings"
-)
-
 // Push model (<= 2.19.0). Arguments are pushed with PushArgumentInstr and the
 // caller drops them after the call (`Drop(argc)`), so the argument COUNT is the
-// size of the stack-pointer adjustment that follows the call:
+// size of the drop that follows the call:
 //
 //	arm64  STR X0,[X15,#-8]! ... BLR X30; ADD X15,X15,#8*argc
-//	x64    PUSH r ...        ... CALL;    ADD RSP, 8*argc
+//	x64    PUSH r ...        ... CALL;    POP RCX x argc   (argc <= 4)
+//	                                      ADD RSP, 8*argc  (argc > 4)
 //
-// Batched pushes use PushPair(reg, pending) (ArgumentsPusher, il_arm64.cc), so
-// within `STP Xa, Xb, [X15, #-16]!` Xb is the EARLIER argument. Pushed values
-// are therefore kept in push order and the call takes the last argc of them.
+// x64 Assembler::Drop pops up to four elements into a scratch register instead
+// of adjusting RSP (assembler_x64.cc @2.10.0:1186-1195, @2.19.0:1273-1282): RCX
+// at the call sites (flow_graph_compiler_x64.cc `__ Drop(..., RCX)`), TMP = R11
+// otherwise (constants_x64.h, every supported version).
+//
+// The pushed values are the stack model's (stackmodel.go); the call takes the
+// top argc of them.
 
-// pushedByStp returns the two values of an `stp xa, xb, [sp, #-16]!` in push
-// order (earlier argument first).
-func pushedByStp(first, second string) []string { return []string{second, first} }
-
-// isArm64PreIndexSPPush reports whether memTok is `[<stack reg>, #-N]!`.
-func isArm64PreIndexSPPush(fir *FuncIR, memTok string) bool {
-	tok := strings.TrimSpace(memTok)
-	if !strings.HasSuffix(tok, "!") {
-		return false
-	}
-	op := parseOperand(tok)
-	return op.isMem && op.hasDisp && op.memDisp < 0 && strings.ToLower(op.memBase) == fir.StackReg
-}
-
-// parseSPAdjust returns the byte count of `add <sp>, <sp>, #N` (arm64) or
-// `add rsp, N` (x64), or 0 when src is anything else.
-func parseSPAdjust(fir *FuncIR, src string) int64 {
-	mn, ops := splitOperands(strings.ToLower(src))
-	if mn != "add" {
+// callDrop returns the bytes the caller releases right after the call at index
+// i of instrs, given the stack model at the call.
+func callDrop(fir *FuncIR, instrs []Instr, i int, pushed []stackEntry) int64 {
+	if i+1 >= len(instrs) {
 		return 0
 	}
-	switch {
-	case len(ops) == 3 && strings.TrimSpace(ops[0]) == fir.StackReg && strings.TrimSpace(ops[1]) == fir.StackReg:
-		v, ok := parseSignedImm(cleanImmPrefix(strings.TrimSpace(ops[2])))
-		if ok && v > 0 {
-			return v
-		}
-	case len(ops) == 2 && strings.TrimSpace(ops[0]) == fir.StackReg:
-		v, ok := parseSignedImm(cleanImmPrefix(strings.TrimSpace(ops[1])))
-		if ok && v > 0 {
-			return v
-		}
+	if op := classifyStackOp(fir, instrs[i+1].Src); op.kind == stackDrop {
+		return op.bytes
 	}
-	return 0
+	var drop int64
+	for k := i + 1; k < len(instrs); k++ {
+		op := classifyStackOp(fir, instrs[k].Src)
+		if op.kind != stackPop || op.bytes != 8 || len(op.regs) != 1 {
+			break
+		}
+		dst := canonReg(op.regs[0])
+		if dst != "rcx" && dst != "r11" {
+			break
+		}
+		depth := len(pushed) - 1 - int(drop/8)
+		// A pop back into the register that was pushed is a restore, not a drop.
+		if depth < 0 || pushed[depth].reg == dst {
+			break
+		}
+		drop += 8
+	}
+	return drop
 }
 
 // takePushedArgs returns the arguments of the push-model call about to be
-// emitted in source order and removes their push statements. It always clears
-// the block's push record.
+// emitted, in source order, and removes their push statements: the top
+// drop/8 pushed values. They stay on the model's stack until the drop itself
+// releases them.
 func (e *emitter) takePushedArgs(calleeName string) []string {
-	pushed := e.state.Pushed
-	e.state.Pushed = nil
 	drop := e.dropAfterCall
 	if e.movesStackArgs() || drop == 0 || drop%8 != 0 || isStubLikeCallee(calleeName) {
 		return nil
 	}
 	n := int(drop / 8)
+	pushed := e.state.Pushed
 	if n > len(pushed) {
 		return nil
 	}
-	args := append([]string(nil), pushed[len(pushed)-n:]...)
-	for i := len(args) - 1; i >= 0; i-- {
-		e.dropEmittedLine(fmt.Sprintf("push(%s);", args[i]))
+	top := pushed[len(pushed)-n:]
+	args := make([]string, n)
+	for i, p := range top {
+		if p.opaque || p.bytes != 8 {
+			return nil
+		}
+		args[i] = p.val
+	}
+	for i := len(top) - 1; i >= 0; i-- {
+		if top[i].line != "" {
+			e.dropEmittedLine(top[i].line)
+			top[i].line = ""
+		}
 	}
 	return args
+}
+
+// dropRestoredPushes removes the `push(...)` statements whose values a pop has
+// taken back (a register save/restore, stackmodel.go).
+func (e *emitter) dropRestoredPushes() {
+	for _, line := range e.state.Restored {
+		e.dropEmittedLine(line)
+	}
+	e.state.Restored = nil
 }

@@ -261,10 +261,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		}
 		switch ins.Op {
 		case OpCall:
-			e.dropAfterCall = 0
-			if !isLast {
-				e.dropAfterCall = parseSPAdjust(e.fir, blk.Instrs[i+1].Src)
-			}
+			e.dropAfterCall = callDrop(e.fir, blk.Instrs, i, e.state.Pushed)
 			e.emitCall(ins, indent)
 			e.state.ICSite = nil
 		case OpLoadPool:
@@ -373,6 +370,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 			}
 		default:
 			line, ok := ApplyOther(e.fir, e.state, ins)
+			e.dropRestoredPushes()
 			e.applyPairedPoolLoad(ins)
 			// Declarations first: `line` may read a name that was just spilled.
 			e.drainSpills(indent)

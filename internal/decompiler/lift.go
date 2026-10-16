@@ -53,11 +53,14 @@ type LiftState struct {
 	// Path-local: dropped at block entry and at every call, never merged.
 	OutSlots map[int64]string
 
-	// Pushed lists, in push order, the values pushed in the CURRENT block
-	// (<= 2.19.0 PushArgument model: arm64 `str/stp [x15, #-N]!`, x64 `push`).
-	// The call that follows consumes the last N of them, N being the drop
-	// right after it (see takePushedArgs). Path-local like OutSlots.
-	Pushed []string
+	// Pushed is the Dart stack pointer as a stack of values pushed in the
+	// CURRENT block, deepest first (stackmodel.go). A pop restores the value
+	// its push recorded; the values a call leaves for its drop are its
+	// arguments (takePushedArgs). Path-local like OutSlots.
+	Pushed []stackEntry
+	// Restored lists the `push(...)` statements whose value a pop has just
+	// taken back: a save/restore, not an argument. The emitter removes them.
+	Restored []string
 
 	// ICSite is the CallSiteData object (UnlinkedCall / MegamorphicCache) a call
 	// sequence loaded into IC_DATA_REG in the CURRENT block, nil when none; see
@@ -136,7 +139,7 @@ func (s *LiftState) Clone() *LiftState {
 		}
 	}
 	if len(s.Pushed) > 0 {
-		c.Pushed = append([]string(nil), s.Pushed...)
+		c.Pushed = append([]stackEntry(nil), s.Pushed...)
 	}
 	c.ICSite = s.ICSite
 	return c
@@ -813,6 +816,9 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 	mnemonic = normalizeMnemonic(mnemonic)
 	if instructionClobbersCmp(fir, mnemonic) {
 		s.clearCmp()
+	}
+	if line, hasLine, handled := applyStackOp(fir, s, ins); handled {
+		return line, hasLine
 	}
 
 	// SIMD&FP first: shared across both architectures, and its mnemonics

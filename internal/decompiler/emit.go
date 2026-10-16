@@ -782,7 +782,7 @@ func (e *emitter) returnValue(intVal string) string {
 }
 
 func usableReturnValue(v string) bool {
-	return v != "" && v != "/* void */" && v != "/* pop */"
+	return v != "" && v != "/* void */"
 }
 
 // emit appends one indented output line -- or several, when the formatted

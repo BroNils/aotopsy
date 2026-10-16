@@ -612,19 +612,8 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 			}
 		}
 		return "", false, true
-	case "push":
-		if len(ops) >= 1 {
-			v := operandExpr(fir, s, ops[0])
-			s.Pushed = append(s.Pushed, v)
-			return fmt.Sprintf("push(%s);", v), true, true
-		}
-		return "", false, true
-	case "pop":
-		if len(ops) >= 1 {
-			dst := strings.ToLower(ops[0])
-			s.setReg(dst, "/* pop */")
-		}
-		return "", false, true
+		// push/pop are the stack model's (stackmodel.go).
+		//
 		// SIMD&FP mnemonics are handled by applyFloat, shared with ARM64.
 		//
 		// The `movsd`/`movss` case that used to live here never fired:

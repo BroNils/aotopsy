@@ -365,11 +365,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 		}
 		return "", false, true
 	case "str", "stur":
-		if len(ops) >= 2 && isArm64PreIndexSPPush(fir, ops[1]) {
-			v := operandExpr(fir, s, ops[0])
-			s.Pushed = append(s.Pushed, v)
-			return fmt.Sprintf("push(%s);", v), true, true
-		}
+		// A pre-index push to the Dart SP is the stack model's (stackmodel.go).
 		if len(ops) >= 2 {
 			line, hasLine := applyStore(fir, s, ops[1], ops[0])
 			return line, hasLine, true
@@ -382,16 +378,14 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 		}
 		return "", false, true
 	case "ldp":
+		// A post-index pop from the Dart SP -- the epilogue's FP/LR restore
+		// included -- is the stack model's (stackmodel.go). The native-stack
+		// (CSP) frame restore of a C frame is elided here.
 		if len(ops) >= 3 {
 			dst1 := strings.ToLower(strings.TrimSpace(ops[0]))
 			dst2 := strings.ToLower(strings.TrimSpace(ops[1]))
-			if (dst1 == "x29" || dst1 == "fp" || dst1 == sdk.ARM64FrameRegStr) &&
-				(dst2 == "x30" || dst2 == "lr" || dst2 == sdk.ARM64LinkRegStr) {
-				memOp := parseOperand(ops[2])
-				if memOp.isMem && (memOp.memBase == sdk.ARM64StackRegStr || memOp.memBase == "sp" || memOp.memBase == "csp") {
-					// Epilogue frame restore — elide in high-level pseudocode
-					return "", false, true
-				}
+			if isFrameLinkPair(dst1, dst2) && isNativeStackOperand(ops[2]) {
+				return "", false, true
 			}
 			s.setReg(dst1, operandExpr(fir, s, ops[2]))
 			// Second register gets the next memory location (base+8).
@@ -407,19 +401,10 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 		if len(ops) >= 3 {
 			src1 := strings.ToLower(strings.TrimSpace(ops[0]))
 			src2 := strings.ToLower(strings.TrimSpace(ops[1]))
-			if (src1 == "x29" || src1 == "fp" || src1 == sdk.ARM64FrameRegStr) &&
-				(src2 == "x30" || src2 == "lr" || src2 == sdk.ARM64LinkRegStr) {
-				memOp := parseOperand(ops[2])
-				if memOp.isMem && (memOp.memBase == sdk.ARM64StackRegStr || memOp.memBase == "sp" || memOp.memBase == "csp") {
-					// Prologue frame pointer & link register save — elide in high-level pseudocode
-					return "", false, true
-				}
-			}
-			if isArm64PreIndexSPPush(fir, ops[2]) {
-				a, b := operandExpr(fir, s, ops[0]), operandExpr(fir, s, ops[1])
-				pushed := pushedByStp(a, b)
-				s.Pushed = append(s.Pushed, pushed...)
-				return fmt.Sprintf("push(%s);\npush(%s);", pushed[0], pushed[1]), true, true
+			// Dart-SP pushes are the stack model's; a C frame's FP/LR save on
+			// the native stack is elided.
+			if isFrameLinkPair(src1, src2) && isNativeStackOperand(ops[2]) {
+				return "", false, true
 			}
 			// Store pair: stp src1, src2, [mem] — emit as two stores.
 			line1, handled := applyStore(fir, s, ops[2], ops[0])
