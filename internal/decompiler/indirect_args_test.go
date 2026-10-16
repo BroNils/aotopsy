@@ -29,12 +29,12 @@ func TestIndirectCallDoesNotDumpICDataRegister(t *testing.T) {
 			e := &emitter{fir: tc.fir, state: newLiftState(tc.fir.NullReg)}
 			// Fill every argument register with a distinguishable value, so a
 			// dump of all six is visible.
-			for i := 0; i < len(tc.fir.ArgRegs); i++ {
-				e.state.setReg(tc.fir.ArgRegs[i], "V"+string(rune('0'+i)))
+			for i := 0; i < len(tc.fir.CallArgRegs); i++ {
+				e.state.setReg(tc.fir.CallArgRegs[i], "V"+string(rune('0'+i)))
 			}
 
 			// calleeVA 0 == indirect.
-			got := e.callArgExprs(len(tc.fir.ArgRegs), 0)
+			got := e.callArgs(0, false, nil)
 
 			idx, ok := sdk.ICDataArgRegIndex(tc.fir.DartVersion, tc.fir.LinkReg != "")
 			if !ok {
@@ -59,10 +59,10 @@ func TestIndirectCallDoesNotDumpICDataRegister(t *testing.T) {
 func TestDirectCallKeepsItsArguments(t *testing.T) {
 	fir := firX64()
 	e := &emitter{fir: fir, state: newLiftState(fir.NullReg)}
-	for i := 0; i < len(fir.ArgRegs); i++ {
-		e.state.setReg(fir.ArgRegs[i], "V"+string(rune('0'+i)))
+	for i := 0; i < len(fir.CallArgRegs); i++ {
+		e.state.setReg(fir.CallArgRegs[i], "V"+string(rune('0'+i)))
 	}
-	got := e.callArgExprs(len(fir.ArgRegs), 0x1000)
+	got := e.callArgs(0x1000, false, nil)
 	idx, ok := sdk.ICDataArgRegIndex(fir.DartVersion, false)
 	if !ok {
 		t.Fatal("IC_DATA_REG position unavailable for test profile")
@@ -110,6 +110,7 @@ func firX64() *FuncIR {
 	return &FuncIR{
 		DartVersion: "3.12.2",
 		ArgRegs:     cc.GPRNames,
+		CallArgRegs: cc.GPRNames,
 		FrameReg:    "rbp",
 		ReturnReg:   "rax",
 		StackReg:    "rsp",
@@ -121,6 +122,7 @@ func firARM64() *FuncIR {
 	return &FuncIR{
 		DartVersion: "3.12.2",
 		ArgRegs:     cc.GPRNames,
+		CallArgRegs: cc.GPRNames,
 		FrameReg:    sdk.ARM64FrameRegStr,
 		ReturnReg:   sdk.ARM64ReturnRegStr,
 		StackReg:    sdk.ARM64StackRegStr,

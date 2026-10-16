@@ -109,9 +109,12 @@ func seedPinnedState(fir *FuncIR) *LiftState {
 }
 
 // seedEntryState extends seedPinnedState with facts that are true specifically
-// at the function entry ABI: CODE/argsDesc plus the candidate Dart GPR/FPU
-// parameter slots and type-test ABI operands.
-func seedEntryState(fir *FuncIR) *LiftState {
+// at the function entry ABI: CODE/argsDesc, the declared parameters (params:
+// register -> the name the signature gives it, the emitter's own seeding) and
+// type-test ABI operands. A parameter register the signature does not declare
+// is not seeded: naming it `arg<i>` declared a parameter the signature did
+// not have, under a name the signature may give a different register.
+func seedEntryState(fir *FuncIR, params map[string]string) *LiftState {
 	s := seedPinnedState(fir)
 	if fir.CodeReg != "" {
 		s.setReg(fir.CodeReg, sdk.SymCode)
@@ -119,8 +122,8 @@ func seedEntryState(fir *FuncIR) *LiftState {
 	if fir.ArgsDescReg != "" {
 		s.setReg(fir.ArgsDescReg, sdk.SymArgsDesc)
 	}
-	for ri := 0; ri < len(fir.ArgRegs); ri++ {
-		s.setReg(fir.ArgRegs[ri], fmt.Sprintf("arg%d", ri))
+	for reg, name := range params {
+		s.setReg(reg, name)
 	}
 	// Do not seed FPU argument registers with invented `fpargN` identifiers.
 	// ComputeCallingConvention allocates GPR and FPU locations from each logical
@@ -213,13 +216,14 @@ func joinStates(states []*LiftState) *LiftState {
 // loops (a back-edge that keeps changing a register drops it to unknown, which
 // is a stable fixpoint).
 //
+// params are the declared parameters' registers and names (seedEntryState).
 // phis are the join variables (phi.go): at their block the register IS the
 // variable, whatever the predecessors hold, so the values propagated from there
 // name it and agree around a loop. smiSlow are the Smi slow paths
 // (smislow.go): they hold the same value as the fast path, so they take no part
 // in a join, and the fast path binds the register the walk binds. The result
 // feeds seedFromFixpoint (fill unknown live-ins).
-func runFixpoint(fir *FuncIR, pool PoolLookup, phis map[int][]string, smiSlow map[int]smiSlowPath) (entry []*LiftState, converged bool) {
+func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, phis map[int][]string, smiSlow map[int]smiSlowPath) (entry []*LiftState, converged bool) {
 	n := len(fir.Blocks)
 	if n == 0 {
 		return nil, true
@@ -245,7 +249,7 @@ func runFixpoint(fir *FuncIR, pool PoolLookup, phis map[int][]string, smiSlow ma
 			var in *LiftState
 			preds := blk.Preds
 			if bi == entryID {
-				in = seedEntryState(fir)
+				in = seedEntryState(fir, params)
 			} else if len(preds) == 0 {
 				// A predecessorless non-entry block is not another function entry.
 				// Seeding arg0/CODE/argsDesc here fabricates values for unreachable

@@ -183,6 +183,17 @@ func TestApplyLocalTypeHints(t *testing.T) {
 	}
 }
 
+// A local the IR hints annotate inline is not listed again in the heuristic
+// header: `// local types: local_m8: int` and `// local_m8: int` said the same
+// thing twice.
+func TestLocalTypeAnnotatedOnce(t *testing.T) {
+	source := "int f(int arg0) {\n  local_m8 = arg0;\n  return local_m8;\n}"
+	result := localTypeInference(source, []string{"int"}, map[string]string{"arg0": "int"})
+	if n := strings.Count(result, "local_m8: int"); n != 1 {
+		t.Errorf("local_m8 annotated %d times:\n%s", n, result)
+	}
+}
+
 // A function name is not type metadata. Application code can legally declare
 // `int clear()` or `String isReady()`, so familiar SDK spellings must stay
 // dynamic unless serialized signature enrichment supplied an exact type.

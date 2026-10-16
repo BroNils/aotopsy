@@ -121,7 +121,11 @@ type emitter struct {
 	phiParams map[string]bool
 	// smiSlow maps a block ending in a Smi test to the slow path the walk skips
 	// (smislow.go).
-	smiSlow     map[int]smiSlowPath
+	smiSlow map[int]smiSlowPath
+	// entryParams maps a parameter register to the parameter name it was
+	// seeded with: a register still holding it at a call was never given
+	// anything by this function (callArgs).
+	entryParams map[string]string
 	callIdx     int
 	steps       int
 	budgetHit   bool
@@ -331,23 +335,6 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// Fase 7 TASK 2: identify loop headers (blocks targeted by back-edges).
 	e.idom = dominators(fir)
 	e.loopHeaders = identifyLoopHeaders(fir, e.idom)
-	// Join variables first: the fixpoint below binds them at their blocks, so
-	// the values it propagates downstream name the variable rather than one
-	// predecessor's definition.
-	// Smi slow paths hold the fast path's value (smislow.go): the walk skips
-	// them and no join treats them as a second definition.
-	e.smiSlow = e.smiSlowPaths()
-	smiElided := make(map[int]bool, len(e.smiSlow))
-	for _, sp := range e.smiSlow {
-		smiElided[sp.slow] = true
-	}
-	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, smiElided)
-	// Pre-emission reaching-definition fixpoint: correct value state at each
-	// block entry regardless of the recursive walk's path (ssa.go).
-	entryStates, fixpointConverged := runFixpoint(fir, pool, e.joinPhis, e.smiSlow)
-	if fixpointConverged {
-		e.blockEntryState = entryStates
-	}
 	// Map blocks to the try region covering them, for per-block annotation.
 	e.buildBlockTryIndex()
 	// Allocate up front so sub-emitters for helper functions share the same
@@ -416,6 +403,10 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		argList[i] = fmt.Sprintf("%s %s", typeName, paramName)
 		if ri >= 0 && ri < len(fir.ArgRegs) {
 			e.state.setReg(fir.ArgRegs[ri], paramName)
+			if e.entryParams == nil {
+				e.entryParams = map[string]string{}
+			}
+			e.entryParams[canonReg(fir.ArgRegs[ri])] = paramName
 		}
 	}
 	// FPU argument registers are deliberately not seeded. Dart's register CC
@@ -425,6 +416,25 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// Type-testing stubs are entered with the TypeTestABI registers already
 	// holding their operands; see seedTypeTestABI.
 	seedTypeTestABI(fir, e.state)
+
+	// Join variables first: the fixpoint below binds them at their blocks, so
+	// the values it propagates downstream name the variable rather than one
+	// predecessor's definition.
+	// Smi slow paths hold the fast path's value (smislow.go): the walk skips
+	// them and no join treats them as a second definition.
+	e.smiSlow = e.smiSlowPaths()
+	smiElided := make(map[int]bool, len(e.smiSlow))
+	for _, sp := range e.smiSlow {
+		smiElided[sp.slow] = true
+	}
+	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, smiElided)
+	// Pre-emission reaching-definition fixpoint: correct value state at each
+	// block entry regardless of the recursive walk's path (ssa.go). It starts
+	// from the parameters the signature declares, as the walk does.
+	entryStates, fixpointConverged := runFixpoint(fir, pool, e.entryParams, e.joinPhis, e.smiSlow)
+	if fixpointConverged {
+		e.blockEntryState = entryStates
+	}
 	// Pre-scan direct suspendable-function stub calls before emitting the
 	// signature. The shared SDK classifier distinguishes async, async*, and
 	// sync*; the block walk repeats the same classification for indirect THR

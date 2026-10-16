@@ -259,6 +259,7 @@ func localTypeInference(source string, paramTypes []string, irHints map[string]s
 	lines := strings.Split(source, "\n")
 	var out []string
 	varTypes := map[string]string{}
+	irAnnotated := map[string]bool{}
 
 	// Heuristic: arg types from ParamTypeNames.
 	argTypes := map[string]string{}
@@ -278,19 +279,22 @@ func localTypeInference(source string, paramTypes []string, irHints map[string]s
 				if typeName, ok := irHints[m[2]]; ok && typeName != "" {
 					indent := line[:len(line)-len(strings.TrimLeft(line, " "))]
 					out = append(out, indent+"// "+m[1]+": "+typeName)
+					irAnnotated[m[1]] = true
 				}
 			}
 			if m := finalPrefixRe.FindStringSubmatch(t); m != nil {
 				if typeName, ok := irHints[m[1]]; ok && typeName != "" {
 					indent := line[:len(line)-len(strings.TrimLeft(line, " "))]
 					out = append(out, indent+"// "+m[1]+": "+typeName)
+					irAnnotated[m[1]] = true
 				}
 			}
 		}
 
-		// Heuristic inference (lower priority than IR hints).
+		// Heuristic inference (lower priority than IR hints: a variable the IR
+		// already annotated is not listed again).
 		if m := localAssignArgRe.FindStringSubmatch(t); m != nil {
-			if typ, ok := argTypes[m[2]]; ok {
+			if typ, ok := argTypes[m[2]]; ok && !irAnnotated[m[1]] {
 				varTypes[m[1]] = typ
 			}
 		}

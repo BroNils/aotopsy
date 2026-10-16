@@ -58,6 +58,9 @@ func BuildX86IR(name, dartVersion string, insts []x86.Decoded, cc sdk.RegisterCa
 	fir := newFuncIR(name, insts[0].VA)
 	fir.DartVersion = dartVersion
 	fir.ArgRegs = append([]string(nil), cc.GPRNames...)
+	if callCC, ok := sdk.DartRegisterCallingConvention(dartVersion, false); ok {
+		fir.CallArgRegs = callCC.GPRNames
+	}
 	fir.FrameReg = sdk.X86FrameRegStr
 	fir.ReturnReg = sdk.X86ReturnRegStr
 	fir.PoolReg = sdk.X86PoolRegStr

@@ -217,6 +217,7 @@ func TestStackOverflowElision(t *testing.T) {
 func TestCallArityTrimming(t *testing.T) {
 	fir := newFuncIR("test_call_arity", 0x8000)
 	fir.ArgRegs = arm64ArgRegs
+	fir.CallArgRegs = arm64ArgRegs
 	fir.ReturnReg = sdk.ARM64ReturnRegStr
 
 	// Block 0: Call a function with only x0 assigned
@@ -444,6 +445,7 @@ func TestArrayPlaceholderPreserved(t *testing.T) {
 func TestTailCallSymbolResolution(t *testing.T) {
 	fir := newFuncIR("caller", 0x5000)
 	fir.ArgRegs = arm64ArgRegs
+	fir.CallArgRegs = arm64ArgRegs
 	fir.ReturnReg = sdk.ARM64ReturnRegStr
 
 	fir.addBlock(Block{

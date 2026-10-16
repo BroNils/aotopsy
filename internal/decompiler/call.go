@@ -33,53 +33,98 @@ func (f *FuncIR) ArgRegAt(i int) string {
 	return f.ArgRegs[i]
 }
 
-// callArgExprs collects the first few argument-register expressions'
-// CURRENT symbolic values, for both display and selector-hint sniffing.
+// callArgs binds the arguments of a call: the ones its callee receives in
+// registers, followed by the stack ones (already in source order).
 //
-// calleeVA is the target of a direct call, or 0 when the target is not a known
-// address. When the callee's arity is known the argument list is cut to it,
-// which is the only truthful bound available: everything else here is a
-// heuristic over whatever the registers happen to hold.
-func (e *emitter) callArgExprs(n int, calleeVA uint64) []string {
-	out := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		reg := e.fir.ArgRegAt(i)
-		if reg == "" {
-			break
-		}
-		out = append(out, e.state.lookupReg(reg))
+// The Dart register calling convention (>= 3.4.3, dart_calling_conventions.cc
+// ComputeCallingConvention) passes the first MaxNumberOfParametersInRegisters
+// arguments in DartCallingConvention::kCpuRegistersForArgs and the rest on the
+// stack, and that number is a property of the CALLEE: num_fixed_parameters,
+// or 0 for closures, generics, dispatchers and the other stack-only kinds
+// (Function::MaxNumberOfParametersInRegisters, object.cc). Keeping every
+// register in front of the stack arguments (as this did) prepended register
+// junk to every call into a stack-only callee: `_interpolate(null, t1,
+// local_m16, t1)` for `_interpolate(t1)` (F-004).
+func (e *emitter) callArgs(calleeVA uint64, stub bool, stack []string) []string {
+	regs := e.fir.CallArgRegs
+	if len(regs) == 0 {
+		return stack // < 3.4.3: every argument is on the stack
 	}
-	// There used to be a truncation here by e.fir.ArgRegIndices -- the arity of
-	// the function being DECOMPILED, applied to a call it makes. Those are two
-	// unrelated numbers. It was removed rather than corrected: resolving the
-	// callee's own arity from ArgRegMasks and truncating by that was built and
-	// measured, and changed the emitted source of 2400 functions across six
-	// samples by zero bytes, so it was machinery with no effect to keep.
-	//
+	if k, known := e.registerParamCount(calleeVA, len(stack)); known {
+		return append(e.callRegValues(k), stack...)
+	}
+	if len(stack) > 0 || stub {
+		// The callee is unknown: its stack arguments are arguments, and nothing
+		// proves any register is. A stub's registers are its own ABI
+		// (allocation, write barrier, runtime entry), not Dart arguments.
+		return stack
+	}
+	out := e.callRegValues(len(regs))
 	// An indirect call is a switchable/dynamic call, and those pass their
 	// arguments on the STACK. The register at the index returned by
-	// sdk.ICDataArgRegIndex holds the
-	// UnlinkedCall/MegamorphicCache the call sequence just loaded, so it is
-	// provably not an argument -- and arguments being positional, nothing above
-	// it is either. See sdk.ICDataArgRegIndex for the SDK sequence and for why
-	// this hurt x86_64 far more than ARM64.
+	// sdk.ICDataArgRegIndex holds the UnlinkedCall/MegamorphicCache the call
+	// sequence just loaded, so it is provably not an argument -- and arguments
+	// being positional, nothing above it is either.
 	if calleeVA == 0 {
 		if idx, ok := sdk.ICDataArgRegIndex(e.fir.DartVersion, e.fir.LinkReg != ""); ok && len(out) > idx {
 			out = out[:idx]
 		}
 	}
-	// D2: Truncate trailing unassigned argument registers (where lookupReg(reg) == reg or argN)
+	// A trailing register this function never wrote -- still its own name, or
+	// still the parameter it held on entry -- was given nothing for this call.
+	// That is decided from the lift state: matching the text `arg<i>`, as this
+	// did, also dropped a parameter the function moved into the register to
+	// forward it (`int.parse(input)` -> `int.parse()`, F-016). A known callee
+	// never reaches here; its count is exact.
 	for len(out) > 0 {
-		lastIdx := len(out) - 1
-		reg := e.fir.ArgRegAt(lastIdx)
-		defaultArg := fmt.Sprintf("arg%d", lastIdx)
-		if out[lastIdx] == reg || out[lastIdx] == defaultArg || out[lastIdx] == "" {
-			out = out[:lastIdx]
-		} else {
+		i := len(out) - 1
+		if out[i] != regs[i] && out[i] != e.entryParams[canonReg(regs[i])] {
 			break
 		}
+		out = out[:i]
 	}
 	return out
+}
+
+// callRegValues returns the current values of the first n call-argument
+// registers.
+func (e *emitter) callRegValues(n int) []string {
+	out := make([]string, 0, n)
+	for i := 0; i < n && i < len(e.fir.CallArgRegs); i++ {
+		out = append(out, e.state.lookupReg(e.fir.CallArgRegs[i]))
+	}
+	return out
+}
+
+// registerParamCount returns how many arguments the direct callee at calleeVA
+// receives in registers, given the n stack arguments the call site wrote.
+//
+// A callee that may use the register convention takes min(F, registers) of
+// its F fixed parameters in registers and the rest of them, plus the optional
+// parameters passed, on the stack: n in [F - k, F - k + optionals]. Unboxing
+// metadata the full AOT snapshot does not carry can still force it onto the
+// stack entirely: n in [F, F + optionals]. The observed n decides; when it
+// fits neither, the callee is treated as unknown.
+func (e *emitter) registerParamCount(calleeVA uint64, n int) (int, bool) {
+	if calleeVA == 0 || e.fir.CalleeAt == nil {
+		return 0, false
+	}
+	ci, ok := e.fir.CalleeAt(calleeVA)
+	if !ok {
+		return 0, false
+	}
+	if ci.MustUseStackCC || ci.Stub {
+		return 0, true
+	}
+	k := min(ci.FixedParams, len(e.fir.CallArgRegs))
+	overflow := ci.FixedParams - k
+	switch {
+	case n >= overflow && n <= overflow+ci.OptionalParams:
+		return k, true
+	case n >= ci.FixedParams && n <= ci.FixedParams+ci.OptionalParams:
+		return 0, true
+	}
+	return 0, false
 }
 
 // sniffSelectorHint looks for a quoted string literal among the given
@@ -115,7 +160,6 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	if !isDirect {
 		calleeVA = 0
 	}
-	args := e.callArgExprs(len(e.fir.ArgRegs), calleeVA)
 	// Stack-passed arguments (MoveArgument model, >= 3.0.5): the slots written
 	// since the previous call. The callee's name bounds what may be bound.
 	calleeName := ""
@@ -124,24 +168,15 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 			calleeName = cleanCalleeName(sym)
 		}
 	}
-	var boundArgs []string // stack/pushed arguments bound to this call (switchable.go)
-	if stackArgs := e.takeOutgoingStackArgs(calleeName); len(stackArgs) > 0 {
-		boundArgs = stackArgs
-		if e.hasRegisterCC() {
-			// >= 3.4.x: the first max_arguments_in_registers arguments of an
-			// eligible callee are in registers and the rest on the stack, so the
-			// register list is kept and the stack arguments follow it.
-			args = append(args, stackArgs...)
-		} else {
-			// 3.0.5..3.3.x pass EVERY argument on the stack (no
-			// DartCallingConvention yet): the registers listed above are not
-			// arguments, only whatever those registers happened to hold.
-			args = stackArgs
-		}
-	}
+	// A stub -- named like one, or a runtime stub entered through a
+	// Thread-cached entry point -- is not a Dart call; its registers are the
+	// stub's own ABI.
+	_, thrStub := e.thrStubTarget(ins.Target)
+	stackArgs := e.takeOutgoingStackArgs(calleeName)
+	args := e.callArgs(calleeVA, thrStub || isStubLikeCallee(calleeName), stackArgs)
+	boundArgs := stackArgs // stack/pushed arguments bound to this call (switchable.go)
 	if pushed := e.takePushedArgs(calleeName); len(pushed) > 0 {
-		// <= 2.19.0: every argument is pushed; the registers listed above are
-		// not arguments.
+		// <= 2.19.0: every argument is pushed.
 		args = pushed
 		boundArgs = pushed
 	}
@@ -212,6 +247,24 @@ func (e *emitter) clobberReturnReg() {
 		return
 	}
 	delete(e.state.Regs, canonReg(rr))
+}
+
+// thrStubTarget names the runtime stub an indirect call enters through a
+// Thread-cached entry point: a register just loaded from a known THR stub
+// offset (ARM64 `ldr x30, [THR, #off]; blr x30`), or x64's direct
+// `call [THR+off]`.
+func (e *emitter) thrStubTarget(targetText string) (string, bool) {
+	if v, ok := e.state.Regs[canonReg(targetText)]; ok && strings.HasPrefix(v, thrStubSentinelPrefix) {
+		return strings.TrimPrefix(v, thrStubSentinelPrefix), true
+	}
+	if e.fir.ThreadStubOffsets == nil {
+		return "", false
+	}
+	if memOp := parseOperand(targetText); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == e.fir.ThreadReg {
+		name, ok := e.fir.ThreadStubOffsets[memOp.memDisp]
+		return name, ok
+	}
+	return "", false
 }
 
 func parseHexVA(target string) (uint64, bool) {
@@ -363,8 +416,7 @@ func (e *emitter) emitIndirectCall(tmpName, targetText, argsText, selectorHint s
 	// frequent THR-relative ldr+blr pattern found in an FFI-heavy
 	// function, cross-checked against dart-lang/sdk's generated
 	// runtime_offsets_extracted.h (ground truth, not a guess).
-	if v, ok := e.state.Regs[canonReg(targetText)]; ok && strings.HasPrefix(v, thrStubSentinelPrefix) {
-		stubName := strings.TrimPrefix(v, thrStubSentinelPrefix)
+	if stubName, ok := e.thrStubTarget(targetText); ok && !parseOperand(targetText).isMem {
 		// P7: Detect async/await stubs loaded from THR. Same classifier as
 		// emitDirectCall -- this is the path that actually sees the
 		// snake_case Thread-table spellings.
@@ -386,14 +438,10 @@ func (e *emitter) emitIndirectCall(tmpName, targetText, argsText, selectorHint s
 	// the register-mediated check above cannot see since no register ever
 	// holds the loaded value. Checked structurally on targetText itself,
 	// not via e.state.Regs.
-	if e.fir.ThreadStubOffsets != nil {
-		if memOp := parseOperand(targetText); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == e.fir.ThreadReg {
-			if stubName, ok := e.fir.ThreadStubOffsets[memOp.memDisp]; ok {
-				e.stats.SemanticIndirectCalls++
-				e.emit(indent, "final %s = %s(%s); // Dart AOT runtime stub call (Thread cached entry point)", tmpName, stubName, argsText)
-				return true
-			}
-		}
+	if stubName, ok := e.thrStubTarget(targetText); ok {
+		e.stats.SemanticIndirectCalls++
+		e.emit(indent, "final %s = %s(%s); // Dart AOT runtime stub call (Thread cached entry point)", tmpName, stubName, argsText)
+		return true
 	}
 
 	named := namedIndirectTarget(targetText, e.fir)

@@ -102,6 +102,25 @@ type Block struct {
 	Preds   []int // predecessor block IDs (computed by ComputePreds)
 }
 
+// CalleeInfo is what a call site needs to know about the Function it calls to
+// tell its arguments apart: Function::MaxNumberOfParametersInRegisters is
+// num_fixed_parameters for a function that may use the register calling
+// convention and 0 for one that must not (object.cc, >= 3.4.3).
+type CalleeInfo struct {
+	// FixedParams is num_fixed_parameters: the fixed parameters including
+	// the implicit receiver.
+	FixedParams int
+	// OptionalParams is the number of optional (positional or named)
+	// parameters; they always travel on the stack.
+	OptionalParams int
+	// MustUseStackCC: closures, generics, dispatchers, forwarders, method
+	// extractors, FFI trampolines, field initialisers, irregexp.
+	MustUseStackCC bool
+	// Stub: the Code has no Function owner (a VM or isolate stub, an
+	// allocation stub). Its registers are its own ABI, not Dart arguments.
+	Stub bool
+}
+
 // FuncIR is one function's arch-neutral intermediate representation, the
 // direct input to the pseudocode emitter (emit.go).
 type FuncIR struct {
@@ -111,11 +130,20 @@ type FuncIR struct {
 	Blocks      []Block
 	blockByVA   map[uint64]int
 	ArgRegs     []string // arg0..argN register names in calling-convention order
-	FrameReg    string   // frame/stack-relative base register name (ARM64: x29; x86_64: rbp)
-	ReturnReg   string   // register holding the return value (ARM64: x0; x86_64: rax)
-	LinkReg     string   // return-address register alias name, if any (ARM64: x30; x86_64: "" -- on the stack)
-	PoolReg     string   // object-pool base register (ARM64: x27; x86_64: r15)
-	ThreadReg   string   // Dart Thread*-holding register (ARM64: x26/THR; x86_64: r14)
+	// CallArgRegs are the registers the Dart register calling convention passes
+	// arguments in (DartCallingConvention::kCpuRegistersForArgs, >= 3.4.3), set
+	// from the SDK version alone: whether a CALL passes arguments in them is
+	// a property of the callee (CalleeAt), not of the function making the call.
+	// Empty before 3.4.3.
+	CallArgRegs []string
+	// CalleeAt describes the Function a direct call at this address enters,
+	// from snapshot metadata; nil or ok=false when unknown.
+	CalleeAt  func(va uint64) (CalleeInfo, bool) `json:"-"`
+	FrameReg  string                             // frame/stack-relative base register name (ARM64: x29; x86_64: rbp)
+	ReturnReg string                             // register holding the return value (ARM64: x0; x86_64: rax)
+	LinkReg   string                             // return-address register alias name, if any (ARM64: x30; x86_64: "" -- on the stack)
+	PoolReg   string                             // object-pool base register (ARM64: x27; x86_64: r15)
+	ThreadReg string                             // Dart Thread*-holding register (ARM64: x26/THR; x86_64: r14)
 	// NullReg is the register that permanently caches Object::null(), so
 	// every read of it is the literal `null`. ARM64 only (NULL_REG = R22);
 	// empty on x86_64, which has no such register and loads null from the

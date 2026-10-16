@@ -38,6 +38,9 @@ func BuildARM64IR(name, dartVersion string, compressedPointers bool, insts []dis
 	fir := newFuncIR(name, insts[0].Addr)
 	fir.DartVersion = dartVersion
 	fir.ArgRegs = append([]string(nil), cc.GPRNames...)
+	if callCC, ok := sdk.DartRegisterCallingConvention(dartVersion, true); ok {
+		fir.CallArgRegs = callCC.GPRNames
+	}
 	fir.FrameReg = sdk.ARM64FrameRegStr
 	fir.ReturnReg = sdk.ARM64ReturnRegStr
 	fir.LinkReg = sdk.ARM64LinkRegStr

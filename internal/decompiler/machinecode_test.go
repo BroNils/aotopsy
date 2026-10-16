@@ -27,10 +27,23 @@ func a64(t *testing.T, base uint64, words ...uint32) []disasm.Inst {
 }
 
 // binaryFacts are what the analysis layer knows about the binary a function
-// comes from: symbol names by address, class names by class id.
+// comes from: symbol names by address, class names by class id, the Functions
+// direct calls enter.
 type binaryFacts struct {
 	symbols map[uint64]string
 	classes map[int]string
+	callees map[uint64]CalleeInfo
+	// registerCC builds the function itself with the version's register
+	// calling convention (its parameters in registers).
+	registerCC bool
+}
+
+func (b binaryFacts) cc(version string, arm64 bool) sdk.RegisterCallingConvention {
+	if !b.registerCC {
+		return sdk.RegisterCallingConvention{}
+	}
+	cc, _ := sdk.DartRegisterCallingConvention(version, arm64)
+	return cc
 }
 
 func (b binaryFacts) emit(fir *FuncIR) string {
@@ -40,6 +53,9 @@ func (b binaryFacts) emit(fir *FuncIR) string {
 	}
 	if b.classes != nil {
 		fir.ClassNameForCID = func(cid int) string { return b.classes[cid] }
+	}
+	if b.callees != nil {
+		fir.CalleeAt = func(va uint64) (CalleeInfo, bool) { ci, ok := b.callees[va]; return ci, ok }
 	}
 	return EmitPseudocode(fir, lookup, nil).Source
 }
@@ -59,7 +75,7 @@ func emitA64Sym(t *testing.T, version string, base uint64, symbols map[uint64]st
 // emitA64With is emitA64 with what the binary says about its symbols/classes.
 func emitA64With(t *testing.T, version string, base uint64, facts binaryFacts, words ...uint32) string {
 	t.Helper()
-	return facts.emit(BuildARM64IR("f", version, false, a64(t, base, words...), sdk.RegisterCallingConvention{}))
+	return facts.emit(BuildARM64IR("f", version, false, a64(t, base, words...), facts.cc(version, true)))
 }
 
 // emitX64 lifts and emits x86_64 bytes as a function at base.
@@ -75,5 +91,5 @@ func emitX64With(t *testing.T, version string, base uint64, facts binaryFacts, c
 	if err != nil {
 		t.Fatal(err)
 	}
-	return facts.emit(BuildX86IR("f", version, insts, sdk.RegisterCallingConvention{}))
+	return facts.emit(BuildX86IR("f", version, insts, facts.cc(version, false)))
 }

@@ -901,8 +901,9 @@ func (e *emitter) emitJump(blk *Block, ins Instr, indent, depth int) {
 			}
 			name = cleanCalleeName(name)
 			// A tail call is a call: bound its arguments by the callee's
-			// arity too.
-			args := e.callArgExprs(len(e.fir.ArgRegs), va)
+			// calling convention too. Its stack arguments are this function's
+			// own incoming ones, which are not tracked as outgoing slots.
+			args := e.callArgs(va, isStubLikeCallee(name), nil)
 			argsText := strings.Join(args, ", ")
 			e.emit(indent, "return %s(%s);", name, argsText)
 			return

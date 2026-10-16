@@ -62,6 +62,8 @@ type AnalysisContext struct {
 	// (Dart functions, discarded-code functions, VM/isolate stubs).
 	SymbolNames map[uint64]string
 	SymbolSizes map[uint64]uint32
+	// StubVAs marks the entries of VM and isolate stubs (SymbolNameSet.Stubs).
+	StubVAs map[uint64]bool
 
 	// SymbolNamesVMForm carries the VM's OWN spelling for the addresses
 	// where it differs from the display name -- currently type-testing
@@ -118,6 +120,9 @@ type DecompileEnrichment struct {
 	PoolByIndex            map[int]cluster.PoolEntry
 	ArgRegMasks            map[uint64][]uint8
 	AccessorFieldNames     map[int]map[int64]string
+	// CalleeByVA describes the Function each code range's entry belongs to,
+	// for binding the arguments of calls to it (decompiler.CalleeInfo).
+	CalleeByVA map[uint64]decompiler.CalleeInfo
 	// InlinedFuncNamesByCodeRef maps Code.RefID → list of inlined function
 	// display names, indexed by the inlined_id_to_function Array's element
 	// index. Built from Code.InlinedFuncsRef (an Array of Function refs)
@@ -190,6 +195,7 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 		SymbolNames:       syms.Names,
 		SymbolNamesVMForm: syms.VMForm,
 		SymbolSizes:       syms.Sizes,
+		StubVAs:           syms.Stubs,
 		IsARM64:           sc.IsARM64,
 		DartVersion:       sc.Info.Version.DartVersion,
 	}, nil
@@ -222,6 +228,69 @@ func (c *AnalysisContext) PoolLookup(idx int) (string, bool) {
 // FuncIRFor used to omit all of these (they lived only in the cmd path), so
 // pipeline-level decompilation left `.fNN` field offsets and receiver fields
 // unresolved. Built lazily because not every Context consumer decompiles.
+// ownRegisterParams decides whether a function that may use the register
+// calling convention does, from its own code: a register-CC function receives
+// its first min(F, registers) fixed parameters in the convention's registers
+// (Function::MaxNumberOfParametersInRegisters, ComputeCallingConvention), and
+// one forced onto the stack reads them from [FP+...] instead. So it uses
+// registers when it reads some parameter register before writing it and every
+// one it reads is among those min(F, registers). It returns all of them: the
+// signature has F parameters whether or not each one is read.
+func ownRegisterParams(fir *decompiler.FuncIR, fixed int) ([]int, bool) {
+	live := decompiler.LiveInArgIndices(fir)
+	k := min(fixed, len(fir.ArgRegs))
+	if len(live) == 0 || k == 0 {
+		return nil, false
+	}
+	for _, i := range live {
+		if i >= k {
+			return nil, false
+		}
+	}
+	idx := make([]int, k)
+	for i := range idx {
+		idx[i] = i
+	}
+	return idx, true
+}
+
+// buildCalleeByVA maps each code range's entry address to what a call into it
+// needs: the Function's fixed and optional parameter counts, and whether it
+// must use the stack calling convention. Functions whose parameter counts the
+// snapshot does not carry are left out (a call to them is "unknown callee").
+func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
+	out := make(map[uint64]decompiler.CalleeInfo)
+	for va := range c.StubVAs {
+		out[va] = decompiler.CalleeInfo{Stub: true}
+	}
+	img := cluster.CodeImage{CodeVA: c.CodeVA, CodeOff: c.CodeOff}
+	for _, r := range c.Ranges {
+		if r.Size == 0 || r.RefID < 0 {
+			continue
+		}
+		ci, ok := c.Pool.CodeNames[r.RefID]
+		if !ok {
+			continue
+		}
+		va, ok := img.FuncVA(r)
+		if !ok || c.StubVAs[va] {
+			continue
+		}
+		switch {
+		case ci.IsAllocationStub || (!ci.MayUseRegisterCC && !ci.MustUseStackCC):
+			// A Function-owned Code always gets one of the two convention
+			// dispositions (naming.functionCallConventionDisposition); a VM,
+			// type-testing or allocation stub gets neither.
+			out[va] = decompiler.CalleeInfo{Stub: true}
+		case ci.MustUseStackCC:
+			out[va] = decompiler.CalleeInfo{MustUseStackCC: true}
+		case ci.MayUseRegisterCC && ci.ParamCountKnown:
+			out[va] = decompiler.CalleeInfo{FixedParams: ci.FixedParamsWithReceiver, OptionalParams: ci.OptionalParams}
+		}
+	}
+	return out
+}
+
 func (c *AnalysisContext) ensureDecompileMaps() error {
 	if c.enrichmentBuilt {
 		return c.enrichmentErr
@@ -250,6 +319,7 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	offsetNames := map[int32]map[string]bool{}
 	c.Enrichment.ClassNameToID = BuildClassNameToID(layouts)
 	c.Enrichment.CallSiteAt = BuildCallSiteLookup(result, pl, c.Info.Version.DartVersion)
+	c.Enrichment.CalleeByVA = c.buildCalleeByVA()
 	// Straight from the Class objects, not from layouts: BuildClassLayouts
 	// drops classes with a zero instance size (variable-length ones such as the
 	// typed-data and string classes), which are exactly the ones cid-range
@@ -530,11 +600,13 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 	// otherwise eligible function can be forced to the stack by precompiler-only
 	// unboxing metadata that full AOT snapshots do not serialize. We therefore
 	// wire argument registers only when snapshot metadata says the function MAY
-	// use register CC and independent multi-call-site setup evidence agrees.
+	// use register CC and independent evidence agrees: multi-call-site setup,
+	// or the function's own code (ownRegisterParams below).
 	var cc sdk.RegisterCallingConvention
 	var argRegIndices []int
+	var ci naming.CodeNameInfo
 	if c.Pool != nil && r.RefID >= 0 {
-		ci := c.Pool.CodeNames[r.RefID]
+		ci = c.Pool.CodeNames[r.RefID]
 		if ci.MayUseRegisterCC && c.Enrichment != nil && c.Enrichment.ArgRegMasks != nil {
 			if masks := c.Enrichment.ArgRegMasks[fs.VA]; len(masks) > 0 {
 				if idx, confident := disasm.ResolveArgRegIndices(masks); confident {
@@ -556,6 +628,17 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 		}
 	}
 
+	// Without call-site agreement, the function's own code is evidence too:
+	// built with the candidate convention, see whether it reads parameter
+	// registers. ownRegisterParams decides; the convention is dropped again
+	// when it does not hold.
+	ownEvidence := false
+	if cc.GPRNames == nil && ci.MayUseRegisterCC && ci.ParamCountKnown && ci.FixedParamsWithReceiver > 0 {
+		if candidate, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64); ok {
+			cc, ownEvidence = candidate, true
+		}
+	}
+
 	var fir *decompiler.FuncIR
 	if c.IsARM64 {
 		insts := disasm.Disassemble(fs.Code, disasm.Options{BaseAddr: fs.VA})
@@ -569,6 +652,13 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 			return nil, fmt.Errorf("decode x86 function %s: %w", name, err)
 		}
 		fir = decompiler.BuildX86IR(name, c.DartVersion, xinsts, cc)
+	}
+	if ownEvidence {
+		if idx, ok := ownRegisterParams(fir, ci.FixedParamsWithReceiver); ok {
+			argRegIndices = idx
+		} else {
+			fir.ArgRegs, fir.FpuArgRegs = nil, nil
+		}
 	}
 	fir.ArgRegIndices = argRegIndices
 	// Both tables, not just the stub one. ThreadFieldNames is what
@@ -601,6 +691,12 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 	fir.ClassNameToID = c.Enrichment.ClassNameToID
 	fir.ClassNameForCID = c.Enrichment.ClassNameForCID
 	fir.CallSiteAt = c.Enrichment.CallSiteAt
+	if callees := c.Enrichment.CalleeByVA; len(callees) > 0 {
+		fir.CalleeAt = func(va uint64) (decompiler.CalleeInfo, bool) {
+			ci, ok := callees[va]
+			return ci, ok
+		}
+	}
 	if c.Enrichment.FieldTypeByClassOffset != nil {
 		fir.FieldTypeResolver = func(classID int, off int64) int {
 			if m, ok := c.Enrichment.FieldTypeByClassOffset[classID]; ok {

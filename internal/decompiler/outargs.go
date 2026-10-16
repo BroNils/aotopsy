@@ -26,14 +26,12 @@ import (
 // slots are assigned from the LAST argument downward, so the last stack
 // argument is at SP+0 and the first stack argument is the deepest, at
 // SP+8*(k-1). The arguments in source order are therefore the slots from the
-// highest offset down to 0. (In 3.4.0+ register CC the first arguments of
-// eligible callees travel in registers instead; those are already in args and
-// the stack ones follow, matching "first max_arguments_in_registers go to
-// registers, the rest to the stack".)
+// highest offset down to 0. (In 3.4.3+ register CC the first arguments of
+// eligible callees travel in registers instead; callArgs puts those in front.)
 //
 // The binding is deliberately conservative:
 //   - only for versions with the MoveArgument model (>= 3.0.5); the <= 2.19.0
-//     push model needs stack-pointer tracking the lifter does not have;
+//     push model is outargs_push.go's;
 //   - only when the written offsets are exactly {0, 8, ..., 8(k-1)} -- a gap
 //     means a stale slot or an unknown layout, and nothing is bound;
 //   - not for calls to GC/allocation/runtime stubs (their arguments are not
@@ -43,14 +41,6 @@ import (
 // arguments with MoveArgument (>= 3.0.5).
 func (e *emitter) movesStackArgs() bool {
 	return snapshot.VersionAtLeast(e.fir.DartVersion, "3.0.5")
-}
-
-// hasRegisterCC reports whether this SDK version has the register calling
-// convention: dart_calling_conventions.cc and Function::
-// MaxNumberOfParametersInRegisters first appear at 3.4.3 (absent in every
-// supported release before it).
-func (e *emitter) hasRegisterCC() bool {
-	return snapshot.VersionAtLeast(e.fir.DartVersion, "3.4.0")
 }
 
 // takeOutgoingStackArgs returns the stack arguments of the call about to be

@@ -14,7 +14,7 @@ func TestSeedEntryStateSpecialRegs(t *testing.T) {
 	fir := newFuncIR("f", 0)
 	fir.ThreadReg, fir.PoolReg, fir.StackReg = sdk.X86ThreadRegStr, sdk.X86PoolRegStr, sdk.X86StackRegStr
 	fir.CodeReg, fir.ArgsDescReg = sdk.X86CodeRegStr, sdk.X86ArgsDescStr
-	s := seedEntryState(fir)
+	s := seedEntryState(fir, nil)
 	if got := s.Regs[canonReg(sdk.X86CodeRegStr)]; got != sdk.SymCode {
 		t.Errorf("CODE_REG seed = %q, want %s", got, sdk.SymCode)
 	}

@@ -116,6 +116,9 @@ type qualityFloor struct {
 //	                     been measured on the wrong address). x64 PushRegisters' XMM
 //	                     saves through [rsp] are restores, not stack traffic:
 //	                     stack_sp_leak x64 2 -> 0.
+//	call arguments (call.go callArgs, context.go): bound by the callee's calling
+//	                     convention; register-CC parameters named from the function's own
+//	                     code: raw_register arm64 42 -> 34, local_mN 391/391 -> 390/390.
 //
 // (History: x64 orphan_block had risen 111 -> 143 after the R8L aliasing fix, for the same
 // reason: more barrier checks were recognised, so more stub blocks were left unmarked.)
@@ -124,15 +127,15 @@ var qualityFloors = map[string]qualityFloor{
 		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 2,
-			"goto_block": 31, "interpolate_call": 126, "local_mN": 391, "masked_string_literal": 2, "orphan_block": 10,
-			"raw_register": 42, "runtime_stub_call": 2, "stack_sp_leak": 0,
+			"goto_block": 31, "interpolate_call": 126, "local_mN": 390, "masked_string_literal": 2, "orphan_block": 10,
+			"raw_register": 34, "runtime_stub_call": 2, "stack_sp_leak": 0,
 		},
 	},
 	"dart-3.9.2-x64.so": {
 		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
-			"goto_block": 39, "interpolate_call": 126, "local_mN": 391, "masked_string_literal": 2, "orphan_block": 9,
+			"goto_block": 39, "interpolate_call": 126, "local_mN": 390, "masked_string_literal": 2, "orphan_block": 9,
 			"raw_register": 0, "runtime_stub_call": 2, "stack_sp_leak": 0,
 		},
 	},

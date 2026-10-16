@@ -22,6 +22,10 @@ type SymbolNameSet struct {
 	VMForm map[uint64]string
 	// Sizes maps a function's start VA to its byte size.
 	Sizes map[uint64]uint32
+	// Stubs marks the addresses named here as stubs (VM, isolate, or a range
+	// with no Code object) rather than Dart functions: a call into one does
+	// not pass Dart arguments in registers.
+	Stubs map[uint64]bool
 }
 
 // BuildSymbolNames names every code range once, for every caller.
@@ -51,6 +55,7 @@ func BuildSymbolNames(
 		Names:  make(map[uint64]string, len(ranges)),
 		VMForm: make(map[uint64]string),
 		Sizes:  make(map[uint64]uint32, len(ranges)),
+		Stubs:  make(map[uint64]bool),
 	}
 
 	// Isolate stubs: their Code objects have no owner, so the only place their
@@ -85,10 +90,12 @@ func BuildSymbolNames(
 		out.Sizes[va] = r.Size
 		if r.RefID < 0 {
 			out.Names[va] = fmt.Sprintf("stub_%x", r.PCOffset)
+			out.Stubs[va] = true
 			continue
 		}
 		if n, ok := isoStubs[r.RefID]; ok {
 			out.Names[va] = n
+			out.Stubs[va] = true
 			continue
 		}
 		out.Names[va] = naming.QualifiedCodeName(r.RefID, pl, r.PCOffset)
@@ -100,6 +107,7 @@ func BuildSymbolNames(
 	}
 	for va, name := range naming.BuildVMStubSymbols(info, fmtOpts) {
 		out.Names[va] = name
+		out.Stubs[va] = true
 	}
 	for va, name := range naming.BuildDiscardedFunctionSymbols(
 		clResult.Named, info.Version.CIDs, table, pl,
