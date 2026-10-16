@@ -32,7 +32,24 @@ type DisasmResult struct {
 	TotalUnresTHR   int
 	TotalStringRefs int
 	CFGCount        int
+	// FuncNames maps a function's range to the name its call edges carry as
+	// from_func. The type-inference stage names functions from it, so its
+	// resolutions are keyed exactly like the edges they rewrite: naming them
+	// from the pool instead left every stub whose symbol name differs (VM,
+	// isolate and root stubs) with resolutions no edge matched. Keyed by
+	// range, not VA: before the InstructionsTable (2.12) several Code objects
+	// share one deduplicated payload, and each keeps its own name.
+	FuncNames map[funcKey]string
 }
+
+// funcKey identifies one function range: its Code (RefID, -1 for an
+// unowned payload) at its payload offset.
+type funcKey struct {
+	ref      int
+	pcOffset uint32
+}
+
+func funcKeyOf(r cluster.CodeRange) funcKey { return funcKey{r.RefID, r.PCOffset} }
 
 // RunDisasmStage executes the per-function disassembly loop.
 func RunDisasmStage(
@@ -122,7 +139,7 @@ func RunDisasmStage(
 	}
 	defer func() { _ = stringRefsWriter.Abort() }()
 
-	dr := &DisasmResult{}
+	dr := &DisasmResult{FuncNames: make(map[funcKey]string, len(ranges))}
 	var funcRecs []disasm.FuncRecord
 	var edgeRecs []disasm.CallEdgeRecord
 	// Pre-InstructionsTable snapshots can contain many Code objects that share
@@ -170,6 +187,7 @@ func RunDisasmStage(
 	// Per-function computed output, held only until its chunk is drained.
 	type funcOutput struct {
 		skip       bool
+		key        funcKey
 		filename   string
 		entry      strutil.DisasmIndexEntry
 		funcRec    disasm.FuncRecord
@@ -194,21 +212,9 @@ func RunDisasmStage(
 		funcCode := fs.Code
 		funcVA := fs.VA
 
-		var funcName, ownerName, fallbackName string
-		if r.RefID >= 0 {
-			ci := pl.CodeNames[r.RefID]
-			funcName = ci.FuncName
-			ownerName = ci.OwnerName
-			fallbackName = ci.Qualified(r.PCOffset)
-			if funcName == "" {
-				fallbackName = naming.ElfStubName(elfFuncSyms, funcVA, fallbackName)
-			}
-		} else {
-			funcName = fmt.Sprintf("stub_%x", r.PCOffset)
-			fallbackName = funcName
-		}
-		name, funcName := authoritativeDisasmName(symbols, funcVA, ownerName, funcName, fallbackName)
+		name, funcName, ownerName := disasmFuncNames(pl, symbols, elfFuncSyms, r, funcVA)
 		out.name = name
+		out.key = funcKeyOf(*r)
 
 		insts := disasm.Disassemble(funcCode, disasm.Options{
 			BaseAddr: funcVA,
@@ -330,6 +336,7 @@ func RunDisasmStage(
 			if o.skip {
 				continue
 			}
+			dr.FuncNames[o.key] = o.name
 			if err := indexWriter.Write(&o.entry); err != nil {
 				return nil, fmt.Errorf("write index: %w", err)
 			}
@@ -414,6 +421,29 @@ func RunDisasmStage(
 	}
 
 	return dr, nil
+}
+
+// disasmFuncNames names a function the way every disassembly artifact does:
+// name is its full name (functions.jsonl, call_edges.jsonl from_func,
+// DisasmResult.FuncNames), funcName the owner-relative one (asm path, index)
+// and ownerName its owner. Symbol names win over pool names (they carry the
+// VM, isolate and root stub names), see authoritativeDisasmName.
+func disasmFuncNames(pl *naming.PoolLookups, symbols, elfFuncSyms map[uint64]string, r *cluster.CodeRange, funcVA uint64) (name, funcName, ownerName string) {
+	var fallbackName string
+	if r.RefID >= 0 {
+		ci := pl.CodeNames[r.RefID]
+		funcName = ci.FuncName
+		ownerName = ci.OwnerName
+		fallbackName = ci.Qualified(r.PCOffset)
+		if funcName == "" {
+			fallbackName = naming.ElfStubName(elfFuncSyms, funcVA, fallbackName)
+		}
+	} else {
+		funcName = fmt.Sprintf("stub_%x", r.PCOffset)
+		fallbackName = funcName
+	}
+	name, funcName = authoritativeDisasmName(symbols, funcVA, ownerName, funcName, fallbackName)
+	return name, funcName, ownerName
 }
 
 func authoritativeDisasmName(symbols map[uint64]string, va uint64, ownerName, funcName, fallback string) (string, string) {

@@ -72,7 +72,7 @@ func RunDisasmStageX86(
 		n = opts.Limit
 	}
 
-	dr := &DisasmResult{}
+	dr := &DisasmResult{FuncNames: make(map[funcKey]string, n)}
 	indexRecs := make([]strutil.DisasmIndexEntry, 0, n)
 	funcRecs := make([]disasm.FuncRecord, 0, n)
 	edgeRecs := make([]disasm.CallEdgeRecord, 0)
@@ -89,20 +89,8 @@ func RunDisasmStageX86(
 		funcCode := fs.Code
 		funcVA := fs.VA
 
-		var funcName, ownerName, fallbackName string
-		if r.RefID >= 0 {
-			ci := pl.CodeNames[r.RefID]
-			funcName = ci.FuncName
-			ownerName = ci.OwnerName
-			fallbackName = ci.Qualified(r.PCOffset)
-			if funcName == "" {
-				fallbackName = naming.ElfStubName(elfFuncSyms, funcVA, fallbackName)
-			}
-		} else {
-			funcName = fmt.Sprintf("stub_%x", r.PCOffset)
-			fallbackName = funcName
-		}
-		name, funcName := authoritativeDisasmName(symbols, funcVA, ownerName, funcName, fallbackName)
+		name, funcName, ownerName := disasmFuncNames(pl, symbols, elfFuncSyms, r, funcVA)
+		dr.FuncNames[funcKeyOf(*r)] = name
 
 		relName := naming.FuncRelPath(ownerName, funcName, r.PCOffset)
 		if err := writeX86ASM(opts.OutDir, relName, funcCode, funcVA, lookup); err != nil {

@@ -50,10 +50,13 @@ func ReadObjectStoreRefs(data []byte, result *Result, profile *snapshot.VersionP
 // name-resolution path and ParseDispatchTable use this exact helper so a future
 // Dart roots-layout change cannot advance one path but not the other.
 func readObjectStoreRefsFromStream(s *dartfmt.Stream, result *Result, profile *snapshot.VersionProfile) error {
+	prefix := make([]int, 0, profile.RootsPrefixRefCount)
 	for i := 0; i < profile.RootsPrefixRefCount; i++ {
-		if _, err := readRef(s, profile.FillRefUnsigned); err != nil {
+		r, err := readRef(s, profile.FillRefUnsigned)
+		if err != nil {
 			return fmt.Errorf("object store roots: prefix ref %d/%d: %w", i, profile.RootsPrefixRefCount, err)
 		}
+		prefix = append(prefix, int(r))
 	}
 	refs := make([]int, 0, profile.ObjectStoreAOTFieldCount)
 	for i := 0; i < profile.ObjectStoreAOTFieldCount; i++ {
@@ -65,6 +68,7 @@ func readObjectStoreRefsFromStream(s *dartfmt.Stream, result *Result, profile *s
 	}
 	if result.ObjectStoreRefs == nil {
 		result.ObjectStoreRefs = refs
+		result.RootsPrefixRefs = prefix
 	}
 	return nil
 }

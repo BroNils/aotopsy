@@ -49,11 +49,20 @@ type metricFloors struct {
 // and still catch a dead stage; they are NOT a licence to loosen a floor to get a
 // red build green. The ceiling on candidates per polymorphic site is untouched and
 // still passes.
+//
+// It changed meaning a second time when a resolution through a Thread-cached entry
+// point started counting as a stub, as the THR fallback already counted the same
+// call (typetrack_stage.go rewriteCallEdges): those were never Dart-level
+// single-callee calls. The Dart-level count is unchanged by that -- measured
+// 3.13.0: 376 = 248 + 128 Thread entries before, 248 after; 3.9.2 784 = 690 + 94;
+// 3.12.2 655 = 568 + 87; 2.12.0 785 = 758 + 27 -- and only sample313's floor (320)
+// sat above it, so it is re-derived from 248 with the same ~15% margin. The others
+// still hold as they were.
 var goldenMetricFloors = map[string]metricFloors{
 	"compare_sample_arm64": {MinMonomorphicBLR: 665, MinResolvedSites: 3300, MaxAvgPolymorphicCandidates: 80, MinAnnotatedBLR: 0.80, MinPlatformChannels: 8},
 	"sample312_x64":        {MinMonomorphicBLR: 540, MinResolvedSites: 3250, MaxAvgPolymorphicCandidates: 90, MinAnnotatedBLR: 0.90, MinPlatformChannels: 8},
 	"dart212_arm64":        {MinMonomorphicBLR: 665, MinResolvedSites: 3900, MaxAvgPolymorphicCandidates: 70, MinAnnotatedBLR: 0.80, MinPlatformChannels: 5},
-	"sample313_arm64":      {MinMonomorphicBLR: 320, MinResolvedSites: 3100, MaxAvgPolymorphicCandidates: 80, MinAnnotatedBLR: 0.80, MinPlatformChannels: 8},
+	"sample313_arm64":      {MinMonomorphicBLR: 210, MinResolvedSites: 3100, MaxAvgPolymorphicCandidates: 80, MinAnnotatedBLR: 0.80, MinPlatformChannels: 8},
 }
 
 func assertMetricFloors(t *testing.T, name, outDir string) {

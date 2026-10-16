@@ -208,7 +208,7 @@ func TestRunTypeInferenceStagePropagatesParseFailure(t *testing.T) {
 	}
 	info := &snapshot.Info{Version: profile, IsolateData: snapshot.Region{Data: nil}}
 
-	_, err := RunTypeInferenceStage(opts, true, &naming.PoolLookups{}, &cluster.Result{}, nil, nil, 0, 0, info, nil, nil, nil)
+	_, err := RunTypeInferenceStage(opts, true, &naming.PoolLookups{}, &cluster.Result{}, nil, nil, 0, 0, info, nil, nil, nil, nil)
 	if err == nil {
 		t.Fatal("type inference parse failure was silently downgraded to success")
 	}
@@ -235,7 +235,7 @@ func TestRunTypeInferenceStageRejectsMissingPrerequisites(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			info := &snapshot.Info{Version: tt.profile}
-			if _, err := RunTypeInferenceStage(opts, true, tt.pl, &cluster.Result{}, nil, nil, 0, 0, info, nil, nil, nil); err == nil {
+			if _, err := RunTypeInferenceStage(opts, true, tt.pl, &cluster.Result{}, nil, nil, 0, 0, info, nil, nil, nil, nil); err == nil {
 				t.Fatal("missing type-inference prerequisite was silently accepted")
 			}
 		})

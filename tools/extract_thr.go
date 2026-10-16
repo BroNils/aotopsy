@@ -1109,6 +1109,23 @@ func runCheckRoots() int {
 			fmt.Fprintf(os.Stderr, "  OK %s: roots prefix=%d (raw=%d, handle=%d, api=%d, classtable=%d)\n",
 				tag, expected, rawCount, handleCount, apiCount, classTableCount)
 		}
+		// Roots::Internal is HANDLE_ROOTS_LIST, symbol_handles_, then
+		// stub_handles_ (one Code per VM_STUB_CODE_LIST entry, the order
+		// vmtables.VMStubNames composes): BuildRootStubSymbols names that
+		// segment.
+		stubStart := rawCount + handleRoots + numSymbols + symbolHandleExtra
+		if !regexp.MustCompile(`(?s)symbol_handles_\s*\[[^\]]*\][^;]*;\s*VMHandle\s+stub_handles_\s*\[`).MatchString(rootsHeader) {
+			fmt.Fprintf(os.Stderr, "  ERROR %s: roots.h stub_handles_ no longer directly follows symbol_handles_\n", tag)
+			mismatches++
+		} else if stubStart != profile.RootsStubHandleStart {
+			fmt.Fprintf(os.Stderr, "  MISMATCH %s: SDK stub-handle start=%d, committed=%d\n", tag, stubStart, profile.RootsStubHandleStart)
+			mismatches++
+		} else if names := vmtables.VMStubNames(tag); len(names) != numStubEntries {
+			fmt.Fprintf(os.Stderr, "  MISMATCH %s: kNumStubEntries=%d, vmtables.VMStubNames has %d\n", tag, numStubEntries, len(names))
+			mismatches++
+		} else {
+			fmt.Fprintf(os.Stderr, "  OK %s: stub handles [%d, %d)\n", tag, stubStart, stubStart+numStubEntries)
+		}
 	}
 	if checked == 0 {
 		fmt.Fprintln(os.Stderr, "ERROR: roots-prefix drift gate verified zero supported versions")

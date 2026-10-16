@@ -340,6 +340,15 @@ type VersionProfile struct {
 	// only prefix in [0,3000] for which the whole roots structure replays to
 	// exactly IsolateHeader.TotalSize.
 	RootsPrefixRefCount int
+
+	// RootsStubHandleStart is the position, within that prefix, of
+	// Roots::Internal::stub_handles_[kNumStubEntries]: the VM stubs' Code
+	// objects in VM_STUB_CODE_LIST order (roots.h `enum { k##name##Index }`).
+	// On 3.13.0 there is no VM snapshot to name them from (the ELF exports only
+	// _kDartSnapshotData/_kDartSnapshotText), so this segment is where their
+	// names are (F-001). It follows the raw roots and the handle roots before
+	// it: 302 + 63 + (557 + 256) = 1178 at 3.13.0. 0 when there is no prefix.
+	RootsStubHandleStart int
 }
 
 // CIDTable maps predefined type names to class IDs for a specific Dart version.
@@ -1120,7 +1129,7 @@ var versionProfiles = map[string]*VersionProfile{
 	// TypeIsTopTypeForSubtyping* renamed. CID table, stub names, THR
 	// offsets, and function kind layout all verified via gh api to
 	// dart-lang/sdk at tag 3.13.0.
-	"3.13.0": {DartVersion: "3.13.0", Supported: true, HeaderFields: 5, Tags: TagStyleObjectHeader, CIDs: &cidsV3130, FuncTypeParamTypesIdx: 4, ObjectStoreAOTFieldCount: 171, RootsPrefixRefCount: 1518, CodeIndexOneBased: true, ClassAllocFixedSize: true, CodeFillHasIndexRefs: true, ClosureAllocHasLength: true},
+	"3.13.0": {DartVersion: "3.13.0", Supported: true, HeaderFields: 5, Tags: TagStyleObjectHeader, CIDs: &cidsV3130, FuncTypeParamTypesIdx: 4, ObjectStoreAOTFieldCount: 171, RootsPrefixRefCount: 1518, RootsStubHandleStart: 1178, CodeIndexOneBased: true, ClassAllocFixedSize: true, CodeFillHasIndexRefs: true, ClosureAllocHasLength: true},
 }
 
 // verifiedWireDimensions holds format facts that used to be inferred from

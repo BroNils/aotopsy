@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/cluster"
+	"aotopsy/internal/snapshot"
 	"aotopsy/internal/vmtables"
 )
 
@@ -52,6 +53,45 @@ func BuildIsolateStubSymbols(result *cluster.Result, dartVersion string) map[int
 		// name wins, so the output is stable rather than map-order.
 		if _, taken := out[ref]; !taken {
 			out[ref] = isolateStubDisplayName(f.Name)
+		}
+	}
+	return out
+}
+
+// BuildRootStubSymbols names the VM stubs of a snapshot that has no VM
+// snapshot to name them from (3.13.0+, F-001), keyed by Code ref.
+//
+// From 3.13.0 the stubs are roots: Roots::Internal::stub_handles_ holds one
+// Code per VM_STUB_CODE_LIST entry, in that order (roots.h), and
+// ProgramDeserializationRoots::ReadRoots reads the handle roots straight after
+// the raw ones (app_snapshot.cc). The segment starts at
+// profile.RootsStubHandleStart of the roots prefix and has one ref per
+// vmtables.VMStubNames entry.
+//
+// All or nothing: every ref of the segment must be a Code, or the prefix is
+// not where the profile says and no name is given.
+func BuildRootStubSymbols(result *cluster.Result, profile *snapshot.VersionProfile) map[int]string {
+	if profile == nil || profile.RootsStubHandleStart <= 0 {
+		return nil
+	}
+	names := vmtables.VMStubNames(profile.DartVersion)
+	start, end := profile.RootsStubHandleStart, profile.RootsStubHandleStart+len(names)
+	if len(names) == 0 || end > len(result.RootsPrefixRefs) {
+		return nil
+	}
+	isCode := make(map[int]bool, len(result.Codes))
+	for i := range result.Codes {
+		isCode[result.Codes[i].RefID] = true
+	}
+	out := make(map[int]string, len(names))
+	for i, ref := range result.RootsPrefixRefs[start:end] {
+		if !isCode[ref] {
+			return nil
+		}
+		// Stubs that share one Code (identical code, deduplicated): the first
+		// name in list order wins, so the output does not depend on map order.
+		if _, taken := out[ref]; !taken {
+			out[ref] = names[i]
 		}
 	}
 	return out

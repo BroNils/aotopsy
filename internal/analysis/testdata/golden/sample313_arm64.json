@@ -5,7 +5,7 @@
   "func_count": 8520,
   "class_count": 2387,
   "lines": {
-    "address_callers_xref.jsonl": 6389,
+    "address_callers_xref.jsonl": 6387,
     "aotopsy.r2": 8520,
     "aotopsy.sarif": 5981,
     "behavioral_findings.jsonl": 10,
@@ -34,7 +34,7 @@
     "pool_immediates.jsonl": 181,
     "scripts.jsonl": 515,
     "selector_dispatch_xref.jsonl": 2222,
-    "signal_graph.json": 746022,
+    "signal_graph.json": 746017,
     "source_sink_findings.jsonl": 109,
     "source_sink_summary.json": 4,
     "stack_maps.jsonl": 2901,
@@ -46,11 +46,11 @@
     "yara_findings.jsonl": 12
   },
   "sha256": {
-    "address_callers_xref.jsonl": "6d8c4cfde8735eca909c7bf322812f476d101afe931750b007f148d15b85ac8a",
+    "address_callers_xref.jsonl": "d16a1836233db27d6c673718438ac7059b0e2216f685f5b04445338964a402f4",
     "aotopsy.r2": "ed4e39c780bf7be793c193593601bd3a7db8ec53a0f5330208d20c418cee55eb",
-    "aotopsy.sarif": "d4ff69fae9d6e5880d649398f6880647b11735f14bf498db658a6213d895d8d4",
+    "aotopsy.sarif": "8cf5239275f222f44c2ee95429cc30b63787249e4db3ad9b6860f17dba60ace7",
     "behavioral_findings.jsonl": "e27cff9e93d395b001ff63058dcb7b58016b2022dadf16331a76d376596e4162",
-    "call_edges.jsonl": "88f50eba30b21b686ea9b583be4310dd4c0db5320102d5aa44a029b370d87d5f",
+    "call_edges.jsonl": "7bb4b80307f9235df185ca9ccc4c787174e51e5e715162ba1a3dc7c4f60a0a39",
     "classes.jsonl": "d7ef9fd60276ba87b0dbcc3c66e5c27a50815251a1c291aa34f0a21a0a1c32c7",
     "closure_data.jsonl": "7c4d1c3061ba3e87a1bb01b3482f797be16dc627213df98b6504aeb24ad469c2",
     "dart_meta.json": "78d985bdb104232f2cafc798331dc73d0679036464895c17b06bf8723f5b76a3",
@@ -58,12 +58,12 @@
     "deobfuscation.jsonl": "d17256f3c4be628244a039d445d3f24591dc7aa2d9b1bc918ddcbbc0c6d611e6",
     "dispatch_table.jsonl": "a13a4e9daa93939d4a5b6b7a2df23247f5919eb34a41ca6cfafceb3eba0ff398",
     "entropy_findings.jsonl": "5ce9ac008e15217150b1a496324b1cc9a14eafaad5e662cc8c6aae4c72df0683",
-    "evidence.jsonl": "1cfc56598c3bb7007371b74c7b62fd1d1a247970430061b55311fa5b596fe39d",
+    "evidence.jsonl": "459ac04d4726f866784a7c86aef6e95b7690b82a91a502168d1cf662ad409a95",
     "exception_handlers.jsonl": "987bff1d1c499a4c1ca0d15b3e060fae3464605067d7f05b1fcc1f36de2a94d9",
     "field_accessor_xref.jsonl": "9ba51aac00974a14bfb8fb6c25d3990a6a5aa6d132e6c9f3c6460fb2e657117f",
-    "flutter_meta.json": "982b5e5c1211262008566b4c20b1abb51e2ba2aeb990b8ae5456810f78833aa2",
-    "functions.jsonl": "9ee2d57346ca92d647773934469b13b17e837e2eca04885c6b54d52aa78a28c5",
-    "index.jsonl": "0eb7dda9ba8ed8e83e170591d37b8d3ba740d689ea59b6b85737f030c89d099d",
+    "flutter_meta.json": "2138bd842b8fd59afd806b43e8e37657b26597c81f4c69c2647ec0fd2057b99f",
+    "functions.jsonl": "f065a0c949cc91c3edf6328e0261430af65a785878789eda137b6cc6146a8029",
+    "index.jsonl": "ef3e176475034b4f19fec005ce10a471adb3bcd7348a5e44b4768a8d8478fb57",
     "instances.jsonl": "fa1e684df7eb43d43698eef76e583641ed3fbdbec6cdd051355a482c3047409c",
     "library_functions.jsonl": "353fea19a2563fa516b75ec487dc45a37dc65b12ad63db8fad23a6aa9bc08afc",
     "loading_units.jsonl": "2da44e7f79fb1dd1aa26d965c0d597b874eccb3619b88b041cac1729f14220bd",
@@ -75,14 +75,14 @@
     "pool_immediates.jsonl": "3a4d29f53b17a24ce6195fd16e7ea52fc78b7018a1cd2f0171c32efd271604ba",
     "scripts.jsonl": "7811cd250e8ab1d4fbd6e710a3d0ee34c555d469991a580e763a459585db08a6",
     "selector_dispatch_xref.jsonl": "66b9e3cb426837cab17afb3b5d104406aa2aaf3c5ddbe2bda6ba8a8f4b1afa54",
-    "signal_graph.json": "c3688bfa82baa2a6e2a86c95c3a1fb7a5485c1744df4497439118bb9b82c8101",
+    "signal_graph.json": "5a890e03d0e8c26db73c3a321855f1b81950284e766ddb42469bae1ab2394a4a",
     "source_sink_findings.jsonl": "c7be7d22237c3f797538f5c09b3b4f44d82b57e3e51b139482c8df52ac011245",
     "source_sink_summary.json": "536e1ede63d051e83b2cd7a5a4f3f33b91986e7d4bc9237c3cbc760126f3e4f4",
     "stack_maps.jsonl": "4504ddb597b7e3dcd447b58daf772053276df558bf4adcb62b3dc23cde61660d",
     "string_refs.jsonl": "d8a6b8f03f6a7bbc660821c30e6883db92a3205d104ab3fc1d820a58f69e24ab",
     "string_value_xref.jsonl": "bb2edbfecddd1072fe51ee4d41d44dbaf506a9ab78672d7bd1f461ccedfd7ae9",
     "type_arguments.jsonl": "b4f0e47edeffbe266defd7fe288bfde3018219af2fca72f047dbe9bcbbe76894",
-    "typetrack_report.json": "e204c5634822d608bde74d135d8fa86c906642de6adcfca3427e6246d071bc38",
+    "typetrack_report.json": "928e163e0a53147c0816bdf3d2c573dc7d9343ecb49e9ba75d639556a0073794",
     "unresolved_thr.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "yara_findings.jsonl": "a74a49de85dec5b5b289c0e9c707b54f0d1dee342f4858a5eba2fab7a332de46"
   },
@@ -90,6 +90,6 @@
     "asm": 17040
   },
   "tree_sha256": {
-    "asm": "934d885753c277847b77fc915d8b40f4255bcf822ace7af69de325820d9fe82b"
+    "asm": "8dbfe4e30ae3311d796c767432228524ca4872fc632a6ee3145dad17f07e1468"
   }
 }

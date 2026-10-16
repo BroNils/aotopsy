@@ -52,6 +52,7 @@ func RunTypeInferenceStage(
 	table *cluster.InstructionsTable,
 	thrFields map[int]string,
 	vmResult *cluster.Result,
+	funcNames map[funcKey]string,
 ) (*TypeInferenceOutput, error) {
 	if opts == nil {
 		return nil, fmt.Errorf("type inference options unavailable")
@@ -82,7 +83,7 @@ func RunTypeInferenceStage(
 
 	opts.logf("  type inference: starting...\n")
 
-	bd, tctx, interResult, err := runTypeInference(opts.OutDir, clResult, pl, ranges, code, codeOff, codeVA, info, table, isARM64, thrFields, vmResult)
+	bd, tctx, interResult, err := runTypeInference(opts.OutDir, clResult, pl, ranges, code, codeOff, codeVA, info, table, isARM64, thrFields, vmResult, funcNames)
 	if err != nil {
 		return nil, fmt.Errorf("run type inference: %w", err)
 	}
@@ -230,6 +231,7 @@ func runTypeInference(
 	isARM64 bool,
 	thrFields map[int]string,
 	vmResult *cluster.Result,
+	funcNames map[funcKey]string,
 ) (BLRBreakdown, *typetrack.TypeContext, *typetrack.InterResult, error) {
 	// 1. Parse dispatch table.
 	// ParseDispatchTable reads from the roots section, which is in the
@@ -487,6 +489,25 @@ func runTypeInference(
 		return va >= fr.start && va-fr.start < fr.size
 	}
 	codeImage := NewCodeImage(code, codeVA, codeOff, pl, nil)
+	// A function is named as the disassembly stage named it (from_func in
+	// call_edges.jsonl, DisasmResult.FuncNames): rewriteCallEdges matches
+	// resolutions to edges by that name.
+	//
+	// Except a payload several Codes share (deduplicated, 2.12): the
+	// disassembly names all of them by the address's one symbol, while each is
+	// analysed with its own owner as the receiver. Giving them that one name
+	// would merge the analyses into one; they keep their own (F-036 is showing
+	// every owner of shared code).
+	codesAt := make(map[uint32]int, len(ranges))
+	for i := range ranges {
+		codesAt[ranges[i].PCOffset]++
+	}
+	funcName := func(fs FuncSlice) string {
+		if n := funcNames[funcKeyOf(fs.Range)]; n != "" && codesAt[fs.Range.PCOffset] == 1 {
+			return n
+		}
+		return fs.Name
+	}
 	// Build the complete target-address index BEFORE extracting any call edges.
 	// The old single pass appended each range immediately before disassembling it,
 	// so a direct call could resolve only to the current or an EARLIER function.
@@ -503,7 +524,7 @@ func runTypeInference(
 		funcRanges = append(funcRanges, funcRange{
 			start: fs.VA,
 			size:  uint64(ranges[i].Size),
-			name:  fs.Name,
+			name:  funcName(fs),
 		})
 	}
 
@@ -514,7 +535,7 @@ func runTypeInference(
 			continue
 		}
 		funcVA := fs.VA
-		name := fs.Name
+		name := funcName(fs)
 		ownerName := fs.Owner
 		var codeName naming.CodeNameInfo
 		if r.RefID >= 0 {
@@ -716,6 +737,8 @@ func runTypeInference(
 		}
 	}
 	interResult := typetrack.RunInterprocedural(ctx, funcInstsARM64, funcInstsX86, blEdges, maxIter, isARM64, blTargetToName)
+	thrStubTargets := buildThreadCallableTargets(thrFields, allocStubOffsets)
+	nameThreadEntryResolutions(interResult, thrStubTargets)
 
 	// 5. Rewrite call_edges.jsonl with resolved BLR targets.
 	bd, err := rewriteCallEdges(
@@ -723,7 +746,7 @@ func runTypeInference(
 		interResult,
 		naming.BuildTTSCallTargets(clResult.Pool, pl),
 		poolCodeNames,
-		buildThreadCallableTargets(thrFields, allocStubOffsets),
+		thrStubTargets,
 	)
 	if err != nil {
 		return bd, ctx, interResult, fmt.Errorf("rewrite call_edges: %w", err)
@@ -923,6 +946,13 @@ func rewriteCallEdges(
 				e.Candidates = res.Candidates
 				bd.Polymorphic++
 				bd.PolymorphicCandidates += res.Candidates
+			} else if res.Confidence == typetrack.ResolutionStub && strings.HasPrefix(e.Via, "THR.") {
+				// A Thread-cached entry point the analysis followed: the THR
+				// branch below names and counts the same callee as a stub,
+				// not as a Dart-level monomorphic call.
+				e.Target = res.TargetName
+				e.Candidates = res.Candidates
+				bd.Stub++
 			} else {
 				e.Target = res.TargetName
 				e.Candidates = res.Candidates
@@ -975,6 +1005,35 @@ func rewriteCallEdges(
 	}
 
 	return bd, nil
+}
+
+// nameThreadEntryResolutions renames resolutions to a Thread-cached entry
+// point from the raw field the analysis followed
+// (`EnsureRememberedAndMarkingDeferred_entry_point`, dispatch_shared.go) to the
+// callable's name, the one rewriteCallEdges' THR branch gives the same callee
+// (`EnsureRememberedAndMarkingDeferred`). call_edges.jsonl and evidence.jsonl
+// both read these resolutions; one call was spelled two ways depending on which
+// path resolved it.
+func nameThreadEntryResolutions(inter *typetrack.InterResult, thrStubTargets map[string]string) {
+	if inter == nil || len(thrStubTargets) == 0 {
+		return
+	}
+	for _, fa := range inter.Functions {
+		if fa == nil {
+			continue
+		}
+		for i := range fa.Intra.BLRResolutions {
+			r := &fa.Intra.BLRResolutions[i]
+			if n := thrStubTargets[r.TargetName]; n != "" {
+				r.TargetName = n
+			}
+			for j, t := range r.TargetNames {
+				if n := thrStubTargets[t]; n != "" {
+					r.TargetNames[j] = n
+				}
+			}
+		}
+	}
 }
 
 // buildThreadCallableTargets joins the SDK-derived Thread field table with the

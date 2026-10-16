@@ -63,7 +63,9 @@ func BuildSymbolNames(
 	// LoadSnapshot callers already populated ObjectStoreRefs before building pool
 	// lookups; keep this fallback for lower-level/test callers that construct a
 	// cluster.Result directly.
-	var isoStubs map[int]string
+	// From 3.13.0 the VM stubs are roots too (no VM snapshot exists), named
+	// from the same section's prefix.
+	var isoStubs, rootStubs map[int]string
 	if len(isolateData) > 0 {
 		if clResult.ObjectStoreRefs == nil {
 			if err := cluster.ReadObjectStoreRefs(isolateData, clResult, info.Version); err != nil {
@@ -71,6 +73,7 @@ func BuildSymbolNames(
 			}
 		}
 		isoStubs = naming.BuildIsolateStubSymbols(clResult, info.Version.DartVersion)
+		rootStubs = naming.BuildRootStubSymbols(clResult, info.Version)
 	}
 
 	// A type-testing stub's Code has the tested Type as its owner
@@ -90,6 +93,11 @@ func BuildSymbolNames(
 		out.Sizes[va] = r.Size
 		if r.RefID < 0 {
 			out.Names[va] = fmt.Sprintf("stub_%x", r.PCOffset)
+			out.Stubs[va] = true
+			continue
+		}
+		if n, ok := rootStubs[r.RefID]; ok {
+			out.Names[va] = n
 			out.Stubs[va] = true
 			continue
 		}

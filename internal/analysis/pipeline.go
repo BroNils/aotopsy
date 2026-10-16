@@ -591,7 +591,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	// Fail the staged generation instead of publishing that partial result.
 	// Runs BEFORE xref so that dispatch_table.jsonl is available for
 	// selector_dispatch_xref.jsonl generation.
-	tiOut, err := RunTypeInferenceStage(&opts, isARM64, pl, clResult, analysisRanges, code, codeOff, codeVA, info, table, thrFields, sc.VMResult)
+	tiOut, err := RunTypeInferenceStage(&opts, isARM64, pl, clResult, analysisRanges, code, codeOff, codeVA, info, table, thrFields, sc.VMResult, disasmResult.FuncNames)
 	if err != nil {
 		return nil, fmt.Errorf("type inference: %w", err)
 	}

@@ -56,7 +56,7 @@ var (
 	ErrSampleUnregistered = errors.New("samplecorpus: sample is not registered")
 )
 
-const ExpectedSampleCount = 93
+const ExpectedSampleCount = 95
 
 // corpusManifest is intentionally independent from Registry. It is the public
 // corpus contract used by completeness gates, so deleting a Registry row cannot
@@ -376,6 +376,11 @@ var Registry = []Sample{
 	{DartVersion: "3.10.7", Arch: "x64", SourceSet: comparesample, Note: "sample_dart_3.10.7 --no-strip; standalone symbol oracle (stripped 3.10.7 is different source)", FileSuffix: "-gt", SymbolOracle: true},
 	{DartVersion: "3.11.0", Arch: "arm64", SourceSet: comparesample, Note: "sample_dart_3.11.0 --no-strip; standalone symbol oracle (stripped 3.11.0 is different source)", FileSuffix: "-gt", SymbolOracle: true},
 	{DartVersion: "3.11.0", Arch: "x64", SourceSet: comparesample, Note: "sample_dart_3.11.0 --no-strip; standalone symbol oracle (stripped 3.11.0 is different source)", FileSuffix: "-gt", SymbolOracle: true},
+	// The 3.13.0 VM stubs are roots, named only from the roots prefix (F-001);
+	// these are the same build as dart-3.13.0-*.so before stripping
+	// (merged_native_libs), whose symbol table spells them `stub <Name>`.
+	{DartVersion: "3.13.0", Arch: "arm64", SourceSet: comparesample, Note: "sample_dart_3.13.0 merged_native_libs (unstripped twin)", FileSuffix: "-gt", SymbolOracle: true, TwinOf: "dart-3.13.0-arm64.so"},
+	{DartVersion: "3.13.0", Arch: "x64", SourceSet: comparesample, Note: "sample_dart_3.13.0 merged_native_libs (unstripped twin)", FileSuffix: "-gt", SymbolOracle: true, TwinOf: "dart-3.13.0-x64.so"},
 }
 
 // DifferentialSourceSets groups analysis samples by SourceSet. Symbol-oracle

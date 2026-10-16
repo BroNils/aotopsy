@@ -177,6 +177,12 @@ type Result struct {
 	// entries are the only place an isolate stub's name exists in the
 	// snapshot: their Code objects carry a null owner.
 	ObjectStoreRefs []int
+	// RootsPrefixRefs holds the RootsPrefixRefCount refs read before the
+	// ObjectStore fields (3.13.0+: the Roots struct, see
+	// snapshot.VersionProfile.RootsPrefixRefCount), set together with
+	// ObjectStoreRefs. Its stub-handle segment names the VM stubs
+	// (naming.BuildRootStubSymbols).
+	RootsPrefixRefs []int
 	Diags           []dartfmt.Diag
 
 	// unboxedByClassID memoizes classUnboxedBitmaps' index.

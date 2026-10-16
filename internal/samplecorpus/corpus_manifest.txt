@@ -55,6 +55,8 @@ dart-3.12.2-f3440-x64.so
 dart-3.12.2-sampleapp-arm64.so
 dart-3.12.2-x64.so
 dart-3.13.0-arm64.so
+dart-3.13.0-gt-arm64.so
+dart-3.13.0-gt-x64.so
 dart-3.13.0-x64.so
 dart-3.2.5-arm64.so
 dart-3.2.5-gt-arm64.so
