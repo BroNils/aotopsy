@@ -81,7 +81,7 @@ func (e *emitter) appendHelperFunctions() {
 			loopHeaders:     e.loopHeaders,
 			blockEntryState: e.blockEntryState,
 			joinPhis:        e.joinPhis,
-			smiMintSlow:     e.smiMintSlow,
+			smiSlow:         e.smiSlow,
 			phiUsed:         make(map[string]bool),
 			phiParams:       make(map[string]bool),
 			// Shared, unlike visits: see emitter.emittedAnywhere.

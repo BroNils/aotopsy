@@ -215,13 +215,18 @@ func joinStates(states []*LiftState) *LiftState {
 //
 // phis are the join variables (phi.go): at their block the register IS the
 // variable, whatever the predecessors hold, so the values propagated from there
-// name it and agree around a loop. elided are the Smi-or-Mint slow paths
-// (boxidiom.go): they hold the same value as the fast path, so they take no part
-// in a join. The result feeds seedFromFixpoint (fill unknown live-ins).
-func runFixpoint(fir *FuncIR, pool PoolLookup, phis map[int][]string, elided map[int]bool) (entry []*LiftState, converged bool) {
+// name it and agree around a loop. smiSlow are the Smi slow paths
+// (smislow.go): they hold the same value as the fast path, so they take no part
+// in a join, and the fast path binds the register the walk binds. The result
+// feeds seedFromFixpoint (fill unknown live-ins).
+func runFixpoint(fir *FuncIR, pool PoolLookup, phis map[int][]string, smiSlow map[int]smiSlowPath) (entry []*LiftState, converged bool) {
 	n := len(fir.Blocks)
 	if n == 0 {
 		return nil, true
+	}
+	elided := make(map[int]bool, len(smiSlow))
+	for _, sp := range smiSlow {
+		elided[sp.slow] = true
 	}
 	entry = make([]*LiftState, n)
 	exit := make([]*LiftState, n)
@@ -262,6 +267,9 @@ func runFixpoint(fir *FuncIR, pool PoolLookup, phis map[int][]string, elided map
 			in.Pool = pool
 			out := in.Clone()
 			applyBlockToState(fir, out, blk, pool)
+			if sp, ok := smiSlow[bi]; ok && sp.reg != "" {
+				out.setReg(sp.reg, smiSlowValue(fir, out, sp))
+			}
 			if exit[bi] == nil || !liftStatesEqual(exit[bi], out) {
 				exit[bi] = out
 				entry[bi] = in

@@ -81,7 +81,7 @@ func (e *emitter) emitOrphanBlocks(indent int) {
 		// emitted as a helper AFTER this scan, so its stub path is not marked
 		// yet. A block that is nothing but a call to a write-barrier or
 		// stack-overflow stub is never source code, whichever way it is reached.
-		if e.isRuntimeSlowPathBlock(i) || e.isPaddingBlock(i) || e.isSmiMintSlowPath(i) {
+		if e.isRuntimeSlowPathBlock(i) || e.isPaddingBlock(i) || e.isSmiSlowPath(i) {
 			if e.elidedSlowPaths != nil {
 				e.elidedSlowPaths[i] = true
 			}
@@ -581,11 +581,14 @@ func (e *emitter) emitBranch(blk *Block, ins Instr, indent, depth int) {
 			fallID = s.BlockID
 		}
 	}
-	// Smi-or-Mint box/unbox: the slow path holds the same value (boxidiom.go).
-	if slow, isSmiMint := e.smiMintSlow[blk.ID]; isSmiMint {
+	// A Smi triangle: the slow path holds the same value (smislow.go).
+	if sp, isSmi := e.smiSlow[blk.ID]; isSmi {
 		fast := takenID
-		if fast == slow {
+		if fast == sp.slow {
 			fast = fallID
+		}
+		if sp.reg != "" {
+			e.state.setReg(sp.reg, smiSlowValue(e.fir, e.state, sp))
 		}
 		e.markElidedSlowPath(takenID, fallID, fast)
 		e.emitContinuation(fast, indent, depth)

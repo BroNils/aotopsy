@@ -20,7 +20,7 @@ import (
 //
 // Both paths run the rest with the same values, so the construct is the rest.
 // The BoxInt64/LoadInt64FromBoxOrSmi Smi-or-Mint diamonds are recognised on the
-// CFG instead (decompiler/boxidiom.go), where the slow path is known from its
+// CFG instead (decompiler/smislow.go), where the slow path is known from its
 // instructions rather than its rendering.
 
 // lineOrVerbatimText returns the trimmed text of a leaf, or "" and false for a

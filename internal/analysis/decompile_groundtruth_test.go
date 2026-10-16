@@ -93,7 +93,7 @@ type qualityFloor struct {
 //	                     (b) the pure-goto diamond rule is limited to Smi tests (`>> 0 & 1`): a bool bit
 //	                     test is a real branch whose join value differs by path.
 //
-//	join variables (phi.go, boxidiom.go, lift.go isStableSlotValue):
+//	join variables (phi.go, smislow.go, lift.go isStableSlotValue):
 //	                     a register defined differently on the paths into a block is a join
 //	                     variable assigned on every edge (it printed the first walked path's
 //	                     value: constant ternaries, loops returning 0). The Smi-or-Mint
@@ -106,6 +106,8 @@ type qualityFloor struct {
 //	                     local_mN 538/536 -> 392/388, const_masked 7/2 -> 1/1, double_mask
 //	                     7/0 -> 0/0, orphan_block 11/10 -> 10/9, raw_register arm64 47 -> 42,
 //	                     interpolate_call 127 -> 126.
+//	LoadClassIdMayBeSmi (smislow.go): the Smi path's kSmiCid is classId(o) too:
+//	                     goto_block x64 41 -> 39, local_mN 392/388 -> 391/387.
 //
 // (History: x64 orphan_block had risen 111 -> 143 after the R8L aliasing fix, for the same
 // reason: more barrier checks were recognised, so more stub blocks were left unmarked.)
@@ -114,7 +116,7 @@ var qualityFloors = map[string]qualityFloor{
 		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 2,
-			"goto_block": 31, "interpolate_call": 126, "local_mN": 392, "masked_string_literal": 2, "orphan_block": 10,
+			"goto_block": 31, "interpolate_call": 126, "local_mN": 391, "masked_string_literal": 2, "orphan_block": 10,
 			"raw_register": 42, "runtime_stub_call": 2, "stack_sp_leak": 0,
 		},
 	},
@@ -122,7 +124,7 @@ var qualityFloors = map[string]qualityFloor{
 		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
-			"goto_block": 41, "interpolate_call": 126, "local_mN": 388, "masked_string_literal": 2, "orphan_block": 9,
+			"goto_block": 39, "interpolate_call": 126, "local_mN": 387, "masked_string_literal": 2, "orphan_block": 9,
 			"raw_register": 0, "runtime_stub_call": 2, "stack_sp_leak": 2,
 		},
 	},

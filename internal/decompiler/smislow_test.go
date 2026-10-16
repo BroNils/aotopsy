@@ -6,7 +6,7 @@ import (
 )
 
 // Regression tests from real encodings (GNU as), in the shapes the SDK emits
-// (boxidiom.go). Before, the Mint arm printed as a second definition of the
+// (smislow.go). Before, the Mint arm printed as a second definition of the
 // value: a join variable assigned `AllocateMint...()..f7 = v` on one path.
 
 // BoxInt64, compressed pointers (3.9.2 arm64): the walk takes the Smi path.
@@ -72,6 +72,76 @@ func TestUnboxInt64SlowPathIsElidedX64Uncompressed(t *testing.T) {
 	if strings.Contains(got, ".f8") || strings.Contains(got, "phi_") || strings.Contains(got, "/* cond */") {
 		t.Errorf("unbox slow path still shown:\n%s", got)
 	}
+}
+
+// F-035. LoadClassIdMayBeSmi: kSmiCid on the Smi path, LoadClassId otherwise.
+// Both are classId(o); the ladders of `o is ...` tests printed the Smi path's
+// constant (`(60 - 60 & ...) > ...`) or a join of 60 and classId(o).
+func TestClassIDMayBeSmiIsClassID(t *testing.T) {
+	// Class names as the snapshot spells them (dart-3.9.2 corpus sample).
+	smi60 := binaryFacts{classes: map[int]string{60: "_Smi@0150898", 61: "_Mint@0150898"}}
+	got := emitA64With(t, "3.9.2", 0x1000, smi60,
+		0xD2800783, // mov x3, #0x3c
+		0x36000061, // tbz w1, #0, done
+		0xF85FF023, // ldur x3, [x1, #-1]
+		0xD34C7C63, // ubfx x3, x3, #12, #20
+		0xAA0303E0, // done: mov x0, x3
+		0xD65F03C0, // ret
+	)
+	wantIn(t, "arm64 3.9.2", got, "return classId(x1);")
+	got = emitX64With(t, "3.9.2", 0x1000, smi60, []byte{
+		0x48, 0x89, 0xF8, // mov rax, rdi
+		0xA8, 0x01, // test al, 0x1
+		0xBB, 0x3C, 0x00, 0x00, 0x00, // mov ebx, 0x3c
+		0x74, 0x06, // je done
+		0x8B, 0x58, 0xFF, // mov ebx, [rax-0x1]
+		0xC1, 0xEB, 0x0C, // shr ebx, 0xc
+		0x48, 0x89, 0xD8, // done: mov rax, rbx
+		0xC3, // ret
+	})
+	wantIn(t, "x64 3.9.2", got, "return classId(rdi);")
+	// LoadTaggedClassIdMayBeSmi, 2.12.0 (kSmiCid 49, tagged 98).
+	got = emitA64With(t, "2.12.0", 0x1000, binaryFacts{classes: map[int]string{49: "_Smi@0150898"}},
+		0xD2800C41, // mov x1, #0x62
+		0x36000060, // tbz w0, #0, done
+		0x78401001, // ldurh w1, [x0, #1]
+		0xD37FF821, // lsl x1, x1, #1
+		0xAA0103E0, // done: mov x0, x1
+		0xD65F03C0, // ret
+	)
+	wantIn(t, "arm64 2.12 tagged", got, "return classId(x0) << 1;")
+	if strings.Contains(got, "phi_") || strings.Contains(got, "98") {
+		t.Errorf("Smi path constant still shown:\n%s", got)
+	}
+	// x64 2.12.0: SmiTag is addq(reg, reg).
+	got = emitX64With(t, "2.12.0", 0x1000, binaryFacts{classes: map[int]string{49: "_Smi@0150898"}}, []byte{
+		0x48, 0x89, 0xF8, // mov rax, rdi
+		0xA8, 0x01, // test al, 0x1
+		0xB9, 0x62, 0x00, 0x00, 0x00, // mov ecx, 0x62
+		0x74, 0x08, // je done
+		0x48, 0x0F, 0xB7, 0x48, 0x01, // movzx rcx, word [rax+0x1]
+		0x48, 0x01, 0xC9, // add rcx, rcx
+		0x48, 0x89, 0xC8, // done: mov rax, rcx
+		0xC3, // ret
+	})
+	wantIn(t, "x64 2.12 tagged", got, "classId(rdi)")
+	if strings.Contains(got, "phi_") || strings.Contains(got, "98") {
+		t.Errorf("Smi path constant still shown:\n%s", got)
+	}
+}
+
+// The immediate must be the binary's own Smi class id: another constant on
+// the Smi path is a real choice between values.
+func TestClassIDMayBeSmiNeedsTheSmiClassID(t *testing.T) {
+	got := emitA64With(t, "3.9.2", 0x1000, binaryFacts{classes: map[int]string{60: "_Smi@0150898", 61: "_Mint@0150898"}},
+		0xD28007A3, // mov x3, #0x3d
+		0x36000061, // tbz w1, #0, done
+		0xF85FF023, // ldur x3, [x1, #-1]
+		0xD34C7C63, // ubfx x3, x3, #12, #20
+		0xAA0303E0, // done: mov x0, x3
+		0xD65F03C0, // ret
+	)
+	wantIn(t, "not kSmiCid", got, "= 61;", "= classId(x1);")
 }
 
 // A load from +7 behind anything other than the Smi test of that object is an

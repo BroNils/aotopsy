@@ -119,9 +119,9 @@ type emitter struct {
 	// phiParams are join variables that are parameters of this emitter's
 	// function (a `_block_N(...)` helper entered at a join), not locals.
 	phiParams map[string]bool
-	// smiMintSlow maps a block ending in a Smi-or-Mint test to the slow-path
-	// block the walk skips (boxidiom.go).
-	smiMintSlow map[int]int
+	// smiSlow maps a block ending in a Smi test to the slow path the walk skips
+	// (smislow.go).
+	smiSlow     map[int]smiSlowPath
 	callIdx     int
 	steps       int
 	budgetHit   bool
@@ -334,17 +334,17 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// Join variables first: the fixpoint below binds them at their blocks, so
 	// the values it propagates downstream name the variable rather than one
 	// predecessor's definition.
-	// Smi-or-Mint slow paths hold the fast path's value (boxidiom.go): the walk
-	// skips them and no join treats them as a second definition.
-	e.smiMintSlow = e.smiMintSlowPaths()
-	smiMintElided := make(map[int]bool, len(e.smiMintSlow))
-	for _, s := range e.smiMintSlow {
-		smiMintElided[s] = true
+	// Smi slow paths hold the fast path's value (smislow.go): the walk skips
+	// them and no join treats them as a second definition.
+	e.smiSlow = e.smiSlowPaths()
+	smiElided := make(map[int]bool, len(e.smiSlow))
+	for _, sp := range e.smiSlow {
+		smiElided[sp.slow] = true
 	}
-	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, smiMintElided)
+	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, smiElided)
 	// Pre-emission reaching-definition fixpoint: correct value state at each
 	// block entry regardless of the recursive walk's path (ssa.go).
-	entryStates, fixpointConverged := runFixpoint(fir, pool, e.joinPhis, smiMintElided)
+	entryStates, fixpointConverged := runFixpoint(fir, pool, e.joinPhis, e.smiSlow)
 	if fixpointConverged {
 		e.blockEntryState = entryStates
 	}
