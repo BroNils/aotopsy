@@ -593,6 +593,25 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 			s.DivDividend = [2]string{}
 		}
 		return "", false, true
+	case "xchg":
+		// The register-register swap the SDK's parallel move emits to break a
+		// cycle (ParallelMoveEmitter::EmitSwap, flow_graph_compiler_x64.cc:
+		// `xchgq(destination.reg(), source.reg())`). Stack-slot swaps are
+		// emitted as moves through TMP (Exchange), so a memory operand is not
+		// a parallel move and is dropped.
+		if len(ops) == 2 && !parseOperand(ops[0]).isMem && !parseOperand(ops[1]).isMem {
+			a, b := strings.ToLower(ops[0]), strings.ToLower(ops[1])
+			va, vb := s.lookupReg(a), s.lookupReg(b)
+			s.setReg(a, vb)
+			s.setReg(b, va)
+			return "", false, true
+		}
+		for _, op := range ops {
+			if !parseOperand(op).isMem {
+				s.clobberReg(strings.ToLower(op))
+			}
+		}
+		return "", false, true
 	case "push":
 		if len(ops) >= 1 {
 			v := operandExpr(fir, s, ops[0])

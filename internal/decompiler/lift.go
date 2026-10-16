@@ -2,6 +2,7 @@ package decompiler
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -145,7 +146,8 @@ func (s *LiftState) Clone() *LiftState {
 // their join. A value survives only when BOTH paths prove the same value. Any
 // disagreement is unknown and is deliberately dropped; resurrecting the
 // pre-branch value, or arbitrarily choosing one branch, fabricates a value that
-// is not true on every path. Real phi materialization belongs in the SSA pass.
+// is not true on every path. A value that differs by path is a join variable
+// (phi.go), bound when the join block is entered.
 func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
 	merged := &LiftState{
 		Regs:     make(map[string]string),
@@ -584,10 +586,17 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 	}
 	base := strings.ToLower(op.memBase)
 	if base == fir.FrameReg && op.hasDisp {
-		if name, ok := s.Locals[op.memDisp]; ok {
-			return name
+		name, ok := s.Locals[op.memDisp]
+		if !ok {
+			name = localName(op.memDisp)
 		}
-		return localName(op.memDisp)
+		// A spill slot reloaded on the path that stored it holds what was
+		// stored (applyStore records it under the slot's name; a callee never
+		// writes the caller's frame).
+		if v, known := s.Regs[name]; known && isStableSlotValue(v) {
+			return v
+		}
+		return name
 	}
 	if base == fir.PoolReg {
 		return poolOperandExpr(fir, s, op)
@@ -627,6 +636,27 @@ func localName(off int64) string {
 		return fmt.Sprintf("local_m%d", -off)
 	}
 	return fmt.Sprintf("local_%d", off)
+}
+
+// isFrameSlotName reports whether a LiftState.Regs key is a frame slot's
+// recorded value rather than a register.
+func isFrameSlotName(key string) bool { return strings.HasPrefix(key, "local_") }
+
+// stableIdentRe matches names whose value cannot change while a slot holds
+// them: join variables (assigned only on the edges into their block, where the
+// slot values are re-derived -- enterJoinBlock), `final` temporaries, and
+// parameters.
+var stableIdentRe = regexp.MustCompile(`^(?:phi_b\d+_\w+|_?t\d+|arg\d+)$`)
+
+// isStableSlotValue reports whether the value stored in a frame slot reads the
+// same at any later point of the path: a literal or a stable name. Anything
+// else -- a field read, an expression over registers -- would be re-evaluated
+// where the slot is read, after calls and stores that may have changed it.
+func isStableSlotValue(v string) bool {
+	if _, ok := parseImm(v); ok || isObjectLiteralExpr(v) {
+		return true
+	}
+	return stableIdentRe.MatchString(v)
 }
 
 // fieldExpr renders a base+offset expression as a Dart-ish field access,

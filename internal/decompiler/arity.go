@@ -211,6 +211,30 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 				reads = append(reads, extractRegsFromToken(t)...)
 			}
 		}
+	case mnemonic == "bfi" || mnemonic == "bfxil" || strings.HasPrefix(mnemonic, "cmov"):
+		// Bitfield insert keeps the destination's other bits, and CMOVcc keeps
+		// the destination when the condition is false: both read it.
+		if len(tokens) > 0 {
+			regs := extractRegsFromToken(tokens[0])
+			reads = append(reads, regs...)
+			writes = append(writes, regs...)
+		}
+		for _, t := range tokens[1:] {
+			reads = append(reads, extractRegsFromToken(t)...)
+		}
+	case mnemonic == "xchg":
+		// x86 XCHG swaps its operands: each is read and written.
+		for _, t := range tokens {
+			regs := extractRegsFromToken(t)
+			reads = append(reads, regs...)
+			if !strings.Contains(t, "[") {
+				writes = append(writes, regs...)
+			}
+		}
+	case mnemonic == "cqo" || mnemonic == "cdq":
+		// Sign-extends RAX into RDX (the IDIV dividend set-up).
+		reads = append(reads, "rax")
+		writes = append(writes, "rdx")
 	case mnemonic == "movk":
 		// ARM64 MOVK replaces one 16-bit lane and preserves every other bit of
 		// the destination. The old destination is therefore both read and
@@ -294,7 +318,12 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 func isX86TwoOperandRMW(mnemonic string) bool {
 	switch mnemonic {
 	case "add", "adc", "sbb", "and", "or", "imul",
-		"shl", "sal", "shr", "sar", "rol", "ror":
+		"shl", "sal", "shr", "sar", "rol", "ror",
+		// SSE scalar arithmetic is two-operand and destructive too:
+		// `mulsd xmm0, xmm1` is xmm0 = xmm0 * xmm1.
+		"addsd", "subsd", "mulsd", "divsd", "minsd", "maxsd",
+		"addss", "subss", "mulss", "divss", "minss", "maxss",
+		"xorps", "xorpd", "pxor", "andps", "andpd", "orps", "orpd":
 		return true
 	}
 	return false
@@ -361,12 +390,18 @@ func isRegisterToken(tok string) bool {
 	if tok == "" {
 		return false
 	}
-	// ARM64 registers: x0..x30, w0..w30, sp, xzr, wzr, ip0, ip1, lr, fp
-	if len(tok) >= 2 && (tok[0] == 'x' || tok[0] == 'w') {
+	// ARM64 registers: x0..x30, w0..w30, sp, xzr, wzr, ip0, ip1, lr, fp, and
+	// the SIMD&FP views b/h/s/d/q/v 0..31 -- a double lives in d0 and is
+	// returned in v0, so FP registers carry values like any other.
+	if len(tok) >= 2 && strings.IndexByte("xwbhsdqv", tok[0]) >= 0 {
 		num := tok[1:]
-		if len(num) >= 1 && len(num) <= 2 && num[0] >= '0' && num[0] <= '9' {
+		if len(num) <= 2 && isAllDigits(num) {
 			return true
 		}
+	}
+	// x86-64 SSE registers.
+	if strings.HasPrefix(tok, "xmm") && len(tok) > 3 && len(tok) <= 5 && isAllDigits(tok[3:]) {
+		return true
 	}
 	switch tok {
 	case "sp", "xzr", "wzr", "lr", "fp", "ip0", "ip1",

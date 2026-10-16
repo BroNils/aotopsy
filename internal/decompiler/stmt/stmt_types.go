@@ -67,9 +67,9 @@ func TypedDeclarationsStmt(stmts []Stmt) ([]Stmt, bool) {
 			varName := m[1]
 			rhs := strings.TrimSpace(m[2])
 
-			// Phi induction locals (phi_bH_<reg>) are declared mutable and are
-			// reassigned every loop iteration; promoting them to `final` would
-			// produce invalid Dart (assignment to a final). Leave them as `var`.
+			// Join variables (phi_bJ_<reg>) are assigned on every edge into
+			// their block; promoting one to `final` would produce invalid Dart
+			// (assignment to a final). Leave them as `var`.
 			if strings.HasPrefix(varName, "phi_b") {
 				continue
 			}

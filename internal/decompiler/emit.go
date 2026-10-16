@@ -109,20 +109,19 @@ type emitter struct {
 	// block's unknown live-ins from it. Supersedes the already-emitted-predecessor
 	// forward join.
 	blockEntryState []*LiftState
-	// loopPhis maps a loop-header block id to its loop-carried registers and each
-	// one's clean entry-initial value (computeLoopPhis). At the loop's entry the
-	// emitter declares an induction local `phi_bH_<reg>` initialized to that value
-	// and pins the register to it; the register's in-loop redefinitions are then
-	// emitted as explicit `phi_bH_<reg> = <update>;` statements instead of leaking
-	// the raw register token at the header read.
-	loopPhis map[int]map[string]string
-	// pinnedPhi maps a currently-pinned canonical register to its phi induction
-	// local name. While pinned, a redefinition of the register emits an update to
-	// the local and re-pins, rather than forwarding the raw value expression.
-	pinnedPhi map[string]string
-	// phiDeclared guards against re-declaring a header's induction locals if the
-	// loop-entry path is reached more than once.
-	phiDeclared map[int]bool
+	// joinPhis maps a block id to the registers that need a join variable there
+	// (computeJoinPhis, phi.go). Every edge into the block assigns them; the
+	// block reads them.
+	joinPhis map[int][]string
+	// phiUsed records the join variables this emitter assigned or read, which
+	// are the ones it declares at the top of the function it writes.
+	phiUsed map[string]bool
+	// phiParams are join variables that are parameters of this emitter's
+	// function (a `_block_N(...)` helper entered at a join), not locals.
+	phiParams map[string]bool
+	// smiMintSlow maps a block ending in a Smi-or-Mint test to the slow-path
+	// block the walk skips (boxidiom.go).
+	smiMintSlow map[int]int
 	callIdx     int
 	steps       int
 	budgetHit   bool
@@ -298,15 +297,14 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	fir.ComputePreds()         // A3: compute predecessors for if/else inlining
 	annotateDispatchCalls(fir) // mark DispatchTable calls and recover their selector
 	e := &emitter{
-		fir:         fir,
-		symbols:     symbols,
-		pool:        pool,
-		state:       newLiftState(fir.NullReg),
-		active:      make(map[int]bool),
-		visits:      make(map[int]int),
-		omittedSet:  make(map[int]bool),
-		pinnedPhi:   make(map[string]string),
-		phiDeclared: make(map[int]bool),
+		fir:        fir,
+		symbols:    symbols,
+		pool:       pool,
+		state:      newLiftState(fir.NullReg),
+		active:     make(map[int]bool),
+		visits:     make(map[int]int),
+		omittedSet: make(map[int]bool),
+		phiUsed:    make(map[string]bool),
 
 		emittedAnywhere: make(map[int]bool),
 		elidedSlowPaths: make(map[int]bool),
@@ -333,13 +331,22 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// Fase 7 TASK 2: identify loop headers (blocks targeted by back-edges).
 	e.idom = dominators(fir)
 	e.loopHeaders = identifyLoopHeaders(fir, e.idom)
+	// Join variables first: the fixpoint below binds them at their blocks, so
+	// the values it propagates downstream name the variable rather than one
+	// predecessor's definition.
+	// Smi-or-Mint slow paths hold the fast path's value (boxidiom.go): the walk
+	// skips them and no join treats them as a second definition.
+	e.smiMintSlow = e.smiMintSlowPaths()
+	smiMintElided := make(map[int]bool, len(e.smiMintSlow))
+	for _, s := range e.smiMintSlow {
+		smiMintElided[s] = true
+	}
+	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, smiMintElided)
 	// Pre-emission reaching-definition fixpoint: correct value state at each
-	// block entry regardless of the recursive walk's path (ssa.go). The same
-	// fixpoint's exit states drive loop-carried phi detection.
-	entryStates, exitStates, fixpointConverged := runFixpoint(fir, pool)
+	// block entry regardless of the recursive walk's path (ssa.go).
+	entryStates, fixpointConverged := runFixpoint(fir, pool, e.joinPhis, smiMintElided)
 	if fixpointConverged {
 		e.blockEntryState = entryStates
-		e.loopPhis = computeLoopPhis(fir, exitStates)
 	}
 	// Map blocks to the try region covering them, for per-block annotation.
 	e.buildBlockTryIndex()
@@ -589,6 +596,9 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	}
 
 	if entryID, ok := fir.BlockByVA(fir.EntryVA); ok {
+		// The function entry is an edge into the entry block like any other:
+		// when a back-edge makes that block a join, its variables start here.
+		e.emitEdgeMoves(entryID, 1)
 		e.emitBlock(entryID, 1, 0)
 	}
 	// Anything the walk above could not reach is still code in the
@@ -620,6 +630,12 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	}
 
 	e.lines = append(e.lines, "}") // close the main function body
+
+	// Declare the join variables at the top of the body: they are assigned on
+	// every incoming edge, which can be anywhere in the structured output.
+	if decls := e.phiDeclarations(1); len(decls) > 0 && sigLineIdx >= 0 && sigLineIdx < len(e.lines) {
+		e.lines = append(e.lines[:sigLineIdx+1], append(decls, e.lines[sigLineIdx+1:]...)...)
+	}
 
 	e.appendHelperFunctions() // appends sibling "_block_N()" top-level functions, if any
 

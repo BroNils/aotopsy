@@ -81,7 +81,7 @@ func (e *emitter) emitOrphanBlocks(indent int) {
 		// emitted as a helper AFTER this scan, so its stub path is not marked
 		// yet. A block that is nothing but a call to a write-barrier or
 		// stack-overflow stub is never source code, whichever way it is reached.
-		if e.isRuntimeSlowPathBlock(i) || e.isPaddingBlock(i) {
+		if e.isRuntimeSlowPathBlock(i) || e.isPaddingBlock(i) || e.isSmiMintSlowPath(i) {
 			if e.elidedSlowPaths != nil {
 				e.elidedSlowPaths[i] = true
 			}
@@ -243,6 +243,8 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		e.emittedAnywhere[id] = true
 	}
 	e.annotateInlineFrames(blk.StartVA, indent)
+	// A join reads its variables, whichever edge it was entered by (phi.go).
+	e.enterJoinBlock(id)
 	// Reaching-definition fixpoint: fill live-in registers the recursive walk
 	// left unknown but a value-flow fixpoint proves consistent (see ssa.go).
 	e.seedFromFixpoint(id)
@@ -317,6 +319,8 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 				e.recordEmittedEdge(blk.ID, takenID)
 				e.recordEmittedEdge(blk.ID, fallID)
 
+				// Both inline targets have this block as their only predecessor,
+				// so they are never joins; the gotos carry their edge's moves.
 				if canInlineTaken && canInlineFall {
 					// Both branches can be inlined — emit real if/else
 					e.emit(indent, "if (%s) {", cond)
@@ -330,11 +334,15 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 					e.emitBlock(takenID, indent+1, depth+1)
 					e.emit(indent, "}")
 					if fallID >= 0 {
+						e.emitEdgeMoves(fallID, indent)
 						e.emit(indent, "goto block_%d;", fallID)
 					}
 				} else if takenID >= 0 {
 					// Fall back to goto
-					e.emit(indent, "if (%s) { goto block_%d; }", cond, takenID)
+					e.emit(indent, "if (%s) {", cond)
+					e.emitEdgeMoves(takenID, indent+1)
+					e.emit(indent+1, "goto block_%d;", takenID)
+					e.emit(indent, "}")
 				} else {
 					e.emit(indent, "// non-last branch (cond=%s %s)", ins.CondKind, ins.CondCode)
 				}
@@ -350,11 +358,13 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 				// never exists, since labels are `block_<block ID>`.
 				if va, okVA := parseHexVA(ins.Target); okVA {
 					if bid, okB := e.fir.BlockByVA(va); okB {
+						e.emitEdgeMoves(bid, indent)
 						e.emit(indent, "goto block_%d;", bid)
 					} else {
 						e.emit(indent, "// non-last jump to %s (no block at that VA)", ins.Target)
 					}
 				} else if len(blk.Succs) > 0 {
+					e.emitEdgeMoves(blk.Succs[0].BlockID, indent)
 					e.emit(indent, "goto block_%d;", blk.Succs[0].BlockID)
 				} else {
 					e.emit(indent, "// non-last jump to %s", ins.Target)
@@ -373,10 +383,6 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		// Catches the paths that set registers without returning a line of
 		// their own (pool loads, call results).
 		e.drainSpills(indent)
-		// SSA phi: if this instruction redefined a loop-carried (pinned)
-		// register, emit its update as an explicit assignment to the induction
-		// local and re-pin, so the loop body carries the value across iterations.
-		e.updatePinnedPhis(indent)
 	}
 
 	// Fallthrough / unconditional-jump successor for blocks whose last
@@ -446,12 +452,14 @@ func (e *emitter) emitSuccessor(id, indent, depth int) {
 	if e.curTryRegion != 0 {
 		want := e.curTryRegion - 1
 		if got, ok := e.blockTryRegion[id]; !ok || got != want {
+			e.emitEdgeMoves(id, indent)
 			e.emit(indent, "goto block_%d;", id)
 			return
 		}
 	}
 	if e.active[id] {
 		// Back-edge: emit continue; (inside while loop if loop header was emitted)
+		e.emitEdgeMoves(id, indent)
 		e.emit(indent, "continue;")
 		return
 	}
@@ -459,13 +467,12 @@ func (e *emitter) emitSuccessor(id, indent, depth int) {
 	// yet visited, try to extract the loop condition from the header's
 	// branch instruction. Emit `while (cond) { ... }` instead of
 	// `while (true) { ... }` when the condition can be recovered.
-	isLoopHeader := e.loopHeaders[id]
-	if isLoopHeader && e.visits[id] == 0 {
-		// SSA phi materialization: declare an induction local for each
-		// loop-carried register just before the loop, initialized to its
-		// entry value, and pin the register to that local so its header read
-		// resolves to a name and its in-loop updates emit explicitly.
-		e.declareLoopPhis(id, indent)
+	if e.loopHeaders[id] && e.visits[id] == 0 {
+		if !e.canInline(id, depth) {
+			e.emitOmittedPath(id, indent)
+			return
+		}
+		e.emitEdgeMoves(id, indent)
 		// A4: Try while-loop condition (for-loop is a post-emit pass). A recovered
 		// condition that is really a runtime stack-overflow or write-barrier check
 		// (a back-edge safepoint the loop detector latched onto) is not a source
@@ -480,12 +487,7 @@ func (e *emitter) emitSuccessor(id, indent, depth int) {
 		} else {
 			e.emit(indent, "while (true) {")
 		}
-		if e.canInline(id, depth) {
-			e.emitBlock(id, indent+1, depth+1)
-			e.emit(indent, "}")
-			return
-		}
-		e.emitOmittedPath(id, indent+1)
+		e.emitBlock(id, indent+1, depth+1)
 		e.emit(indent, "}")
 		return
 	}
@@ -511,14 +513,17 @@ func (e *emitter) emitSuccessor(id, indent, depth int) {
 	// later by dropUnusedLabels, so referencing one is always safe here:
 	// visits>0 means the block, and therefore its label, is in the output.
 	if e.emittedAnywhere[id] && len(e.fir.Blocks[id].Preds) > 1 {
+		e.emitEdgeMoves(id, indent)
 		e.emit(indent, "goto block_%d;", id)
 		return
 	}
-	if e.canInline(id, depth) {
-		e.emitBlock(id, indent, depth+1)
+	if !e.canInline(id, depth) {
+		// The helper receives the join variables as arguments.
+		e.emitOmittedPath(id, indent)
 		return
 	}
-	e.emitOmittedPath(id, indent)
+	e.emitEdgeMoves(id, indent)
+	e.emitBlock(id, indent, depth+1)
 }
 
 func isControlFlowOp(op Op) bool {
@@ -549,7 +554,13 @@ func (e *emitter) emitOmittedPath(id, indent int) {
 		}
 		e.omittedStates[id] = e.state.Clone()
 	}
-	e.emit(indent, "return _block_%d();", id)
+	// A helper entered at a join takes the join variables as parameters: each
+	// call site passes its own edge's values.
+	args := make([]string, len(e.joinPhis[id]))
+	for i, r := range e.joinPhis[id] {
+		args[i] = e.state.lookupReg(r)
+	}
+	e.emit(indent, "return _block_%d(%s);", id, strings.Join(args, ", "))
 }
 
 // emitBranch resolves the branch condition against live LiftState and
@@ -572,6 +583,17 @@ func (e *emitter) emitBranch(blk *Block, ins Instr, indent, depth int) {
 			fallID = s.BlockID
 		}
 	}
+	// Smi-or-Mint box/unbox: the slow path holds the same value (boxidiom.go).
+	if slow, isSmiMint := e.smiMintSlow[blk.ID]; isSmiMint {
+		fast := takenID
+		if fast == slow {
+			fast = fallID
+		}
+		e.markElidedSlowPath(takenID, fallID, fast)
+		e.emitContinuation(fast, indent, depth)
+		return
+	}
+
 	cond := c.Pos
 	if !ok {
 		e.stats.PlaceholderIfs++
@@ -844,6 +866,7 @@ func (e *emitter) emitJump(blk *Block, ins Instr, indent, depth int) {
 			for _, sc := range e.fir.SwitchCases {
 				e.emit(indent+1, "case %d:", sc.Index)
 				if sc.BlockID >= 0 && sc.BlockID < len(e.fir.Blocks) {
+					e.emitEdgeMoves(sc.BlockID, indent+2)
 					e.emitBlock(sc.BlockID, indent+2, depth+1)
 				} else {
 					e.emit(indent+2, "// case target block %d not recovered", sc.BlockID)

@@ -1,77 +1,12 @@
 package decompiler
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	"aotopsy/internal/sdk"
 )
-
-func TestIsCleanPhiInit(t *testing.T) {
-	cases := map[string]bool{
-		"arg2":        true,
-		"arg1.f7":     true,
-		"0":           true,
-		"":            false,
-		"x9":          false, // raw register token
-		"arg0 + x10":  false, // contains raw token
-		"pool[?]":     false,
-		"/* cond */ ": false,
-	}
-	for in, want := range cases {
-		if got := isCleanPhiInit(in); got != want {
-			t.Errorf("isCleanPhiInit(%q) = %v, want %v", in, got, want)
-		}
-	}
-}
-
-func TestPhiNameStable(t *testing.T) {
-	if got := phiName(7, "x3"); got != "phi_b7_x3" {
-		t.Errorf("phiName(7, x3) = %q, want phi_b7_x3", got)
-	}
-	// Same reg, different header -> distinct name (no collision).
-	if phiName(1, "x9") == phiName(2, "x9") {
-		t.Error("phiName must incorporate the header id to avoid collisions")
-	}
-}
-
-// A pinned register whose value is redefined emits an explicit update to the
-// induction local and re-pins; an untouched pin emits nothing.
-func TestUpdatePinnedPhis(t *testing.T) {
-	e := &emitter{
-		state:     newLiftStateWith(map[string]string{"x3": "phi_b7_x3 + 1", "x9": "phi_b7_x9"}),
-		pinnedPhi: map[string]string{"x3": "phi_b7_x3", "x9": "phi_b7_x9"},
-	}
-	e.updatePinnedPhis(0)
-	// x3 changed -> one update line emitted, value re-pinned to the name.
-	if e.state.Regs["x3"] != "phi_b7_x3" {
-		t.Errorf("x3 not re-pinned: %q", e.state.Regs["x3"])
-	}
-	if e.state.Regs["x9"] != "phi_b7_x9" {
-		t.Errorf("x9 should stay pinned: %q", e.state.Regs["x9"])
-	}
-	wantLine := "phi_b7_x3 = phi_b7_x3 + 1;"
-	found := false
-	for _, l := range e.lines {
-		if trimAll(l) == wantLine {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("expected update line %q, got %v", wantLine, e.lines)
-	}
-	// Only the changed register produced a line.
-	if len(e.lines) != 1 {
-		t.Errorf("expected exactly 1 emitted line, got %d: %v", len(e.lines), e.lines)
-	}
-}
-
-func trimAll(s string) string {
-	out := s
-	for len(out) > 0 && (out[0] == ' ' || out[0] == '\t') {
-		out = out[1:]
-	}
-	return out
-}
 
 // CODE_REG and ARGS_DESC_REG are seeded at entry so their reads before any
 // reassignment resolve to honest names instead of leaking the raw register.
@@ -85,5 +20,113 @@ func TestSeedEntryStateSpecialRegs(t *testing.T) {
 	}
 	if got := s.Regs[canonReg(sdk.X86ArgsDescStr)]; got != sdk.SymArgsDesc {
 		t.Errorf("ARGS_DESC seed = %q, want %s", got, sdk.SymArgsDesc)
+	}
+}
+
+// A diamond whose arms define x0 differently needs a variable at the join; a
+// register the arms leave alone, or one the join does not read, does not.
+func TestComputeJoinPhisDiamond(t *testing.T) {
+	fir := newFuncIR("diamond", 0x1000)
+	fir.ArgRegs = []string{"x1"}
+	fir.ReturnReg = "x0"
+	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{
+		{Op: OpOther, Src: "cmp x1, #10"},
+		{Op: OpBranch, Src: "b.gt 0x1010", CondKind: "cmp", CondCode: "gt"},
+	}, Succs: []Succ{{BlockID: 2, Cond: "T"}, {BlockID: 1, Cond: "F"}}})
+	fir.addBlock(Block{ID: 1, StartVA: 0x1008, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, #0"},
+		{Op: OpOther, Src: "mov x2, #5"},
+	}, Succs: []Succ{{BlockID: 3}}})
+	fir.addBlock(Block{ID: 2, StartVA: 0x1010, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, #4"},
+		{Op: OpOther, Src: "mov x2, #6"},
+	}, Succs: []Succ{{BlockID: 3}}})
+	fir.addBlock(Block{ID: 3, StartVA: 0x1018, Instrs: []Instr{{Op: OpReturn, Src: "ret"}}})
+	fir.ComputePreds()
+	got := computeJoinPhis(fir, nil, nil)
+	if want := map[int][]string{3: {"x0"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("join phis = %v, want %v", got, want)
+	}
+}
+
+// A value clobbered by a call on one incoming path has no value there: no
+// variable is created for it.
+func TestComputeJoinPhisSkipsCallClobbered(t *testing.T) {
+	fir := newFuncIR("clobber", 0x1000)
+	fir.DartVersion = "3.9.2"
+	fir.ArgRegs = []string{"x1"}
+	fir.ReturnReg = "x0"
+	fir.ThreadReg = "x26"
+	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x3, #1"},
+		{Op: OpBranch, Src: "cbz x1, 0x1010", CondKind: "eqz", CondReg: "x1"},
+	}, Succs: []Succ{{BlockID: 2, Cond: "T"}, {BlockID: 1, Cond: "F"}}})
+	fir.addBlock(Block{ID: 1, StartVA: 0x1008, Instrs: []Instr{
+		{Op: OpCall, Src: "bl 0x2000", Target: "0x2000"},
+	}, Succs: []Succ{{BlockID: 2}}})
+	fir.addBlock(Block{ID: 2, StartVA: 0x1010, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, x3"},
+		{Op: OpReturn, Src: "ret"},
+	}})
+	fir.ComputePreds()
+	if got := computeJoinPhis(fir, nil, nil); len(got[2]) != 0 {
+		t.Fatalf("call-clobbered x3 got a join variable: %v", got)
+	}
+}
+
+// A stack-overflow slow path preserves every register: the value live across
+// a loop's interrupt check joins only with itself there.
+func TestComputeJoinPhisSlowPathPreservesRegisters(t *testing.T) {
+	fir := newFuncIR("check", 0x1000)
+	fir.DartVersion = "3.9.2"
+	fir.ArgRegs = []string{"x1"}
+	fir.ReturnReg = "x0"
+	fir.ThreadReg = "x26"
+	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, #3"},
+		{Op: OpBranch, Src: "b.ls 0x1010", CondKind: "cmp", CondCode: "ls"},
+	}, Succs: []Succ{{BlockID: 2, Cond: "T"}, {BlockID: 1, Cond: "F"}}})
+	fir.addBlock(Block{ID: 1, StartVA: 0x1008, Instrs: []Instr{{Op: OpReturn, Src: "ret"}}})
+	fir.addBlock(Block{ID: 2, StartVA: 0x1010, Instrs: []Instr{
+		{Op: OpCall, Src: "bl 0x2000", Target: "0x2000"},
+	}, Succs: []Succ{{BlockID: 1}}})
+	fir.ComputePreds()
+	if got := computeJoinPhis(fir, nil, nil); len(got[1]) != 1 {
+		t.Fatalf("ordinary call: join phis = %v, want x0 at block 1", got)
+	}
+	if got := computeJoinPhis(fir, func(b int) bool { return b == 2 }, nil); len(got) != 0 {
+		t.Fatalf("slow-path call took for a definition: %v", got)
+	}
+}
+
+// The moves into a join are one parallel assignment: ordered so nothing is
+// overwritten while still read, and a swap goes through one temporary.
+func TestEdgeMovesAreParallel(t *testing.T) {
+	cases := []struct {
+		regs map[string]string
+		want string
+	}{
+		// a, b = b, a + b; i = i + 1
+		{map[string]string{"x1": "phi_b4_x2", "x2": "phi_b4_x1 + phi_b4_x2", "x3": "phi_b4_x3 + 1"},
+			"phi_b4_x3 = phi_b4_x3 + 1;\nfinal _t1 = phi_b4_x1;\nphi_b4_x1 = phi_b4_x2;\nphi_b4_x2 = _t1 + phi_b4_x2;"},
+		// x1 reads x2's old value: x1 first, no temporary.
+		{map[string]string{"x1": "phi_b4_x2 * 2", "x2": "0", "x3": "phi_b4_x3"},
+			"phi_b4_x1 = phi_b4_x2 * 2;\nphi_b4_x2 = 0;"},
+		// A name that merely shares a prefix with a target is not a read of it.
+		{map[string]string{"x1": "1", "x2": "phi_b4_x10", "x3": "phi_b4_x3"},
+			"phi_b4_x1 = 1;\nphi_b4_x2 = phi_b4_x10;"},
+	}
+	for _, c := range cases {
+		seq := 0
+		e := &emitter{
+			state:    newLiftStateWith(c.regs),
+			joinPhis: map[int][]string{4: {"x1", "x2", "x3"}},
+			phiUsed:  map[string]bool{},
+			spillSeq: &seq,
+		}
+		e.emitEdgeMoves(4, 0)
+		if got := strings.Join(e.lines, "\n"); got != c.want {
+			t.Errorf("edge moves for %v:\n%s\nwant:\n%s", c.regs, got, c.want)
+		}
 	}
 }

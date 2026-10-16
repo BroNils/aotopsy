@@ -29,8 +29,18 @@ func a64(t *testing.T, base uint64, words ...uint32) []disasm.Inst {
 // emitA64 lifts and emits ARM64 words as a function at base.
 func emitA64(t *testing.T, version string, base uint64, words ...uint32) string {
 	t.Helper()
+	return emitA64Sym(t, version, base, nil, words...)
+}
+
+// emitA64Sym is emitA64 with call targets named by symbols.
+func emitA64Sym(t *testing.T, version string, base uint64, symbols map[uint64]string, words ...uint32) string {
+	t.Helper()
 	fir := BuildARM64IR("f", version, false, a64(t, base, words...), sdk.RegisterCallingConvention{})
-	return EmitPseudocode(fir, nil, nil).Source
+	var lookup SymbolLookup
+	if symbols != nil {
+		lookup = func(va uint64) (string, bool) { n, ok := symbols[va]; return n, ok }
+	}
+	return EmitPseudocode(fir, lookup, nil).Source
 }
 
 // emitX64 lifts and emits x86_64 bytes as a function at base.

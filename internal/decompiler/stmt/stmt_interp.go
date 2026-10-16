@@ -146,7 +146,7 @@ func pieceSurvivesMove(piece string, at int, others []int, body []Stmt) bool {
 	if isLiteral {
 		return true
 	}
-	hasCall := callInCondRe.MatchString(piece)
+	calls := hasCall(piece)
 	readsMemory := strings.ContainsAny(piece, ".[*")
 	roots := identRe.FindAllString(piece, -1)
 	for _, o := range others {
@@ -158,10 +158,10 @@ func pieceSurvivesMove(piece string, at int, others []int, body []Stmt) bool {
 			continue
 		}
 		t := strings.TrimSpace(l.Text)
-		if hasCall {
+		if calls {
 			return false
 		}
-		if readsMemory && (callInCondRe.MatchString(t) || isMemoryStore(t)) {
+		if readsMemory && (hasCall(t) || isMemoryStore(t)) {
 			return false
 		}
 		if lhs := assignedRoot(t); lhs != "" {

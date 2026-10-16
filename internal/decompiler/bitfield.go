@@ -85,7 +85,9 @@ func bitfieldExpr(mnemonic, old, src string, lsb, width, bits int64) string {
 	case "ubfx":
 		switch {
 		case lsb == 0:
-			return fmt.Sprintf("(%s & %s)", src, mask)
+			// The zero-extension IntConverter emits (`ubfx x, y, #0, #32` = uxtw):
+			// no mask when y is already that narrow.
+			return truncateRegExpr(src, uint(width))
 		case lsb+width == bits:
 			return fmt.Sprintf("(%s >>> %d)", src, lsb)
 		}
@@ -94,7 +96,7 @@ func bitfieldExpr(mnemonic, old, src string, lsb, width, bits int64) string {
 		if lsb+width == bits {
 			return fmt.Sprintf("(%s << %d)", src, lsb)
 		}
-		return fmt.Sprintf("((%s & %s) << %d)", src, mask, lsb)
+		return fmt.Sprintf("(%s << %d)", truncateRegExpr(src, uint(width)), lsb)
 	case "sbfx":
 		if lsb+width == 64 {
 			return fmt.Sprintf("(%s >> %d)", src, lsb)

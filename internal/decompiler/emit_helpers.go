@@ -76,18 +76,20 @@ func (e *emitter) appendHelperFunctions() {
 			tryOpened:      e.tryOpened,
 			handlerBlocks:  e.handlerBlocks,
 			// Per-FuncIR analyses are valid to share with helper sub-emitters so
-			// extracted loops keep both fixpoint live-in seeding and phi
-			// materialization; the phi bookkeeping maps are per-emitter, fresh.
+			// extracted code keeps fixpoint live-in seeding and its join
+			// variables; which variables a helper uses is its own.
 			loopHeaders:     e.loopHeaders,
 			blockEntryState: e.blockEntryState,
-			loopPhis:        e.loopPhis,
-			pinnedPhi:       make(map[string]string),
-			phiDeclared:     make(map[int]bool),
+			joinPhis:        e.joinPhis,
+			smiMintSlow:     e.smiMintSlow,
+			phiUsed:         make(map[string]bool),
+			phiParams:       make(map[string]bool),
 			// Shared, unlike visits: see emitter.emittedAnywhere.
 			emittedAnywhere: e.emittedAnywhere,
 			elidedSlowPaths: e.elidedSlowPaths,
 			emittedEdges:    e.emittedEdges,
-			currentBlock:    -1}
+			currentBlock:    -1,
+			spillSeq:        e.spillSeq}
 		sub.state.Pool = e.pool
 		// Pass live register state from extraction point to helper.
 		// This gives the helper knowledge of register aliases (e.g. arg0,
@@ -97,7 +99,14 @@ func (e *emitter) appendHelperFunctions() {
 				sub.state = liveState.Clone()
 			}
 		}
+		// The join variables of the helper's entry block are its parameters.
+		params := make([]string, len(e.joinPhis[id]))
+		for i, r := range e.joinPhis[id] {
+			params[i] = joinPhiName(id, r)
+			sub.phiParams[params[i]] = true
+		}
 		sub.emitBlock(id, 1, 0)
+		sub.lines = append(sub.phiDeclarations(1), sub.lines...)
 
 		// Count non-empty lines (excluding labels and braces).
 		nonEmpty := 0
@@ -108,13 +117,15 @@ func (e *emitter) appendHelperFunctions() {
 			}
 		}
 
-		if nonEmpty <= maxInlineHelperLines && fanIn[id] <= maxInlineFanIn {
+		// A helper with parameters is never inlined: its body reads them, and
+		// each call site binds them differently.
+		if len(params) == 0 && nonEmpty <= maxInlineHelperLines && fanIn[id] <= maxInlineFanIn {
 			// Inline: store body for replacement at call sites.
 			inlined[id] = sub.lines
 			// Don't emit as separate function.
 		} else {
 			// Emit as separate function.
-			e.lines = append(e.lines, fmt.Sprintf("dynamic _block_%d() {", id))
+			e.lines = append(e.lines, fmt.Sprintf("dynamic _block_%d(%s) {", id, strings.Join(params, ", ")))
 			e.lines = append(e.lines, sub.lines...)
 			e.lines = append(e.lines, "}")
 		}

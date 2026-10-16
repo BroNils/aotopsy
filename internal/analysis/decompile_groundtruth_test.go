@@ -93,22 +93,36 @@ type qualityFloor struct {
 //	                     (b) the pure-goto diamond rule is limited to Smi tests (`>> 0 & 1`): a bool bit
 //	                     test is a real branch whose join value differs by path.
 //
+//	join variables (phi.go, boxidiom.go, lift.go isStableSlotValue):
+//	                     a register defined differently on the paths into a block is a join
+//	                     variable assigned on every edge (it printed the first walked path's
+//	                     value: constant ternaries, loops returning 0). The Smi-or-Mint
+//	                     box/unbox triangles are recognised on the CFG and their slow path
+//	                     elided, replacing the text-level Mint rule of P4.2; a reload of a
+//	                     spill slot reads the literal/join variable/temp its path stored.
+//	                     Also undoes a regression of the bitfield lift (SmiTag as
+//	                     `x.toSigned(31) << 1` was taken for a call by the Smi-rejoin rule;
+//	                     `ubfx #0, #32` re-masked a 32-bit value): goto_block 60/47 -> 31/41,
+//	                     local_mN 538/536 -> 392/388, const_masked 7/2 -> 1/1, double_mask
+//	                     7/0 -> 0/0, orphan_block 11/10 -> 10/9, raw_register arm64 47 -> 42,
+//	                     interpolate_call 127 -> 126.
+//
 // (History: x64 orphan_block had risen 111 -> 143 after the R8L aliasing fix, for the same
 // reason: more barrier checks were recognised, so more stub blocks were left unmarked.)
 var qualityFloors = map[string]qualityFloor{
 	"dart-3.9.2-arm64.so": {
-		minLiteralRecall: 50.0, minCalleeRecall: 80.0,
+		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
 		maxDefects: map[string]int{
-			"SubtypeTestCache_arg": 0, "const_masked": 6, "double_mask": 0, "dynamicCall_dispatchTarget": 2,
-			"goto_block": 36, "interpolate_call": 127, "local_mN": 529, "masked_string_literal": 2, "orphan_block": 11,
-			"raw_register": 49, "runtime_stub_call": 2, "stack_sp_leak": 0,
+			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 2,
+			"goto_block": 31, "interpolate_call": 126, "local_mN": 392, "masked_string_literal": 2, "orphan_block": 10,
+			"raw_register": 42, "runtime_stub_call": 2, "stack_sp_leak": 0,
 		},
 	},
 	"dart-3.9.2-x64.so": {
 		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
 		maxDefects: map[string]int{
-			"SubtypeTestCache_arg": 0, "const_masked": 2, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
-			"goto_block": 47, "interpolate_call": 127, "local_mN": 536, "masked_string_literal": 2, "orphan_block": 10,
+			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
+			"goto_block": 41, "interpolate_call": 126, "local_mN": 388, "masked_string_literal": 2, "orphan_block": 9,
 			"raw_register": 0, "runtime_stub_call": 2, "stack_sp_leak": 2,
 		},
 	},
