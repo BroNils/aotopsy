@@ -54,6 +54,8 @@ func BuildARM64IR(name, dartVersion string, compressedPointers bool, insts []dis
 	fir.CodeReg = sdk.ARM64CodeRegStr
 	fir.ArgsDescReg = sdk.ARM64ArgsDescStr
 	fir.ICDataReg = sdk.ARM64ICDataStr
+	fir.RuntimeEntryReg = sdk.ARM64RuntimeEntryStr
+	fir.RuntimeArgcReg = sdk.ARM64RuntimeArgcStr
 	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
 	fir.FpuReturnReg = sdk.ARM64FpuReturnRegStr
 	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, true)

@@ -167,9 +167,10 @@ func entryValued(fir *FuncIR, r string) bool {
 // it for an ordinary call made every value live across a loop's interrupt check
 // a join of itself and "the call's result".
 //
-// elided are the Smi slow paths (smislow.go): they produce the same
-// value as the fast path, so their edge into the continuation is not a choice
-// between values and is left out, like an unreachable block.
+// elided are the blocks idiom paths skip (idiompath.go): they produce the
+// same value as the fast path or never return, so their edge into the
+// continuation is not a choice between values and is left out, like an
+// unreachable block.
 func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[int]bool) map[int][]string {
 	n := len(fir.Blocks)
 	if n == 0 {
@@ -544,7 +545,7 @@ func joinPhiName(blockID int, reg string) string {
 func (e *emitter) enterJoinBlock(id int) {
 	real := 0
 	for _, p := range e.fir.Blocks[id].Preds {
-		if !e.isSmiSlowPath(p) {
+		if !e.idiomSkip[p] {
 			real++
 		}
 	}

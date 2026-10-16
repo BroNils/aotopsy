@@ -154,6 +154,13 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	// Never let a comparison from before a call feed a branch after it.
 	e.state.clearCmp()
 
+	if entry, argc, ok := runtimeEntryCall(e.fir, e.state, ins); ok {
+		if args, ok := e.takeRuntimeArgs(argc); ok {
+			e.emitRuntimeCall(tmpName, entry, args, indent)
+			return
+		}
+	}
+
 	// Resolve the target first: the callee's identity is what bounds the
 	// argument list.
 	calleeVA, isDirect := parseHexVA(ins.Target)
@@ -224,6 +231,81 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 }
 
+// takeRuntimeArgs returns the top argc pushed values, the arguments of a
+// runtime call in source order, and removes their push statements.
+func (e *emitter) takeRuntimeArgs(argc int) ([]string, bool) {
+	pushed := e.state.Pushed
+	if argc > len(pushed) {
+		return nil, false
+	}
+	top := pushed[len(pushed)-argc:]
+	args := make([]string, argc)
+	for i, p := range top {
+		if p.opaque || p.bytes != 8 {
+			return nil, false
+		}
+		args[i] = p.val
+	}
+	for i := range top {
+		if top[i].line != "" {
+			e.dropEmittedLine(top[i].line)
+			top[i].line = ""
+		}
+	}
+	return args, true
+}
+
+// emitRuntimeCall emits a call into the runtime by its entry's name. A runtime
+// entry returns its result in the stack slot the caller pushed (as null) under
+// the arguments; that slot becomes the result. One that does not return (the
+// code after it traps) throws: the registers saved for it
+// (SaveLiveRegisters, ThrowErrorSlowPathCode) are never restored, so their
+// pushes are not statements either.
+func (e *emitter) emitRuntimeCall(tmpName, entry string, args []string, indent int) {
+	e.stats.IndirectCalls++
+	e.stats.SemanticIndirectCalls++
+	argsText := strings.Join(args, ", ")
+	pushed := e.state.Pushed
+	if e.callNoReturn {
+		for i := range pushed {
+			if pushed[i].line != "" {
+				e.dropEmittedLine(pushed[i].line)
+				pushed[i].line = ""
+			}
+		}
+		e.emit(indent, "%s(%s); // runtime entry, does not return", entry, argsText)
+		e.clobberReturnReg()
+		return
+	}
+	e.emit(indent, "final %s = %s(%s); // runtime entry", tmpName, entry, argsText)
+	if slot := len(pushed) - len(args) - 1; slot >= 0 && !pushed[slot].opaque && pushed[slot].val == "null" {
+		if pushed[slot].line != "" {
+			e.dropEmittedLine(pushed[slot].line)
+			pushed[slot].line = ""
+		}
+		pushed[slot].val = tmpName
+		pushed[slot].reg = ""
+	}
+	e.clobberReturnReg()
+}
+
+// isTrapInstr reports the trap the compiler puts after a call that does not
+// return: arm64 BRK (Assembler::Breakpoint) / x64 int3; HLT, UDF and UD2 trap
+// the same way.
+func isTrapInstr(ins Instr) bool {
+	mn, ops := instrText(ins)
+	switch mn {
+	case "brk", "hlt", "udf", "ud2", "int3":
+		return true
+	case "int":
+		if len(ops) == 1 {
+			v, ok := parseImm(ops[0])
+			return ok && v == 3
+		}
+	}
+	return false
+}
+
 // bindReturnReg makes subsequent reads of the return register render as name
 // (a just-declared temp), with the ARM64 w/x alias kept in sync.
 func (e *emitter) bindReturnReg(name string) {
@@ -273,17 +355,47 @@ func (e *emitter) isStubCall(ins Instr) bool {
 // offset (ARM64 `ldr x30, [THR, #off]; blr x30`), or x64's direct
 // `call [THR+off]`.
 func (e *emitter) thrStubTarget(targetText string) (string, bool) {
-	if v, ok := e.state.Regs[canonReg(targetText)]; ok && strings.HasPrefix(v, thrStubSentinelPrefix) {
+	return thrStubTargetIn(e.fir, e.state, targetText)
+}
+
+func thrStubTargetIn(fir *FuncIR, s *LiftState, targetText string) (string, bool) {
+	if v, ok := s.Regs[canonReg(targetText)]; ok && strings.HasPrefix(v, thrStubSentinelPrefix) {
 		return strings.TrimPrefix(v, thrStubSentinelPrefix), true
 	}
-	if e.fir.ThreadStubOffsets == nil {
+	if fir.ThreadStubOffsets == nil {
 		return "", false
 	}
-	if memOp := parseOperand(targetText); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == e.fir.ThreadReg {
-		name, ok := e.fir.ThreadStubOffsets[memOp.memDisp]
+	if memOp := parseOperand(targetText); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == fir.ThreadReg {
+		name, ok := fir.ThreadStubOffsets[memOp.memDisp]
 		return name, ok
 	}
 	return "", false
+}
+
+// runtimeEntryCall names the runtime entry a call of the CallToRuntime stub
+// enters, and its argument count: the entry's Thread-cached address is in
+// RuntimeEntryReg (`THR.<Name>_entry_point`, RUNTIME_ENTRY_LIST in
+// runtime_entry_list.h) and the count in RuntimeArgcReg (Assembler::
+// CallRuntime). The arguments are the top argc words of the Dart stack.
+func runtimeEntryCall(fir *FuncIR, s *LiftState, ins Instr) (name string, argc int, ok bool) {
+	if ins.Op != OpCall || fir.RuntimeEntryReg == "" {
+		return "", 0, false
+	}
+	if stub, isStub := thrStubTargetIn(fir, s, ins.Target); !isStub || stub != "CallToRuntime" {
+		return "", 0, false
+	}
+	name, ok = strings.CutPrefix(s.lookupReg(fir.RuntimeEntryReg), "THR.")
+	if !ok {
+		return "", 0, false
+	}
+	if name, ok = strings.CutSuffix(name, "_entry_point"); !ok || name == "" {
+		return "", 0, false
+	}
+	n, ok := parseImm(s.lookupReg(fir.RuntimeArgcReg))
+	if !ok || n < 0 {
+		return "", 0, false
+	}
+	return name, int(n), true
 }
 
 func parseHexVA(target string) (uint64, bool) {

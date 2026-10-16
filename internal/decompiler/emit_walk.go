@@ -81,7 +81,7 @@ func (e *emitter) emitOrphanBlocks(indent int) {
 		// emitted as a helper AFTER this scan, so its stub path is not marked
 		// yet. A block that is nothing but a call to a write-barrier or
 		// stack-overflow stub is never source code, whichever way it is reached.
-		if e.isRuntimeSlowPathBlock(i) || e.isPaddingBlock(i) || e.isSmiSlowPath(i) {
+		if e.isRuntimeSlowPathBlock(i) || e.isPaddingBlock(i) || e.idiomSkip[i] {
 			if e.elidedSlowPaths != nil {
 				e.elidedSlowPaths[i] = true
 			}
@@ -262,6 +262,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		switch ins.Op {
 		case OpCall:
 			e.dropAfterCall = callDrop(e.fir, blk.Instrs, i, e.state.Pushed, e.isStubCall(ins))
+			e.callNoReturn = i+1 < len(blk.Instrs) && isTrapInstr(blk.Instrs[i+1])
 			e.emitCall(ins, indent)
 			e.state.ICSite = nil
 		case OpLoadPool:
@@ -581,17 +582,21 @@ func (e *emitter) emitBranch(blk *Block, ins Instr, indent, depth int) {
 			fallID = s.BlockID
 		}
 	}
-	// A Smi triangle: the slow path holds the same value (smislow.go).
-	if sp, isSmi := e.smiSlow[blk.ID]; isSmi {
-		fast := takenID
-		if fast == sp.slow {
-			fast = fallID
+	// A compiler-generated path (idiompath.go).
+	if p, isIdiom := e.idioms[blk.ID]; isIdiom {
+		if p.reg != "" {
+			e.state.setReg(p.reg, idiomValue(e.fir, e.state, p))
 		}
-		if sp.reg != "" {
-			e.state.setReg(sp.reg, smiSlowValue(e.fir, e.state, sp))
+		e.markElidedSlowPath(takenID, fallID, p.fast)
+		for _, s := range p.skip {
+			if e.elidedSlowPaths != nil {
+				e.elidedSlowPaths[s] = true
+			}
+			for _, succ := range e.fir.Blocks[s].Succs {
+				e.recordEmittedEdge(s, succ.BlockID)
+			}
 		}
-		e.markElidedSlowPath(takenID, fallID, fast)
-		e.emitContinuation(fast, indent, depth)
+		e.emitContinuation(p.fast, indent, depth)
 		return
 	}
 

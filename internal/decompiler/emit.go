@@ -119,9 +119,11 @@ type emitter struct {
 	// phiParams are join variables that are parameters of this emitter's
 	// function (a `_block_N(...)` helper entered at a join), not locals.
 	phiParams map[string]bool
-	// smiSlow maps a block ending in a Smi test to the slow path the walk skips
-	// (smislow.go).
-	smiSlow map[int]smiSlowPath
+	// idioms maps a branching block to the compiler-generated path the walk
+	// does not print (idiompath.go); idiomSkip is the union of their skipped
+	// blocks.
+	idioms    map[int]idiomPath
+	idiomSkip map[int]bool
 	// entryParams maps a parameter register to the parameter name it was
 	// seeded with: a register still holding it at a call was never given
 	// anything by this function (callArgs).
@@ -182,6 +184,9 @@ type emitter struct {
 	// that immediately follows the call being emitted (0 if none); it carries
 	// the argument count of a <= 2.19.0 push-model call (outargs.go).
 	dropAfterCall int64
+	// callNoReturn says the call being emitted is followed by a trap (BRK /
+	// int3): it does not return.
+	callNoReturn bool
 	// orphanBlocks records predecessorless/unreached blocks emitted after the
 	// main structured walk. Their labels are semantic control-flow boundaries for
 	// the compactor even when no goto references them; pruning those labels would
@@ -235,14 +240,15 @@ func (e *emitter) buildBlockTryIndex() {
 		extents[i].end = extents[i+1].start
 	}
 	for _, b := range extents {
-		if b.end == 0 || b.end <= b.start {
-			continue
-		}
+		exact := b.end != 0 && b.end > b.start
 		best := -1
 		var bestSize uint64
 		for ri := range e.fir.TryRegions {
 			r := &e.fir.TryRegions[ri]
-			if b.start < r.StartVA || b.end > r.EndVA {
+			// A throw slow path is checked instruction by instruction, so it
+			// needs no exact end.
+			within := exact && b.start >= r.StartVA && b.end <= r.EndVA
+			if !within && !e.onlyRuntimeCallSetupOutside(b.id, r) {
 				continue
 			}
 			size := r.EndVA - r.StartVA
@@ -254,6 +260,70 @@ func (e *emitter) buildBlockTryIndex() {
 			e.blockTryRegion[b.id] = best
 		}
 	}
+}
+
+// onlyRuntimeCallSetupOutside reports a block that ends in a runtime call the
+// region protects, whose instructions outside the region are only that call's
+// setup and the trap after it: the registers saved for it (pushes), the entry
+// and argument-count loads, and BRK/int3. None of them can throw or prints a
+// statement, so the block is protected exactly as far as the source can see.
+// That is the shape of a throw slow path inside a try (ThrowErrorSlowPathCode:
+// PcDescriptors mark only the call, by its return address -- here the trap).
+func (e *emitter) onlyRuntimeCallSetupOutside(id int, r *TryRegionEntry) bool {
+	blk := &e.fir.Blocks[id]
+	s := newLiftState(e.fir.NullReg)
+	called := false
+	for i, ins := range blk.Instrs {
+		switch {
+		case ins.Op == OpCall:
+			if i+1 >= len(blk.Instrs) || called {
+				return false
+			}
+			ret := blk.Instrs[i+1].Addr
+			if _, _, ok := runtimeEntryCall(e.fir, s, ins); !ok || ret < r.StartVA || ret >= r.EndVA {
+				return false
+			}
+			called = true
+		case called:
+			if !isTrapInstr(ins) {
+				return false
+			}
+		case ins.Op != OpOther || !e.isRuntimeCallSetup(ins):
+			return false
+		}
+		if ins.Op == OpOther {
+			ApplyOther(e.fir, s, ins)
+		}
+	}
+	return called
+}
+
+// isRuntimeCallSetup: a push, or a write of the runtime entry, argument-count
+// or call-target register from THR or an immediate.
+func (e *emitter) isRuntimeCallSetup(ins Instr) bool {
+	if op := classifyStackOp(e.fir, ins.Src); op.kind == stackPush {
+		return true
+	}
+	mn, ops := instrText(ins)
+	if len(ops) != 2 {
+		return false
+	}
+	switch canonReg(ops[0]) {
+	case canonReg(e.fir.RuntimeEntryReg), canonReg(e.fir.RuntimeArgcReg), canonReg(e.fir.LinkReg):
+	default:
+		return false
+	}
+	switch mn {
+	case "ldr", "mov":
+		if m := parseOperand(ops[1]); m.isMem {
+			return strings.ToLower(m.memBase) == e.fir.ThreadReg
+		}
+		_, imm := parseImm(ops[1])
+		return imm
+	case "xor":
+		return canonReg(ops[0]) == canonReg(ops[1])
+	}
+	return false
 }
 
 // annotateInlineFrames marks a block whose code came from an inlined callee.
@@ -420,18 +490,16 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// Join variables first: the fixpoint below binds them at their blocks, so
 	// the values it propagates downstream name the variable rather than one
 	// predecessor's definition.
-	// Smi slow paths hold the fast path's value (smislow.go): the walk skips
-	// them and no join treats them as a second definition.
-	e.smiSlow = e.smiSlowPaths()
-	smiElided := make(map[int]bool, len(e.smiSlow))
-	for _, sp := range e.smiSlow {
-		smiElided[sp.slow] = true
-	}
-	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, smiElided)
+	// Idiom paths hold the fast path's value or are checks the operator
+	// implies (idiompath.go): the walk skips them and no join treats them as a
+	// second definition.
+	e.idioms = e.idiomPaths()
+	e.idiomSkip = idiomSkipSet(e.idioms)
+	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, e.idiomSkip)
 	// Pre-emission reaching-definition fixpoint: correct value state at each
 	// block entry regardless of the recursive walk's path (ssa.go). It starts
 	// from the parameters the signature declares, as the walk does.
-	entryStates, fixpointConverged := runFixpoint(fir, pool, e.entryParams, e.joinPhis, e.smiSlow)
+	entryStates, fixpointConverged := runFixpoint(fir, pool, e.entryParams, e.joinPhis, e.idioms)
 	if fixpointConverged {
 		e.blockEntryState = entryStates
 	}

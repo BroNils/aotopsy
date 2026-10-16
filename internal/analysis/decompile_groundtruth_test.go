@@ -119,6 +119,10 @@ type qualityFloor struct {
 //	call arguments (call.go callArgs, context.go): bound by the callee's calling
 //	                     convention; register-CC parameters named from the function's own
 //	                     code: raw_register arm64 42 -> 34, local_mN 391/391 -> 390/390.
+//	integer division (divpaths.go, magicdiv.go): the zero check, x64's -1 and 32-bit
+//	                     paths and the Euclidean fix-up are the operator's own; a caught
+//	                     division-by-zero throw keeps its try: goto_block x64 39 -> 31,
+//	                     orphan_block arm64 10 -> 8.
 //
 // (History: x64 orphan_block had risen 111 -> 143 after the R8L aliasing fix, for the same
 // reason: more barrier checks were recognised, so more stub blocks were left unmarked.)
@@ -127,7 +131,7 @@ var qualityFloors = map[string]qualityFloor{
 		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 2,
-			"goto_block": 31, "interpolate_call": 126, "local_mN": 390, "masked_string_literal": 2, "orphan_block": 10,
+			"goto_block": 31, "interpolate_call": 126, "local_mN": 390, "masked_string_literal": 2, "orphan_block": 8,
 			"raw_register": 34, "runtime_stub_call": 2, "stack_sp_leak": 0,
 		},
 	},
@@ -135,7 +139,7 @@ var qualityFloors = map[string]qualityFloor{
 		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
-			"goto_block": 39, "interpolate_call": 126, "local_mN": 390, "masked_string_literal": 2, "orphan_block": 9,
+			"goto_block": 31, "interpolate_call": 126, "local_mN": 390, "masked_string_literal": 2, "orphan_block": 9,
 			"raw_register": 0, "runtime_stub_call": 2, "stack_sp_leak": 0,
 		},
 	},

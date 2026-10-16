@@ -72,6 +72,8 @@ func BuildX86IR(name, dartVersion string, insts []x86.Decoded, cc sdk.RegisterCa
 	fir.CodeReg = sdk.X86CodeRegStr
 	fir.ArgsDescReg = sdk.X86ArgsDescStr
 	fir.ICDataReg = sdk.X86ICDataStr
+	fir.RuntimeEntryReg = sdk.X86RuntimeEntryStr
+	fir.RuntimeArgcReg = sdk.X86RuntimeArgcStr
 	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
 	fir.FpuReturnReg = sdk.X86FpuReturnRegStr
 	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, false)
@@ -157,7 +159,7 @@ func BuildX86IR(name, dartVersion string, insts []x86.Decoded, cc sdk.RegisterCa
 				}
 			}
 			blocks[i].IsTerm = true
-		case branchJmpIndirect:
+		case branchJmpIndirect, branchTrap:
 			blocks[i].IsTerm = true
 		case branchCond:
 			if hasTarget[lastIdx] {
@@ -187,10 +189,17 @@ const (
 	branchJmpDirect
 	branchJmpIndirect
 	branchCond
+	// branchTrap ends the block with no successor: `int3` after a call that
+	// does not return (a throw), or undecodable bytes. The same barrier the
+	// disassembler's CFG uses (x86.IsSemanticBarrier); arm64's is BRK.
+	branchTrap
 )
 
 func classifyX86Branch(in x86.Decoded) (branchKind, uint64, bool) {
 	op := in.Inst.Op
+	if in.Bad || x86.IsSemanticBarrier(in.Inst) {
+		return branchTrap, 0, false
+	}
 	if op == x86asm.RET {
 		return branchRet, 0, false
 	}
@@ -559,6 +568,22 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 			bits := map[string]int64{"movsxd": 32, "movsxb": 8, "movsxw": 16}[mnemonic]
 			s.setReg(dst, signExtendExpr(src, bits))
 		}
+		return "", false, true
+	case "imul", "mul":
+		if len(ops) != 1 {
+			return "", false, false // two/three-operand IMUL: an ordinary product
+		}
+		// One-operand form: RDX:RAX = RAX * src. With RAX a constant this is
+		// the magic multiplication of a division by a constant (magicdiv.go);
+		// the low half is the wrapping product Dart's `*` computes.
+		x := operandExpr(fir, s, ops[0])
+		if m, ok := parseImm(s.lookupReg("rax")); ok && mnemonic == "imul" && regBits(ops[0]) == 64 {
+			s.setReg("rdx", mulHighExpr(x, m))
+			s.setReg("rax", fmt.Sprintf("(%s * %d)", x, m))
+			return "", false, true
+		}
+		s.clobberReg("rax")
+		s.clobberReg("rdx")
 		return "", false, true
 	case "cqo", "cdq":
 		// RDX:RAX (EDX:EAX) = sign extension of RAX (EAX): the dividend set-up

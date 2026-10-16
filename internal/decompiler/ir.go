@@ -172,6 +172,11 @@ type FuncIR struct {
 	// ICDataReg is IC_DATA_REG, which a switchable call loads with its
 	// UnlinkedCall (x5 / rbx). See switchable.go.
 	ICDataReg string
+	// RuntimeEntryReg and RuntimeArgcReg hold the runtime entry and its
+	// argument count at a call of the CallToRuntime stub (x5/x4, rbx/r10;
+	// sdk.ARM64RuntimeEntryStr). See runtimeEntryCall.
+	RuntimeEntryReg string
+	RuntimeArgcReg  string
 
 	// FpuArgRegs holds the architecture's possible FPU argument registers
 	// (ARM64: v0-v5; x86_64: xmm1-xmm6) in calling-convention allocation order.

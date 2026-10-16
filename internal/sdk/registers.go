@@ -143,6 +143,14 @@ const (
 	// loads the UnlinkedCall into it together with the SwitchableCallMiss stub
 	// in LR (one LDP from the pool; order flips at 3.10.7, see switchable.go).
 	ARM64ICDataStr = "x5"
+	// ARM64RuntimeEntryStr / ARM64RuntimeArgcStr: a call into the runtime loads
+	// the entry's Thread-cached address into R5 and its argument count into R4,
+	// then calls the CallToRuntime stub (RuntimeEntry::CallInternal,
+	// runtime_entry_arm64.cc, until 2.16; Assembler::CallRuntime,
+	// assembler_arm64.cc, from 2.17). The arguments are the top argc words of
+	// the Dart stack.
+	ARM64RuntimeEntryStr = "x5"
+	ARM64RuntimeArgcStr  = "x4"
 )
 
 // ── x86_64 register roles ─────────────────────────────────────────────
@@ -179,6 +187,10 @@ const (
 	// (flow_graph_compiler_x64.cc, identical shape 2.10.0..3.13.0) loads the stub
 	// into RCX, the UnlinkedCall into RBX and the receiver into RDX, then `call RCX`.
 	X86ICDataStr = "rbx"
+	// X86RuntimeEntryStr / X86RuntimeArgcStr: RBX and R10, see
+	// ARM64RuntimeEntryStr (runtime_entry_x64.cc / assembler_x64.cc).
+	X86RuntimeEntryStr = "rbx"
+	X86RuntimeArgcStr  = "r10"
 )
 
 // ── Symbolic names for register seeding ───────────────────────────────

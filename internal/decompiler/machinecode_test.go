@@ -6,6 +6,8 @@ import (
 
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/sdk"
+	"aotopsy/internal/snapshot"
+	"aotopsy/internal/vmtables"
 )
 
 // Helpers for regression tests that start from real machine code: the words are
@@ -36,6 +38,11 @@ type binaryFacts struct {
 	// registerCC builds the function itself with the version's register
 	// calling convention (its parameters in registers).
 	registerCC bool
+	// thread names Thread offsets from the version's product tables
+	// (compressed pointers), as the analysis layer does.
+	thread bool
+	// pool is the object pool's display by index.
+	pool map[int]string
 }
 
 func (b binaryFacts) cc(version string, arm64 bool) sdk.RegisterCallingConvention {
@@ -57,7 +64,23 @@ func (b binaryFacts) emit(fir *FuncIR) string {
 	if b.callees != nil {
 		fir.CalleeAt = func(va uint64) (CalleeInfo, bool) { ci, ok := b.callees[va]; return ci, ok }
 	}
-	return EmitPseudocode(fir, lookup, nil).Source
+	if b.thread {
+		arch := vmtables.ArchitectureX64
+		if fir.LinkReg != "" {
+			arch = vmtables.ArchitectureARM64
+		}
+		target := vmtables.TargetProfile{DartVersion: fir.DartVersion, Architecture: arch, CompressedPointers: true, BuildMode: snapshot.BuildProduct}
+		fir.ThreadStubOffsets = vmtables.ThreadStubOffsets(target)
+		fir.ThreadFieldNames = map[int64]string{}
+		for off, name := range vmtables.THRFields(target) {
+			fir.ThreadFieldNames[int64(off)] = name
+		}
+	}
+	var pool PoolLookup
+	if b.pool != nil {
+		pool = func(i int) (string, bool) { v, ok := b.pool[i]; return v, ok }
+	}
+	return EmitPseudocode(fir, lookup, pool).Source
 }
 
 // emitA64 lifts and emits ARM64 words as a function at base.

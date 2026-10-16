@@ -219,19 +219,16 @@ func joinStates(states []*LiftState) *LiftState {
 // params are the declared parameters' registers and names (seedEntryState).
 // phis are the join variables (phi.go): at their block the register IS the
 // variable, whatever the predecessors hold, so the values propagated from there
-// name it and agree around a loop. smiSlow are the Smi slow paths
-// (smislow.go): they hold the same value as the fast path, so they take no part
-// in a join, and the fast path binds the register the walk binds. The result
-// feeds seedFromFixpoint (fill unknown live-ins).
-func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, phis map[int][]string, smiSlow map[int]smiSlowPath) (entry []*LiftState, converged bool) {
+// name it and agree around a loop. idioms are the compiler-generated paths
+// (idiompath.go): their skipped blocks take no part in a join, and A binds the
+// register the walk binds. The result feeds seedFromFixpoint (fill unknown
+// live-ins).
+func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, phis map[int][]string, idioms map[int]idiomPath) (entry []*LiftState, converged bool) {
 	n := len(fir.Blocks)
 	if n == 0 {
 		return nil, true
 	}
-	elided := make(map[int]bool, len(smiSlow))
-	for _, sp := range smiSlow {
-		elided[sp.slow] = true
-	}
+	elided := idiomSkipSet(idioms)
 	entry = make([]*LiftState, n)
 	exit := make([]*LiftState, n)
 	entryID, hasEntry := fir.entryBlockID()
@@ -271,8 +268,8 @@ func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, phis ma
 			in.Pool = pool
 			out := in.Clone()
 			applyBlockToState(fir, out, blk, pool)
-			if sp, ok := smiSlow[bi]; ok && sp.reg != "" {
-				out.setReg(sp.reg, smiSlowValue(fir, out, sp))
+			if p, ok := idioms[bi]; ok && p.reg != "" {
+				out.setReg(p.reg, idiomValue(fir, out, p))
 			}
 			if exit[bi] == nil || !liftStatesEqual(exit[bi], out) {
 				exit[bi] = out

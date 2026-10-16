@@ -45,7 +45,7 @@ import (
 // versions, so the immediate is only accepted when the binary's own class
 // table names it `_Smi` (FuncIR.ClassNameForCID).
 //
-// The walk follows the fast path like an elided stack-overflow check, and S
+// Each is an idiom path (idiompath.go): the walk follows the fast path, and S
 // takes no part in join-variable placement: a join of two forms of one value
 // is not a choice between values.
 //
@@ -58,66 +58,29 @@ import (
 
 const mintValueFieldDisp = 7 // Mint::value_offset() (8) - kHeapObjectTag (1)
 
-// smiSlowPath is the slow path S of a triangle and, when the fast path does not
-// already hold the value, the register to bind to S's value.
-type smiSlowPath struct {
-	slow int
-	reg  string
-}
-
-// smiSlowPaths returns, per branching block A, its Smi slow path.
-func (e *emitter) smiSlowPaths() map[int]smiSlowPath {
-	out := map[int]smiSlowPath{}
+// smiTriangle recognises the triangle at A: S has A as its only predecessor
+// and J as its only successor, and A branches to exactly S and J.
+func (e *emitter) smiTriangle(a int) (idiomPath, bool) {
+	blk := &e.fir.Blocks[a]
 	n := len(e.fir.Blocks)
-	for a := range e.fir.Blocks {
-		blk := &e.fir.Blocks[a]
-		if len(blk.Instrs) == 0 || blk.Instrs[len(blk.Instrs)-1].Op != OpBranch || len(blk.Succs) != 2 {
+	s0, s1 := blk.Succs[0].BlockID, blk.Succs[1].BlockID
+	for _, pair := range [][2]int{{s0, s1}, {s1, s0}} {
+		s, j := pair[0], pair[1]
+		if s < 0 || s >= n || j < 0 || j >= n || s == j {
 			continue
 		}
-		s0, s1 := blk.Succs[0].BlockID, blk.Succs[1].BlockID
-		for _, pair := range [][2]int{{s0, s1}, {s1, s0}} {
-			s, j := pair[0], pair[1]
-			if s < 0 || s >= n || j < 0 || j >= n || s == j {
-				continue
-			}
-			sb := &e.fir.Blocks[s]
-			if len(sb.Preds) != 1 || sb.Preds[0] != a || len(sb.Succs) != 1 || sb.Succs[0].BlockID != j {
-				continue
-			}
-			if e.isMintBoxSlowPath(sb) || isMintUnboxSlowPath(e.fir, blk, sb) {
-				out[a] = smiSlowPath{slow: s}
-				break
-			}
-			if reg, ok := classIDSlowPath(e.fir, blk, sb, j); ok {
-				out[a] = smiSlowPath{slow: s, reg: reg}
-				break
-			}
+		sb := &e.fir.Blocks[s]
+		if next, ok := onlySucc(sb); !ok || next != j || !onlyPred(sb, a) {
+			continue
+		}
+		if e.isMintBoxSlowPath(sb) || isMintUnboxSlowPath(e.fir, blk, sb) {
+			return idiomPath{fast: j, skip: []int{s}}, true
+		}
+		if reg, ok := classIDSlowPath(e.fir, blk, sb, j); ok {
+			return idiomPath{fast: j, skip: []int{s}, reg: reg}, true
 		}
 	}
-	return out
-}
-
-// isSmiSlowPath reports whether block s is the slow path of a Smi triangle. Its
-// guard may be in a block emitted as a helper after the orphan scan, so the
-// walk has not marked it elided yet.
-func (e *emitter) isSmiSlowPath(s int) bool {
-	for _, sp := range e.smiSlow {
-		if sp.slow == s {
-			return true
-		}
-	}
-	return false
-}
-
-// smiSlowValue returns the value sp.reg holds after the slow path, lifted on the
-// state at the end of the fast path.
-func smiSlowValue(fir *FuncIR, s *LiftState, sp smiSlowPath) string {
-	c := s.Clone()
-	c.spillSeq = nil
-	for _, ins := range slowPathCode(fir, &fir.Blocks[sp.slow]) {
-		ApplyOther(fir, c, ins)
-	}
-	return c.lookupReg(sp.reg)
+	return idiomPath{}, false
 }
 
 // classIDValueRe matches the lifted LoadClassId (classId(o)) and its SmiTag:
@@ -246,39 +209,6 @@ func lastImmediateWrite(a *Block, reg string) (int64, bool) {
 		return 0, false
 	}
 	return 0, false
-}
-
-// slowPathCode returns S's instructions without the frame set-up and tear-down
-// around a stub call and without its closing jump.
-func slowPathCode(fir *FuncIR, sb *Block) []Instr {
-	var code []Instr
-	for _, ins := range sb.Instrs {
-		if ins.Op == OpJump || isFrameBookkeeping(fir, ins) {
-			continue
-		}
-		code = append(code, ins)
-	}
-	return code
-}
-
-// isFrameBookkeeping reports EnterDartFrame / LeaveDartFrame instructions:
-// saving or restoring FP/LR (push rbp / pop rbp on x64) and moving the stack
-// pointer to or from the frame pointer.
-func isFrameBookkeeping(fir *FuncIR, ins Instr) bool {
-	mn, ops := splitOperands(strings.ToLower(ins.Src))
-	switch mn {
-	case "stp", "ldp":
-		return len(ops) >= 2 && strings.TrimSpace(ops[0]) == canonReg(fir.FrameReg) && strings.TrimSpace(ops[1]) == canonReg(fir.LinkReg)
-	case "push", "pop":
-		return len(ops) == 1 && strings.TrimSpace(ops[0]) == fir.FrameReg
-	case "mov":
-		if len(ops) != 2 {
-			return false
-		}
-		a, b := strings.TrimSpace(ops[0]), strings.TrimSpace(ops[1])
-		return (a == fir.FrameReg && b == fir.StackReg) || (a == fir.StackReg && b == fir.FrameReg)
-	}
-	return false
 }
 
 // isMintBoxSlowPath: a call to an AllocateMint stub, then the value stored at

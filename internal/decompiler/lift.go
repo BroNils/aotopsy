@@ -1109,6 +1109,10 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			}
 			lhs := s.lookupReg(dst)
 			rhs := operandExpr(fir, s, ops[1])
+			if q, ok := magicQuotient(lhs, rhs); ok && mnemonic == "add" {
+				s.setReg(dst, q) // the end of a division by a constant
+				break
+			}
 			s.setReg(dst, simplifyBinExpr(mnemonic, lhs, rhs))
 		}
 	case "mul", "imul", "and", "orr", "or", "eor", "xor":
