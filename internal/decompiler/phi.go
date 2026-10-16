@@ -205,8 +205,22 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 			bytes int64
 			def   int
 			had   bool
+			slots map[int64]saved // a reservation's x64 XMM saves, by offset
 		}
 		var stack []saved
+		restore := func(c string, s saved) {
+			if s.had {
+				gen[bi][c] = s.def
+			} else {
+				delete(gen[bi], c)
+			}
+		}
+		reservation := func(off int64) map[int64]saved {
+			if len(stack) == 0 || stack[len(stack)-1].slots == nil || off < 0 || off+16 > stack[len(stack)-1].bytes {
+				return nil
+			}
+			return stack[len(stack)-1].slots
+		}
 		for ii, ef := range effects[bi] {
 			op := classifyStackOp(fir, fir.Blocks[bi].Instrs[ii].Src)
 			switch op.kind {
@@ -217,7 +231,7 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 						c = canonReg(r)
 					}
 					d, had := gen[bi][c]
-					stack = append(stack, saved{c, op.bytes, d, had})
+					stack = append(stack, saved{reg: c, bytes: op.bytes, def: d, had: had})
 				}
 				id++
 				continue
@@ -225,12 +239,7 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 				for _, r := range op.regs {
 					c := canonReg(r)
 					if len(stack) > 0 && stack[len(stack)-1].reg == c && stack[len(stack)-1].bytes == op.bytes {
-						top := stack[len(stack)-1]
-						if top.had {
-							gen[bi][c] = top.def
-						} else {
-							delete(gen[bi], c)
-						}
+						restore(c, stack[len(stack)-1])
 					} else {
 						gen[bi][c] = id
 					}
@@ -240,6 +249,25 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 				}
 				id++
 				continue
+			case stackReserve:
+				stack = append(stack, saved{bytes: op.bytes, slots: map[int64]saved{}})
+			case stackSave:
+				if slots := reservation(op.off); slots != nil {
+					c := canonReg(op.regs[0])
+					d, had := gen[bi][c]
+					slots[op.off] = saved{reg: c, bytes: 16, def: d, had: had}
+					id++
+					continue
+				}
+			case stackRestore:
+				if slots := reservation(op.off); slots != nil {
+					c := canonReg(op.regs[0])
+					if s, ok := slots[op.off]; ok && s.reg == c {
+						restore(c, s)
+						id++
+						continue
+					}
+				}
 			case stackReset:
 				stack = nil
 			case stackDrop:

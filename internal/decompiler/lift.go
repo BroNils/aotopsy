@@ -139,7 +139,7 @@ func (s *LiftState) Clone() *LiftState {
 		}
 	}
 	if len(s.Pushed) > 0 {
-		c.Pushed = append([]stackEntry(nil), s.Pushed...)
+		c.Pushed = cloneStack(s.Pushed)
 	}
 	c.ICSite = s.ICSite
 	return c
@@ -412,6 +412,111 @@ func parseOperand(tok string) operand {
 	return op
 }
 
+// memIndex is the index term of a register-offset memory operand: the address
+// is base + (extend(reg) << shift) + disp. noBase marks the x64 form with no
+// base register (`[2*r8+0x8]`).
+type memIndex struct {
+	reg    string
+	extend string // "", "lsl", "sxtw", "uxtw", "sxtx", "uxtx"
+	shift  int64
+	noBase bool
+}
+
+// parseMemIndex returns the index term of a memory operand, if it has one:
+// ARM64 `[base, index{, extend #n}]` and x64 `[base+scale*index+disp]`
+// (x86asm prints the scale first and omits a scale of 1; `Reg(0)` stands for
+// "no index" when a SIB byte is present).
+func parseMemIndex(tok string) (memIndex, bool) {
+	tok = strings.TrimSuffix(strings.TrimSpace(tok), "!")
+	lb, rb := strings.Index(tok, "["), strings.LastIndex(tok, "]")
+	if lb < 0 || rb < lb {
+		return memIndex{}, false
+	}
+	inner := strings.ToLower(tok[lb+1 : rb])
+	if strings.Contains(inner, ",") {
+		parts := strings.Split(inner, ",")
+		idx := strings.TrimSpace(parts[1])
+		if !isRegisterToken(idx) {
+			return memIndex{}, false // immediate offset
+		}
+		mi := memIndex{reg: idx}
+		if len(parts) >= 3 {
+			name, amount, _ := strings.Cut(strings.TrimSpace(parts[2]), " ")
+			mi.extend = name
+			if v, ok := parseImm(amount); ok {
+				mi.shift = v
+			}
+		}
+		return mi, true
+	}
+	terms := splitSignedTerms(inner)
+	for i, term := range terms {
+		term = strings.TrimSpace(strings.TrimLeft(term, "+"))
+		if strings.HasPrefix(term, "-") {
+			continue
+		}
+		reg, mult := term, int64(1)
+		if a, b, ok := strings.Cut(term, "*"); ok {
+			if v, isNum := parseImm(a); isNum {
+				reg, mult = b, v
+			} else if v, isNum := parseImm(b); isNum {
+				reg, mult = a, v
+			}
+		} else if i == 0 {
+			continue // the base register
+		}
+		if !isRegisterToken(reg) {
+			continue // Reg(0), a displacement
+		}
+		shift := int64(0)
+		for m := mult; m > 1; m >>= 1 {
+			shift++
+		}
+		return memIndex{reg: reg, shift: shift, noBase: i == 0}, true
+	}
+	return memIndex{}, false
+}
+
+// addressExpr renders the address a memory operand denotes: the base
+// register's value, the scaled index and the displacement, as arithmetic.
+func addressExpr(fir *FuncIR, s *LiftState, tok string) string {
+	op := parseOperand(tok)
+	var terms []string
+	mi, indexed := parseMemIndex(tok)
+	if indexed && !mi.noBase && mi.extend == "" && mi.shift == 0 && canonReg(op.memBase) == canonReg(mi.reg) {
+		// [v+v*1]: the compressed x64 SmiTag (`leaq(out, Address(value, value,
+		// TIMES_1, 0))`, BoxInt64Instr), the arm64 `<< 1`.
+		terms = append(terms, fmt.Sprintf("(%s << 1)", s.lookupReg(mi.reg)))
+		indexed = false
+	} else if !indexed || !mi.noBase {
+		terms = append(terms, s.lookupReg(strings.ToLower(op.memBase)))
+	}
+	if indexed {
+		idx := s.lookupReg(mi.reg)
+		switch mi.extend {
+		case "sxtw":
+			idx = signExtendExpr(idx, 32)
+		case "uxtw":
+			idx = truncateRegExpr(idx, 32)
+		}
+		if mi.shift > 0 {
+			idx = fmt.Sprintf("(%s << %d)", idx, mi.shift)
+		}
+		terms = append(terms, idx)
+	}
+	expr := strings.Join(terms, " + ")
+	switch {
+	case op.hasDisp && op.memDisp > 0:
+		expr = fmt.Sprintf("%s + %d", expr, op.memDisp)
+	case op.hasDisp && op.memDisp < 0:
+		expr = fmt.Sprintf("%s - %d", expr, -op.memDisp)
+	}
+	if len(terms) > 1 || (op.hasDisp && op.memDisp != 0) {
+		return "(" + expr + ")"
+	}
+	return expr
+}
+
 // splitSignedTerms splits an ARM64/x86 memory-operand inner string like
 // "rbp-0x8", "x1+0x10", or "rax+rcx*4+0x8" into ["rbp", "-0x8"] /
 // ["x1", "+0x10"] / ["rax", "+rcx*4", "+0x8"] -- i.e. every term after
@@ -604,6 +709,11 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 	if base == fir.PoolReg {
 		return poolOperandExpr(fir, s, op)
 	}
+	// A register-offset operand reads memory at base + scaled index + disp;
+	// taking it for `[base, #disp]` (as this did) read the wrong address.
+	if _, indexed := parseMemIndex(tok); indexed {
+		return "*" + addressExpr(fir, s, tok)
+	}
 	baseExpr := s.lookupReg(base)
 	// D5: 2-level PP addressing resolution (base register holds PP + offset)
 	if ppOff, ok := parsePPOffset(fir, baseExpr); ok && op.hasDisp {
@@ -618,7 +728,19 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 		if ppOff, ok := parsePPOffset(fir, baseExpr); ok {
 			return poolOperandDispExpr(fir, s, ppOff)
 		}
-		return baseExpr
+		// `ldr x0, [x1]` is `ldr x0, [x1, #0]`: a load THROUGH x1, rendered
+		// the way applyStore renders the store of the same operand. Returning
+		// x1's value (as this did) printed the pointer for what it points to.
+		if expr, ok := stackSlotExpr(fir, base, 0); ok {
+			return expr
+		}
+		if slot, ok := stackComputedSlot(baseExpr); ok {
+			return slot
+		}
+		if !isSimpleLvalueExpr(baseExpr) {
+			return fmt.Sprintf("*(%s)", baseExpr)
+		}
+		return fieldExpr(baseExpr, 0, dartFieldResolver(fir, s, base))
 	}
 	if expr, ok := threadFieldExpr(fir, base, op.memDisp); ok {
 		return expr
@@ -812,6 +934,63 @@ func fieldExpr(base string, off int64, resolver func(int64, int64) string) strin
 // the instruction is a store to something other than a tracked local
 // (matching flutterdec's apply_other_lift's stur/str handling).
 func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool) {
+	base, delta, writesBack := memWriteback(fir, ins.Src)
+	old := ""
+	if writesBack {
+		old = s.lookupReg(base)
+	}
+	line, hasLine = applyOther(fir, s, ins)
+	if writesBack {
+		s.setReg(base, addConstExpr(old, delta))
+	}
+	return line, hasLine
+}
+
+// memWriteback reports an ARM64 pre- or post-indexed access, which also adds
+// its offset to the base register: `ldr w16, [x25], #4` reads [x25] and then
+// advances x25 by 4 (the copy loops of _TypedListBase._setRange). The Dart
+// stack pointer's pushes and pops are the stack model's (stackmodel.go).
+func memWriteback(fir *FuncIR, src string) (base string, delta int64, ok bool) {
+	mn, ops := splitOperands(strings.ToLower(src))
+	if !strings.HasPrefix(mn, "ld") && !strings.HasPrefix(mn, "st") {
+		return "", 0, false
+	}
+	for i, tok := range ops {
+		tok = strings.TrimSpace(tok)
+		op := parseOperand(tok)
+		if !op.isMem {
+			continue
+		}
+		base = op.memBase
+		switch {
+		case strings.HasSuffix(tok, "!") && op.hasDisp:
+			delta = op.memDisp
+		case i == len(ops)-2 && !op.hasDisp:
+			v, isImm := parseImm(strings.TrimSpace(ops[i+1]))
+			if !isImm {
+				return "", 0, false
+			}
+			delta = v
+		default:
+			return "", 0, false
+		}
+		return base, delta, base != fir.StackReg && delta != 0
+	}
+	return "", 0, false
+}
+
+// addConstExpr renders v + c.
+func addConstExpr(v string, c int64) string {
+	if n, ok := parseImm(v); ok {
+		return strconv.FormatInt(n+c, 10)
+	}
+	if c < 0 {
+		return fmt.Sprintf("(%s - %d)", v, -c)
+	}
+	return fmt.Sprintf("(%s + %d)", v, c)
+}
+
+func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool) {
 	mnemonic, ops := splitOperands(ins.Src)
 	mnemonic = normalizeMnemonic(mnemonic)
 	if instructionClobbersCmp(fir, mnemonic) {
@@ -835,7 +1014,15 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 	}
 
 	switch mnemonic {
-	case "mov", "movz", "lea":
+	case "lea":
+		// LEA computes the address and reads nothing: `lea r, [rbx-0x3c]` is
+		// rbx - 60 (the x64 cid-range test), not the field rbx.m60 it printed,
+		// and `lea r, [v+v*1]` (compressed BoxInt64's SmiTag) is v + v.
+		if len(ops) >= 2 {
+			s.setReg(strings.ToLower(ops[0]), addressExpr(fir, s, ops[1]))
+		}
+		return "", false
+	case "mov", "movz":
 		if len(ops) >= 2 {
 			// x86_64 uses "mov" for BOTH directions (ARM64 has distinct
 			// str/stur mnemonics, handled below) -- "mov [mem], reg" is a
@@ -845,15 +1032,14 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			// s.Regs["[r14+0x628]"] instead of recognizing the memory
 			// write, silently dropping it AND (found while wiring FFI-call
 			// detection) never triggering applyStore's THR.vm_tag_offset
-			// check for x86_64 at all. LEA never writes memory (always
-			// computes an address into a register), so it's excluded here.
-			if mnemonic != "lea" && strings.HasPrefix(strings.TrimSpace(ops[0]), "[") {
+			// check for x86_64 at all.
+			if strings.HasPrefix(strings.TrimSpace(ops[0]), "[") {
 				return applyStore(fir, s, ops[0], ops[1])
 			}
 			dst := strings.ToLower(ops[0])
 			// mirrors the ldr/ldur THR-stub-offset check below -- x86_64
 			// uses "mov" for register loads too (no separate ldr mnemonic).
-			if mnemonic != "lea" && fir.ThreadStubOffsets != nil {
+			if fir.ThreadStubOffsets != nil {
 				if memOp := parseOperand(ops[1]); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == fir.ThreadReg {
 					if name, ok := fir.ThreadStubOffsets[memOp.memDisp]; ok {
 						s.setReg(dst, thrStubSentinelPrefix+name)
@@ -1155,6 +1341,9 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string) (string, bool)
 		}
 		s.OutSlots[0] = valExpr
 		return fmt.Sprintf("stack_sp = %s;", valExpr), true
+	}
+	if _, indexed := parseMemIndex(memTok); indexed {
+		return fmt.Sprintf("*%s = %s;", addressExpr(fir, s, memTok), valExpr), true
 	}
 	baseExpr := s.lookupReg(base)
 	lhs := baseExpr

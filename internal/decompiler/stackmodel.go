@@ -34,13 +34,16 @@ import (
 // `str q, [SP, #-16]!`. x64: push/pop, `add/sub rsp, n`.
 
 // stackEntry is one pushed value. opaque entries are space reserved without a
-// known value (`sub SP, #n`) or what is left of one after a partial drop.
+// known value (`sub SP, #n`) or what is left of one after a partial drop;
+// saved holds the registers stored into a reservation by x64 PushRegisters
+// (`movups [rsp+off], xmm`), by offset.
 type stackEntry struct {
 	val    string // the pushed value's expression
 	reg    string // canonical register it was pushed from, "" for a non-register
 	bytes  int64
 	line   string // the statement rendered for the push, "" when none
 	opaque bool
+	saved  map[int64]stackEntry
 }
 
 type stackOpKind int
@@ -52,16 +55,19 @@ const (
 	stackDrop    // add SP, n: release n bytes
 	stackReserve // sub SP, n: n bytes of no known value
 	stackReset   // SP := FP (LeaveFrame): nothing below the frame is known
+	stackSave    // x64 PushRegisters: movups [SP+off], xmm into the reservation
+	stackRestore // x64 PopRegisters: movups xmm, [SP+off]
 )
 
 // stackOp is an instruction's effect on the Dart stack pointer. For a push,
 // regs are in push order (the first one ends deepest); for a pop, in pop
 // order (the first one is the top). bytes is per register for push/pop and
-// the total for drop/reserve.
+// the total for drop/reserve; off is the SP-relative offset of a save/restore.
 type stackOp struct {
 	kind  stackOpKind
 	regs  []string
 	bytes int64
+	off   int64
 }
 
 // classifyStackOp decodes the stack-pointer effect of one instruction.
@@ -128,6 +134,19 @@ func classifyStackOp(fir *FuncIR, src string) stackOp {
 		}
 	case "leave":
 		return stackOp{kind: stackReset}
+	case "movups":
+		// Assembler::PushRegisters / PopRegisters (assembler_x64.cc) move XMM
+		// registers to and from the space they reserved with
+		// AddImmediate(RSP, -n*16), by movups; nothing else in compiled Dart
+		// code moves a full XMM register through [RSP].
+		if len(ops) == 2 {
+			if m := parseOperand(trim(0)); m.isMem && strings.ToLower(m.memBase) == sp {
+				return stackOp{kind: stackSave, regs: []string{trim(1)}, bytes: 16, off: m.memDisp}
+			}
+			if m := parseOperand(trim(1)); m.isMem && strings.ToLower(m.memBase) == sp {
+				return stackOp{kind: stackRestore, regs: []string{trim(0)}, bytes: 16, off: m.memDisp}
+			}
+		}
 	}
 	return stackOp{}
 }
@@ -205,11 +224,52 @@ func applyStackOp(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine, h
 	case stackDrop:
 		s.dropStack(op.bytes)
 	case stackReserve:
-		s.Pushed = append(s.Pushed, stackEntry{bytes: op.bytes, opaque: true})
+		s.Pushed = append(s.Pushed, stackEntry{bytes: op.bytes, opaque: true, saved: map[int64]stackEntry{}})
 	case stackReset:
 		s.Pushed = nil
+	case stackSave:
+		if top := s.topReservation(op.off); top != nil {
+			r := op.regs[0]
+			top.saved[op.off] = stackEntry{val: operandExpr(fir, s, r), reg: canonReg(r), bytes: op.bytes}
+			return "", false, true
+		}
+	case stackRestore:
+		if top := s.topReservation(op.off); top != nil {
+			if e, ok := top.saved[op.off]; ok {
+				s.setReg(op.regs[0], e.val)
+				return "", false, true
+			}
+		}
 	}
 	return "", false, false
+}
+
+// topReservation returns the top entry when it is space reserved by `sub SP`
+// that a 16-byte save at off fits in.
+func (s *LiftState) topReservation(off int64) *stackEntry {
+	if len(s.Pushed) == 0 {
+		return nil
+	}
+	top := &s.Pushed[len(s.Pushed)-1]
+	if top.saved == nil || off < 0 || off+16 > top.bytes {
+		return nil
+	}
+	return top
+}
+
+// cloneStack copies a stack model, reservations' saves included.
+func cloneStack(in []stackEntry) []stackEntry {
+	out := append([]stackEntry(nil), in...)
+	for i := range out {
+		if out[i].saved != nil {
+			m := make(map[int64]stackEntry, len(out[i].saved))
+			for k, v := range out[i].saved {
+				m[k] = v
+			}
+			out[i].saved = m
+		}
+	}
+	return out
 }
 
 // popEntry removes the top entry when it is exactly n bytes wide.

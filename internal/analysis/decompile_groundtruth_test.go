@@ -108,6 +108,14 @@ type qualityFloor struct {
 //	                     interpolate_call 127 -> 126.
 //	LoadClassIdMayBeSmi (smislow.go): the Smi path's kSmiCid is classId(o) too:
 //	                     goto_block x64 41 -> 39, local_mN 392/388 -> 391/387.
+//	memory operands (lift.go addressExpr, stackmodel.go): x64 SIB operands lost their
+//	                     index register and LEA was read as a field load, so
+//	                     `local_m56.f15.f15 = v` was printed for the store to element
+//	                     local_m16; it is now `*(local_m56.f15 + (local_m16 << 2) + 15)`.
+//	                     The 4 x64 local_mN this adds are those index locals (387 had
+//	                     been measured on the wrong address). x64 PushRegisters' XMM
+//	                     saves through [rsp] are restores, not stack traffic:
+//	                     stack_sp_leak x64 2 -> 0.
 //
 // (History: x64 orphan_block had risen 111 -> 143 after the R8L aliasing fix, for the same
 // reason: more barrier checks were recognised, so more stub blocks were left unmarked.)
@@ -124,8 +132,8 @@ var qualityFloors = map[string]qualityFloor{
 		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
-			"goto_block": 39, "interpolate_call": 126, "local_mN": 387, "masked_string_literal": 2, "orphan_block": 9,
-			"raw_register": 0, "runtime_stub_call": 2, "stack_sp_leak": 2,
+			"goto_block": 39, "interpolate_call": 126, "local_mN": 391, "masked_string_literal": 2, "orphan_block": 9,
+			"raw_register": 0, "runtime_stub_call": 2, "stack_sp_leak": 0,
 		},
 	},
 }
