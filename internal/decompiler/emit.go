@@ -184,6 +184,9 @@ type emitter struct {
 	// that immediately follows the call being emitted (0 if none); it carries
 	// the argument count of a <= 2.19.0 push-model call (outargs.go).
 	dropAfterCall int64
+	// callReturnsPair says the call being emitted returns an unboxed record
+	// in ReturnReg and SecondReturnReg (pairreturn.go).
+	callReturnsPair bool
 	// callNoReturn says the call being emitted is followed by a trap (BRK /
 	// int3): it does not return.
 	callNoReturn bool

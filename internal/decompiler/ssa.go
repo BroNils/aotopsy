@@ -41,6 +41,11 @@ func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, pool PoolLookup) {
 			// A call result is opaque to a pre-emission pass (its rendered value
 			// is an emission-time temp), so the return register becomes unknown.
 			s.clobberReg(fir.ReturnReg)
+			// Likewise the second field of an unboxed record, which only a
+			// Dart call writes (pairreturn.go).
+			if knownDartCall(fir, ins) {
+				s.clobberReg(fir.SecondReturnReg)
+			}
 			s.clearCmp()
 		case OpLoadPool:
 			applyLoadPoolState(s, ins, pool)

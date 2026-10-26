@@ -65,6 +65,7 @@ func BuildX86IR(name, dartVersion string, compressedPointers bool, insts []x86.D
 	}
 	fir.FrameReg = sdk.X86FrameRegStr
 	fir.ReturnReg = sdk.X86ReturnRegStr
+	fir.SecondReturnReg, _ = sdk.PairReturnSecondReg(dartVersion, sdk.ArchX86)
 	fir.PoolReg = sdk.X86PoolRegStr
 	// PP is tagged on x86_64, so FieldAddress has already subtracted the
 	// heap-object tag and the displacement is 16+8*index-1.

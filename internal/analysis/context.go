@@ -125,7 +125,10 @@ type DecompileEnrichment struct {
 	FuncTypeGenerics       map[int][]naming.TypeParam
 	PoolByIndex            map[int]cluster.PoolEntry
 	ArgRegMasks            map[uint64][]uint8
-	AccessorFieldNames     map[int]map[int64]string
+	// PairReturns marks, by payload start, the functions a call site proves
+	// return an unboxed two-field record (BuildCallSiteEvidence).
+	PairReturns        map[uint64]bool
+	AccessorFieldNames map[int]map[int64]string
 	// CalleeByVA describes the Function each code range's entry belongs to,
 	// for binding the arguments of calls to it (decompiler.CalleeInfo).
 	CalleeByVA map[uint64]decompiler.CalleeInfo
@@ -304,8 +307,9 @@ func ownRegisterParams(fir *decompiler.FuncIR, fixed int) ([]int, bool) {
 
 // buildCalleeByVA maps each code range's entry address to what a call into it
 // needs: the Function's fixed and optional parameter counts, and whether it
-// must use the stack calling convention. Functions whose parameter counts the
-// snapshot does not carry are left out (a call to them is "unknown callee").
+// must use the stack calling convention. A Function whose parameter counts the
+// snapshot does not carry is marked ParamsUnknown: its call is a Dart call,
+// with arguments that cannot be bound from the counts.
 func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 	out := make(map[uint64]decompiler.CalleeInfo)
 	for va := range c.StubVAs {
@@ -334,6 +338,8 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 			out[va] = decompiler.CalleeInfo{MustUseStackCC: true}
 		case ci.MayUseRegisterCC && ci.ParamCountKnown:
 			out[va] = decompiler.CalleeInfo{FixedParams: ci.FixedParamsWithReceiver, OptionalParams: ci.OptionalParams}
+		case ci.MayUseRegisterCC:
+			out[va] = decompiler.CalleeInfo{ParamsUnknown: true}
 		}
 	}
 	// Calls land on the entry or the unchecked entry, not the payload start.
@@ -353,7 +359,7 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	if c.Result == nil || c.Pool == nil || c.Info == nil {
 		return nil
 	}
-	// BuildArgRegMasks may have populated one enrichment sub-map before the
+	// BuildCallSiteEvidence may have populated one enrichment sub-map before the
 	// decompiler asks for the rest. Preserve that work: replacing the whole
 	// struct here made only the FIRST FuncIRFor call see ArgRegMasks, then silently
 	// erased the whole-binary evidence for every subsequent function.
@@ -648,6 +654,7 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 	if name == "" {
 		name = fs.Name
 	}
+	payloadVA := fs.VA
 	// The function begins at its entry point. With a monomorphic entry, the
 	// bytes before it are the checked-entry prefix (the switchable-call miss
 	// trampoline and the receiver class-id check, MonomorphicCheckedEntryAOT)
@@ -754,9 +761,18 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 	fir.ClassNameToID = c.Enrichment.ClassNameToID
 	fir.ClassNameForCID = c.Enrichment.ClassNameForCID
 	fir.CallSiteAt = c.Enrichment.CallSiteAt
+	pairs := c.Enrichment.PairReturns
+	fir.ReturnsPair = pairs[payloadVA]
 	if callees := c.Enrichment.CalleeByVA; len(callees) > 0 {
 		fir.CalleeAt = func(va uint64) (decompiler.CalleeInfo, bool) {
 			ci, ok := callees[va]
+			if ok && !ci.Stub {
+				start := va
+				if s, aliased := c.EntryAliases[va]; aliased {
+					start = s
+				}
+				ci.ReturnsPair = pairs[start]
+			}
 			return ci, ok
 		}
 	}
@@ -1038,12 +1054,21 @@ func (c *AnalysisContext) wireSwitchCases(fir *decompiler.FuncIR, r cluster.Code
 	}
 }
 
-// BuildArgRegMasks runs the whole-binary call-edge pass that aggregates, per
-// callee, the argument-register mask observed at each direct call site. It is
-// opt-in (a caller that wants confident real arity in FuncIRFor calls it once
-// before decompiling) because it disassembles every function. After it runs,
-// FuncIRFor sets FuncIR.ArgRegIndices for callees with >= 2 agreeing sites.
-func (c *AnalysisContext) BuildArgRegMasks() {
+// BuildCallSiteEvidence runs the whole-binary pass over every direct call site
+// that FuncIRFor needs facts about a function's callers for. Per callee it
+// aggregates:
+//
+//   - ArgRegMasks: the argument-register mask observed at each call site (Dart
+//     >= 3.4.3 register calling convention). FuncIRFor sets
+//     FuncIR.ArgRegIndices for callees with >= 2 agreeing sites.
+//   - PairReturns: the callees a call site reads the second return register
+//     after (Dart >= 2.19.0 unboxed record returns, decompiler.
+//     PairReturnCallTargets). FuncIRFor sets FuncIR.ReturnsPair and
+//     CalleeInfo.ReturnsPair from it.
+//
+// It is opt-in (a caller that decompiles calls it once before its loop)
+// because it disassembles every function.
+func (c *AnalysisContext) BuildCallSiteEvidence() {
 	if c.Enrichment == nil {
 		c.Enrichment = &DecompileEnrichment{}
 	}
@@ -1051,8 +1076,27 @@ func (c *AnalysisContext) BuildArgRegMasks() {
 		return
 	}
 	c.Enrichment.ArgRegMasks = make(map[uint64][]uint8)
-	if _, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64); !ok {
+	c.Enrichment.PairReturns = make(map[uint64]bool)
+	_, registerCC := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64)
+	_, pairReturns := sdk.PairReturnSecondReg(c.DartVersion, c.IsARM64)
+	if !registerCC && !pairReturns {
 		return
+	}
+	var isFunction func(va uint64) bool
+	compressed := c.Info != nil && c.Info.Version != nil && c.Info.Version.CompressedPointers
+	if pairReturns {
+		// Only a call into a Dart function proves anything: a stub keeps its
+		// own ABI and may preserve every register. buildCalleeByVA knows which
+		// targets are Functions.
+		if err := c.ensureDecompileMaps(); err != nil || c.Enrichment.CalleeByVA == nil {
+			pairReturns = false
+		} else {
+			callees := c.Enrichment.CalleeByVA
+			isFunction = func(va uint64) bool {
+				ci, ok := callees[va]
+				return ok && !ci.Stub
+			}
+		}
 	}
 	symLk := func(va uint64) (string, bool) { s, ok := c.SymbolLookup(va); return s, ok && s != "" }
 	var thrFields map[int]string
@@ -1067,23 +1111,45 @@ func (c *AnalysisContext) BuildArgRegMasks() {
 			continue
 		}
 		fVA := fs.VA
+		var fir *decompiler.FuncIR
 		if c.IsARM64 {
 			insts := disasm.Disassemble(fs.Code, disasm.Options{BaseAddr: fVA})
 			if len(insts) == 0 {
 				continue
 			}
-			for _, e := range disasm.ExtractCallEdgesCFG(c.SymbolNames[fVA], insts, symLk, nil, nil) {
-				if e.Kind == "bl" && e.TargetValid && e.ArgRegMask != 0 {
-					c.Enrichment.ArgRegMasks[e.TargetPC] = append(c.Enrichment.ArgRegMasks[e.TargetPC], e.ArgRegMask)
+			if registerCC {
+				for _, e := range disasm.ExtractCallEdgesCFG(c.SymbolNames[fVA], insts, symLk, nil, nil) {
+					if e.Kind == "bl" && e.TargetValid && e.ArgRegMask != 0 {
+						c.Enrichment.ArgRegMasks[e.TargetPC] = append(c.Enrichment.ArgRegMasks[e.TargetPC], e.ArgRegMask)
+					}
 				}
 			}
+			if pairReturns {
+				fir = decompiler.BuildARM64IR(c.SymbolNames[fVA], c.DartVersion, compressed, insts, sdk.RegisterCallingConvention{})
+			}
+		} else {
+			if registerCC {
+				scan := disasm.ScanX86FunctionCFG(c.DartVersion, disasm.ClosureEntryFor(c.DartVersion, compressed), fs.Code, fVA, symLk, c.PoolDisplay, c.SymbolNames[fVA], thrFields)
+				for _, e := range scan.Edges {
+					if e.Kind == "call" && e.TargetValid && e.ArgRegMask != 0 {
+						c.Enrichment.ArgRegMasks[e.TargetPC] = append(c.Enrichment.ArgRegMasks[e.TargetPC], e.ArgRegMask)
+					}
+				}
+			}
+			if pairReturns {
+				if xinsts, err := decompiler.DecodeX86Range(fs.Code, fVA); err == nil {
+					fir = decompiler.BuildX86IR(c.SymbolNames[fVA], c.DartVersion, compressed, xinsts, sdk.RegisterCallingConvention{})
+				}
+			}
+		}
+		if fir == nil {
 			continue
 		}
-		scan := disasm.ScanX86FunctionCFG(c.DartVersion, disasm.ClosureEntryFor(c.DartVersion, c.Info.Version.CompressedPointers), fs.Code, fVA, symLk, c.PoolDisplay, c.SymbolNames[fVA], thrFields)
-		for _, e := range scan.Edges {
-			if e.Kind == "call" && e.TargetValid && e.ArgRegMask != 0 {
-				c.Enrichment.ArgRegMasks[e.TargetPC] = append(c.Enrichment.ArgRegMasks[e.TargetPC], e.ArgRegMask)
+		for _, va := range decompiler.PairReturnCallTargets(fir, isFunction) {
+			if start, ok := c.EntryAliases[va]; ok {
+				va = start
 			}
+			c.Enrichment.PairReturns[va] = true
 		}
 	}
 }

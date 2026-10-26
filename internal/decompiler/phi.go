@@ -48,7 +48,10 @@ const (
 // regEffects is the canonical-register read and write set of one instruction
 // as the EMITTER sees it: what its rendering reads, what it defines, and what a
 // call destroys.
-func regEffects(fir *FuncIR, ins Instr, clobbered []string) (reads, defs, kills []string) {
+//
+// pairCall says a call returns an unboxed record (callReturnsPair), so it also
+// defines SecondReturnReg.
+func regEffects(fir *FuncIR, ins Instr, clobbered []string, pairCall bool) (reads, defs, kills []string) {
 	canon := func(regs []string) []string {
 		out := make([]string, 0, len(regs))
 		for _, r := range regs {
@@ -68,6 +71,9 @@ func regEffects(fir *FuncIR, ins Instr, clobbered []string) (reads, defs, kills 
 		// empty and arguments are stack slots.
 		reads = append(reads, canon(fir.ArgRegs)...)
 		defs = canon([]string{fir.ReturnReg, fir.FpuReturnReg})
+		if pairCall {
+			defs = append(defs, canonReg(fir.SecondReturnReg))
+		}
 		kills = clobbered
 		return reads, defs, kills
 	case OpReturn:
@@ -75,6 +81,9 @@ func regEffects(fir *FuncIR, ins Instr, clobbered []string) (reads, defs, kills 
 		// the result when the function returns an unboxed double.
 		if fir.ReturnType == "double" {
 			return canon([]string{fir.ReturnReg, fir.FpuReturnReg}), nil, nil
+		}
+		if fir.ReturnsPair {
+			return canon([]string{fir.ReturnReg, fir.SecondReturnReg}), nil, nil
 		}
 		return canon([]string{fir.ReturnReg}), nil, nil
 	case OpBranch:
@@ -188,7 +197,8 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 			if preserving && ins.Op == OpCall {
 				continue
 			}
-			r, d, k := regEffects(fir, ins, clobbered)
+			pair := ins.Op == OpCall && callReturnsPair(fir, fir.Blocks[bi].Instrs, ii)
+			r, d, k := regEffects(fir, ins, clobbered, pair)
 			effects[bi][ii] = effect{r, d, k}
 		}
 	}

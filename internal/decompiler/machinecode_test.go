@@ -45,6 +45,8 @@ type binaryFacts struct {
 	pool map[int]string
 	// compressed is the snapshot's DART_COMPRESSED_POINTERS (4-byte slots).
 	compressed bool
+	// returnsPair: call sites prove the function returns an unboxed record.
+	returnsPair bool
 }
 
 func (b binaryFacts) cc(version string, arm64 bool) sdk.RegisterCallingConvention {
@@ -56,6 +58,7 @@ func (b binaryFacts) cc(version string, arm64 bool) sdk.RegisterCallingConventio
 }
 
 func (b binaryFacts) emit(fir *FuncIR) string {
+	fir.ReturnsPair = b.returnsPair
 	var lookup SymbolLookup
 	if b.symbols != nil {
 		lookup = func(va uint64) (string, bool) { n, ok := b.symbols[va]; return n, ok }

@@ -262,6 +262,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		switch ins.Op {
 		case OpCall:
 			e.dropAfterCall = callDrop(e.fir, blk.Instrs, i, e.state.Pushed, e.isStubCall(ins))
+			e.callReturnsPair = callReturnsPair(e.fir, blk.Instrs, i)
 			e.callNoReturn = i+1 < len(blk.Instrs) && isTrapInstr(blk.Instrs[i+1])
 			e.emitCall(ins, indent)
 			e.state.ICSite = nil
@@ -274,7 +275,10 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 			if full, ok := e.state.Regs[canonReg(e.fir.ReturnReg)]; ok {
 				retVal = readRegView(e.fir.ReturnReg, full)
 			}
-			if retVal = e.returnValue(retVal); retVal == "" {
+			if e.fir.ReturnsPair {
+				// An unboxed record: both fields are returned (F-034).
+				e.emit(indent, "return (%s, %s);", e.state.lookupReg(e.fir.ReturnReg), e.state.lookupReg(e.fir.SecondReturnReg))
+			} else if retVal = e.returnValue(retVal); retVal == "" {
 				e.emit(indent, "return;")
 			} else {
 				e.emit(indent, "return %s;", retVal)
@@ -737,6 +741,9 @@ func (e *emitter) isRuntimeSlowPathBlock(i int) bool {
 // slot, or an x86-64 `call [THR+disp]` memory operand.
 func (e *emitter) slowPathCalleeName(ins Instr, thrLoaded map[string]string) string {
 	if va, ok := parseHexVA(ins.Target); ok {
+		if e.symbols == nil {
+			return ""
+		}
 		if name, ok := e.symbols(va); ok {
 			return name
 		}

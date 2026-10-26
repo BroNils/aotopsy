@@ -110,7 +110,7 @@ func (e *emitter) registerParamCount(calleeVA uint64, n int) (int, bool) {
 		return 0, false
 	}
 	ci, ok := e.fir.CalleeAt(calleeVA)
-	if !ok {
+	if !ok || ci.ParamsUnknown {
 		return 0, false
 	}
 	if ci.MustUseStackCC || ci.Stub {
@@ -176,8 +176,9 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 		}
 	}
 	// A stub is not a Dart call; its registers are the stub's own ABI.
+	stub := e.isStubCall(ins)
 	stackArgs := e.takeOutgoingStackArgs(calleeName)
-	args := e.callArgs(calleeVA, e.isStubCall(ins), stackArgs)
+	args := e.callArgs(calleeVA, stub, stackArgs)
 	boundArgs := stackArgs // stack/pushed arguments bound to this call (switchable.go)
 	if pushed := e.takePushedArgs(calleeName); len(pushed) > 0 {
 		// <= 2.19.0: every argument is pushed.
@@ -224,10 +225,21 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	// call result used afterwards was rendering as the bare return register).
 	// Otherwise the register holds an untracked/void result -- drop any stale
 	// value so it is not read as a prior expression.
-	if bound {
+	switch {
+	case bound && e.callReturnsPair:
+		e.bindPairResult(tmpName)
+	case bound:
 		e.bindReturnReg(tmpName)
-	} else {
+	default:
 		e.clobberReturnReg()
+	}
+	// A Dart call leaves nothing in the second return register unless it
+	// returned a record there; the value from before the call is gone. Left in
+	// place, it read as the record's second field: `"$t3 $arg0"` for
+	// `'${p.$1} ${p.$2}'` (F-034). Only a call known to enter Dart code says
+	// so: a stub may preserve the register (pairreturn.go).
+	if knownDartCall(e.fir, ins) && e.fir.SecondReturnReg != "" && !(bound && e.callReturnsPair) {
+		e.state.clobberReg(e.fir.SecondReturnReg)
 	}
 }
 

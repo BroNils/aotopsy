@@ -124,6 +124,14 @@ type CalleeInfo struct {
 	// Stub: the Code has no Function owner (a VM or isolate stub, an
 	// allocation stub). Its registers are its own ABI, not Dart arguments.
 	Stub bool
+	// ParamsUnknown: a Function whose parameter counts the snapshot does not
+	// carry. The call is a Dart call, but its arguments cannot be bound from
+	// FixedParams/OptionalParams.
+	ParamsUnknown bool
+	// ReturnsPair: the Function returns an unboxed two-field record, the
+	// second field in FuncIR.SecondReturnReg (sdk.PairReturnSecondReg), as
+	// proved by a call site of it (PairReturnCallTargets).
+	ReturnsPair bool
 }
 
 // FuncIR is one function's arch-neutral intermediate representation, the
@@ -146,9 +154,16 @@ type FuncIR struct {
 	CalleeAt  func(va uint64) (CalleeInfo, bool) `json:"-"`
 	FrameReg  string                             // frame/stack-relative base register name (ARM64: x29; x86_64: rbp)
 	ReturnReg string                             // register holding the return value (ARM64: x0; x86_64: rax)
-	LinkReg   string                             // return-address register alias name, if any (ARM64: x30; x86_64: "" -- on the stack)
-	PoolReg   string                             // object-pool base register (ARM64: x27; x86_64: r15)
-	ThreadReg string                             // Dart Thread*-holding register (ARM64: x26/THR; x86_64: r14)
+	// SecondReturnReg holds the second field of an unboxed two-field record
+	// return (sdk.PairReturnSecondReg: x1 / rdx, >= 2.19.0); empty where no
+	// function returns one.
+	SecondReturnReg string
+	// ReturnsPair: this function returns such a record (set by the caller from
+	// the call sites that read SecondReturnReg after calling it).
+	ReturnsPair bool
+	LinkReg     string // return-address register alias name, if any (ARM64: x30; x86_64: "" -- on the stack)
+	PoolReg     string // object-pool base register (ARM64: x27; x86_64: r15)
+	ThreadReg   string // Dart Thread*-holding register (ARM64: x26/THR; x86_64: r14)
 	// NullReg is the register that permanently caches Object::null(), so
 	// every read of it is the literal `null`. ARM64 only (NULL_REG = R22);
 	// empty on x86_64, which has no such register and loads null from the

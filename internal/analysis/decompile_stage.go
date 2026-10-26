@@ -37,11 +37,11 @@ func RunDecompileStage(opts *Opts, ctx *AnalysisContext) (int, error) {
 	oldLimit := debug.SetMemoryLimit(1536 << 20)
 	defer debug.SetMemoryLimit(oldLimit)
 
-	// FuncIRFor only wires register-CC parameters after whole-binary call-site
-	// setup masks are available. The standalone batch decompiler builds these
-	// before entering its loop; the pipeline path must use the same enrichment or
-	// the two surfaces produce different pseudocode for Dart 3.4.3+.
-	ctx.BuildArgRegMasks()
+	// FuncIRFor only wires register-CC parameters and record returns after the
+	// whole-binary call-site evidence is available. The standalone batch
+	// decompiler builds it before entering its loop; the pipeline path must use
+	// the same enrichment or the two surfaces produce different pseudocode.
+	ctx.BuildCallSiteEvidence()
 	dartDir := filepath.Join(opts.OutDir, "dart")
 	if err := os.MkdirAll(dartDir, 0o755); err != nil {
 		return 0, fmt.Errorf("mkdir dart: %w", err)

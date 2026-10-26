@@ -43,6 +43,7 @@ func BuildARM64IR(name, dartVersion string, compressedPointers bool, insts []dis
 	}
 	fir.FrameReg = sdk.ARM64FrameRegStr
 	fir.ReturnReg = sdk.ARM64ReturnRegStr
+	fir.SecondReturnReg, _ = sdk.PairReturnSecondReg(dartVersion, sdk.ArchARM64)
 	fir.LinkReg = sdk.ARM64LinkRegStr
 	fir.PoolReg = sdk.ARM64PoolRegStr
 	// PP is untagged on ARM64, so the displacement is a plain 16+8*index.

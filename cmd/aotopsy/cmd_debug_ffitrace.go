@@ -53,8 +53,8 @@ func cmdFFITrace(args []string) error {
 	cli.Errf("Dart SDK version: %s, arch64: %v\n", ctx.DartVersion, ctx.IsARM64)
 
 	// Trace intentionally derives literal arguments from each outgoing call
-	// site's own stack/register setup. Do not run BuildArgRegMasks here: that
-	// whole-binary pass describes callees' incoming Dart calling conventions,
+	// site's own stack/register setup. Do not run BuildCallSiteEvidence here:
+	// that whole-binary pass describes callees' incoming Dart calling conventions,
 	// costs far more than a bounded ffi-trace, and is not evidence for the
 	// arguments of the call site currently being inspected.
 	traceResult, err := ffitrace.Trace(ctx, ffitrace.Options{

@@ -38,7 +38,7 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		return nil, err
 	}
 
-	ctx.BuildArgRegMasks()
+	ctx.BuildCallSiteEvidence()
 
 	info := ctx.Info
 	result := ctx.Result
