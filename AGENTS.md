@@ -439,8 +439,13 @@ Both are necessary: Grep MCP finds the file/line fast, `gh api` gives versioned 
 
 - **ObjectStoreAOTFieldCount**: Must count ALL field macros (RW + CW + FW + LAZY_CORE + LAZY_ISOLATE + LAZY_FFI + LAZY_INTERNAL + LAZY_ASYNC + ARW_AR + ARW_RELAXED), not just RW. Counting only RW → wrong stream position → dispatch table parsed from wrong position → BLR=0.
 - **from() differs between versions**: 2.12.0 ObjectStore::from() = &object_class_, 3.9.2 = &list_class_. IsolateObjectStore::from() is different and NOT used for serialization.
-- **Class ID extraction differs**: 2.x uses LDURH (16-bit, kClassIdTagPos=16), 3.x uses LDUR+UBFX (64-bit, kClassIdTagPos=12).
-- **Dispatch pattern differs**: 2.x uses cid_reg in-place (SUB X0, X0, #imm), 3.x uses LR as temp (SUB X30, X0, #imm).
+- **Class ID extraction differs, boundary 2.19.0**: up to 2.18.0 LDURH / `movzxw` (16-bit,
+  kClassIdTagPos=16); from 2.19.0 LDUR+UBFX / `movl`+`shrl` (kClassIdTagPos=12, size 20) —
+  `Assembler::LoadClassId` @2.18.0 arm64 :1397-1405, @2.19.0 arm64 :1356-1359 + :1341-1346,
+  x64 @2.19.0 :2462-2467.
+- **Dispatch pattern differs, boundary 2.13.0**: 2.10.0/2.12.0 add the selector offset to
+  cid_reg in place (SUB X0, X0, #imm); from 2.13.0 into LR (SUB X30, X0, #imm) —
+  `FlowGraphCompiler::EmitDispatchTableCall` @2.12.0 arm64 :696-709, @2.13.0 :691-709.
 
 ## Never copy the SDK (or any research data) into this repo
 
