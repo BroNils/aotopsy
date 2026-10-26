@@ -44,8 +44,8 @@ func RunDisasmStageX86(
 	elfFuncSyms map[uint64]string,
 ) (*DisasmResult, error) {
 	// See RunDisasmStage: one shared builder for all three call sites. (F-036)
-	vaImage := cluster.CodeImage{CodeVA: codeVA, CodeOff: codeOff}
-	symbolSet, err := BuildSymbolNames(ranges, vaImage, pl, clResult, info, table,
+	codeImage := NewCodeImage(code, codeVA, codeOff, pl, elfFuncSyms)
+	symbolSet, err := BuildSymbolNames(ranges, codeImage.CodeImage, false, pl, clResult, info, table,
 		fmtOpts, info.IsolateData.Data)
 	if err != nil {
 		return nil, err
@@ -79,7 +79,6 @@ func RunDisasmStageX86(
 	unresTHRRecs := make([]disasm.UnresolvedTHRRecord, 0)
 	stringRefRecs := make([]disasm.StringRefRecord, 0)
 
-	codeImage := NewCodeImage(code, codeVA, codeOff, pl, elfFuncSyms)
 	for i := 0; i < n; i++ {
 		r := &ranges[i]
 		fs, ok := codeImage.Slice(*r)

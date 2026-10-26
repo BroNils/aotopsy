@@ -72,8 +72,8 @@ func RunDisasmStage(
 	// call_edges.jsonl, signal.dot and callgraph.dot too -- the signal graph's
 	// IsInterestingCallee filter drops sub_*/0x.. names, so a stub named in
 	// only one of the three builders silently vanished from the graph. (F-036)
-	vaImage := cluster.CodeImage{CodeVA: codeVA, CodeOff: codeOff}
-	symbolSet, err := BuildSymbolNames(ranges, vaImage, pl, clResult, info, table,
+	codeImage := NewCodeImage(code, codeVA, codeOff, pl, elfFuncSyms)
+	symbolSet, err := BuildSymbolNames(ranges, codeImage.CodeImage, true, pl, clResult, info, table,
 		fmtOpts, info.IsolateData.Data)
 	if err != nil {
 		return nil, err
@@ -202,7 +202,6 @@ func RunDisasmStage(
 		err        error
 	}
 
-	codeImage := NewCodeImage(code, codeVA, codeOff, pl, elfFuncSyms)
 	compute := func(r *cluster.CodeRange, out *funcOutput) {
 		fs, ok := codeImage.Slice(*r)
 		if !ok {

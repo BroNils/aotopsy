@@ -33,6 +33,25 @@ import (
 // recovering names without symbols is the whole point of the tool. Currently
 // the Flutter releases from 3.44 on keep symbols in merged_native_libs, which
 // is where the six covered samples come from.
+// An isolate stub is `_iso_stub_<Name>Stub` in all three ELF dialects, as the
+// spellings of the 2.13.0, 2.17.6 and 3.9.2 ground-truth twins show; ours is
+// the bare <Name>. The assembler dialect (<=2.16) agreed on none of them: its
+// Stub_ branch never folded the marker.
+func TestNamesAgreeFoldsIsolateStubsInEveryDialect(t *testing.T) {
+	for _, sym := range []string{
+		"Precompiled_Stub__iso_stub_BuildMethodExtractorStub", // assembler, <=2.16
+		"Stub__iso_stub_BuildMethodExtractorStub",             // scrubbed, 2.17-2.18
+		"stub _iso_stub_BuildMethodExtractorStub",             // prose, >=2.19
+	} {
+		if !NamesAgree("BuildMethodExtractor", sym) {
+			t.Errorf("BuildMethodExtractor vs %q: disagree", sym)
+		}
+		if NamesAgree("BuildGenericMethodExtractor", sym) {
+			t.Errorf("BuildGenericMethodExtractor vs %q: agree", sym)
+		}
+	}
+}
+
 func TestSymtabDifferential(t *testing.T) {
 	requireCompleteCorpus(t)
 	covered := 0

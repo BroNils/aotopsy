@@ -11,7 +11,8 @@ import (
 )
 
 // TestObjectStoreStubFieldsMatchSDK regenerates the committed table from
-// object_store.h and fails on any drift.
+// object_store.h (field indices) and stub_code.cc / OBJECT_STORE_STUB_CODE_LIST
+// (stub names, sdktest.IsolateStubNamesAtTag) and fails on any drift.
 //
 // The table is INDICES into the isolate roots section, so drift is silent and
 // dangerous in a specific way: a shifted index still resolves to a Code, and
@@ -77,10 +78,16 @@ func TestObjectStoreStubFieldsMatchSDK(t *testing.T) {
 			t.Fatalf("%s: from/to not found among %d fields", version, len(names))
 		}
 		sel := names[i0 : i1+1]
+		stubNames, err := sdktest.IsolateStubNamesAtTag(version)
+		if err != nil {
+			t.Fatalf("%s: %v", version, err)
+		}
 		var got []objectStoreStubField
 		for i, n := range sel {
-			if strings.HasSuffix(n, "_stub") {
-				got = append(got, objectStoreStubField{i, n})
+			if name, ok := stubNames[n]; ok {
+				got = append(got, objectStoreStubField{i, n, name})
+			} else if strings.HasSuffix(n, "_stub") {
+				t.Errorf("%s: stub field %s has no StubCode::NameOfStub name", version, n)
 			}
 		}
 		if len(got) != len(want) {
@@ -89,8 +96,7 @@ func TestObjectStoreStubFieldsMatchSDK(t *testing.T) {
 		}
 		for i := range got {
 			if got[i] != want[i] {
-				t.Errorf("%s: entry %d: SDK {%d,%q}, table {%d,%q}",
-					version, i, got[i].Index, got[i].Name, want[i].Index, want[i].Name)
+				t.Errorf("%s: entry %d: SDK %+v, table %+v", version, i, got[i], want[i])
 			}
 		}
 

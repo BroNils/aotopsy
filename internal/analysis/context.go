@@ -184,7 +184,7 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 	if err := sc.RequireCompleteVM(); err != nil {
 		return nil, err
 	}
-	syms, err := BuildSymbolNames(sc.Ranges, sc.Image().CodeImage, sc.Pool, sc.Result, sc.Info,
+	syms, err := BuildSymbolNames(sc.Ranges, sc.Image().CodeImage, sc.IsARM64, sc.Pool, sc.Result, sc.Info,
 		sc.Table, dartfmtOptionsDefault(), sc.Info.IsolateData.Data)
 	if err != nil {
 		return nil, err

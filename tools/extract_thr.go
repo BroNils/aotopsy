@@ -2839,8 +2839,11 @@ func writeStubTables() int {
 // --- ObjectStore stub-field table generation ---
 
 // runWriteObjectStoreStubs regenerates internal/vmtables/objectstorestubs.go:
-// for every version whose ObjectStoreAOTFieldCount is committed, the index and
-// name of each `RW(Code, <name>_stub)` field inside the serialized root range.
+// for every version whose ObjectStoreAOTFieldCount is committed, the index of
+// each isolate-stub field inside the serialized root range, its field name and
+// the stub's SDK name (sdktest.IsolateStubNamesAtTag: StubCode::NameOfStub's
+// OBJECT_STORE_STUB_CODE_LIST + MATCH spelling). A `*_stub` field in the range
+// with no SDK name is an error, not a skip.
 //
 // This is the only route to an isolate stub's name. Their Code objects have a
 // null owner, so the owner walk and the type-testing-stub namer both find
@@ -2860,8 +2863,8 @@ func runWriteObjectStoreStubs() int {
 	versions := snapshot.SupportedVersions()
 
 	type entry struct {
-		idx  int
-		name string
+		idx         int
+		field, name string
 	}
 	byVersion := map[string][]entry{}
 	recordFieldNamesIndex := map[string]int{}
@@ -2881,10 +2884,17 @@ func runWriteObjectStoreStubs() int {
 			failed = append(failed, fmt.Sprintf("%s: field count %d != committed %d", v, len(names), wantCount))
 			continue
 		}
+		stubNames, err := sdktest.IsolateStubNamesAtTag(v)
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", v, err))
+			continue
+		}
 		var es []entry
 		for i, n := range names {
-			if strings.HasSuffix(n, "_stub") {
-				es = append(es, entry{i, n})
+			if name, ok := stubNames[n]; ok {
+				es = append(es, entry{i, n, name})
+			} else if strings.HasSuffix(n, "_stub") {
+				failed = append(failed, fmt.Sprintf("%s: stub field %s has no StubCode::NameOfStub name", v, n))
 			}
 			if n == "record_field_names" {
 				recordFieldNamesIndex[v] = i
@@ -2906,11 +2916,13 @@ func runWriteObjectStoreStubs() int {
 
 package vmtables
 
-// objectStoreStubField is one ` + "`RW(Code, <name>_stub)`" + ` entry in the
-// isolate roots section: its index among the serialized ObjectStore fields,
-// and the field's name.
+// objectStoreStubField is one isolate-stub Code field in the isolate roots
+// section: its index among the serialized ObjectStore fields, the field's name,
+// and the stub's name as StubCode::NameOfStub spells it (without the
+// ` + "`_iso_stub_`" + ` prefix and ` + "`Stub`" + ` suffix).
 type objectStoreStubField struct {
 	Index int
+	Field string
 	Name  string
 }
 
@@ -2929,7 +2941,7 @@ var objectStoreStubFields = map[string][]objectStoreStubField{
 		}
 		fmt.Fprintf(&b, "\t%q: {\n", v)
 		for _, e := range es {
-			fmt.Fprintf(&b, "\t\t{%d, %q},\n", e.idx, e.name)
+			fmt.Fprintf(&b, "\t\t{%d, %q, %q},\n", e.idx, e.field, e.name)
 		}
 		b.WriteString("\t},\n")
 	}

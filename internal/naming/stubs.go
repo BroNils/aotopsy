@@ -18,10 +18,20 @@ import (
 	"aotopsy/internal/vmtables"
 )
 
+// VMStub is one named stub of the VM snapshot: where it loads, its name, and
+// its instructions.
+type VMStub struct {
+	VA   uint64
+	Name string
+	// Code is the stub's range in the VM instructions image, the whole range
+	// or nil when the image does not hold all of it.
+	Code []byte
+}
+
 // BuildVMStubSymbols parses the VM-isolate snapshot region (info.VmData,
 // a separate stream from the app's own isolate snapshot -- see
-// ARCHITECTURE.md's "Stub naming" section) and returns a VA->name map for
-// stub Code objects with a known name (vmtables.VMStubNames). The VM
+// ARCHITECTURE.md's "Stub naming" section) and returns the stub Code objects
+// with a known name (vmtables.VMStubNames), in address order. The VM
 // isolate's Code cluster order matches VM_STUB_CODE_LIST's macro
 // expansion order exactly (verified against two real compiled samples:
 // index 0 is always a ~12-byte function, consistent with the trivially
@@ -29,12 +39,12 @@ import (
 // creation-order slice position -- NOT cluster.ResolveCodeRanges' output,
 // which is sorted by PCOffset instead) is named names[i].
 //
-// Returns an empty map (never nil) on any failure or unverified version --
-// this is a best-effort convenience layered on top of the existing
-// stub_<hex>/sub_<hex> fallback, not a required pipeline step.
-func BuildVMStubSymbols(info *snapshot.Info, opts dartfmt.Options) map[uint64]string {
+// Returns nothing on any failure or unverified version -- this is a
+// best-effort convenience layered on top of the existing stub_<hex>/sub_<hex>
+// fallback, not a required pipeline step.
+func BuildVMStubSymbols(info *snapshot.Info, opts dartfmt.Options) []VMStub {
 	debug := os.Getenv("AOTOPSY_DEBUG_VMSTUBS") != ""
-	out := make(map[uint64]string)
+	var out []VMStub
 	if info == nil || !snapshot.IsExactSupportedProfile(info.Version) {
 		if debug {
 			fmt.Fprintln(os.Stderr, "vmstubs: exact supported snapshot profile unavailable")
@@ -83,7 +93,7 @@ func BuildVMStubSymbols(info *snapshot.Info, opts dartfmt.Options) map[uint64]st
 		}
 		return out
 	}
-	_, codeOff, payloadLen, err := snapshot.CodeRegion(info.VmInstructions.Data, info.Version)
+	image, codeOff, payloadLen, err := snapshot.CodeRegion(info.VmInstructions.Data, info.Version)
 	if err != nil {
 		if debug {
 			fmt.Fprintf(os.Stderr, "vmstubs: CodeRegion: %v\n", err)
@@ -133,13 +143,14 @@ func BuildVMStubSymbols(info *snapshot.Info, opts dartfmt.Options) map[uint64]st
 		return out
 	}
 
-	im := cluster.CodeImage{CodeVA: codeVA, CodeOff: codeOff}
+	im := cluster.CodeImage{Code: image, CodeVA: codeVA, CodeOff: codeOff}
 	for i, r := range sorted {
 		funcVA, ok := im.FuncVA(r)
 		if !ok {
 			continue
 		}
-		out[funcVA] = names[i]
+		code, _, _ := im.SliceExact(r)
+		out = append(out, VMStub{VA: funcVA, Name: names[i], Code: code})
 	}
 	return out
 }

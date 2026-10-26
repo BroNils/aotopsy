@@ -39,11 +39,14 @@ type SymbolNameSet struct {
 // `sub_<pcOffset>` into functions.jsonl, call_edges.jsonl and the signal
 // graph.
 //
-// isolateData may be nil, in which case isolate stubs are not named. Every
-// other input is required.
+// isolateData may be nil, in which case isolate stubs are not named. image
+// must carry the code bytes for the isolate stubs past the ObjectStore roots
+// to be named (VMStubByCode); arm64 is the image's architecture. Every other
+// input is required.
 func BuildSymbolNames(
 	ranges []cluster.CodeRange,
 	image cluster.CodeImage,
+	arm64 bool,
 	pl *naming.PoolLookups,
 	clResult *cluster.Result,
 	info *snapshot.Info,
@@ -113,9 +116,25 @@ func BuildSymbolNames(
 			}
 		}
 	}
-	for va, name := range naming.BuildVMStubSymbols(info, fmtOpts) {
-		out.Names[va] = name
-		out.Stubs[va] = true
+	vmStubs := naming.BuildVMStubSymbols(info, fmtOpts)
+	for _, s := range vmStubs {
+		out.Names[s.VA] = s.Name
+		out.Stubs[s.VA] = true
+	}
+	// The isolate stubs whose ObjectStore field is past to_snapshot(): a Code
+	// with no owner, not named above, whose instructions are a VM stub's.
+	for _, r := range ranges {
+		if r.RefID < 0 || ttsOwnerByCodeRef[r.RefID] != cluster.RefNull {
+			continue
+		}
+		code, va, ok := image.SliceExact(r)
+		if !ok || out.Stubs[va] {
+			continue
+		}
+		if name, ok := naming.VMStubByCode(code, vmStubs, arm64); ok {
+			out.Names[va] = name
+			out.Stubs[va] = true
+		}
 	}
 	for va, name := range naming.BuildDiscardedFunctionSymbols(
 		clResult.Named, info.Version.CIDs, table, pl,
