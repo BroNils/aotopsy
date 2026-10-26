@@ -712,6 +712,9 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 	// A register-offset operand reads memory at base + scaled index + disp;
 	// taking it for `[base, #disp]` (as this did) read the wrong address.
 	if _, indexed := parseMemIndex(tok); indexed {
+		if expr, ok := charCodeSymbolLoad(fir, s, tok); ok {
+			return expr
+		}
 		return "*" + addressExpr(fir, s, tok)
 	}
 	baseExpr := s.lookupReg(base)
