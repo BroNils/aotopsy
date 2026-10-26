@@ -214,7 +214,7 @@ func TestX64Int3EndsTheBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fir := BuildX86IR("f", "3.9.2", insts, gtFacts.cc("3.9.2", false))
+	fir := BuildX86IR("f", "3.9.2", true, insts, gtFacts.cc("3.9.2", false))
 	if len(fir.Blocks) != 2 || len(fir.Blocks[0].Succs) != 0 || !fir.Blocks[0].IsTerm {
 		t.Fatalf("int3 did not end the block: %+v", fir.Blocks)
 	}

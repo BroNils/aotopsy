@@ -43,6 +43,8 @@ type binaryFacts struct {
 	thread bool
 	// pool is the object pool's display by index.
 	pool map[int]string
+	// compressed is the snapshot's DART_COMPRESSED_POINTERS (4-byte slots).
+	compressed bool
 }
 
 func (b binaryFacts) cc(version string, arm64 bool) sdk.RegisterCallingConvention {
@@ -98,7 +100,7 @@ func emitA64Sym(t *testing.T, version string, base uint64, symbols map[uint64]st
 // emitA64With is emitA64 with what the binary says about its symbols/classes.
 func emitA64With(t *testing.T, version string, base uint64, facts binaryFacts, words ...uint32) string {
 	t.Helper()
-	return facts.emit(BuildARM64IR("f", version, false, a64(t, base, words...), facts.cc(version, true)))
+	return facts.emit(BuildARM64IR("f", version, facts.compressed, a64(t, base, words...), facts.cc(version, true)))
 }
 
 // emitX64 lifts and emits x86_64 bytes as a function at base.
@@ -114,5 +116,5 @@ func emitX64With(t *testing.T, version string, base uint64, facts binaryFacts, c
 	if err != nil {
 		t.Fatal(err)
 	}
-	return facts.emit(BuildX86IR("f", version, insts, facts.cc(version, false)))
+	return facts.emit(BuildX86IR("f", version, facts.compressed, insts, facts.cc(version, false)))
 }

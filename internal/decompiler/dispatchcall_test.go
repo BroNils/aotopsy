@@ -284,7 +284,7 @@ func TestX64DispatchCallRecoveryFromDecodedNegativeDisplacement(t *testing.T) {
 	if !ok {
 		t.Fatal("missing x86 calling convention")
 	}
-	fir := BuildX86IR("dispatch", "3.12.2", insts, cc)
+	fir := BuildX86IR("dispatch", "3.12.2", true, insts, cc)
 	annotateDispatchCalls(fir)
 	if len(fir.Blocks) != 1 || len(fir.Blocks[0].Instrs) != 1 {
 		t.Fatalf("unexpected IR shape: %+v", fir.Blocks)

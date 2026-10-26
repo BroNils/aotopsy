@@ -49,7 +49,7 @@ func DecodeX86Range(data []byte, baseVA uint64) ([]x86.Decoded, error) {
 // internal/disasm.BuildCFG (kept as a local, simpler implementation since
 // x86 instructions are variable-length and carry structured Args, unlike
 // ARM64's fixed 4-byte raw-encoding approach).
-func BuildX86IR(name, dartVersion string, insts []x86.Decoded, cc sdk.RegisterCallingConvention) *FuncIR {
+func BuildX86IR(name, dartVersion string, compressedPointers bool, insts []x86.Decoded, cc sdk.RegisterCallingConvention) *FuncIR {
 	if len(insts) == 0 {
 		fir := newFuncIR(name, 0)
 		fir.DartVersion = dartVersion
@@ -57,6 +57,8 @@ func BuildX86IR(name, dartVersion string, insts []x86.Decoded, cc sdk.RegisterCa
 	}
 	fir := newFuncIR(name, insts[0].VA)
 	fir.DartVersion = dartVersion
+	fir.CompressedPointers = compressedPointers
+	fir.SmiStoreReg, _ = sdk.SmiConstantStoreReg(dartVersion, sdk.ArchX86)
 	fir.ArgRegs = append([]string(nil), cc.GPRNames...)
 	if callCC, ok := sdk.DartRegisterCallingConvention(dartVersion, false); ok {
 		fir.CallArgRegs = callCC.GPRNames
@@ -239,6 +241,12 @@ func liftX86Instr(in x86.Decoded, k branchKind, tgt uint64, hasTgt bool, prev *x
 		}
 	}
 	ir := Instr{Addr: in.VA, Src: src, PoolIndex: -1}
+	for _, arg := range in.Inst.Args {
+		if _, isMem := arg.(x86asm.Mem); isMem {
+			ir.MemBytes = in.Inst.MemBytes
+			break
+		}
+	}
 	for _, reg := range x86.DstRegsOfInst(in.Inst) {
 		if name := sdk.X86RegName(reg); name != "" {
 			ir.DefRegs = append(ir.DefRegs, name)

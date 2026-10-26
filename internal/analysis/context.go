@@ -703,18 +703,18 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 	}
 
 	var fir *decompiler.FuncIR
+	// Info is nil only for synthetic contexts (ffitrace tests); real analyses
+	// always carry the snapshot profile.
+	compressed := c.Info != nil && c.Info.Version != nil && c.Info.Version.CompressedPointers
 	if c.IsARM64 {
 		insts := disasm.Disassemble(fs.Code, disasm.Options{BaseAddr: fs.VA})
-		// Info is nil only for synthetic contexts (ffitrace tests); real analyses
-		// always carry the snapshot profile.
-		compressed := c.Info != nil && c.Info.Version != nil && c.Info.Version.CompressedPointers
 		fir = decompiler.BuildARM64IR(name, c.DartVersion, compressed, insts, cc)
 	} else {
 		xinsts, err := decompiler.DecodeX86Range(fs.Code, fs.VA)
 		if err != nil {
 			return nil, fmt.Errorf("decode x86 function %s: %w", name, err)
 		}
-		fir = decompiler.BuildX86IR(name, c.DartVersion, xinsts, cc)
+		fir = decompiler.BuildX86IR(name, c.DartVersion, compressed, xinsts, cc)
 	}
 	if ownEvidence {
 		if idx, ok := ownRegisterParams(fir, ci.FixedParamsWithReceiver); ok {

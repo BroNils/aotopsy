@@ -50,6 +50,8 @@ func BuildARM64IR(name, dartVersion string, compressedPointers bool, insts []dis
 	fir.ThreadReg = sdk.ARM64ThreadRegStr
 	fir.NullReg = sdk.ARM64NullRegStr
 	fir.HeapBitsReg, fir.HeapBaseReg, fir.BarrierMaskReg = sdk.ARM64HeapRegisterRoles(dartVersion, compressedPointers)
+	fir.CompressedPointers = compressedPointers
+	fir.SmiStoreReg, _ = sdk.SmiConstantStoreReg(dartVersion, sdk.ArchARM64)
 	fir.StackReg = sdk.ARM64StackRegStr
 	fir.CodeReg = sdk.ARM64CodeRegStr
 	fir.ArgsDescReg = sdk.ARM64ArgsDescStr
@@ -418,7 +420,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 	case "str", "stur":
 		// A pre-index push to the Dart SP is the stack model's (stackmodel.go).
 		if len(ops) >= 2 {
-			line, hasLine := applyStore(fir, s, ops[1], ops[0])
+			line, hasLine := applyStore(fir, s, ops[1], ops[0], 0)
 			return line, hasLine, true
 		}
 		return "", false, true
@@ -458,11 +460,11 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 				return "", false, true
 			}
 			// Store pair: stp src1, src2, [mem] — emit as two stores.
-			line1, handled := applyStore(fir, s, ops[2], ops[0])
+			line1, handled := applyStore(fir, s, ops[2], ops[0], 0)
 			op := parseOperand(ops[2])
 			if op.isMem {
 				memPlus8 := fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+8)
-				line2, _ := applyStore(fir, s, memPlus8, ops[1])
+				line2, _ := applyStore(fir, s, memPlus8, ops[1], 0)
 				if line2 != "" {
 					if line1 != "" {
 						return line1 + "\n" + line2, true, true

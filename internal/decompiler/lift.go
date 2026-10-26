@@ -1034,7 +1034,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			// detection) never triggering applyStore's THR.vm_tag_offset
 			// check for x86_64 at all.
 			if strings.HasPrefix(strings.TrimSpace(ops[0]), "[") {
-				return applyStore(fir, s, ops[0], ops[1])
+				return applyStore(fir, s, ops[0], ops[1], ins.MemBytes)
 			}
 			dst := strings.ToLower(ops[0])
 			// mirrors the ldr/ldur THR-stub-offset check below -- x86_64
@@ -1279,11 +1279,17 @@ const thrStubSentinelPrefix = "__thr_stub:"
 // (silent, no emitted line) or emits an explicit assignment statement to
 // a computed field-access expression (mirroring flutterdec's stur/str
 // handling in apply_other_lift).
-func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string) (string, bool) {
+//
+// memBytes is the width of the memory operand when the instruction text does
+// not carry it through a register operand (Instr.MemBytes), 0 otherwise.
+func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) (string, bool) {
 	op := parseOperand(memTok)
 	valExpr := operandExpr(fir, s, srcTok)
 	if !op.isMem {
 		return "", false
+	}
+	if smi, ok := smiConstantStore(fir, s, op, srcTok, memBytes); ok {
+		valExpr = smi
 	}
 	base := strings.ToLower(op.memBase)
 	if base == fir.ThreadReg && op.hasDisp {
@@ -1388,6 +1394,67 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string) (string, bool)
 		lhs = fieldExpr(baseExpr, 0, dartFieldResolver(fir, s, base))
 	}
 	return fmt.Sprintf("%s = %s;", lhs, valExpr), true
+}
+
+// objectFirstSlotDisp is the smallest field displacement of a tagged object
+// pointer: the header word occupies offsets 0..7 on every supported version
+// (tags, and on 64-bit the identity hash in its upper half), so the first slot
+// is at offset 8, addressed as [obj + 8 - kHeapObjectTag].
+const objectFirstSlotDisp = 8 - sdk.HeapObjectTag
+
+// smiConstantStore renders a constant stored into an object slot as the Smi it
+// is (F-003). The SDK stores a constant Smi with LoadObject(scratch, value) ->
+// LoadImmediate(scratch, ToRawSmi(value)) -- the tagged bits, value << 1 -- and
+// then the store (sdk.SmiConstantStoreReg; x86_64 also stores it as an
+// immediate, sdk.X64DirectSmiStoreBytes). Printing the immediate printed the
+// tagged bits: `l[0] = 21` read `.f15 = 42` and `l[1] = -5`, stored through a
+// 32-bit view, read `.f19 = 4294967286`.
+//
+// Only a store into an object field or element qualifies: the scratch also
+// carries raw immediates to the Dart stack (PushImmediate) and to Thread fields
+// (vm_tag), and the header word is written raw by inline allocation. Field
+// guards, which store a raw cid through TMP, are off in precompiled code
+// (compiler/jit/compiler.cc PrecompilationModeHandler: FLAG_use_field_guards
+// = false). The width must be the slot width, which excludes the byte store of
+// a clamped Uint8 element (str TMP, kUnsignedByte).
+func smiConstantStore(fir *FuncIR, s *LiftState, op operand, srcTok string, memBytes int) (string, bool) {
+	base := strings.ToLower(op.memBase)
+	if base == "" || base == fir.FrameReg || base == fir.StackReg || base == fir.ThreadReg || base == fir.PoolReg {
+		return "", false
+	}
+	if !op.hasDisp || op.memDisp < objectFirstSlotDisp {
+		return "", false
+	}
+	slotBits := 64
+	if fir.CompressedPointers {
+		slotBits = 32
+	}
+	src := strings.ToLower(strings.TrimSpace(srcTok))
+	var raw int64
+	if view, isReg := gprView(src); isReg {
+		if fir.SmiStoreReg == "" || canonReg(src) != fir.SmiStoreReg || int(view.width) != slotBits || view.shift != 0 {
+			return "", false
+		}
+		v, ok := parseImm(s.Regs[fir.SmiStoreReg])
+		if !ok {
+			return "", false
+		}
+		raw = v
+	} else {
+		// `movq [mem], imm32`: StoreObject's MoveImmediate into an 8-byte slot.
+		v, ok := parseImm(src)
+		if !ok || fir.ThreadReg != sdk.X86ThreadRegStr || fir.CompressedPointers || memBytes != sdk.X64DirectSmiStoreBytes {
+			return "", false
+		}
+		raw = v
+	}
+	if slotBits == 32 {
+		raw = int64(int32(uint32(raw))) // a compressed Smi is the sign-extended low word
+	}
+	if raw&sdk.SmiTagMask != 0 {
+		return "", false // not a Smi: the tag bit is set
+	}
+	return strconv.FormatInt(raw>>sdk.SmiTagShift, 10), true
 }
 
 // isSimpleLvalueExpr reports whether expr is plain enough (an

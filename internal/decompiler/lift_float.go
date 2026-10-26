@@ -63,7 +63,7 @@ func applyFloat(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line 
 			// the integer `mov` case does; route those through applyStore
 			// rather than inventing a register named "[rbp-0x30]".
 			if strings.HasPrefix(strings.TrimSpace(ops[0]), "[") {
-				l, h := applyStore(fir, s, ops[0], ops[1])
+				l, h := applyStore(fir, s, ops[0], ops[1], 0)
 				return l, h, true
 			}
 			s.setReg(strings.ToLower(ops[0]), operandExpr(fir, s, ops[1]))

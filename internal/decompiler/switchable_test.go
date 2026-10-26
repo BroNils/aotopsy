@@ -125,7 +125,7 @@ func TestSwitchableCallX64(t *testing.T) {
 		t.Fatal(err)
 	}
 	cc, _ := sdk.DartRegisterCallingConvention("3.9.2", sdk.ArchX86)
-	fir := BuildX86IR("f", "3.9.2", insts, cc)
+	fir := BuildX86IR("f", "3.9.2", true, insts, cc)
 	fir.CallSiteAt = callSites(map[int]CallSite{6: call("foo", 2)})
 	got := EmitPseudocode(fir, func(uint64) (string, bool) { return "", false }, nil).Source
 	if !strings.Contains(got, ".foo(") {

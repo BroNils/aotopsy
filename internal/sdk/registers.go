@@ -399,6 +399,12 @@ const (
 	// raw_offset + kHeapObjectTag, so every field access subtracts/adds 1
 	// to convert between tagged and untagged offsets.
 	HeapObjectTag = 1
+
+	// SmiTagMask and SmiTagShift: a Smi's low bit is kSmiTag = 0 and its value
+	// is the word shifted right by one (SDK @3.9.2 pointer_tagging.h:88-94
+	// kSmiTag = 0, kSmiTagMask = 1, kSmiTagShift = 1; the same enum @2.10.0).
+	SmiTagMask  = 1
+	SmiTagShift = 1
 )
 
 // ClosureEntryPointDisp returns the tagged displacement of the cached entry point

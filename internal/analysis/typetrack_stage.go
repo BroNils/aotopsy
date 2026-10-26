@@ -668,7 +668,7 @@ func runTypeInference(
 			insts := typetrack.DecodeX86Function(funcCode, funcVA)
 			funcInstsX86[name] = insts
 			if _, isInstance := ctx.FuncOwnerClass[name]; hasRegisterCC && codeName.MayUseRegisterCC && isInstance {
-				fir := decompiler.BuildX86IR(name, info.Version.DartVersion, insts, registerCC)
+				fir := decompiler.BuildX86IR(name, info.Version.DartVersion, info.Version.CompressedPointers, insts, registerCC)
 				for _, pos := range decompiler.LiveInArgIndices(fir) {
 					if pos == 0 {
 						ctx.FuncReceiverInRegister[name] = true

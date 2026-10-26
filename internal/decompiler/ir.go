@@ -60,6 +60,11 @@ type Instr struct {
 	// Target per instruction, so a pair cannot be an OpLoadPool). Set only for
 	// an LDP the canonical pool-access extractor resolved, base and index.
 	PoolLoads []PoolLoad
+	// MemBytes is the width of the memory operand, 0 when the instruction has
+	// none or the width is carried by a register operand. Set on x86_64, whose
+	// instruction text does not spell it: `mov [rsi+0x17], 0x2a` is the same
+	// text for a byte, dword and qword store.
+	MemBytes int
 
 	// OpBranch condition classification -- the emitter builds the actual
 	// condition expression at walk time (against the live LiftState), so
@@ -156,6 +161,14 @@ type FuncIR struct {
 	HeapBitsReg    string
 	HeapBaseReg    string
 	BarrierMaskReg string
+
+	// CompressedPointers: object slots are 4 bytes (DART_COMPRESSED_POINTERS),
+	// from the snapshot's features string.
+	CompressedPointers bool
+	// SmiStoreReg is the assembler scratch a constant Smi is stored into a heap
+	// object through (sdk.SmiConstantStoreReg); the immediate it holds there is
+	// the tagged value. Empty for an unsupported version.
+	SmiStoreReg string
 
 	// CodeReg holds the current Code object pointer at function entry
 	// (CODE_REG: x24 on ARM64, r12 on x86_64). The prologue derives PP from it
