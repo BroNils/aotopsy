@@ -199,6 +199,20 @@ func joinStates(states []*LiftState) *LiftState {
 			out.RegClass[reg] = cid
 		}
 	}
+	if len(base.ClassIDRegs) > 0 {
+		for reg := range base.ClassIDRegs {
+			agree := true
+			for _, s := range states[1:] {
+				if !s.ClassIDRegs[reg] {
+					agree = false
+					break
+				}
+			}
+			if agree {
+				out.setClassIDReg(reg)
+			}
+		}
+	}
 	// The pending comparison, under the same all-predecessors-agree rule.
 	//
 	// It was simply not carried: joinStates built a fresh state with only
@@ -211,8 +225,9 @@ func joinStates(states []*LiftState) *LiftState {
 	out.LastCmp = base.LastCmp
 	out.CmpBits = base.CmpBits
 	out.CmpKind = base.CmpKind
+	out.CmpIsClassID = base.CmpIsClassID
 	for _, s := range states[1:] {
-		if !s.HasCmp || s.LastCmp != out.LastCmp || s.CmpBits != out.CmpBits || s.CmpKind != out.CmpKind {
+		if !s.HasCmp || s.LastCmp != out.LastCmp || s.CmpBits != out.CmpBits || s.CmpKind != out.CmpKind || s.CmpIsClassID != out.CmpIsClassID {
 			out.clearCmp()
 			break
 		}
@@ -273,6 +288,7 @@ func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, phis ma
 			for _, r := range phis[bi] {
 				in.Regs[r] = joinPhiName(bi, r)
 				delete(in.RegClass, r)
+				delete(in.ClassIDRegs, r)
 			}
 			in.Pool = pool
 			out := in.Clone()
@@ -344,7 +360,7 @@ func liftStatesEqual(a, b *LiftState) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if !regsEqual(a.Regs, b.Regs) || len(a.RegClass) != len(b.RegClass) {
+	if !regsEqual(a.Regs, b.Regs) || len(a.RegClass) != len(b.RegClass) || len(a.ClassIDRegs) != len(b.ClassIDRegs) {
 		return false
 	}
 	for reg, cid := range a.RegClass {
@@ -352,10 +368,15 @@ func liftStatesEqual(a, b *LiftState) bool {
 			return false
 		}
 	}
+	for reg := range a.ClassIDRegs {
+		if !b.ClassIDRegs[reg] {
+			return false
+		}
+	}
 	if a.HasCmp != b.HasCmp {
 		return false
 	}
-	return !a.HasCmp || (a.LastCmp == b.LastCmp && a.CmpBits == b.CmpBits && a.CmpKind == b.CmpKind)
+	return !a.HasCmp || (a.LastCmp == b.LastCmp && a.CmpBits == b.CmpBits && a.CmpKind == b.CmpKind && a.CmpIsClassID == b.CmpIsClassID)
 }
 
 func regsEqual(a, b map[string]string) bool {
@@ -391,9 +412,15 @@ func (e *emitter) seedFromFixpoint(id int) {
 			e.state.RegClass[reg] = cid
 		}
 	}
+	for reg := range st.ClassIDRegs {
+		if _, known := e.state.Regs[reg]; !known {
+			e.state.setClassIDReg(reg)
+		}
+	}
 	// Additive here too: only supply a comparison the walk does not
 	// already have, so the emission's own path value always wins.
 	if !e.state.HasCmp && st.HasCmp {
 		e.state.setCmp(st.LastCmp[0], st.LastCmp[1], true, st.CmpBits, st.CmpKind)
+		e.state.CmpIsClassID = st.CmpIsClassID
 	}
 }

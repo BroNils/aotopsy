@@ -157,7 +157,59 @@ func tagWordClassID(fir *FuncIR, mnemonic, lhs, amount string, bits int64) (stri
 	return obj, ok
 }
 
-var taggedClassIDRe = regexp.MustCompile(`^\(?\(?(classId\(.+\)) (?:<< 1|\+ (classId\(.+\)))\)?(?: & 0xffffffff\))?$`)
+// isClassIDExpr reports whether s is a single balanced `classId(...)` call.
+func isClassIDExpr(s string) bool {
+	if !strings.HasPrefix(s, "classId(") || !strings.HasSuffix(s, ")") {
+		return false
+	}
+	return matchingParen(s[len("classId"):]) == len(s)-len("classId")-1
+}
+
+// untagClassIDExpr unwraps a Smi-tagged classId expression (`classId(x) << 1`
+// or `classId(x) + classId(x)`, with optional `.toSigned(32)` or `& 0xffffffff`
+// wrappers) back to `classId(x)`. Dart class IDs fit in 16..20 unsigned bits
+// across all versions, so doubling and halving never overflows 32/64-bit ints.
+func untagClassIDExpr(expr string) (string, bool) {
+	s := strings.TrimSpace(expr)
+	for {
+		if len(s) >= 2 && s[0] == '(' && matchingParen(s) == len(s)-1 {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+			continue
+		}
+		if cut, ok := strings.CutSuffix(s, ".toSigned(32)"); ok {
+			s = strings.TrimSpace(cut)
+			continue
+		}
+		if cut, ok := strings.CutSuffix(s, " & 0xffffffff"); ok {
+			s = strings.TrimSpace(cut)
+			continue
+		}
+		break
+	}
+	if cut, ok := strings.CutSuffix(s, " << 1"); ok {
+		inner := strings.TrimSpace(cut)
+		for len(inner) >= 2 && inner[0] == '(' && matchingParen(inner) == len(inner)-1 {
+			inner = strings.TrimSpace(inner[1 : len(inner)-1])
+		}
+		if isClassIDExpr(inner) {
+			return inner, true
+		}
+	}
+	if lhs, rhs, ok := splitTopLevelBinary(s, " + "); ok {
+		l := strings.TrimSpace(lhs)
+		r := strings.TrimSpace(rhs)
+		for len(l) >= 2 && l[0] == '(' && matchingParen(l) == len(l)-1 {
+			l = strings.TrimSpace(l[1 : len(l)-1])
+		}
+		for len(r) >= 2 && r[0] == '(' && matchingParen(r) == len(r)-1 {
+			r = strings.TrimSpace(r[1 : len(r)-1])
+		}
+		if l == r && isClassIDExpr(l) {
+			return l, true
+		}
+	}
+	return "", false
+}
 
 // foldTaggedClassIDCompare turns a compare of a Smi-tagged class id against a
 // tagged constant -- `classId(x) << 1 == 340` from LoadTaggedClassIdMayBeSmi
@@ -168,11 +220,11 @@ func foldTaggedClassIDCompare(a, b string) (string, string) {
 	if !ok || v%2 != 0 {
 		return a, b
 	}
-	m := taggedClassIDRe.FindStringSubmatch(strings.TrimSpace(a))
-	if m == nil || (m[2] != "" && m[2] != m[1]) {
+	cidExpr, ok := untagClassIDExpr(a)
+	if !ok {
 		return a, b
 	}
-	return m[1], strconv.FormatInt(v/2, 10)
+	return cidExpr, strconv.FormatInt(v/2, 10)
 }
 
 // shiftAmount parses an ARM64 shift suffix like "lsl #16".

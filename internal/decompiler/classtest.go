@@ -19,20 +19,37 @@ import (
 // does not identify T. The names are facts read from the class table.
 
 var (
-	// ((classId(x) - lo) & MASK) > ((n) & MASK), with or without the
-	// redundant parentheses the pretty printer may drop.
-	// The operand is any expression (`x1`, `(arg0.f75 & 0xffffffff)`, ...).
-	reCIDRangeOutside = regexp.MustCompile(`^\(*classId\((.+)\) - (\d+)\)* & 0x[f]+\)+ > \(*(\d+)\)* & 0x[f]+\)+$`)
-	reCIDEqual        = regexp.MustCompile(`^classId\((.+)\) (==|!=) (\d+)$`)
+	// ((X - lo) & MASK) >|<= ((n) & MASK), with or without the redundant
+	// parentheses the pretty printer may drop. X is `classId(obj)` or, when
+	// cmpIsClassID is true, a frame slot / local identifier (`local_m8`)
+	// snapshotted as holding a classId at the compare site.
+	reCIDRange = regexp.MustCompile(`^\(*(.+?) - (\d+)\)* & 0x[f]+\)+ (>|<=) \(*(\d+)\)* & 0x[f]+\)+$`)
+	reCIDCmp   = regexp.MustCompile(`^(.+?) (==|!=|<|<=|>|>=) (\d+)$`)
 )
 
-func annotateClassIDCondition(f *FuncIR, cond string) string {
+// resolveClassIDSubject extracts the object label when expr is `classId(obj)`
+// or (when cmpIsClassID was proven at the compare instruction) a frame slot.
+func resolveClassIDSubject(cmpIsClassID bool, expr string) (subject string, ok bool) {
+	if isClassIDExpr(expr) {
+		return expr[len("classId(") : len(expr)-1], true
+	}
+	if cmpIsClassID && isFrameSlotName(expr) {
+		return expr, true
+	}
+	return "", false
+}
+
+func annotateClassIDCondition(f *FuncIR, cmpIsClassID bool, cond string) string {
 	if f == nil || f.ClassNameForCID == nil {
 		return cond
 	}
-	if m := reCIDRangeOutside.FindStringSubmatch(cond); m != nil {
+	if m := reCIDRange.FindStringSubmatch(cond); m != nil {
+		subj, ok := resolveClassIDSubject(cmpIsClassID, m[1])
+		if !ok {
+			return cond
+		}
 		lo, err1 := strconv.Atoi(m[2])
-		span, err2 := strconv.Atoi(m[3])
+		span, err2 := strconv.Atoi(m[4])
 		if err1 != nil || err2 != nil || span < 0 {
 			return cond
 		}
@@ -40,9 +57,16 @@ func annotateClassIDCondition(f *FuncIR, cond string) string {
 		if first == "" || last == "" {
 			return cond
 		}
-		return fmt.Sprintf("%s /* %s outside cid %d..%d: %s */", cond, m[1], lo, lo+span, cidSpanLabel(first, last))
+		rel := "outside"
+		if m[3] == "<=" {
+			rel = "in"
+		}
+		return fmt.Sprintf("%s /* %s %s cid %d..%d: %s */", cond, subj, rel, lo, lo+span, cidSpanLabel(first, last))
 	}
-	if m := reCIDEqual.FindStringSubmatch(cond); m != nil {
+	if m := reCIDCmp.FindStringSubmatch(cond); m != nil {
+		if _, ok := resolveClassIDSubject(cmpIsClassID, m[1]); !ok {
+			return cond
+		}
 		cid, err := strconv.Atoi(m[3])
 		if err != nil {
 			return cond

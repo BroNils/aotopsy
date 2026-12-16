@@ -372,9 +372,16 @@ func (s *LiftState) setReg(dst, val string) {
 		old = key
 	}
 	val = writeRegView(dst, old, val)
+	if len(s.ClassIDRegs) > 0 {
+		delete(s.ClassIDRegs, key)
+	}
+	if isClassIDExpr(val) {
+		s.setClassIDReg(key)
+	}
 	if len(val) > maxForwardedExprLen {
 		if s.spillSeq == nil {
 			delete(s.Regs, key)
+			delete(s.ClassIDRegs, key)
 			return
 		}
 		*s.spillSeq++

@@ -789,8 +789,8 @@ func (e *emitter) buildCondition(ins Instr) (Condition, bool) {
 	case "cmp":
 		c, ok := flagCondition(e.state, ins.CondCode)
 		if ok {
-			c.Pos = annotateClassIDCondition(e.fir, c.Pos)
-			c.Neg = annotateClassIDCondition(e.fir, c.Neg)
+			c.Pos = annotateClassIDCondition(e.fir, e.state.CmpIsClassID, c.Pos)
+			c.Neg = annotateClassIDCondition(e.fir, e.state.CmpIsClassID, c.Neg)
 		}
 		return c, ok
 	case "eqz", "nez":

@@ -592,6 +592,7 @@ func (e *emitter) enterJoinBlock(id int) {
 		name := joinPhiName(id, r)
 		e.state.Regs[r] = name
 		delete(e.state.RegClass, r)
+		delete(e.state.ClassIDRegs, r)
 		e.phiUsed[name] = true
 	}
 }

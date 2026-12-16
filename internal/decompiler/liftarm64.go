@@ -305,6 +305,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			width, ok2 := parseImm(ops[3])
 			if !ok1 || !ok2 || width <= 0 || lsb < 0 || lsb+width > 64 {
 				delete(s.Regs, canonReg(dst))
+				delete(s.ClassIDRegs, canonReg(dst))
 				return "", false, true
 			}
 			src := operandExpr(fir, s, ops[1])
@@ -316,6 +317,12 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 						s.setReg(dst, fmt.Sprintf("classId(%s)", base))
 						return "", false, true
 					}
+				}
+			}
+			if (mnemonic == "sbfx" || mnemonic == "ubfx") && lsb == 1 && width >= 21 {
+				if cidExpr, ok := untagClassIDExpr(src); ok {
+					s.setReg(dst, cidExpr)
+					return "", false, true
 				}
 			}
 			s.setReg(dst, bitfieldExpr(mnemonic, s.lookupReg(dst), src, lsb, width, regBits(dst)))
@@ -347,6 +354,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			lsb, ok := parseImm(ops[3])
 			if !ok {
 				delete(s.Regs, canonReg(dst))
+				delete(s.ClassIDRegs, canonReg(dst))
 				return "", false, true
 			}
 			hi, lo := operandExpr(fir, s, ops[1]), operandExpr(fir, s, ops[2])

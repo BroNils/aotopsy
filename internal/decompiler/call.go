@@ -338,6 +338,7 @@ func (e *emitter) clobberReturnReg() {
 		return
 	}
 	delete(e.state.Regs, canonReg(rr))
+	delete(e.state.ClassIDRegs, canonReg(rr))
 }
 
 // isStubCall reports whether a call enters a stub rather than a Dart

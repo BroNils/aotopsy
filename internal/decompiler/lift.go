@@ -28,9 +28,15 @@ type LiftState struct {
 	// wrong field name -- exactly the §2 error this project forbids -- so the
 	// invariant is "clear by default, set only on proof".
 	RegClass map[string]int
-	LastCmp  [2]string
-	HasCmp   bool
-	CmpBits  int // operand width for integer comparison; 0 when unknown/non-integer
+	// ClassIDRegs tracks canonical registers whose current value is a classId
+	// (or `classId - lo` range offset) loaded from a frame spill slot or
+	// computed directly, so annotateClassIDCondition can annotate spilled
+	// class-id comparisons without reading mutable frame slots at branch time.
+	ClassIDRegs  map[string]bool
+	LastCmp      [2]string
+	HasCmp       bool
+	CmpBits      int // operand width for integer comparison; 0 when unknown/non-integer
+	CmpIsClassID bool
 	// CmpKind records which instruction family set the flags (cmpInt,
 	// cmpFloatA64, cmpFloatX64): a condition code means different things
 	// after each. See cond.go.
@@ -125,12 +131,18 @@ func newLiftState(nullReg string) *LiftState {
 func (s *LiftState) Clone() *LiftState {
 	// spillSeq is carried before the copy loop below: it decides whether an
 	// over-long value survives the clone as a name or is dropped.
-	c := &LiftState{Regs: make(map[string]string, len(s.Regs)), Locals: s.Locals, RegClass: make(map[string]int, len(s.RegClass)), LastCmp: s.LastCmp, HasCmp: s.HasCmp, CmpBits: s.CmpBits, CmpKind: s.CmpKind, DivDividend: s.DivDividend, Pool: s.Pool, spillSeq: s.spillSeq}
+	c := &LiftState{Regs: make(map[string]string, len(s.Regs)), Locals: s.Locals, RegClass: make(map[string]int, len(s.RegClass)), LastCmp: s.LastCmp, HasCmp: s.HasCmp, CmpBits: s.CmpBits, CmpIsClassID: s.CmpIsClassID, CmpKind: s.CmpKind, DivDividend: s.DivDividend, Pool: s.Pool, spillSeq: s.spillSeq}
 	for k, v := range s.Regs {
 		c.setReg(k, v)
 	}
 	for k, v := range s.RegClass {
 		c.RegClass[k] = v
+	}
+	if len(s.ClassIDRegs) > 0 {
+		c.ClassIDRegs = make(map[string]bool, len(s.ClassIDRegs))
+		for k := range s.ClassIDRegs {
+			c.ClassIDRegs[k] = true
+		}
 	}
 	if len(s.OutSlots) > 0 {
 		c.OutSlots = make(map[int64]string, len(s.OutSlots))
@@ -173,11 +185,12 @@ func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
 		}
 	}
 	// LastCmp: if both branches agree, keep it; otherwise clear.
-	if taken.HasCmp && fall.HasCmp && taken.LastCmp == fall.LastCmp && taken.CmpBits == fall.CmpBits && taken.CmpKind == fall.CmpKind {
+	if taken.HasCmp && fall.HasCmp && taken.LastCmp == fall.LastCmp && taken.CmpBits == fall.CmpBits && taken.CmpKind == fall.CmpKind && taken.CmpIsClassID == fall.CmpIsClassID {
 		merged.LastCmp = taken.LastCmp
 		merged.HasCmp = true
 		merged.CmpBits = taken.CmpBits
 		merged.CmpKind = taken.CmpKind
+		merged.CmpIsClassID = taken.CmpIsClassID
 	} else {
 		merged.HasCmp = false
 	}
@@ -190,6 +203,11 @@ func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
 			merged.RegClass[reg] = tc
 		}
 	}
+	for reg := range taken.ClassIDRegs {
+		if fall.ClassIDRegs[reg] {
+			merged.setClassIDReg(reg)
+		}
+	}
 	return merged
 }
 
@@ -197,6 +215,7 @@ func (s *LiftState) clearCmp() {
 	s.HasCmp = false
 	s.LastCmp = [2]string{}
 	s.CmpBits = 0
+	s.CmpIsClassID = false
 	s.CmpKind = cmpInt
 }
 
@@ -205,6 +224,7 @@ func (s *LiftState) setCmp(a, b string, ok bool, bits, kind int) {
 	s.LastCmp = [2]string{a, b}
 	s.HasCmp = ok
 	s.CmpBits = bits
+	s.CmpIsClassID = false
 	s.CmpKind = kind
 }
 
@@ -302,6 +322,11 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string) {
 	if op.hasDisp {
 		disp = op.memDisp
 	}
+	if strings.ToLower(op.memBase) == fir.FrameReg && op.hasDisp {
+		if v, ok := s.Regs[localName(op.memDisp)]; ok && isClassIDExpr(v) {
+			s.setClassIDReg(dst)
+		}
+	}
 	if fir.hasReceiverStackSlot && fir.ReceiverClassID > 0 &&
 		strings.ToLower(op.memBase) == fir.stackParamBase && disp == fir.receiverStackSlot {
 		s.setRegClass(dst, fir.ReceiverClassID)
@@ -320,12 +345,51 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string) {
 	}
 }
 
-// clearRegClass drops the tracked class of reg (canonical physical register).
-func (s *LiftState) clearRegClass(reg string) {
-	if reg == "" || len(s.RegClass) == 0 {
+// setClassIDReg marks canonical physical register reg as currently holding a
+// classId (or `classId - lo` range offset) value.
+func (s *LiftState) setClassIDReg(reg string) {
+	if reg == "" {
 		return
 	}
-	delete(s.RegClass, canonReg(reg))
+	if s.ClassIDRegs == nil {
+		s.ClassIDRegs = make(map[string]bool)
+	}
+	s.ClassIDRegs[canonReg(reg)] = true
+}
+
+// isClassIDOperand reports whether opTok currently holds a classId (or
+// `classId - lo`) value in s at the moment of a compare instruction.
+func isClassIDOperand(fir *FuncIR, s *LiftState, opTok string) bool {
+	if s == nil {
+		return false
+	}
+	op := parseOperand(opTok)
+	if !op.isMem {
+		if isRegisterToken(op.raw) {
+			return s.ClassIDRegs[canonReg(op.raw)]
+		}
+		return false
+	}
+	if fir != nil && strings.ToLower(op.memBase) == fir.FrameReg && op.hasDisp {
+		if _, indexed := parseMemIndex(opTok); !indexed {
+			return isClassIDExpr(s.Regs[localName(op.memDisp)])
+		}
+	}
+	return false
+}
+
+// clearRegClass drops the tracked class of reg (canonical physical register).
+func (s *LiftState) clearRegClass(reg string) {
+	if reg == "" {
+		return
+	}
+	c := canonReg(reg)
+	if len(s.RegClass) > 0 {
+		delete(s.RegClass, c)
+	}
+	if len(s.ClassIDRegs) > 0 {
+		delete(s.ClassIDRegs, c)
+	}
 }
 
 // setRegClass records reg (canonical physical register) as holding class cid.
@@ -807,6 +871,10 @@ func isStableSlotValue(v string) bool {
 	if _, ok := parseImm(v); ok || isObjectLiteralExpr(v) {
 		return true
 	}
+	if isClassIDExpr(v) {
+		inner := v[len("classId(") : len(v)-1]
+		return isStableSlotValue(inner)
+	}
 	return stableIdentRe.MatchString(v)
 }
 
@@ -1079,7 +1147,15 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 		// rbx - 60 (the x64 cid-range test), not the field rbx.m60 it printed,
 		// and `lea r, [v+v*1]` (compressed BoxInt64's SmiTag) is v + v.
 		if len(ops) >= 2 {
-			s.setReg(strings.ToLower(ops[0]), addressExpr(fir, s, ops[1]))
+			dst := strings.ToLower(ops[0])
+			memOp := parseOperand(ops[1])
+			_, indexed := parseMemIndex(ops[1])
+			srcIsCID := memOp.isMem && memOp.hasDisp && memOp.memDisp < 0 && !indexed &&
+				isRegisterToken(memOp.memBase) && s.ClassIDRegs[canonReg(memOp.memBase)]
+			s.setReg(dst, addressExpr(fir, s, ops[1]))
+			if srcIsCID {
+				s.setClassIDReg(dst)
+			}
 		}
 		return "", false
 	case "mov", "movz":
@@ -1107,12 +1183,16 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 					}
 				}
 			}
+			srcIsCID := isRegisterToken(ops[1]) && s.ClassIDRegs[canonReg(ops[1])]
 			if v, ok := gprView(dst); ok && v.zeroExtendWrite && parseOperand(ops[1]).isMem && mnemonic == "mov" {
 				// `mov eax, [m]` loads a 32-bit field and zero-extends it: the
 				// field already is the 64-bit value (see the ARM64 LDR case).
 				s.setReg(canonReg(dst), operandExpr(fir, s, ops[1]))
 			} else {
 				s.setReg(dst, operandExpr(fir, s, ops[1]))
+			}
+			if srcIsCID {
+				s.setClassIDReg(dst)
 			}
 			// A register-to-register move carries the source's tracked class to
 			// the destination (the class was cleared for dst just before this).
@@ -1134,6 +1214,12 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			if isPointerDecompression(fir, mnemonic, ops[2], shiftTok) {
 				s.setReg(dst, operandExpr(fir, s, ops[1]))
 				break
+			}
+			srcIsCID := false
+			if mnemonic == "sub" && len(ops) == 3 && isRegisterToken(ops[1]) && s.ClassIDRegs[canonReg(ops[1])] {
+				if imm, ok := parseImm(ops[2]); ok && imm > 0 {
+					srcIsCID = true
+				}
 			}
 			lhs := operandExpr(fir, s, ops[1])
 			rhs := operandExpr(fir, s, ops[2])
@@ -1161,11 +1247,20 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				break
 			}
 			s.setReg(dst, simplifyBinExpr(mnemonic, lhs, rhs))
+			if srcIsCID {
+				s.setClassIDReg(dst)
+			}
 		} else if len(ops) == 2 {
 			// x86 two-operand form: dst is also the first source.
 			dst := strings.ToLower(ops[0])
 			if isPointerDecompression(fir, mnemonic, ops[1], "") {
 				break // dst already holds the compressed pointer
+			}
+			srcIsCID := false
+			if mnemonic == "sub" && isRegisterToken(dst) && s.ClassIDRegs[canonReg(dst)] {
+				if imm, ok := parseImm(ops[1]); ok && imm > 0 {
+					srcIsCID = true
+				}
 			}
 			lhs := s.lookupReg(dst)
 			rhs := operandExpr(fir, s, ops[1])
@@ -1174,6 +1269,9 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				break
 			}
 			s.setReg(dst, simplifyBinExpr(mnemonic, lhs, rhs))
+			if srcIsCID {
+				s.setClassIDReg(dst)
+			}
 		}
 	case "mul", "imul", "and", "orr", "or", "eor", "xor":
 		op := binOpSymbol(mnemonic)
@@ -1236,6 +1334,12 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				s.setReg(dst, fmt.Sprintf("classId(%s)", obj))
 				break
 			}
+			if amount == "1" {
+				if cidExpr, ok := untagClassIDExpr(lhs); ok {
+					s.setReg(dst, cidExpr)
+					break
+				}
+			}
 			s.setReg(dst, fmt.Sprintf("(%s %s %s)", lhs, op, amount))
 		}
 		// The three flag-setting compares. dart-lang/sdk's
@@ -1253,7 +1357,9 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 		if len(ops) >= 2 {
 			rhs, ok := shiftedOperand(fir, s, ops, 1)
 			lhs, rhs := foldTaggedClassIDCompare(operandExpr(fir, s, ops[0]), rhs)
+			isCID := isClassIDOperand(fir, s, ops[0]) || isClassIDExpr(lhs)
 			s.setCmp(lhs, rhs, ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
+			s.CmpIsClassID = isCID
 		}
 	case "test", "tst":
 		// The condition is `(a & b) == 0`, not `a == 0`. Storing [a, "0"]
@@ -1299,7 +1405,9 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 		// e.g. `t1.f23 = local_m8` for the Smi-tagged `version` that SBFIZ had just
 		// produced. Drop the value; an unknown register renders as itself.
 		for _, d := range ins.DefRegs {
-			delete(s.Regs, canonReg(d))
+			c := canonReg(d)
+			delete(s.Regs, c)
+			delete(s.ClassIDRegs, c)
 		}
 	}
 	return "", false
