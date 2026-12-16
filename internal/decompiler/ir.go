@@ -260,6 +260,33 @@ type FuncIR struct {
 	// had a single real argument in ArgRegs[1] with ArgRegs[0] unused.
 	ArgRegIndices []int
 
+	// Incoming stack-parameter layout (F-005), populated by BuildARM64IR /
+	// BuildX86IR from internal/sdk.FirstFramedParamByteOffset and
+	// sdk.FirstFramelessParamByteOffset:
+	//   framed:    [FP + 16], [FP + 24], ...  (both ARM64 and x86_64)
+	//   frameless: [SP + 0], [SP + 8], ... (ARM64); [RSP + 8], [RSP + 16], ... (x64)
+	FirstFramedParamOff    int64 `json:"-"`
+	HasFramedParamOff      bool  `json:"-"`
+	FirstFramelessParamOff int64 `json:"-"`
+	HasFramelessParamOff   bool  `json:"-"`
+
+	// Snapshot arity & calling-convention metadata for stack-parameter recovery
+	// (F-005). KnownFixedParams is num_fixed_parameters (including the implicit
+	// receiver/closure slot) when ParamCountKnown && OptionalParams == 0.
+	KnownFixedParams          int  `json:"-"`
+	HasOptionalParams         bool `json:"-"`
+	HasImplicitReceiver       bool `json:"-"`
+	ParamTypesDroppedImplicit bool `json:"-"`
+	IsStub                    bool `json:"-"`
+	IsFfiTrampoline           bool `json:"-"`
+
+	// Resolved stack-parameter slot mapping populated by EmitPseudocode via
+	// resolveStackParams (cleared on return so FuncIR remains reusable).
+	stackParamBase       string
+	stackParamSlots      map[int64]string
+	receiverStackSlot    int64
+	hasReceiverStackSlot bool
+
 	// ThreadStubOffsets maps a THR-relative byte displacement to the
 	// resolved Dart runtime stub name it holds a cached entry point for
 	// (dart-lang/sdk's CACHED_VM_STUBS_ADDRESSES_LIST in thread.h, e.g.

@@ -97,7 +97,7 @@ func TestCompressedPre218ArmHasThreadNames(t *testing.T) {
 		0xEB1F001F, 0x5400014B, 0xAA1D03EF, 0xA8C179FD, 0xD65F03C0, 0xA9BF09E1, 0xF9421345, 0xD2800004,
 		0xF9410B5E, 0xD63F03C0, 0xD4200000, 0xEB1F003F, 0xCB010003, 0x8B010000, 0x9A80B060, 0x17FFFFF3,
 	)
-	wantIn(t, "2.15 arm64 a % b", got, "return local_24 % local_16;")
+	wantIn(t, "2.15 arm64 a % b", got, "return arg0 % arg1;")
 	for _, junk := range []string{"if (", "push(", "dynamicCall", "THR.f"} {
 		if strings.Contains(got, junk) {
 			t.Errorf("%q left in:\n%s", junk, got)

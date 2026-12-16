@@ -47,6 +47,10 @@ func TestFunctionCallConventionDisposition(t *testing.T) {
 func TestFunctionReceiverDispositionRequiresConsistentMetadata(t *testing.T) {
 	instance := &cluster.NamedObject{HasKindTag: true, IsStatic: false}
 	static := &cluster.NamedObject{HasKindTag: true, IsStatic: true}
+	instanceClosure := &cluster.NamedObject{HasKindTag: true, IsStatic: false, FuncKind: cluster.FunctionKindClosure}
+	implicitClosure := &cluster.NamedObject{HasKindTag: true, IsStatic: false, FuncKind: cluster.FunctionKindImplicitClosure}
+	ffiTrampoline := &cluster.NamedObject{HasKindTag: true, IsStatic: false, FuncKind: cluster.FunctionKindFfiTrampoline}
+	irregexp := &cluster.NamedObject{HasKindTag: true, IsStatic: false, FuncKind: cluster.FunctionKindIrregexp}
 	implicit := &cluster.FuncTypeInfo{HasImplicit: true}
 	nonImplicit := &cluster.FuncTypeInfo{HasImplicit: false}
 
@@ -64,6 +68,10 @@ func TestFunctionReceiverDispositionRequiresConsistentMetadata(t *testing.T) {
 		{"agree-static", static, nonImplicit, true, false},
 		{"conflict-instance-vs-static-signature", instance, nonImplicit, false, false},
 		{"conflict-static-vs-instance-signature", static, implicit, false, false},
+		{"closure-in-instance-method-has-no-this", instanceClosure, implicit, true, false},
+		{"implicit-closure-has-no-this", implicitClosure, implicit, true, false},
+		{"ffi-trampoline-has-no-this", ffiTrampoline, nil, true, false},
+		{"irregexp-has-no-this", irregexp, nil, true, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

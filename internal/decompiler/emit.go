@@ -352,6 +352,29 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 			e.entryParams[canonReg(fir.ArgRegs[ri])] = paramName
 		}
 	}
+	// Stack-passed parameters (F-005): Dart <= 3.3.0 passes all arguments on
+	// the stack, and Dart >= 3.4.3 still uses the stack for closures, generics,
+	// dispatchers, forwarders, tear-offs, and register-CC overflow args.
+	prevStackBase, prevStackSlots := fir.stackParamBase, fir.stackParamSlots
+	prevRecvSlot, prevHasRecvSlot := fir.receiverStackSlot, fir.hasReceiverStackSlot
+	defer func() {
+		fir.stackParamBase, fir.stackParamSlots = prevStackBase, prevStackSlots
+		fir.receiverStackSlot, fir.hasReceiverStackSlot = prevRecvSlot, prevHasRecvSlot
+	}()
+	if spBase, spSlots, spParams, recvSlot, hasRecv := resolveStackParams(fir, len(argRegIdx)); len(spParams) > 0 {
+		fir.stackParamBase = spBase
+		fir.stackParamSlots = spSlots
+		fir.receiverStackSlot = recvSlot
+		fir.hasReceiverStackSlot = hasRecv
+		for _, sp := range spParams {
+			tName := "dynamic"
+			if sp.TypeName != "" {
+				tName = sp.TypeName
+			}
+			argList = append(argList, fmt.Sprintf("%s %s", tName, sp.Name))
+			effectiveParamTypes = append(effectiveParamTypes, sp.TypeName)
+		}
+	}
 	// FPU argument registers are deliberately not seeded. Dart's register CC
 	// chooses GPR vs FPU from per-parameter Representation; a bank index alone
 	// does not identify the corresponding source parameter, and `fpargN` would be

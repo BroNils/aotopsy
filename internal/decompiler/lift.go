@@ -294,11 +294,20 @@ func (s *LiftState) clearWrittenRegClasses(ins Instr) {
 // dst's stale class was already cleared before the instruction, so a load with no
 // resolvable field type correctly leaves it unknown.
 func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string) {
-	if fir.FieldTypeResolver == nil {
+	op := parseOperand(memTok)
+	if !op.isMem {
 		return
 	}
-	op := parseOperand(memTok)
-	if !op.isMem || !op.hasDisp {
+	disp := int64(0)
+	if op.hasDisp {
+		disp = op.memDisp
+	}
+	if fir.hasReceiverStackSlot && fir.ReceiverClassID > 0 &&
+		strings.ToLower(op.memBase) == fir.stackParamBase && disp == fir.receiverStackSlot {
+		s.setRegClass(dst, fir.ReceiverClassID)
+		return
+	}
+	if fir.FieldTypeResolver == nil || !op.hasDisp {
 		return
 	}
 	cid, ok := s.RegClass[canonReg(op.memBase)]
@@ -694,14 +703,19 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 	}
 	base := strings.ToLower(op.memBase)
 	if base == fir.FrameReg && op.hasDisp {
-		name, ok := s.Locals[op.memDisp]
-		if !ok {
-			name = localName(op.memDisp)
+		slotKey := localName(op.memDisp)
+		name, isParam := fir.StackParamAt(base, op.memDisp)
+		if !isParam {
+			if l, ok := s.Locals[op.memDisp]; ok {
+				name = l
+			} else {
+				name = slotKey
+			}
 		}
 		// A spill slot reloaded on the path that stored it holds what was
-		// stored (applyStore records it under the slot's name; a callee never
-		// writes the caller's frame).
-		if v, known := s.Regs[name]; known && isStableSlotValue(v) {
+		// stored (applyStore records it under the slot's local_N key; a callee
+		// never writes the caller's frame).
+		if v, known := s.Regs[slotKey]; known && isStableSlotValue(v) {
 			return v
 		}
 		return name
@@ -796,6 +810,32 @@ func isStableSlotValue(v string) bool {
 	return stableIdentRe.MatchString(v)
 }
 
+// exprMentionsIdent reports whether expr contains ident as a whole identifier
+// token (not as a prefix/suffix of a longer identifier such as arg1 vs arg10).
+func exprMentionsIdent(expr, ident string) bool {
+	if ident == "" || len(expr) < len(ident) {
+		return false
+	}
+	isIdentChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+	}
+	for off := 0; off <= len(expr)-len(ident); {
+		idx := strings.Index(expr[off:], ident)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		leftOK := pos == 0 || !isIdentChar(expr[pos-1])
+		end := pos + len(ident)
+		rightOK := end == len(expr) || !isIdentChar(expr[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = pos + 1
+	}
+	return false
+}
+
 // fieldExpr renders a base+offset expression as a Dart-ish field access,
 // mirroring flutterdec's field_expr (including its "-1 => ._tag"
 // special-case for the Dart object-header/class-id tag field).
@@ -859,6 +899,9 @@ func isPointerDecompression(fir *FuncIR, mnemonic, srcTok, shiftTok string) bool
 func stackSlotExpr(fir *FuncIR, baseReg string, off int64) (string, bool) {
 	if fir.StackReg == "" || baseReg != fir.StackReg {
 		return "", false
+	}
+	if name, ok := fir.StackParamAt(baseReg, off); ok {
+		return name, true
 	}
 	return sdk.StackSlotName(off), true
 }
@@ -1339,12 +1382,42 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 		// (e.g. write_barrier_mask, store_buffer_block). Emit it normally.
 	}
 	if base == fir.FrameReg && op.hasDisp {
-		name, ok := s.Locals[op.memDisp]
-		if !ok {
-			name = localName(op.memDisp)
-			s.Locals[op.memDisp] = name
+		slotKey := localName(op.memDisp)
+		name, isParam := fir.StackParamAt(base, op.memDisp)
+		if !isParam {
+			if l, ok := s.Locals[op.memDisp]; ok {
+				name = l
+			} else {
+				name = slotKey
+				s.Locals[op.memDisp] = name
+			}
+			s.setReg(slotKey, valExpr)
+		} else {
+			// Mutating a stack parameter invalidates cached expressions in
+			// registers or frame spill slots that still reference the old value
+			// under `name`. The source register (if any) now holds the new
+			// parameter value (`name`) rather than an expression mentioning old
+			// `name`, and `slotKey` must not cache a self-referential expr.
+			srcCanon := ""
+			if isRegisterToken(srcTok) {
+				srcCanon = canonReg(srcTok)
+			}
+			for k, v := range s.Regs {
+				if k == slotKey || !exprMentionsIdent(v, name) {
+					continue
+				}
+				if k == srcCanon {
+					s.Regs[k] = name
+				} else {
+					delete(s.Regs, k)
+				}
+			}
+			if exprMentionsIdent(valExpr, name) {
+				delete(s.Regs, slotKey)
+			} else {
+				s.setReg(slotKey, valExpr)
+			}
 		}
-		s.setReg(name, valExpr)
 		return fmt.Sprintf("%s = %s;", name, valExpr), true
 	}
 	// A store through SPREG resolves to a stack slot by REGISTER NAME, so it

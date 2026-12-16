@@ -62,6 +62,8 @@ func BuildARM64IR(name, dartVersion string, compressedPointers bool, insts []dis
 	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
 	fir.FpuReturnReg = sdk.ARM64FpuReturnRegStr
 	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, true)
+	fir.FirstFramedParamOff, fir.HasFramedParamOff = sdk.FirstFramedParamByteOffset(dartVersion, sdk.ArchARM64)
+	fir.FirstFramelessParamOff, fir.HasFramelessParamOff = sdk.FirstFramelessParamByteOffset(dartVersion, sdk.ArchARM64)
 
 	for _, bb := range cfg.Blocks {
 		blk := Block{ID: bb.ID, IsTerm: bb.IsTerm}
@@ -442,10 +444,12 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 				return "", false, true
 			}
 			s.setReg(dst1, operandExpr(fir, s, ops[2]))
+			propagateLoadedFieldClass(fir, s, dst1, ops[2])
 			// Second register gets the next memory location (base+8).
 			if op := parseOperand(ops[2]); op.isMem {
 				memPlus8 := fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+8)
 				s.setReg(dst2, operandExpr(fir, s, memPlus8))
+				propagateLoadedFieldClass(fir, s, dst2, memPlus8)
 			} else {
 				s.setReg(dst2, fmt.Sprintf("*(%s + 8)", operandExpr(fir, s, ops[2])))
 			}

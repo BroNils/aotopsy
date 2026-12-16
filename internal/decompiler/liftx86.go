@@ -80,6 +80,8 @@ func BuildX86IR(name, dartVersion string, compressedPointers bool, insts []x86.D
 	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
 	fir.FpuReturnReg = sdk.X86FpuReturnRegStr
 	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, false)
+	fir.FirstFramedParamOff, fir.HasFramedParamOff = sdk.FirstFramedParamByteOffset(dartVersion, sdk.ArchX86)
+	fir.FirstFramelessParamOff, fir.HasFramelessParamOff = sdk.FirstFramelessParamByteOffset(dartVersion, sdk.ArchX86)
 
 	addrToIdx := make(map[uint64]int, len(insts))
 	for i, in := range insts {

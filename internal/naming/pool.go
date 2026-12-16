@@ -66,6 +66,9 @@ type CodeNameInfo struct {
 	// the per-class allocation stub. See isAllocationStubOwner.
 	IsAllocationStub bool
 
+	// FuncKind is the decoded UntaggedFunction::Kind when kind_tag_ was
+	// captured (FunctionKindUnknown otherwise).
+	FuncKind cluster.FunctionKind
 	// EnclosingFunction is the class-qualified name of the function a closure
 	// was declared inside, from ClosureData.parent_function. Empty for
 	// non-closures. It, not OwnerName, qualifies a closure's displayed name --
@@ -104,6 +107,19 @@ func functionCallConventionDisposition(dartVersion string, owner *cluster.NamedO
 
 func functionReceiverDisposition(owner *cluster.NamedObject, ft *cluster.FuncTypeInfo) (known, implicit bool) {
 	if owner != nil && owner.HasKindTag {
+		switch owner.FuncKind {
+		case cluster.FunctionKindClosure,
+			cluster.FunctionKindImplicitClosure,
+			cluster.FunctionKindFfiTrampoline,
+			cluster.FunctionKindIrregexp,
+			cluster.FunctionKindSignature:
+			// SDK Function::HasThisParameter() (runtime/vm/object.h) is false
+			// for closures, FFI trampolines, irregexp, and signature functions:
+			// a closure inside an instance method has is_static() == false and
+			// ft.HasImplicit == true, yet slot 0 is `_Closure`, not `this` of
+			// the enclosing class.
+			return true, false
+		}
 		known = true
 		implicit = !owner.IsStatic
 	}
@@ -321,6 +337,9 @@ func BuildPoolLookups(result *cluster.Result, ct *snapshot.CIDTable, vmResult *c
 		}
 		// Follow Function→FunctionType chain for parameter count.
 		ci.IsSuspendable = owner.IsSuspendable
+		if owner.HasKindTag {
+			ci.FuncKind = owner.FuncKind
+		}
 		var signature *cluster.FuncTypeInfo
 		if owner.SignatureRefID > 0 {
 			if ft, ok := funcTypeByRef[owner.SignatureRefID]; ok {

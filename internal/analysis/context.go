@@ -832,6 +832,18 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 		}
 	}
 	fir.ArgRegIndices = argRegIndices
+	fir.IsStub = c.StubVAs[payloadVA] || ci.IsAllocationStub
+	fir.IsFfiTrampoline = ci.FuncKind == cluster.FunctionKindFfiTrampoline
+	if ci.ParamCountKnown {
+		if ci.OptionalParams > 0 {
+			fir.HasOptionalParams = true
+		} else if ci.FixedParamsWithReceiver > 0 {
+			fir.KnownFixedParams = ci.FixedParamsWithReceiver
+		}
+	}
+	if ci.ReceiverKnown && ci.HasImplicitReceiver {
+		fir.HasImplicitReceiver = true
+	}
 	// Both tables, not just the stub one. ThreadFieldNames is what
 	// applyStore consults to recognise the vm_tag store that marks an FFI
 	// call target, so leaving it nil disables that detection silently --
@@ -890,8 +902,10 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 		}
 	}
 	if r.RefID >= 0 {
-		if cid, ok := c.Enrichment.ReceiverClassByCode[r.RefID]; ok && cid > 0 {
-			fir.ReceiverClassID = cid
+		if !(ci.ReceiverKnown && !ci.HasImplicitReceiver) {
+			if cid, ok := c.Enrichment.ReceiverClassByCode[r.RefID]; ok && cid > 0 {
+				fir.ReceiverClassID = cid
+			}
 		}
 		if len(c.Enrichment.ClosureParentByFunc) > 0 {
 			ce := cluster.CodeEntry{RefID: r.RefID, OwnerRef: r.OwnerRef, ClusterIndex: r.Index}
@@ -950,6 +964,7 @@ func (c *AnalysisContext) enrichSignatureAndAsync(fir *decompiler.FuncIR, r clus
 					names := c.Enrichment.TypeParams.ParamTypeNames(*ft)
 					if ft.HasImplicit && len(names) > 0 {
 						names = names[1:] // drop the implicit receiver's own type
+						fir.ParamTypesDroppedImplicit = true
 					}
 					fir.ParamTypeNames = names
 					fir.NamedParamNames = c.Enrichment.TypeParams.NamedParamNames(*ft)
@@ -965,14 +980,6 @@ func (c *AnalysisContext) enrichSignatureAndAsync(fir *decompiler.FuncIR, r clus
 		}
 		if resultTypeRef > cluster.RefNull {
 			fir.ReturnType = c.Pool.ExactTypeName(resultTypeRef)
-		}
-	}
-	if len(fir.ParamTypeNames) > 0 {
-		fir.LocalTypeHints = make(map[string]string)
-		for i, tn := range fir.ParamTypeNames {
-			if tn != "" {
-				fir.LocalTypeHints[fmt.Sprintf("arg%d", i)] = tn
-			}
 		}
 	}
 }
