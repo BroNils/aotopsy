@@ -121,14 +121,24 @@ func classIDSlowPath(fir *FuncIR, a, sb *Block, j int) (string, bool) {
 	for _, ins := range code {
 		ApplyOther(fir, s, ins)
 	}
-	m := classIDValueRe.FindStringSubmatch(s.lookupReg(reg))
+	raw := s.lookupReg(reg)
+	tagged := false
+	if untagged, wasSmi := untagSmiExpr(raw); wasSmi {
+		raw, tagged = untagged, true
+	} else {
+		raw, _ = stripMask32(raw)
+	}
+	m := classIDValueRe.FindStringSubmatch(raw)
 	if m == nil {
 		return "", false
 	}
 	if m[3] != "" && m[3] != m[1] {
 		return "", false
 	}
-	object, tagged := canonReg(m[1]), m[2] != "" || m[3] != ""
+	if m[2] != "" || m[3] != "" {
+		tagged = true
+	}
+	object := canonReg(m[1])
 	if !isRegisterToken(m[1]) || !smiTestBranchesTo(a, object, j) {
 		return "", false
 	}

@@ -20,7 +20,8 @@ type ClassHierarchy struct {
 	// Unresolved counts interface/super type refs that could not be turned into a
 	// class id (a ref that is not a Type, or a Type without a class id). Callers
 	// that need a sound relation must treat a non-zero count as "incomplete".
-	Unresolved int
+	Unresolved       int
+	concreteSubtypes map[int][]int
 }
 
 // NewClassHierarchy merges the isolate result with the VM snapshot result (nil
@@ -66,6 +67,7 @@ func NewClassHierarchy(iso, vm *Result) *ClassHierarchy {
 		}
 		h.Parents[cid] = parents
 	}
+	h.buildConcreteSubtypes()
 	return h
 }
 
@@ -111,4 +113,110 @@ func (h *ClassHierarchy) IsSubclassOrImplementor(sub, super int) bool {
 		}
 	}
 	return false
+}
+
+// CommonTypeForCIDRange returns the unique most-specific class id T whose
+// exact set of concrete (non-abstract) subclasses/implementors in the snapshot
+// equals the set of concrete classes in [lo, hi], or (0, false) if none exists
+// or the match is ambiguous.
+//
+// Used to recover typed `on T` catch clauses (e.g. `IndexError..RangeError` ->
+// `RangeError`) on Dart 2.13+ where the precompiler strips handled_types_data.
+func (h *ClassHierarchy) CommonTypeForCIDRange(lo, hi int) (int, bool) {
+	if h == nil || lo > hi || hi-lo > 4096 {
+		return 0, false
+	}
+	var concrete []int
+	for cid := lo; cid <= hi; cid++ {
+		if isAbs, known := h.Abstract[cid]; known && !isAbs {
+			concrete = append(concrete, cid)
+		}
+	}
+	if len(concrete) == 0 {
+		return 0, false
+	}
+	// Candidate types are those that are an ancestor (or self) of every concrete
+	// class in [lo, hi].
+	cand := map[int]bool{concrete[0]: true}
+	for _, a := range h.Ancestors(concrete[0]) {
+		cand[a] = true
+	}
+	for _, cid := range concrete[1:] {
+		next := map[int]bool{}
+		if cand[cid] {
+			next[cid] = true
+		}
+		for _, a := range h.Ancestors(cid) {
+			if cand[a] {
+				next[a] = true
+			}
+		}
+		cand = next
+		if len(cand) == 0 {
+			return 0, false
+		}
+	}
+	// Keep only candidates whose concrete subtypes in the entire snapshot all
+	// fall inside [lo, hi].
+	if h.concreteSubtypes == nil {
+		h.buildConcreteSubtypes()
+	}
+	var matches []int
+	for t := range cand {
+		subs := h.concreteSubtypes[t]
+		if len(subs) == 0 {
+			continue
+		}
+		allIn := true
+		for _, s := range subs {
+			if s < lo || s > hi {
+				allIn = false
+				break
+			}
+		}
+		if allIn {
+			matches = append(matches, t)
+		}
+	}
+	if len(matches) == 0 {
+		return 0, false
+	}
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	// Prefer a unique most-specific match (one that is a subtype of every other
+	// match — e.g. concrete RangeError over a single-implementor interface).
+	best := -1
+	for _, m := range matches {
+		subOfAll := true
+		for _, other := range matches {
+			if !h.IsSubclassOrImplementor(m, other) {
+				subOfAll = false
+				break
+			}
+		}
+		if subOfAll {
+			if best >= 0 {
+				return 0, false
+			}
+			best = m
+		}
+	}
+	if best >= 0 {
+		return best, true
+	}
+	return 0, false
+}
+
+func (h *ClassHierarchy) buildConcreteSubtypes() {
+	h.concreteSubtypes = make(map[int][]int, len(h.Abstract))
+	for cid, isAbs := range h.Abstract {
+		if isAbs {
+			continue
+		}
+		h.concreteSubtypes[cid] = append(h.concreteSubtypes[cid], cid)
+		for _, a := range h.Ancestors(cid) {
+			h.concreteSubtypes[a] = append(h.concreteSubtypes[a], cid)
+		}
+	}
 }

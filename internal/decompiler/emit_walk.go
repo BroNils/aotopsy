@@ -162,59 +162,10 @@ func (e *emitter) emitBlock(id, indent, depth int) {
 	defer delete(e.active, id)
 	defer func() { e.currentBlock = prevBlock }()
 
-	// Real try/catch structuring.
-	//
-	// The brace pair is opened and closed inside THIS invocation, so it is
-	// balanced by construction no matter how the recursion below unfolds --
-	// which is what makes this safe in an emitter that walks control flow
-	// rather than address order, re-emits blocks, and omits paths. Nesting is
-	// guarded by curTryRegion so a region does not re-open inside itself.
-	if ri, ok := e.blockTryRegion[id]; ok && e.curTryRegion != ri+1 {
-		r := e.fir.TryRegions[ri]
-		// Structure the region ONCE per function. The CFG walk reaches a region
-		// from many recursion paths, and opening a real try on each produced 162
-		// try blocks for a single 32-block region in _Timer._runTimers (416
-		// across a 900-function sweep, for 27 regions). Later entries get a
-		// marker instead: the structure is stated once where it reads best, and
-		// subsequent protected code is still identified.
-		if e.tryOpened == nil {
-			e.tryOpened = make(map[int]bool)
-		}
-		if e.tryOpened[ri] {
-			// Once per BLOCK, not per visit: the walk re-emits blocks, and an
-			// undeduplicated marker reached 9194 lines for 27 regions.
-			if e.tryMarked == nil {
-				e.tryMarked = make(map[int]bool)
-			}
-			if !e.tryMarked[id] {
-				e.tryMarked[id] = true
-				e.emit(indent, "// [still in try #%d -> %s at 0x%x]", r.TryIndex, r.CatchClause(), r.HandlerVA)
-			}
-			e.emitBlockBody(id, indent, depth)
-			return
-		}
-		e.tryOpened[ri] = true
-		e.emit(indent, "try {")
-		prevRegion := e.curTryRegion
-		e.curTryRegion = ri + 1 // +1 so zero means "no region"
-		e.emitBlockBody(id, indent+1, depth)
-		e.curTryRegion = prevRegion
-		e.emit(indent, "} %s {", r.CatchClause())
-		// Emit the handler's own code in the catch body. The handler block
-		// is recorded in handlerBlocks so it is not repeated at its natural
-		// CFG position below.
-		if hid, ok := e.fir.BlockByVA(r.HandlerVA); ok {
-			e.emitBlock(hid, indent+1, depth+1)
-			// Mark AFTER emitting so the guard in emitBlock doesn't suppress
-			// the catch-side emission. The natural-position walk will then
-			// skip it.
-			if e.handlerBlocks != nil {
-				e.handlerBlocks[hid] = true
-			}
-		} else {
-			e.emit(indent+1, "// handler at 0x%x (block not recovered)", r.HandlerVA)
-		}
-		e.emit(indent, "}")
+	// Real try/catch structuring (trycatch.go): handles nested tries from
+	// outermost to innermost and emits seeded, typed `on T` catch clauses.
+	if tidx, ok := e.blockTryRegion[id]; ok && e.curTryRegion != tidx+1 {
+		e.emitTryStructured(id, tidx, indent, depth)
 		return
 	}
 
@@ -314,11 +265,12 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 				// No side swap here: the `if (cond) { goto taken; }` fallback
 				// leaves the not-taken path as the code that follows, so the
 				// exact taken condition (with its NaN term) is printed as is.
-				// Check if taken successor can be inlined (only 1 pred = this block, not yet visited)
+				// Check if taken successor can be inlined (only 1 pred = this block, not yet visited,
+				// and inside the current try/catch scope).
 				canInlineTaken := takenID >= 0 && takenID < len(e.fir.Blocks) &&
-					len(e.fir.Blocks[takenID].Preds) == 1 && e.visits[takenID] == 0
+					len(e.fir.Blocks[takenID].Preds) == 1 && e.visits[takenID] == 0 && e.inCurrentTryCatchScope(takenID)
 				canInlineFall := fallID >= 0 && fallID < len(e.fir.Blocks) &&
-					len(e.fir.Blocks[fallID].Preds) == 1 && e.visits[fallID] == 0
+					len(e.fir.Blocks[fallID].Preds) == 1 && e.visits[fallID] == 0 && e.inCurrentTryCatchScope(fallID)
 				// The conditional itself represents both CFG transitions. Record
 				// them from the actual parent before entering either child; child
 				// emission then owns any edges it follows from there.
@@ -340,12 +292,14 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 					e.emitBlock(takenID, indent+1, depth+1)
 					e.emit(indent, "}")
 					if fallID >= 0 {
+						e.noteScopeExit(fallID, e.state)
 						e.emitEdgeMoves(fallID, indent)
 						e.emit(indent, "goto block_%d;", fallID)
 					}
 				} else if takenID >= 0 {
 					// Fall back to goto
 					e.emit(indent, "if (%s) {", cond)
+					e.noteScopeExit(takenID, e.state)
 					e.emitEdgeMoves(takenID, indent+1)
 					e.emit(indent+1, "goto block_%d;", takenID)
 					e.emit(indent, "}")
@@ -464,7 +418,18 @@ func (e *emitter) emitSuccessorOpt(id, indent, depth int, recordEdge bool) {
 	// successor outside the currently open region before the try brace closes.
 	if e.curTryRegion != 0 {
 		want := e.curTryRegion - 1
-		if got, ok := e.blockTryRegion[id]; !ok || got != want {
+		if !e.isBlockInsideTry(id, want) {
+			e.recordTryExit(id, e.state)
+			e.emitEdgeMoves(id, indent)
+			e.emit(indent, "goto block_%d;", id)
+			return
+		}
+	}
+	// Do not let a catch arm inline the post-try continuation; emit a goto and
+	// merge its exit state so the continuation is emitted once after `} catch { }`.
+	if e.catchStopBlocks != nil {
+		if owner := e.catchStopBlocks[id]; owner != nil {
+			owner.mergeState(id, e.state)
 			e.emitEdgeMoves(id, indent)
 			e.emit(indent, "goto block_%d;", id)
 			return

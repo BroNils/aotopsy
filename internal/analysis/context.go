@@ -113,11 +113,13 @@ type DecompileEnrichment struct {
 	FieldNameResolver      func(classID int, byteOffset int64) string
 	ReceiverClassByCode    map[int]int
 	ClosureParentByFunc    map[int]string
-	ExcHandlersByCode      map[int][]cluster.ExceptionHandlerEntry
+	ExcHandlerInfoByCode   map[int]*cluster.ExceptionHandlerInfo
+	ExcHandledTypesByCode  map[int][][]string
 	PcDescByCode           map[int][]cluster.PcDescriptorEntry
 	ParamTypeByCodeIndex   map[int]*cluster.NamedObject
 	ClassNameToID          map[string]int
 	ClassNameForCID        func(cid int) string
+	ClassRangeTypeForCID   func(lo, hi int) string
 	CallSiteAt             func(poolIndex int) (decompiler.CallSite, bool)
 	FieldTypeByClassOffset map[int]map[int64]int
 	ParamFuncTypeByRef     map[int]*cluster.FuncTypeInfo
@@ -486,20 +488,52 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	}
 
 	// Exception handlers + PcDescriptors per Code, for ground-truth try/catch.
-	ehByRef := make(map[int][]cluster.ExceptionHandlerEntry, len(result.ExceptionHandlers))
+	arrayByRef := make(map[int]*cluster.ArrayInfo, len(result.Arrays))
+	for i := range result.Arrays {
+		arrayByRef[result.Arrays[i].RefID] = &result.Arrays[i]
+	}
+	ehByRef := make(map[int]*cluster.ExceptionHandlerInfo, len(result.ExceptionHandlers))
 	for i := range result.ExceptionHandlers {
-		ehByRef[result.ExceptionHandlers[i].RefID] = result.ExceptionHandlers[i].Handlers
+		ehByRef[result.ExceptionHandlers[i].RefID] = &result.ExceptionHandlers[i]
 	}
 	pdByRef := make(map[int][]cluster.PcDescriptorEntry, len(result.PcDescriptors))
 	for i := range result.PcDescriptors {
 		pdByRef[result.PcDescriptors[i].RefID] = result.PcDescriptors[i].Entries
 	}
-	c.Enrichment.ExcHandlersByCode = make(map[int][]cluster.ExceptionHandlerEntry)
+	c.Enrichment.ExcHandlerInfoByCode = make(map[int]*cluster.ExceptionHandlerInfo)
+	c.Enrichment.ExcHandledTypesByCode = make(map[int][][]string)
 	c.Enrichment.PcDescByCode = make(map[int][]cluster.PcDescriptorEntry)
 	for _, ce := range result.Codes {
 		if ce.ExceptionHandlersRef >= 0 {
-			if h, ok := ehByRef[ce.ExceptionHandlersRef]; ok {
-				c.Enrichment.ExcHandlersByCode[ce.RefID] = h
+			if eh, ok := ehByRef[ce.ExceptionHandlersRef]; ok {
+				c.Enrichment.ExcHandlerInfoByCode[ce.RefID] = eh
+				if eh.HandledTypesRef >= 0 {
+					if outer, ok := arrayByRef[eh.HandledTypesRef]; ok && len(outer.ElementRefIDs) > 0 {
+						perHandler := make([][]string, len(outer.ElementRefIDs))
+						anyNonEmpty := false
+						for hi, arrRef := range outer.ElementRefIDs {
+							inner, ok := arrayByRef[arrRef]
+							if !ok || len(inner.ElementRefIDs) == 0 {
+								continue
+							}
+							names := make([]string, len(inner.ElementRefIDs))
+							hasAny := false
+							for ti, tref := range inner.ElementRefIDs {
+								if tn := pl.ExactTypeName(tref); tn != "" {
+									names[ti] = tn
+									hasAny = true
+								}
+							}
+							if hasAny {
+								perHandler[hi] = names
+								anyNonEmpty = true
+							}
+						}
+						if anyNonEmpty {
+							c.Enrichment.ExcHandledTypesByCode[ce.RefID] = perHandler
+						}
+					}
+				}
 			}
 		}
 		if ce.PcDescriptorsRef >= 0 {
@@ -509,15 +543,26 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 		}
 	}
 
+	// Class hierarchy for exact CID-range type recovery (e.g. IndexError..RangeError
+	// -> RangeError in typed `on T` catch clauses on Dart 2.13+ where the
+	// precompiler strips handled_types_data).
+	hierarchy := cluster.NewClassHierarchy(result, nil)
+	classNameForCID := c.Enrichment.ClassNameForCID
+	c.Enrichment.ClassRangeTypeForCID = func(lo, hi int) string {
+		if classNameForCID == nil {
+			return ""
+		}
+		if cid, ok := hierarchy.CommonTypeForCIDRange(lo, hi); ok {
+			return classNameForCID(cid)
+		}
+		return ""
+	}
+
 	// Inline frames: build Code.RefID → inlined function name list from
 	// Code.InlinedFuncsRef (an Array of Function refs), and CodeSourceMap
 	// ref → decoded CodeSourceMapInfo. These populate fir.InlineFrames in
 	// FuncIRFor, restoring the inline frame annotations the old
 	// funcir_builder.go wired before the refactor dropped them.
-	arrayByRef := make(map[int]*cluster.ArrayInfo, len(result.Arrays))
-	for i := range result.Arrays {
-		arrayByRef[result.Arrays[i].RefID] = &result.Arrays[i]
-	}
 	c.Enrichment.CodeSourceMapsByRef = make(map[int]*cluster.CodeSourceMapInfo, len(result.CodeSourceMaps))
 	for i := range result.CodeSourceMaps {
 		c.Enrichment.CodeSourceMapsByRef[result.CodeSourceMaps[i].RefID] = &result.CodeSourceMaps[i]
@@ -760,6 +805,9 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 	fir.FieldNameResolver = c.Enrichment.FieldNameResolver
 	fir.ClassNameToID = c.Enrichment.ClassNameToID
 	fir.ClassNameForCID = c.Enrichment.ClassNameForCID
+	fir.ClassRangeTypeForCID = c.Enrichment.ClassRangeTypeForCID
+	fir.ExceptionReg = sdk.ExceptionObjectReg(c.IsARM64)
+	fir.StackTraceReg = sdk.StackTraceObjectReg(c.IsARM64)
 	fir.CallSiteAt = c.Enrichment.CallSiteAt
 	pairs := c.Enrichment.PairReturns
 	fir.ReturnsPair = pairs[payloadVA]
@@ -929,30 +977,53 @@ func (c *AnalysisContext) wireInlineFrames(fir *decompiler.FuncIR, r cluster.Cod
 	}
 }
 
-// wireTryCatch attaches ground-truth exception-handler + try-region metadata to
-// fir from the per-Code tables, matching the cmd path's construction.
+// wireTryCatch attaches ground-truth exception-handler, exact per-call
+// PcDescriptors try points, and try-region metadata to fir.
 func (c *AnalysisContext) wireTryCatch(fir *decompiler.FuncIR, r cluster.CodeRange) {
-	handlers, ok := c.Enrichment.ExcHandlersByCode[r.RefID]
+	ehInfo, ok := c.Enrichment.ExcHandlerInfoByCode[r.RefID]
+	if !ok || ehInfo == nil || len(ehInfo.Handlers) == 0 {
+		return
+	}
+	funcVA, ok := c.Image().FuncVA(r)
 	if !ok {
 		return
 	}
+	handlers := ehInfo.Handlers
+	handledTypes := c.Enrichment.ExcHandledTypesByCode[r.RefID]
 	fir.ExceptionHandlers = make([]decompiler.ExceptionHandlerEntry, len(handlers))
 	for i, h := range handlers {
+		var types []string
+		if i < len(handledTypes) && len(handledTypes[i]) > 0 {
+			types = handledTypes[i]
+		}
 		fir.ExceptionHandlers[i] = decompiler.ExceptionHandlerEntry{
 			PCOffset:        h.PCOffset,
 			OuterTryIndex:   h.OuterTryIndex,
 			NeedsStacktrace: h.NeedsStacktrace,
 			HasCatchAll:     h.HasCatchAll,
 			IsGenerated:     h.IsGenerated,
+			HandlerVA:       funcVA + uint64(h.PCOffset),
+			HandledTypes:    types,
 		}
 	}
 	entries, ok := c.Enrichment.PcDescByCode[r.RefID]
 	if !ok || len(entries) == 0 {
 		return
 	}
-	funcVA, ok := c.Image().FuncVA(r)
-	if !ok {
-		return
+	for _, e := range entries {
+		if e.TryIndex == cluster.InvalidTryIndex {
+			fir.PcTryPoints = append(fir.PcTryPoints, decompiler.PcTryPoint{
+				ReturnVA: funcVA + uint64(e.PCOffset),
+				TryIndex: -1,
+			})
+			continue
+		}
+		if e.TryIndex >= 0 && e.TryIndex < len(fir.ExceptionHandlers) {
+			fir.PcTryPoints = append(fir.PcTryPoints, decompiler.PcTryPoint{
+				ReturnVA: funcVA + uint64(e.PCOffset),
+				TryIndex: e.TryIndex,
+			})
+		}
 	}
 	regions := cluster.BuildTryRegions(entries, r.Size)
 	regions = cluster.ExpandOuterTryRegions(regions, handlers)

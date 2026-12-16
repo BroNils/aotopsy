@@ -434,7 +434,23 @@ func ExpandOuterTryRegions(regions []TryRegion, handlers []ExceptionHandlerEntry
 			idx = outer
 		}
 	}
-	// Innermost (smallest) first, then by address, for deterministic output.
+	// Compute nesting depth per handler so equal-extent regions sort innermost
+	// first (larger OuterTryIndex chain depth precedes its enclosing outer try).
+	tryDepth := func(idx int) int {
+		d := 0
+		seenDepth := map[int]bool{idx: true}
+		for idx >= 0 && idx < len(handlers) {
+			outer := int(handlers[idx].OuterTryIndex)
+			if outer < 0 || outer >= len(handlers) || seenDepth[outer] {
+				break
+			}
+			seenDepth[outer] = true
+			d++
+			idx = outer
+		}
+		return d
+	}
+	// Innermost (smallest, then deepest nesting) first, then by address.
 	sort.Slice(out, func(i, j int) bool {
 		si := out[i].EndPC - out[i].StartPC
 		sj := out[j].EndPC - out[j].StartPC
@@ -443,6 +459,10 @@ func ExpandOuterTryRegions(regions []TryRegion, handlers []ExceptionHandlerEntry
 		}
 		if out[i].StartPC != out[j].StartPC {
 			return out[i].StartPC < out[j].StartPC
+		}
+		di, dj := tryDepth(out[i].TryIndex), tryDepth(out[j].TryIndex)
+		if di != dj {
+			return di > dj
 		}
 		return out[i].TryIndex < out[j].TryIndex
 	})

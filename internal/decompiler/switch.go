@@ -549,8 +549,14 @@ func isPureDecisionInstr(fir *FuncIR, ins Instr) bool {
 			return false
 		}
 		switch mn {
-		case "push", "pushq", "pop", "popq", "xchg", "cmpxchg", "lock":
+		case "push", "pushq", "pop", "popq", "cmpxchg", "lock":
 			return false
+		case "xchg":
+			for _, op := range ops {
+				if strings.Contains(op, "[") {
+					return false
+				}
+			}
 		}
 		// Reject x86_64 memory destination operands, including size-prefixed
 		// forms like `mov dword ptr [rax+0x7], 0x1` or `add qword ptr [...], 1`.

@@ -138,24 +138,32 @@ type emitter struct {
 	// for why block addresses cannot answer that.
 	idom []int
 
-	// blockTryRegion maps a block ID to the index in fir.TryRegions whose PC
-	// range covers it, for per-block try annotation. See annotateBlockTry.
+	// blockTryRegion maps a block ID to its innermost try index (key into tryInfos).
 	blockTryRegion map[int]int
+	// tryInfos maps each try index to its handler metadata and OuterTryIndex.
+	tryInfos map[int]*tryInfo
 	// tryMarked records which blocks already carry a try marker, so the
 	// repeated visits of the CFG walk do not repeat it.
 	tryMarked map[int]bool
 	// inlineMarked does the same for inlined-frame markers, keyed by VA.
 	inlineMarked map[uint64]bool
-	// curTryRegion is the try region currently open, stored as index+1 so the
-	// zero value means "none". Prevents a region re-opening inside itself.
+	// curTryRegion is the try index currently open, stored as index+1 so the
+	// zero value means "none". Prevents a try re-opening inside itself.
 	curTryRegion int
 
-	// tryOpened records regions already structured with real try/catch, so the
-	// many recursion paths into a region do not each emit their own.
+	// tryOpened records try indices already structured with real try/catch, so the
+	// many recursion paths into a try do not each emit their own.
 	tryOpened map[int]bool
 	// handlerBlocks records block IDs that were already emitted inside a
 	// catch clause, so they are not repeated at their natural CFG position.
 	handlerBlocks map[int]bool
+	// tryExitStack tracks target blocks that leave each currently-open try
+	// region so they are emitted after the try/catch closes (or forwarded to
+	// an enclosing try) rather than swallowed inside a catch clause or orphaned.
+	tryExitStack []*tryExitFrame
+	// catchStopBlocks maps post-try exit blocks to their owning tryExitFrame
+	// while emitting catch clauses, stopping catch arms at the post-try join.
+	catchStopBlocks map[int]*tryExitFrame
 
 	// emittedAnywhere records every block already written out by this
 	// emitter OR by any helper sub-emitter, and is SHARED with them.
@@ -212,123 +220,6 @@ func (e *emitter) drainSpills(indent int) {
 	}
 }
 
-// buildBlockTryIndex assigns a block to a try region only when the recovered
-// region proves the WHOLE block is protected. PcDescriptor ranges are sparse
-// evidence at exact PCs; they are not permission to widen a region to a block.
-// A region that starts/ends mid-block is therefore left unstructured rather
-// than fabricating a source-level try around unprotected instructions.
-//
-// Block ends are known exactly only when there is a following basic-block start.
-// The final block has no instruction-width metadata in FuncIR (x86 is variable
-// width), so it is intentionally not wrapped unless future IR carries an exact
-// exclusive end. Under-claiming here is honest; over-claiming changes semantics.
-func (e *emitter) buildBlockTryIndex() {
-	if len(e.fir.TryRegions) == 0 {
-		return
-	}
-	e.blockTryRegion = make(map[int]int, len(e.fir.Blocks))
-	type blockExtent struct {
-		id         int
-		start, end uint64
-	}
-	extents := make([]blockExtent, 0, len(e.fir.Blocks))
-	for bi := range e.fir.Blocks {
-		if len(e.fir.Blocks[bi].Instrs) == 0 {
-			continue
-		}
-		extents = append(extents, blockExtent{id: bi, start: e.fir.Blocks[bi].StartVA})
-	}
-	sort.Slice(extents, func(i, j int) bool { return extents[i].start < extents[j].start })
-	for i := 0; i+1 < len(extents); i++ {
-		extents[i].end = extents[i+1].start
-	}
-	for _, b := range extents {
-		exact := b.end != 0 && b.end > b.start
-		best := -1
-		var bestSize uint64
-		for ri := range e.fir.TryRegions {
-			r := &e.fir.TryRegions[ri]
-			// A throw slow path is checked instruction by instruction, so it
-			// needs no exact end.
-			within := exact && b.start >= r.StartVA && b.end <= r.EndVA
-			if !within && !e.onlyRuntimeCallSetupOutside(b.id, r) {
-				continue
-			}
-			size := r.EndVA - r.StartVA
-			if best < 0 || size < bestSize {
-				best, bestSize = ri, size
-			}
-		}
-		if best >= 0 {
-			e.blockTryRegion[b.id] = best
-		}
-	}
-}
-
-// onlyRuntimeCallSetupOutside reports a block that ends in a runtime call the
-// region protects, whose instructions outside the region are only that call's
-// setup and the trap after it: the registers saved for it (pushes), the entry
-// and argument-count loads, and BRK/int3. None of them can throw or prints a
-// statement, so the block is protected exactly as far as the source can see.
-// That is the shape of a throw slow path inside a try (ThrowErrorSlowPathCode:
-// PcDescriptors mark only the call, by its return address -- here the trap).
-func (e *emitter) onlyRuntimeCallSetupOutside(id int, r *TryRegionEntry) bool {
-	blk := &e.fir.Blocks[id]
-	s := newLiftState(e.fir.NullReg)
-	called := false
-	for i, ins := range blk.Instrs {
-		switch {
-		case ins.Op == OpCall:
-			if i+1 >= len(blk.Instrs) || called {
-				return false
-			}
-			ret := blk.Instrs[i+1].Addr
-			if _, _, ok := runtimeEntryCall(e.fir, s, ins); !ok || ret < r.StartVA || ret >= r.EndVA {
-				return false
-			}
-			called = true
-		case called:
-			if !isTrapInstr(ins) {
-				return false
-			}
-		case ins.Op != OpOther || !e.isRuntimeCallSetup(ins):
-			return false
-		}
-		if ins.Op == OpOther {
-			ApplyOther(e.fir, s, ins)
-		}
-	}
-	return called
-}
-
-// isRuntimeCallSetup: a push, or a write of the runtime entry, argument-count
-// or call-target register from THR or an immediate.
-func (e *emitter) isRuntimeCallSetup(ins Instr) bool {
-	if op := classifyStackOp(e.fir, ins.Src); op.kind == stackPush {
-		return true
-	}
-	mn, ops := instrText(ins)
-	if len(ops) != 2 {
-		return false
-	}
-	switch canonReg(ops[0]) {
-	case canonReg(e.fir.RuntimeEntryReg), canonReg(e.fir.RuntimeArgcReg), canonReg(e.fir.LinkReg):
-	default:
-		return false
-	}
-	switch mn {
-	case "ldr", "mov":
-		if m := parseOperand(ops[1]); m.isMem {
-			return strings.ToLower(m.memBase) == e.fir.ThreadReg
-		}
-		_, imm := parseImm(ops[1])
-		return imm
-	case "xor":
-		return canonReg(ops[0]) == canonReg(ops[1])
-	}
-	return false
-}
-
 // annotateInlineFrames marks a block whose code came from an inlined callee.
 //
 // Deduplicated per VA for the same reason as the try markers: the CFG walk
@@ -351,16 +242,6 @@ func (e *emitter) annotateInlineFrames(va uint64, indent int) {
 	e.emit(indent, "// [inlined: %s]", strings.Join(frames, " -> "))
 }
 
-// annotateBlockTry emits a marker for a block that sits inside a try region.
-//
-// Why a marker and not real `try { … }` syntax: emitBlock is a recursive walk
-// that FOLLOWS CONTROL FLOW, not address order. A block can be emitted more
-// than once (maxVisitCount), nested inside if/else produced by the traversal,
-// or omitted entirely. Opening a brace at a region's first block and closing it
-// at the last would therefore produce unbalanced, malformed Dart in the general
-// case. Marking each protected block is correct regardless of traversal order
-// and repetition, and still tells the reader exactly which code the handler
-// covers. Real syntax needs the emitter restructured to emit regions as units.
 // EmitPseudocode is the top-level entry point: lifts+walks fir's CFG into
 // readable pseudocode text, matching flutterdec's emit_pseudocode /
 // FuncEmitter::emit pipeline (signature -> recursive block walk ->
@@ -408,19 +289,8 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// Fase 7 TASK 2: identify loop headers (blocks targeted by back-edges).
 	e.idom = dominators(fir)
 	e.loopHeaders = identifyLoopHeaders(fir, e.idom)
-	// Map blocks to the try region covering them, for per-block annotation.
-	e.buildBlockTryIndex()
-	// Allocate up front so sub-emitters for helper functions share the same
-	// set rather than each starting with a nil map of their own.
-	if e.blockTryRegion != nil {
-		e.tryMarked = make(map[int]bool, len(e.blockTryRegion))
-	}
 	if len(fir.InlineFrames) > 0 {
 		e.inlineMarked = make(map[uint64]bool, len(fir.InlineFrames))
-	}
-	if len(fir.TryRegions) > 0 {
-		e.tryOpened = make(map[int]bool, len(fir.TryRegions))
-		e.handlerBlocks = make(map[int]bool)
 	}
 	// fir.StackMaps is deliberately NOT consumed here. The emitter has no
 	// sound use for it: naming the object slots is a no-op because localName
@@ -498,6 +368,16 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// second definition.
 	e.idioms = e.idiomPaths()
 	e.idiomSkip = idiomSkipSet(e.idioms)
+	// Map blocks to their innermost try index after idioms are identified so
+	// backward try propagation skips idiom slow-path successors (trycatch.go).
+	e.buildBlockTryIndex()
+	if e.blockTryRegion != nil {
+		e.tryMarked = make(map[int]bool, len(e.blockTryRegion))
+	}
+	if len(e.tryInfos) > 0 {
+		e.tryOpened = make(map[int]bool, len(e.tryInfos))
+		e.handlerBlocks = make(map[int]bool)
+	}
 	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, e.idiomSkip)
 	// Pre-emission reaching-definition fixpoint: correct value state at each
 	// block entry regardless of the recursive walk's path (ssa.go). It starts

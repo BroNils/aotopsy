@@ -67,3 +67,41 @@ func TestClassHierarchyExtendsImplementsAndMixins(t *testing.T) {
 		t.Errorf("unresolved super type not counted: %d", got)
 	}
 }
+
+func TestCommonTypeForCIDRange(t *testing.T) {
+	// Error (100, abstract) <- ArgumentError (101) <- RangeError (102) <- IndexError (103)
+	// Also StateError (104) extends Error (100).
+	r := &Result{
+		Types: []TypeInfo{
+			{RefID: 10, ClassID: 100}, // Error
+			{RefID: 11, ClassID: 101}, // ArgumentError
+			{RefID: 12, ClassID: 102}, // RangeError
+		},
+		Classes: []ClassInfo{
+			{ClassID: 100, StateBits: 1 << 6, SuperTypeRefID: -1, InterfacesRefID: -1}, // abstract Error
+			{ClassID: 101, SuperTypeRefID: 10, InterfacesRefID: -1},                    // ArgumentError
+			{ClassID: 102, SuperTypeRefID: 11, InterfacesRefID: -1},                    // RangeError
+			{ClassID: 103, SuperTypeRefID: 12, InterfacesRefID: -1},                    // IndexError
+			{ClassID: 104, SuperTypeRefID: 10, InterfacesRefID: -1},                    // StateError
+		},
+	}
+	h := NewClassHierarchy(r, nil)
+
+	// [102, 103] = {RangeError, IndexError} -> uniquely RangeError (102).
+	if cid, ok := h.CommonTypeForCIDRange(102, 103); !ok || cid != 102 {
+		t.Errorf("CommonTypeForCIDRange(102, 103) = (%d, %v), want (102, true)", cid, ok)
+	}
+	// [101, 103] = {ArgumentError, RangeError, IndexError} -> uniquely ArgumentError (101).
+	if cid, ok := h.CommonTypeForCIDRange(101, 103); !ok || cid != 101 {
+		t.Errorf("CommonTypeForCIDRange(101, 103) = (%d, %v), want (101, true)", cid, ok)
+	}
+	// [101, 104] = all concrete subclasses of Error -> uniquely Error (100).
+	if cid, ok := h.CommonTypeForCIDRange(101, 104); !ok || cid != 100 {
+		t.Errorf("CommonTypeForCIDRange(101, 104) = (%d, %v), want (100, true)", cid, ok)
+	}
+	// [103, 104] = {IndexError, StateError} -> common ancestor Error also has
+	// ArgumentError/RangeError outside [103, 104], so must reject.
+	if cid, ok := h.CommonTypeForCIDRange(103, 104); ok {
+		t.Errorf("CommonTypeForCIDRange(103, 104) = (%d, true), want (_, false)", cid)
+	}
+}

@@ -344,10 +344,21 @@ type FuncIR struct {
 	StackMaps []cluster.StackMapEntry `json:"-"`
 
 	// TryRegions holds recovered try blocks with their PC extents, populated by
-	// the caller from PcDescriptors before EmitPseudocode runs. Unlike
-	// ExceptionHandlers (entry points only) these carry ranges, so they are
-	// what any real try/catch structuring must be built on.
+	// the caller from PcDescriptors before EmitPseudocode runs.
 	TryRegions []TryRegionEntry `json:"-"`
+
+	// PcTryPoints holds exact per-call return-address PcDescriptors that carry
+	// a valid try_index (StackFrame::FindExceptionHandler truth). Used by
+	// buildBlockTryIndex to assign basic blocks to their exact innermost try
+	// without pulling catch handler blocks into their own try region (F-018).
+	PcTryPoints []PcTryPoint `json:"-"`
+
+	// ExceptionReg and StackTraceReg are the canonical registers holding the
+	// exception and stacktrace objects on entry to a CatchBlockEntryInstr
+	// (sdk.ExceptionObjectReg / sdk.StackTraceObjectReg: x0/x1 on ARM64,
+	// rax/rdx on x86_64).
+	ExceptionReg  string `json:"-"`
+	StackTraceReg string `json:"-"`
 
 	// TypeParamNames holds this function's declared GENERIC TYPE PARAMETER
 	// names in declaration order -- ["T"] for `runUnaryGuarded<T>` -- resolved
@@ -447,6 +458,11 @@ type FuncIR struct {
 	// Nil disables the annotation.
 	ClassNameForCID func(cid int) string `json:"-"`
 
+	// ClassRangeTypeForCID resolves an exact CID range [lo, hi] to the unique
+	// most-specific Dart class/interface whose concrete subtypes match [lo, hi]
+	// (e.g. IndexError..RangeError -> "RangeError"), or "" if none/ambiguous.
+	ClassRangeTypeForCID func(lo, hi int) string `json:"-"`
+
 	// CallSiteAt resolves an object-pool index to the CallSiteData object
 	// (UnlinkedCall / MegamorphicCache) stored there, if that is what it is.
 	// It is what identifies a switchable call by the OBJECT it loads rather
@@ -538,11 +554,20 @@ func (r TryRegionEntry) CatchClause() string {
 // ExceptionHandlerEntry describes one exception handler in a function.
 // Populated from cluster.ExceptionHandlerInfo by the pipeline.
 type ExceptionHandlerEntry struct {
-	PCOffset        int32 `json:"pc_offset"`
-	OuterTryIndex   int16 `json:"outer_try_index,omitempty"`
-	NeedsStacktrace bool  `json:"needs_stacktrace,omitempty"`
-	HasCatchAll     bool  `json:"has_catch_all,omitempty"`
-	IsGenerated     bool  `json:"is_generated,omitempty"`
+	PCOffset        int32    `json:"pc_offset"`
+	OuterTryIndex   int16    `json:"outer_try_index,omitempty"`
+	NeedsStacktrace bool     `json:"needs_stacktrace,omitempty"`
+	HasCatchAll     bool     `json:"has_catch_all,omitempty"`
+	IsGenerated     bool     `json:"is_generated,omitempty"`
+	HandlerVA       uint64   `json:"-"`
+	HandledTypes    []string `json:"-"`
+}
+
+// PcTryPoint records one PcDescriptor return-address PC inside a try block
+// (StackFrame::FindExceptionHandler matches return PCs against PcDescriptors).
+type PcTryPoint struct {
+	ReturnVA uint64
+	TryIndex int
 }
 
 // BlockByVA resolves a block by its start address.

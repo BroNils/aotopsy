@@ -71,6 +71,7 @@ func (e *emitter) appendHelperFunctions() {
 		sub := &emitter{fir: e.fir, symbols: e.symbols, pool: e.pool, state: newLiftState(e.fir.NullReg),
 			active: make(map[int]bool), visits: make(map[int]int), omittedSet: make(map[int]bool),
 			blockTryRegion: e.blockTryRegion,
+			tryInfos:       e.tryInfos,
 			tryMarked:      e.tryMarked,
 			inlineMarked:   e.inlineMarked,
 			tryOpened:      e.tryOpened,
