@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"aotopsy/internal/dartfmt"
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 )
 
@@ -490,8 +491,22 @@ type FieldInfo struct {
 	OwnerRefID       int
 	KindBits         int32
 	HostOffset       int32 // ref ID of instance-field word offset Smi/Mint; -1 for static fields
+	StaticFieldID    int32 // resolved FieldTable slot index (>= 0) for static fields; -1 for instance/unresolved
+	staticFieldIDRef int32 // >= 2.18 Smi ref holding field_id; resolved into StaticFieldID at parse time
 	TypeRefID        int   // ref ID of the field's declared Type object (-1 if not captured); used by typetrack to resolve field-load receiver types
 	InitializerRefID int   // ref ID of the Function that lazily initializes this field (-1 if none)
+}
+
+// IsStatic reports whether Field::StaticBit is set in KindBits.
+func (f FieldInfo) IsStatic() bool {
+	return (f.KindBits>>sdk.FieldStaticBit)&1 != 0
+}
+
+// IsShared reports whether Field::SharedBit is set in KindBits for dartVersion
+// (Dart >= 3.5.0 isolate-group shared static fields).
+func (f FieldInfo) IsShared(dartVersion string) bool {
+	bit, ok := sdk.FieldSharedBit(dartVersion)
+	return ok && (f.KindBits>>bit)&1 != 0
 }
 
 // readRef reads a fill-phase ref using the correct encoding for the version.
@@ -1053,6 +1068,7 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 	}
 
 	resolveTypeClassIDs(result)
+	resolveStaticFieldIDs(result)
 
 	return nil
 }
@@ -1255,6 +1271,23 @@ func resolveTypeClassIDs(result *Result) {
 		if ti.ClassID == 0 && ti.TypeClassIdRef > 0 {
 			if v, ok := result.MintValues[ti.TypeClassIdRef]; ok {
 				ti.ClassID = int32(v)
+			}
+		}
+	}
+}
+
+// resolveStaticFieldIDs turns the >=2.18 Field.host_offset_or_field_id Smi ref
+// for static fields into its integer FieldTable slot index via MintValues.
+// No-op on <=2.17 where readFillField already read field_id via ReadUnsigned().
+func resolveStaticFieldIDs(result *Result) {
+	if len(result.MintValues) == 0 {
+		return
+	}
+	for i := range result.Fields {
+		fi := &result.Fields[i]
+		if fi.StaticFieldID < 0 && fi.staticFieldIDRef > 0 {
+			if v, ok := result.MintValues[int(fi.staticFieldIDRef)]; ok && v >= 0 {
+				fi.StaticFieldID = int32(v)
 			}
 		}
 	}

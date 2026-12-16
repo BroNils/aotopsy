@@ -418,7 +418,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			s.setCmp(operandExpr(fir, s, ops[0]), negateExpr(rhs), ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
 		}
 		return "", false, true
-	case "str", "stur":
+	case "str", "stur", "stlr", "stlrb", "stlrh":
 		// A pre-index push to the Dart SP is the stack model's (stackmodel.go).
 		if len(ops) >= 2 {
 			line, hasLine := applyStore(fir, s, ops[1], ops[0], 0)

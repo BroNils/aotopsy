@@ -218,7 +218,8 @@ func classifyMundanePattern(name string) StubRole {
 	switch lower {
 	case "dispatch_table_array", "isolate", "isolate_group",
 		"object_null", "bool_true", "bool_false",
-		"predefined_symbols_address", "field_table_values":
+		"predefined_symbols_address", "field_table_values",
+		"shared_field_table_values":
 		return StubRoleRuntime
 	}
 

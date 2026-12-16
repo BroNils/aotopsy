@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"aotopsy/internal/dartfmt"
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 )
 
@@ -234,10 +235,12 @@ func readFieldScalar(s *dartfmt.Stream, si int, ref int, nameRef, ownerRef, sigR
 		if err != nil {
 			return nil, fmt.Errorf("obj %d/%d host_offset: %w", i, count, err)
 		}
-		isStatic := (state.fieldKindBits>>1)&1 != 0
+		isStatic := (state.fieldKindBits>>sdk.FieldStaticBit)&1 != 0
 		offset := int32(hostOff)
+		staticFieldIDRef := int32(-1)
 		if isStatic {
 			offset = -1
+			staticFieldIDRef = int32(hostOff)
 		}
 		return &FieldInfo{
 			RefID:            ref,
@@ -245,6 +248,8 @@ func readFieldScalar(s *dartfmt.Stream, si int, ref int, nameRef, ownerRef, sigR
 			OwnerRefID:       ownerRef,
 			KindBits:         state.fieldKindBits,
 			HostOffset:       offset,
+			StaticFieldID:    -1,
+			staticFieldIDRef: staticFieldIDRef,
 			InitializerRefID: sigRef,
 			TypeRefID:        fieldTypeRef,
 		}, nil

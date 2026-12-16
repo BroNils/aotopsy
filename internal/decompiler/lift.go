@@ -711,8 +711,11 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 	}
 	// A register-offset operand reads memory at base + scaled index + disp;
 	// taking it for `[base, #disp]` (as this did) read the wrong address.
-	if _, indexed := parseMemIndex(tok); indexed {
+	if idx, indexed := parseMemIndex(tok); indexed {
 		if expr, ok := charCodeSymbolLoad(fir, s, tok); ok {
+			return expr
+		}
+		if expr, ok := staticFieldIndexedExpr(fir, s, base, idx, op.memDisp); ok {
 			return expr
 		}
 		return "*" + addressExpr(fir, s, tok)
@@ -730,6 +733,9 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 		// loads a switchable call's {UnlinkedCall, stub} pair is exactly this.
 		if ppOff, ok := parsePPOffset(fir, baseExpr); ok {
 			return poolOperandDispExpr(fir, s, ppOff)
+		}
+		if expr, ok := staticFieldExpr(fir, baseExpr, 0); ok {
+			return expr
 		}
 		// `ldr x0, [x1]` is `ldr x0, [x1, #0]`: a load THROUGH x1, rendered
 		// the way applyStore renders the store of the same operand. Returning
@@ -749,6 +755,9 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 		return expr
 	}
 	if expr, ok := stackSlotExpr(fir, base, op.memDisp); ok {
+		return expr
+	}
+	if expr, ok := staticFieldExpr(fir, baseExpr, op.memDisp); ok {
 		return expr
 	}
 	return fieldExpr(baseExpr, op.memDisp, dartFieldResolver(fir, s, base))
@@ -891,6 +900,11 @@ func dartFieldResolver(fir *FuncIR, s *LiftState, baseReg string) func(int64, in
 	if fir.FieldNameResolver == nil || baseReg == fir.ThreadReg ||
 		baseReg == fir.PoolReg || baseReg == fir.StackReg {
 		return nil
+	}
+	if s != nil {
+		if _, _, isFT := parseFieldTableBase(s.lookupReg(baseReg)); isFT {
+			return nil
+		}
 	}
 	// Prefer the base register's TRACKED class (from an allocation the value
 	// flowed out of) -- accurate for any object. Fall back to ReceiverClassID
@@ -1355,7 +1369,10 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 		s.OutSlots[0] = valExpr
 		return fmt.Sprintf("stack_sp = %s;", valExpr), true
 	}
-	if _, indexed := parseMemIndex(memTok); indexed {
+	if idx, indexed := parseMemIndex(memTok); indexed {
+		if expr, ok := staticFieldIndexedExpr(fir, s, base, idx, op.memDisp); ok {
+			return fmt.Sprintf("%s = %s;", expr, valExpr), true
+		}
 		return fmt.Sprintf("*%s = %s;", addressExpr(fir, s, memTok), valExpr), true
 	}
 	baseExpr := s.lookupReg(base)
@@ -1367,9 +1384,13 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 			lhs = expr
 		} else if expr, ok := stackSlotExpr(fir, base, op.memDisp); ok {
 			lhs = expr
+		} else if expr, ok := staticFieldExpr(fir, baseExpr, op.memDisp); ok {
+			lhs = expr
 		} else {
 			lhs = fieldExpr(baseExpr, op.memDisp, dartFieldResolver(fir, s, base))
 		}
+	} else if expr, ok := staticFieldExpr(fir, baseExpr, 0); ok {
+		lhs = expr
 	} else if slot, ok := stackComputedSlot(baseExpr); ok {
 		// A stored-through computed SP-relative address (sub xN, SP, #k;
 		// str src, [xN]) is a stack slot -- render it like the direct
@@ -1397,6 +1418,114 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 		lhs = fieldExpr(baseExpr, 0, dartFieldResolver(fir, s, base))
 	}
 	return fmt.Sprintf("%s = %s;", lhs, valExpr), true
+}
+
+// parseConstOffsetExpr evaluates a non-negative integer offset literal or
+// constant shift expression (`(8 << 12)`) produced by ARM64 `add dst, base,
+// #imm, lsl #12` (Assembler::PrepareLargeOffset / AddImmediate).
+func parseConstOffsetExpr(s string) (int64, bool) {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		if !parenDepthZero(inner) {
+			break
+		}
+		s = inner
+	}
+	if n, ok := parseImm(s); ok && n >= 0 {
+		return n, true
+	}
+	if lhs, rhs, found := splitTopLevelBinary(s, " << "); found {
+		a, okA := parseImm(strings.TrimSpace(lhs))
+		b, okB := parseImm(strings.TrimSpace(rhs))
+		if okA && okB && a >= 0 && b >= 0 && b < 60 {
+			return a << uint(b), true
+		}
+	}
+	return 0, false
+}
+
+// parseFieldTableBase recognizes `THR.field_table_values`,
+// `THR.shared_field_table_values`, and page-offset arithmetic forms such as
+// `(THR.field_table_values + (8 << 12))` produced by ARM64 large-offset loads.
+func parseFieldTableBase(baseExpr string) (shared bool, baseOff int64, ok bool) {
+	s := strings.TrimSpace(baseExpr)
+	for {
+		for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+			inner := strings.TrimSpace(s[1 : len(s)-1])
+			if !parenDepthZero(inner) {
+				break
+			}
+			s = inner
+		}
+		switch s {
+		case "THR.field_table_values":
+			return false, baseOff, true
+		case "THR.shared_field_table_values":
+			return true, baseOff, true
+		}
+		lhs, rhs, found := splitTopLevelBinary(s, " + ")
+		if !found {
+			return false, 0, false
+		}
+		n, okN := parseConstOffsetExpr(rhs)
+		if !okN {
+			return false, 0, false
+		}
+		baseOff += n
+		s = strings.TrimSpace(lhs)
+	}
+}
+
+// staticFieldExpr resolves an access into Thread::field_table_values_ or
+// Thread::shared_field_table_values_ to the owning static field's Dart name
+// via fir.StaticFieldResolver (F-026).
+func staticFieldExpr(fir *FuncIR, baseExpr string, disp int64) (string, bool) {
+	if fir == nil || fir.StaticFieldResolver == nil {
+		return "", false
+	}
+	shared, baseOff, ok := parseFieldTableBase(baseExpr)
+	if !ok {
+		return "", false
+	}
+	totalOff := baseOff + disp
+	if totalOff < 0 || totalOff%sdk.FieldTableSlotBytes != 0 {
+		return "", false
+	}
+	name := fir.StaticFieldResolver(int(totalOff/sdk.FieldTableSlotBytes), shared)
+	if name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+// staticFieldIndexedExpr resolves an indexed access `[fieldTableReg, idxReg]`
+// when idxReg holds a known constant byte offset (ARM64 large static-field IDs).
+func staticFieldIndexedExpr(fir *FuncIR, s *LiftState, baseReg string, idx memIndex, disp int64) (string, bool) {
+	if fir == nil || fir.StaticFieldResolver == nil || idx.noBase || idx.reg == "" {
+		return "", false
+	}
+	baseExpr := s.lookupReg(baseReg)
+	shared, baseOff, ok := parseFieldTableBase(baseExpr)
+	if !ok {
+		return "", false
+	}
+	idxVal, okIdx := parseImm(s.lookupReg(idx.reg))
+	if !okIdx {
+		return "", false
+	}
+	if idx.shift > 0 {
+		idxVal <<= uint(idx.shift)
+	}
+	totalOff := baseOff + idxVal + disp
+	if totalOff < 0 || totalOff%sdk.FieldTableSlotBytes != 0 {
+		return "", false
+	}
+	name := fir.StaticFieldResolver(int(totalOff/sdk.FieldTableSlotBytes), shared)
+	if name == "" {
+		return "", false
+	}
+	return name, true
 }
 
 // objectFirstSlotDisp is the smallest field displacement of a tagged object

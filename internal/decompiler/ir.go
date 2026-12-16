@@ -397,6 +397,12 @@ type FuncIR struct {
 	// EmitPseudocode runs.
 	FieldNameResolver func(classID int, byteOffset int64) string `json:"-"`
 
+	// StaticFieldResolver resolves a (fieldID, shared) pair from
+	// Thread::field_table_values_ / shared_field_table_values_ (byte offset / 8)
+	// to its Dart static field name (e.g. `bwTable` or `BwRegistry.hits`).
+	// Nil disables static-field naming (F-026).
+	StaticFieldResolver func(fieldID int, shared bool) string `json:"-"`
+
 	// IsAsync is set from the serialized Function modifier when owner metadata is
 	// available, with SDK-classified suspendable stubs as a fallback while walking
 	// code. async* also sets it; sync* deliberately does not.

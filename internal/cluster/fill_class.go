@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"aotopsy/internal/dartfmt"
+	"aotopsy/internal/sdk"
 )
 
 // readFillClass parses Class fill data with conditional bitmap read.
@@ -247,12 +248,15 @@ func readFillField(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUn
 			return named, fields, fmt.Errorf("field %d/%d value_or_offset: %w", i, count, err)
 		}
 
-		// Conditional: if static field, read field_id.
-		isStatic := (kindBits>>1)&1 != 0
+		// Conditional: if static field, read field_id (FieldDeserializationCluster::ReadFill <=2.17).
+		isStatic := (kindBits>>sdk.FieldStaticBit)&1 != 0
+		staticFieldID := int32(-1)
 		if isStatic {
-			if _, err := s.ReadUnsigned(); err != nil {
+			fid, err := s.ReadUnsigned()
+			if err != nil {
 				return named, fields, fmt.Errorf("field %d/%d field_id: %w", i, count, err)
 			}
+			staticFieldID = int32(fid)
 		}
 
 		offset := int32(valOrOff)
@@ -260,12 +264,14 @@ func readFillField(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUn
 			offset = -1
 		}
 		fields = append(fields, FieldInfo{
-			RefID:      ref,
-			NameRefID:  nameRef,
-			OwnerRefID: ownerRef,
-			KindBits:   int32(kindBits),
-			TypeRefID:  fieldTypeRef,
-			HostOffset: offset,
+			RefID:            ref,
+			NameRefID:        nameRef,
+			OwnerRefID:       ownerRef,
+			KindBits:         int32(kindBits),
+			TypeRefID:        fieldTypeRef,
+			HostOffset:       offset,
+			StaticFieldID:    staticFieldID,
+			staticFieldIDRef: -1,
 		})
 
 		named = append(named, NamedObject{

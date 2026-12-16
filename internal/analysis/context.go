@@ -14,6 +14,7 @@ import (
 	"aotopsy/internal/naming"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
+	"aotopsy/internal/strutil"
 	"aotopsy/internal/vmtables"
 )
 
@@ -111,6 +112,7 @@ func (c *AnalysisContext) Slice(r cluster.CodeRange) (FuncSlice, bool) {
 // detection, and arg-reg masks. Built once on demand by ensureDecompileMaps.
 type DecompileEnrichment struct {
 	FieldNameResolver      func(classID int, byteOffset int64) string
+	StaticFieldResolver    func(fieldID int, shared bool) string
 	ReceiverClassByCode    map[int]int
 	ClosureParentByFunc    map[int]string
 	ExcHandlerInfoByCode   map[int]*cluster.ExceptionHandlerInfo
@@ -466,6 +468,51 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 		}
 	}
 
+	// Static-field names by FieldTable slot ID (and separate shared table on
+	// Dart >= 3.5.0), built from surviving static Field objects (F-026).
+	// Top-level library statics (`::` owner) are qualified as `global.<name>`
+	// so downstream local-only passes (DSE, CSE, copy-prop, naming) treat them
+	// as heap/global state rather than function-local variables.
+	staticByID := make(map[int]string)
+	sharedStaticByID := make(map[int]string)
+	dartVer := c.Info.Version.DartVersion
+	for _, fi := range result.Fields {
+		if !fi.IsStatic() || fi.StaticFieldID < 0 || fi.NameRefID < 0 {
+			continue
+		}
+		rawName, ok := pl.StringForRef(fi.NameRefID)
+		if !ok || rawName == "" {
+			continue
+		}
+		fieldIdent := strutil.SanitizeDartIdent(strutil.ScrubDartPrivateKeys(rawName))
+		if fieldIdent == "" {
+			continue
+		}
+		display := "global." + fieldIdent
+		if clsName := pl.ResolveOwnerName(&cluster.NamedObject{OwnerRefID: fi.OwnerRefID}); clsName != "" {
+			if clsIdent := strutil.SanitizeDartIdent(strutil.ScrubDartPrivateKeys(clsName)); clsIdent != "" {
+				display = clsIdent + "." + fieldIdent
+			}
+		}
+		if fi.IsShared(dartVer) {
+			if _, exists := sharedStaticByID[int(fi.StaticFieldID)]; !exists {
+				sharedStaticByID[int(fi.StaticFieldID)] = display
+			}
+		} else {
+			if _, exists := staticByID[int(fi.StaticFieldID)]; !exists {
+				staticByID[int(fi.StaticFieldID)] = display
+			}
+		}
+	}
+	if len(staticByID) > 0 || len(sharedStaticByID) > 0 {
+		c.Enrichment.StaticFieldResolver = func(fieldID int, shared bool) string {
+			if shared {
+				return sharedStaticByID[fieldID]
+			}
+			return staticByID[fieldID]
+		}
+	}
+
 	// Field TYPE by (ownerClassID, byteOffset) -> the field's declared type's
 	// class ID, for typing field-load chains (`this.a.b`). Shared helper so the
 	// cmd decompile path types chains identically.
@@ -620,6 +667,7 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 func (c *AnalysisContext) buildAccessorFieldNames() {
 	c.Enrichment.AccessorFieldNames = map[int]map[int64]string{}
 	identRe := regexp.MustCompile(`^[A-Za-z_]\w*$`)
+	thrFieldRe := regexp.MustCompile(`\bTHR[\w.]*\.f\d+\b`)
 	fieldDispRe := regexp.MustCompile(`\.f(\d+)\b`)
 	symLk := func(va uint64) (string, bool) { s, ok := c.SymbolLookup(va); return s, ok && s != "" }
 	poolLk := func(idx int) (string, bool) { s, ok := c.PoolDisplay[idx]; return s, ok }
@@ -630,6 +678,13 @@ func (c *AnalysisContext) buildAccessorFieldNames() {
 		}
 		classID, ok := c.Enrichment.ReceiverClassByCode[r.RefID]
 		if !ok || classID <= 0 {
+			continue
+		}
+		// Static getters/setters (e.g. GestureBinding.get:instance) have no
+		// `this` receiver; their body reads THR.field_table_values, not an
+		// instance field of classID.
+		ce := cluster.CodeEntry{RefID: r.RefID, OwnerRef: r.OwnerRef, ClusterIndex: r.Index}
+		if owner, okO := naming.ResolveCodeOwner(ce, c.Pool.RefToNamed, c.Enrichment.ParamTypeByCodeIndex, c.Pool.CT); okO && owner != nil && owner.IsStatic {
 			continue
 		}
 		funcVA, ok := c.Image().FuncVA(r)
@@ -658,10 +713,11 @@ func (c *AnalysisContext) buildAccessorFieldNames() {
 			continue
 		}
 		art := decompiler.EmitPseudocode(fir, symLk, poolLk)
-		// Require EXACTLY ONE distinct field displacement in the accessor body,
-		// so the (offset -> name) mapping is unambiguous.
+		// Require EXACTLY ONE distinct instance-field displacement in the
+		// accessor body (excluding THR.* / THR.field_table_values.fNNN).
+		cleaned := thrFieldRe.ReplaceAllString(art.Source, "")
 		distinct := map[int64]bool{}
-		for _, m := range fieldDispRe.FindAllStringSubmatch(art.Source, -1) {
+		for _, m := range fieldDispRe.FindAllStringSubmatch(cleaned, -1) {
 			if d, err := strconv.ParseInt(m[1], 10, 64); err == nil {
 				distinct[d] = true
 			}
@@ -803,6 +859,7 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 		return fir, nil
 	}
 	fir.FieldNameResolver = c.Enrichment.FieldNameResolver
+	fir.StaticFieldResolver = c.Enrichment.StaticFieldResolver
 	fir.ClassNameToID = c.Enrichment.ClassNameToID
 	fir.ClassNameForCID = c.Enrichment.ClassNameForCID
 	fir.ClassRangeTypeForCID = c.Enrichment.ClassRangeTypeForCID

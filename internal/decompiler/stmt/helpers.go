@@ -21,15 +21,31 @@ var identRegexCache sync.Map
 // data. A complex replacement for `$ident` is upgraded to `${expr}` so the
 // replacement remains one interpolation expression.
 func ReplaceIdent(line, old, new string) string {
-	var re *regexp.Regexp
-	if cached, ok := identRegexCache.Load(old); ok {
-		re = cached.(*regexp.Regexp)
-	} else {
-		re = regexp.MustCompile(`\b` + regexp.QuoteMeta(old) + `\b`)
-		identRegexCache.Store(old, re)
+	if old == "" {
+		return line
 	}
 	return rewriteDartCode(line, func(code string) string {
-		return re.ReplaceAllString(code, new)
+		var b strings.Builder
+		pos := 0
+		for pos < len(code) {
+			idx := strings.Index(code[pos:], old)
+			if idx < 0 {
+				b.WriteString(code[pos:])
+				break
+			}
+			abs := pos + idx
+			end := abs + len(old)
+			prevOK := abs == 0 || (!IsIdentChar(code[abs-1]) && code[abs-1] != '.')
+			nextOK := end == len(code) || !IsIdentChar(code[end])
+			if prevOK && nextOK {
+				b.WriteString(code[pos:abs])
+				b.WriteString(new)
+			} else {
+				b.WriteString(code[pos:end])
+			}
+			pos = end
+		}
+		return b.String()
 	})
 }
 
