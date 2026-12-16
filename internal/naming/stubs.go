@@ -73,25 +73,36 @@ func BuildVMStubSymbols(info *snapshot.Info, opts dartfmt.Options) []VMStub {
 		}
 		return out
 	}
-	if err := cluster.ReadFill(info.VmData.Data, result, info.Version, true, 0, dartfmt.Options{}); err != nil {
+	if err := cluster.ReadFill(info.VmData.Data, result, info.Version, true, info.VmHeader.TotalSize, opts); err != nil {
 		if debug {
 			fmt.Fprintf(os.Stderr, "vmstubs: ReadFill: %v\n", err)
 		}
 		return out
 	}
+	var ranges []cluster.CodeRange
 	table, err := cluster.ParseInstructionsTable(info.VmData.Data, &result.Header, info.Version, info.VmHeader)
-	if err != nil {
+	switch {
+	case err != nil && result.Header.InstructionTableDataOffset == 0 && info.Version.CodeTextOffsetDelta:
+		// Dart 2.10..2.15 have no rodata InstructionsTable in either VM or
+		// isolate snapshots; Deserializer::ReadInstructions accumulates
+		// previous_text_offset_ directly into bare instructions image offsets
+		// (SDK @2.10.0 clustered_snapshot.cc:6666-6668, SDK @2.15.0
+		// app_snapshot.cc:7730-7732, image_snapshot.cc:1570-1574;
+		// instruction_table_data_offset enters at SDK @2.16.0 app_snapshot.cc:8186).
+		ranges = cluster.ResolveCodeRangesFromTextOffset(result.Codes)
+	case err != nil:
 		if debug {
 			fmt.Fprintf(os.Stderr, "vmstubs: ParseInstructionsTable: %v\n", err)
 		}
 		return out
-	}
-	ranges, err := cluster.ResolveCodeRanges(result.Codes, table)
-	if err != nil {
-		if debug {
-			fmt.Fprintf(os.Stderr, "vmstubs: ResolveCodeRanges: %v\n", err)
+	default:
+		ranges, err = cluster.ResolveCodeRanges(result.Codes, table)
+		if err != nil {
+			if debug {
+				fmt.Fprintf(os.Stderr, "vmstubs: ResolveCodeRanges: %v\n", err)
+			}
+			return out
 		}
-		return out
 	}
 	image, codeOff, payloadLen, err := snapshot.CodeRegion(info.VmInstructions.Data, info.Version)
 	if err != nil {
@@ -110,7 +121,6 @@ func BuildVMStubSymbols(info *snapshot.Info, opts dartfmt.Options) []VMStub {
 		return out
 	}
 	codeEndOffset := uint32(codeOff + payloadLen)
-	cluster.SetLastRangeSize(ranges, codeEndOffset)
 	if codeOff > math.MaxUint64-info.VmInstructions.VA {
 		if debug {
 			fmt.Fprintf(os.Stderr, "vmstubs: code VA overflows uint64: base=0x%x off=0x%x\n", info.VmInstructions.VA, codeOff)
@@ -130,7 +140,13 @@ func BuildVMStubSymbols(info *snapshot.Info, opts dartfmt.Options) []VMStub {
 	// derivation and the ground truth it came from.
 	sorted := make([]cluster.CodeRange, len(ranges))
 	copy(sorted, ranges)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PCOffset < sorted[j].PCOffset })
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].PCOffset != sorted[j].PCOffset {
+			return sorted[i].PCOffset < sorted[j].PCOffset
+		}
+		return sorted[i].RefID < sorted[j].RefID
+	})
+	cluster.SetLastRangeSize(sorted, codeEndOffset)
 
 	if len(sorted) != len(names) && debug {
 		// A mismatch means the composed list and the image disagree about
@@ -144,10 +160,14 @@ func BuildVMStubSymbols(info *snapshot.Info, opts dartfmt.Options) []VMStub {
 	}
 
 	im := cluster.CodeImage{Code: image, CodeVA: codeVA, CodeOff: codeOff}
+	out = make([]VMStub, 0, len(sorted))
 	for i, r := range sorted {
 		funcVA, ok := im.FuncVA(r)
 		if !ok {
-			continue
+			if debug {
+				fmt.Fprintf(os.Stderr, "vmstubs: invalid range[%d] pc=0x%x size=%d (codeOff=0x%x)\n", i, r.PCOffset, r.Size, codeOff)
+			}
+			return nil
 		}
 		code, _, _ := im.SliceExact(r)
 		out = append(out, VMStub{VA: funcVA, Name: names[i], Code: code})

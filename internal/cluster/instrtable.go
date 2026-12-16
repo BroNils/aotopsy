@@ -321,15 +321,20 @@ func MergeRanges(stubs, codes []CodeRange) []CodeRange {
 	return all
 }
 
-// SetLastRangeSize sets the size of the last CodeRange based on the total
-// code region end offset. codeEndOffset is relative to the instructions image base.
+// SetLastRangeSize sets the size of the last CodeRange (and any trailing ranges
+// sharing its PCOffset) based on the total code region end offset.
+// codeEndOffset is relative to the instructions image base.
 func SetLastRangeSize(ranges []CodeRange, codeEndOffset uint32) {
 	if len(ranges) == 0 {
 		return
 	}
-	last := &ranges[len(ranges)-1]
-	if codeEndOffset > last.PCOffset {
-		last.Size = codeEndOffset - last.PCOffset
+	lastOff := ranges[len(ranges)-1].PCOffset
+	if codeEndOffset <= lastOff {
+		return
+	}
+	size := codeEndOffset - lastOff
+	for i := len(ranges) - 1; i >= 0 && ranges[i].PCOffset == lastOff; i-- {
+		ranges[i].Size = size
 	}
 }
 
@@ -344,6 +349,9 @@ func ResolveCodeRangesFromTextOffset(codes []CodeEntry) []CodeRange {
 		c := &codes[i]
 		if c.ClusterIndex < 0 {
 			continue // deferred code, no instructions
+		}
+		if c.TextOffset < 0 || c.TextOffset > math.MaxUint32 {
+			continue // malformed cumulative offset; do not silently truncate mod 2^32
 		}
 		ranges = append(ranges, CodeRange{
 			RefID:    c.RefID,
