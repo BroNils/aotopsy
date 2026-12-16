@@ -2,10 +2,13 @@ package analysis
 
 import (
 	"fmt"
+	"math"
+	"sort"
 
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/naming"
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 )
 
@@ -141,5 +144,56 @@ func BuildSymbolNames(
 		image.CodeVA, image.CodeOff, info.Version.CodeIndexOneBased) {
 		out.Names[va] = name
 	}
+	registerWriteBarrierWrapperEntries(&out, vmStubs, info.Version.DartVersion, arm64)
 	return out, nil
+}
+
+// registerWriteBarrierWrapperEntries populates Names and Stubs for the
+// per-register mid-range entry points inside every WriteBarrierWrappers stub
+// (F-038). Entry 0 keeps the stub's canonical "WriteBarrierWrappers" name so
+// ELF symbol-table comparison at the stub start VA stays exact; entries 1..N-1
+// at baseVA + i*kStoreBufferWrapperSize are named "WriteBarrierWrapper_<reg>".
+func registerWriteBarrierWrapperEntries(out *SymbolNameSet, vmStubs []naming.VMStub, dartVersion string, arm64 bool) {
+	step, regNames, ok := sdk.WriteBarrierWrapperEntries(dartVersion, arm64)
+	if !ok || len(regNames) <= 1 || step == 0 {
+		return
+	}
+	minBytes := uint64(len(regNames)) * step
+
+	vmSizes := make(map[uint64]uint64, len(vmStubs))
+	for _, s := range vmStubs {
+		if s.Name == "WriteBarrierWrappers" && len(s.Code) > 0 {
+			vmSizes[s.VA] = uint64(len(s.Code))
+		}
+	}
+
+	var bases []uint64
+	for va, name := range out.Names {
+		if name != "WriteBarrierWrappers" || !out.Stubs[va] {
+			continue
+		}
+		sz := uint64(out.Sizes[va])
+		if sz == 0 {
+			sz = vmSizes[va]
+		}
+		if sz < minBytes {
+			continue
+		}
+		bases = append(bases, va)
+	}
+	sort.Slice(bases, func(i, j int) bool { return bases[i] < bases[j] })
+
+	for _, baseVA := range bases {
+		if baseVA > math.MaxUint64-minBytes {
+			continue
+		}
+		for i := 1; i < len(regNames); i++ {
+			entryVA := baseVA + uint64(i)*step
+			if _, exists := out.Names[entryVA]; exists {
+				continue
+			}
+			out.Names[entryVA] = "WriteBarrierWrapper_" + regNames[i]
+			out.Stubs[entryVA] = true
+		}
+	}
 }

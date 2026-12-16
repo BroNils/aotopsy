@@ -17,7 +17,7 @@
     "deobfuscation.jsonl": 22,
     "dispatch_table.jsonl": 29161,
     "entropy_findings.jsonl": 1,
-    "evidence.jsonl": 79510,
+    "evidence.jsonl": 81105,
     "exception_handlers.jsonl": 142,
     "field_accessor_xref.jsonl": 170,
     "flutter_meta.json": 249378,
@@ -34,7 +34,7 @@
     "pool_immediates.jsonl": 165,
     "scripts.jsonl": 497,
     "selector_dispatch_xref.jsonl": 2206,
-    "signal_graph.json": 708936,
+    "signal_graph.json": 712126,
     "source_sink_findings.jsonl": 109,
     "source_sink_summary.json": 4,
     "stack_maps.jsonl": 2738,
@@ -46,11 +46,11 @@
     "yara_findings.jsonl": 12
   },
   "sha256": {
-    "address_callers_xref.jsonl": "21258fa4357af395cf9251c81177233cca93eff49465ec7c704acb99f0d7611e",
+    "address_callers_xref.jsonl": "c1cd981349c5d2691dedc78fd83feb0a4971102a08a33984624758ac83421a09",
     "aotopsy.r2": "6c34d25cab2e256e2eceb7c21241b34d37ba3ee32a1371f21230f2d3f3b1da3e",
     "aotopsy.sarif": "9f4d769f310f370827526665551b41ef6885d28aebaeeee7612a891b8df9394b",
     "behavioral_findings.jsonl": "eaf227941be3eef4fafb45f94d95cd77a2a25c5353a52aec15703008477b478b",
-    "call_edges.jsonl": "a2092945d29b6c624d748678efb43ee2045ed63f0232e128ec4f07103340ccc0",
+    "call_edges.jsonl": "44fd45a78f3e9e981ab6967b24649f6180e9456104ed0973fc082e5ead6cb0d3",
     "classes.jsonl": "b9b8ffe5934e821e69e1b13ddf2124d8d9be74c833984814ff4414915aac163c",
     "closure_data.jsonl": "be52fa5ed47467a85a6de188bd6c30b3419dcc58290ef6839f52f403bb0dd18c",
     "dart_meta.json": "b26343529c76e74ef3a4c5d3b3f887266a356b9867739e76990adbd5a07d9bd0",
@@ -58,7 +58,7 @@
     "deobfuscation.jsonl": "406169240baa3fa6950c9d5bbdb6d0d2106006c7a1afb384f0008d64541799fd",
     "dispatch_table.jsonl": "ce7947b5f2a596f5a0c69c38d6b175233f31543e9c91233ca9c01779007a9428",
     "entropy_findings.jsonl": "74ba5e2a2f6b854d0dab3e9677d27e99fa0b23ef8c67a36931676be3155a621f",
-    "evidence.jsonl": "764ef43cd324012452c028905b8a32025c09d720eaf8ca56a3ad2d124d8aeb9e",
+    "evidence.jsonl": "a273a485e7263eac2ae1700d49f90092d04ed2472a7932934d6e753465a07c9f",
     "exception_handlers.jsonl": "2bbda087d4c986be790a3ebc8fcc87026f68a0e65c8d80ff6c54e56063fb142e",
     "field_accessor_xref.jsonl": "87f7d841d283bba80462b076ad28103ca370f78b1776098d6d7469a60cb242ec",
     "flutter_meta.json": "857b715a3d96613c6a46acbc0bea770e42eb5d68730efd0ed3e263b1f057b9fa",
@@ -75,7 +75,7 @@
     "pool_immediates.jsonl": "81b892225a9e09ee68abb1d28c1afc1a9d2d4821d82dc141aa13b9225a045d01",
     "scripts.jsonl": "a62cd3dc49e101dbf2f88a1c4c0cf10ca46cb3c724a09126dfd418dd5813b9b5",
     "selector_dispatch_xref.jsonl": "b1b986ad76f99c935777123238b114a344efa784fea8cecfc71dbc0ac74681d0",
-    "signal_graph.json": "8570ff2d6411405ee4b1c3cdaaece6d1bb95e41a34b91257a9e14b782bbe27ad",
+    "signal_graph.json": "b705904db507e00ed75bee635033bfaf51d5067dfa6c9219934210a2241ca9f8",
     "source_sink_findings.jsonl": "f133f005bd2392175370cfb71ebeabb891d4b1c7a49c9b227d53a2ca07a11b33",
     "source_sink_summary.json": "536e1ede63d051e83b2cd7a5a4f3f33b91986e7d4bc9237c3cbc760126f3e4f4",
     "stack_maps.jsonl": "087f435f1d92fb89f96327d7c6ea5dc0fc0061aa08a22ce6887565836fdde443",
@@ -90,6 +90,6 @@
     "asm": 16098
   },
   "tree_sha256": {
-    "asm": "c7ec08ca93fc2e7ae481678a2c9919d2fd7237eb7385eda2bf61028da510e269"
+    "asm": "66c70a38a4eefd05f2ae589dc1cf67b008005c1442a3fb67d34acbf668ff1a3d"
   }
 }
