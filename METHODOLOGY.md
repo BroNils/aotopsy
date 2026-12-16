@@ -83,7 +83,12 @@ numbers come only from builds where an independent ground truth exists.
 
 ## Gates vs measurement harnesses
 
-**Permanent gates** (must stay green; run in the normal suite / CI):
+**Permanent gates** (must stay green; all run in the normal `go test` suite).
+Where they actually execute differs: the sample-driven ones — the differentials,
+golden, the corpus-wide decompiler gates, the BLR regression — need the local
+`samples/` corpus and skip in public CI, which has none. The SDK drift gates run
+in CI's dedicated `SDK drift gates` job (opt-in via `AOTOPSY_TEST_SDK=1`), and
+the fuzz seed corpus runs everywhere.
 - `TestSymtabDifferential` — the external ground-truth gate (floor 0.81).
 - `TestDecompileQualityCorpus` — Dart validity + fabrication (F1).
 - `TestGoldenPipelineOutput`, `TestCrossVersionDifferential`, `funckind_sdk_test.go`,

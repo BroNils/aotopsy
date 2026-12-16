@@ -39,7 +39,12 @@ that file before running any heavy test or pipeline. The universal rules:
 
 ## Build & Test
 
-Do NOT use `./...` — it traverses `runtime_test/` (thousands of non-Go files) causing slow stat and OOM. Use:
+Do NOT use `./...`. It walks every directory under the root, including the
+gitignored local ones: `scratch/` holds mixed-package throwaway files, so
+`go list ./...` fails outright on a working machine, and a local `runtime_test/`
+(thousands of non-Go files) once made it slow enough to OOM. The product is
+exactly these three trees — CI uses the same patterns, so local and CI check the
+same package set:
 
 ```bash
 go build ./cmd/... ./internal/... ./tools/...
@@ -123,7 +128,7 @@ flowchart TD
 ```
 
 - `cmd/aotopsy/` — CLI entry point, command handlers
-- `internal/` — library packages (24 packages, see ARCHITECTURE.md)
+- `internal/` — library packages (`go list ./internal/...` for the current set; see ARCHITECTURE.md)
 - `ghidra_scripts/` — Ghidra integration (Python)
 - `ida_scripts/` — IDA integration (Python)
 
@@ -194,7 +199,7 @@ gate permanently red, which is exactly why that gate could not exist before.
 `.github/workflows/ci.yml` runs, on every push and PR:
 
 - `gofmt -l` over `cmd/ internal/ tools/` — must be empty.
-- `staticcheck ./...` — must be clean. Fix findings; do not suppress them. A gate
+- `staticcheck ./cmd/... ./internal/... ./tools/...` — must be clean. Fix findings; do not suppress them. A gate
   whose baseline is a list of exceptions is not a gate. This job pins Go (1.26.9)
   and staticcheck (v0.8.1) to exact versions: staticcheck only reads the export
   data of the Go versions it was built against, and `stable` + `@latest` went red
@@ -225,7 +230,7 @@ file has changed it still writes, and CRLF/escape silently corrupt.
   the whole file then `write` it.
 - Python/sed MAY be used for things that do not write source files:
   computing, parsing output, analyzing JSONL/JSON results, writing helper
-  scripts in `/tmp`. The boundary is clear — do not touch files inside the repo.
+  scripts in `.tmp/`. The boundary is clear — do not touch tracked files.
 - Formatter (`gofmt -w`) is still allowed: it is a language tool whose job is
   to rewrite files deterministically, not ad-hoc text substitution.
 
@@ -459,8 +464,10 @@ there (`grep` finds, `Read` proves).
   Copies go stale, bloat the project to hundreds of MB, and are never the
   source of truth. A missing version is added to `~/dev/dartsdk-research/`
   from `~/dev/.dartsdk-mirror.git`, not into this repo.
-- Temporary output (caches, proofs, helper scripts, test leftovers) goes in the
-  session scratchpad outside the repo and is **deleted when the task ends**.
-  If a test or script leaves files in the repo, remove them before finishing.
+- Temporary output (caches, proofs, helper scripts, comparison binaries, test
+  logs) goes in `.tmp/` at the repo root, which is gitignored — not in `/tmp`,
+  not in a harness scratchpad, and not anywhere else in the tree. Delete the
+  throwaway parts when the task ends. If a test or script leaves files elsewhere
+  in the repo, remove them before finishing.
 - Every `.audit_closure/` folder holds only a `README.md` stating this rule.
   Do not put anything else in it.

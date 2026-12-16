@@ -57,7 +57,7 @@ jobs:
       - name: staticcheck
         run: |
           go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
-          "$(go env GOPATH)/bin/staticcheck" ./...
+          "$(go env GOPATH)/bin/staticcheck" ./cmd/... ./internal/... ./tools/...
 
   test:
     name: build + test (${{ matrix.os }})
@@ -76,15 +76,18 @@ jobs:
         with:
           go-version: stable
           cache: true
+      # The same three trees AGENTS.md prescribes locally, not ./...: on a
+      # working machine ./... also walks gitignored scratch dirs and fails, so
+      # spelling the set out keeps CI and a local run checking the same packages.
       - name: Build
-        run: go build ./...
+        run: go build ./cmd/... ./internal/... ./tools/...
       - name: Vet
-        run: go vet ./...
+        run: go vet ./cmd/... ./internal/... ./tools/...
       # -shuffle=on because nothing here ever randomised test order, so an
       # ordering dependency between tests would pass forever and then fail
       # for whoever next added a test in the middle.
       - name: Test
-        run: go test ./... -count=1 -shuffle=on -timeout 20m
+        run: go test ./cmd/... ./internal/... ./tools/... -count=1 -shuffle=on -timeout 20m
 
   # SDK-derived tables need an external ground truth. The ordinary test matrix
   # intentionally runs without network-dependent gates, so give those gates a
@@ -196,7 +199,7 @@ jobs:
           go-version: stable
           cache: true
       - name: Test (race + coverage)
-        run: go test ./... -count=1 -shuffle=on -timeout 30m -race -covermode=atomic -coverprofile=coverage.out
+        run: go test ./cmd/... ./internal/... ./tools/... -count=1 -shuffle=on -timeout 30m -race -covermode=atomic -coverprofile=coverage.out
       - name: Coverage summary
         run: go tool cover -func=coverage.out | tail -1
       # A floor, not a target. Coverage was measured and uploaded before,

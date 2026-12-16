@@ -1,4 +1,8 @@
 scratch/
+# Temporary output of every task: caches, logs, comparison binaries, helper
+# scripts, review notes. AGENTS.md sends all of it here, so a fresh clone must
+# ignore it too, not only the machine whose .git/info/exclude lists it.
+.tmp/
 out/
 samples/
 libapp.aotopsy/
