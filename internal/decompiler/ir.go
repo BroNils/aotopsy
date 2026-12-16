@@ -403,12 +403,13 @@ type FuncIR struct {
 	// Prefer serialized Function modifier; SDK-classified stubs are a fallback.
 	IsAsyncStar bool `json:"-"`
 
-	// SwitchCases holds recovered switch/case dispatch info for indirect
-	// branches (br xN from IndirectGotoInstr). Each entry maps a case index
-	// to the block ID that handles it. When non-empty, emitJump emits a real
-	// `switch (index) { case 0: ... }` instead of a comment.
-	// Populated by the caller from jump-table TypedData in the object pool.
-	SwitchCases []SwitchCase `json:"-"`
+	// SwitchDispatches maps a dispatch block's ID (ending in IndirectGotoInstr's
+	// indirect branch) to its recovered jump-table metadata: the Smi-tagged index
+	// register, where jump-table address computation starts in that block, and
+	// the ordered case table. Populated via AddSwitchDispatch, which also wires
+	// the dispatch block -> case block CFG edges so dominators, SSA phis, and the
+	// reaching-definition fixpoint flow into every case body (F-017).
+	SwitchDispatches map[int]*SwitchDispatch `json:"-"`
 
 	// LocalTypeHints maps register/local names to inferred Dart type names.
 	// Populated by the caller from typetrack results (KnownClass → class name)
@@ -607,6 +608,41 @@ func (f *FuncIR) ComputePreds() {
 			}
 		}
 	}
+}
+
+// SwitchDispatch describes one recovered IndirectGotoInstr jump-table switch
+// rooted at BlockID.
+type SwitchDispatch struct {
+	BlockID      int
+	IndexReg     string       // canonical register holding the Smi-tagged switch index ("" if unknown)
+	TableLoadIdx int          // instruction index in BlockID where jump-table address computation starts (-1 if unknown)
+	Cases        []SwitchCase // case index -> target BlockID (0..len-1)
+}
+
+// AddSwitchDispatch attaches a recovered jump-table switch to its dispatch
+// block and wires the dispatch -> case CFG edges (Succs + Preds) so dominators,
+// SSA join variables, and the reaching-definition fixpoint flow into every case.
+func (f *FuncIR) AddSwitchDispatch(sd *SwitchDispatch) {
+	if f == nil || sd == nil || sd.BlockID < 0 || sd.BlockID >= len(f.Blocks) || len(sd.Cases) == 0 {
+		return
+	}
+	if f.SwitchDispatches == nil {
+		f.SwitchDispatches = make(map[int]*SwitchDispatch)
+	}
+	f.SwitchDispatches[sd.BlockID] = sd
+	blk := &f.Blocks[sd.BlockID]
+	seen := make(map[int]bool, len(blk.Succs)+len(sd.Cases))
+	for _, s := range blk.Succs {
+		seen[s.BlockID] = true
+	}
+	for _, sc := range sd.Cases {
+		if sc.BlockID < 0 || sc.BlockID >= len(f.Blocks) || seen[sc.BlockID] {
+			continue
+		}
+		seen[sc.BlockID] = true
+		blk.Succs = append(blk.Succs, Succ{BlockID: sc.BlockID})
+	}
+	f.ComputePreds()
 }
 
 // SymbolLookup resolves an absolute VA to a symbol name, if known.

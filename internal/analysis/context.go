@@ -1021,7 +1021,7 @@ func (c *AnalysisContext) wireSwitchCases(fir *decompiler.FuncIR, r cluster.Code
 		blockByVA[fir.Blocks[i].StartVA] = fir.Blocks[i].ID
 	}
 	for bi := range fir.Blocks {
-		for _, ins := range fir.Blocks[bi].Instrs {
+		for insIdx, ins := range fir.Blocks[bi].Instrs {
 			if ins.Op != decompiler.OpLoadPool || ins.PoolIndex < 0 {
 				continue
 			}
@@ -1046,12 +1046,220 @@ func (c *AnalysisContext) wireSwitchCases(fir *decompiler.FuncIR, r cluster.Code
 				}
 				cases = append(cases, decompiler.SwitchCase{Index: i / 4, BlockID: id})
 			}
-			if len(cases) >= 2 {
-				fir.SwitchCases = cases
-				return
+			if len(cases) < 2 {
+				continue
+			}
+			dispBI, path := findSwitchDispatchBlock(fir, bi, c.IsARM64)
+			if dispBI < 0 {
+				continue
+			}
+			tableLoadIdx := -1
+			var indexReg string
+			if dispBI == bi {
+				tableLoadIdx = insIdx
+				// ARM64 large pool index materializes `add tableReg, x27, #page, lsl #12`
+				// immediately before the OpLoadPool ldr.
+				if insIdx > 0 && isARM64PoolPageAdd(fir.Blocks[bi].Instrs[insIdx-1], ins.Target, fir.PoolReg) {
+					tableLoadIdx = insIdx - 1
+				}
+				indexReg, _ = extractSwitchIndexRegAt(&fir.Blocks[bi], insIdx, ins.Target, c.IsARM64)
+			} else {
+				// Dart 2.10..2.13: Constant(offsets) + CheckBound/LoadIndexed are
+				// separate IL instructions from IndirectGotoInstr (`adr`/`leaq` +
+				// `add` + `br`/`jmp`). Search every block on the path for the
+				// LoadIndexed index register and skip IndirectGotoInstr's own
+				// machinery (plus any LoadIndexed right before adr/leaq in dispBI)
+				// so neither adr/leaq nor an in-place offset reload pollutes state.
+				tableLoadIdx = findIndirectGotoStart(&fir.Blocks[dispBI], c.IsARM64)
+				for pi, pbi := range path {
+					startIdx := -1
+					if pi == 0 {
+						startIdx = insIdx
+					}
+					if reg, matchIdx := extractSwitchIndexRegAt(&fir.Blocks[pbi], startIdx, ins.Target, c.IsARM64); reg != "" {
+						indexReg = reg
+						if pbi == dispBI && matchIdx >= 0 && matchIdx < tableLoadIdx {
+							tableLoadIdx = matchIdx
+						}
+						break
+					}
+				}
+			}
+			fir.AddSwitchDispatch(&decompiler.SwitchDispatch{
+				BlockID:      dispBI,
+				IndexReg:     indexReg,
+				TableLoadIdx: tableLoadIdx,
+				Cases:        cases,
+			})
+			break
+		}
+	}
+}
+
+// findSwitchDispatchBlock locates the block ending in IndirectGotoInstr's
+// indirect jump (`br reg` / `jmp reg`) reachable from the block that loaded
+// the jump-table Int32Array, returning both its block index and the shortest
+// block path from startBI. In Dart 2.14..3.13 it is always startBI itself;
+// in Dart 2.10..2.13 Constant(offsets) may precede a bounds-check branch
+// (`CheckBound`) or `InstanceCall(_Int32List.[])` before reaching
+// IndirectGotoInstr.
+func findSwitchDispatchBlock(fir *decompiler.FuncIR, startBI int, isARM64 bool) (int, []int) {
+	if startBI < 0 || startBI >= len(fir.Blocks) {
+		return -1, nil
+	}
+	visited := make([]bool, len(fir.Blocks))
+	parent := make([]int, len(fir.Blocks))
+	for i := range parent {
+		parent[i] = -1
+	}
+	queue := []int{startBI}
+	visited[startBI] = true
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		blk := &fir.Blocks[cur]
+		if fir.SwitchDispatches[cur] == nil && findIndirectGotoStart(blk, isARM64) >= 0 {
+			var rev []int
+			for p := cur; p >= 0; p = parent[p] {
+				rev = append(rev, p)
+			}
+			for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+				rev[i], rev[j] = rev[j], rev[i]
+			}
+			return cur, rev
+		}
+		for _, s := range blk.Succs {
+			if s.BlockID >= 0 && s.BlockID < len(fir.Blocks) && !visited[s.BlockID] {
+				visited[s.BlockID] = true
+				parent[s.BlockID] = cur
+				queue = append(queue, s.BlockID)
 			}
 		}
 	}
+	return -1, nil
+}
+
+// findIndirectGotoStart reports the instruction index where IndirectGotoInstr's
+// entry-point PC-relative computation (`adr` on ARM64, RIP-relative `lea`/`leaq`
+// on x64) begins in a block ending in a register-indirect OpJump, or -1 if blk
+// is not an IndirectGotoInstr dispatch block.
+func findIndirectGotoStart(blk *decompiler.Block, isARM64 bool) int {
+	if blk == nil || len(blk.Instrs) < 3 {
+		return -1
+	}
+	last := blk.Instrs[len(blk.Instrs)-1]
+	if last.Op != decompiler.OpJump || last.Target == "" || strings.HasPrefix(last.Target, "0x") {
+		return -1
+	}
+	// IndirectGotoInstr emits at most 5 instructions before the final br/jmp:
+	//   ARM64: adr + optional AddImmediate (1-2 insns) + add + br
+	//   x64:   leaq [rip-...] + optional sarq + addq + jmp
+	lo := len(blk.Instrs) - 6
+	if lo < 0 {
+		lo = 0
+	}
+	for i := len(blk.Instrs) - 2; i >= lo; i-- {
+		ins := blk.Instrs[i]
+		if ins.Op != decompiler.OpOther {
+			continue
+		}
+		s := strings.ToLower(strings.TrimSpace(ins.Src))
+		if isARM64 {
+			if strings.HasPrefix(s, "adr ") {
+				return i
+			}
+		} else {
+			if (strings.HasPrefix(s, "lea ") || strings.HasPrefix(s, "leaq ")) && strings.Contains(s, "rip") {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// isARM64PoolPageAdd checks for `add <tableReg>, <poolReg>, #..., lsl #12`
+// emitted right before `ldr <tableReg>, [<tableReg>, #off]` for large pool offsets.
+func isARM64PoolPageAdd(ins decompiler.Instr, tableReg, poolReg string) bool {
+	if ins.Op != decompiler.OpOther || tableReg == "" || poolReg == "" {
+		return false
+	}
+	s := strings.ToLower(strings.TrimSpace(ins.Src))
+	if !strings.HasPrefix(s, "add ") {
+		return false
+	}
+	parts := strings.Split(s[4:], ",")
+	if len(parts) < 3 {
+		return false
+	}
+	return strings.TrimSpace(parts[0]) == strings.ToLower(tableReg) &&
+		strings.TrimSpace(parts[1]) == strings.ToLower(poolReg)
+}
+
+// extractSwitchIndexRegAt recovers the register holding the Smi-tagged switch
+// index (and its instruction index) from IndirectGotoInstr's
+// ElementAddressForRegIndex sequence right after LoadObject(tableReg, offsets_)
+// (il_arm64.cc:6154, il_x64.cc:6512):
+//
+//	ARM64: add x16, <tableReg>, wN, sxtw #1   (or lsl #1 / uxtw #1)
+//	x64:   movsxd <dst>, [<tableReg>+2*<idxReg>+0x17] (or <idxReg>*2)
+func extractSwitchIndexRegAt(blk *decompiler.Block, loadIdx int, tableReg string, isARM64 bool) (string, int) {
+	tbl := strings.ToLower(strings.TrimSpace(tableReg))
+	if tbl == "" {
+		return "", -1
+	}
+	for i := loadIdx + 1; i < len(blk.Instrs); i++ {
+		ins := blk.Instrs[i]
+		if ins.Op == decompiler.OpJump {
+			break
+		}
+		s := strings.ToLower(strings.TrimSpace(ins.Src))
+		if isARM64 {
+			// `add x16, x2, w1, sxtw #1` or `add x16, x2, x1, lsl #1`
+			if strings.HasPrefix(s, "add ") {
+				parts := strings.Split(s[4:], ",")
+				if len(parts) >= 3 && strings.TrimSpace(parts[1]) == tbl {
+					idx := strings.TrimSpace(parts[2])
+					if idx != "" && !strings.HasPrefix(idx, "#") {
+						return idx, i
+					}
+				}
+			}
+			// Direct indexed load `[tableReg, idxReg, ...]`
+			if lb := strings.IndexByte(s, '['); lb >= 0 {
+				if rb := strings.IndexByte(s[lb:], ']'); rb > 0 {
+					inside := s[lb+1 : lb+rb]
+					parts := strings.Split(inside, ",")
+					if len(parts) >= 2 && strings.TrimSpace(parts[0]) == tbl {
+						idx := strings.TrimSpace(parts[1])
+						if idx != "" && !strings.HasPrefix(idx, "#") {
+							return idx, i
+						}
+					}
+				}
+			}
+		} else {
+			// x64: `movsxd rcx, [rcx+2*rax+0x17]` or `[rcx+rax*2+0x17]`
+			if lb := strings.IndexByte(s, '['); lb >= 0 {
+				if rb := strings.IndexByte(s[lb:], ']'); rb > 0 {
+					inside := strings.ReplaceAll(s[lb+1:lb+rb], " ", "")
+					terms := strings.Split(inside, "+")
+					if len(terms) >= 2 && terms[0] == tbl {
+						for _, term := range terms[1:] {
+							if a, b, hasMul := strings.Cut(term, "*"); hasMul {
+								if a == "2" || a == "4" {
+									return b, i
+								}
+								if b == "2" || b == "4" {
+									return a, i
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", -1
 }
 
 // BuildCallSiteEvidence runs the whole-binary pass over every direct call site

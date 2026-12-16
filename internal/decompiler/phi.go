@@ -193,8 +193,21 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 	for bi := range fir.Blocks {
 		effects[bi] = make([]effect, len(fir.Blocks[bi].Instrs))
 		preserving := slowPath != nil && slowPath(bi)
+		swStart := switchMachineryStart(fir, &fir.Blocks[bi])
+		sw := fir.SwitchDispatches[bi]
 		for ii, ins := range fir.Blocks[bi].Instrs {
 			if preserving && ins.Op == OpCall {
+				continue
+			}
+			if ii >= swStart && ii < len(fir.Blocks[bi].Instrs)-1 {
+				continue
+			}
+			if sw != nil && ii == len(fir.Blocks[bi].Instrs)-1 && ins.Op == OpJump {
+				if sw.IndexReg != "" {
+					if cr := canonReg(sw.IndexReg); cr != "" {
+						effects[bi][ii] = effect{reads: []string{cr}}
+					}
+				}
 				continue
 			}
 			pair := ins.Op == OpCall && callReturnsPair(fir, fir.Blocks[bi].Instrs, ii)

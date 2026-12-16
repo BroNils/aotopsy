@@ -33,7 +33,11 @@ const ssaMaxFixpointRounds = 24
 // nothing. It is the reusable "what does this instruction do to the value state"
 // core, separated from the "how do we print it" emission.
 func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, pool PoolLookup) {
+	swStart := switchMachineryStart(fir, blk)
 	for i := range blk.Instrs {
+		if i >= swStart && i < len(blk.Instrs)-1 {
+			continue
+		}
 		ins := blk.Instrs[i]
 		s.clearWrittenRegClasses(ins)
 		switch ins.Op {
