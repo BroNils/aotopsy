@@ -333,6 +333,12 @@ fabricating over them.
   names only under `#if !defined(PRODUCT)`; a real app has ~233 named `Field` objects vs
   ~16k synthetic. Accessor-based recovery (`get:`/`set:` still carry the name) pierces
   this partially (−11–22%, deterministic, never guessed); the rest is genuinely gone.
+- **Function parameter and return types are dropped from Dart 2.14.0 onward.**
+  `Precompiler::DropFunctions` (`precompiler.cc`) replaces a function's serialized
+  signature with a `WeakSerializationReference` to `null_function_type` unless it is
+  a closure, FFI trampoline, native, has required named parameters, is called
+  dynamically, or carries an entry-point pragma. Affected functions render `dynamic`
+  in their signature (pre-2.14 snapshots retain declared types).
 - **Local and captured variable names are gone.** Rendered as `local_*` / `tN`.
 - **Truly polymorphic dispatch targets are not statically resolvable.** BLR through a
   dispatch table / dynamic `Closure` object is an AOT limit, not an analysis gap; these
