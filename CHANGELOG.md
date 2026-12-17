@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-17
+
+Major architectural release transforming AOTopsy into a full-system **Inverse
+Dart AOT Compiler** (Typed SSA Expression IR, Cooper–Harvey–Kennedy
+post-dominator & natural-loop CFG structurer, SDK-backward recovery across 23
+Dart releases `2.10`–`3.13` on ARM64 + x86_64) alongside full-system security
+hardening, tooling overhauls (Frida, Ghidra, IDA, reFlutter), a unified
+`aotopsy inspect` CLI, and expanded continuous fuzzing.
+
+Across the 4-binary fidelity census (1,600 functions) vs pre-v2 baseline:
+`gotoLeak` fell from **51–60% → 6–10%**, `rawReg` from **13–43% → 4–5%**,
+`poolUnresolved` to **0% (0/0/0/0)**, `rawRegCall` from **68–135 → 0–2**,
+`placeholderIf` to **0/0/0/0**, and `unresolvedCF` from **31–82 → 0**. Symtab
+name-recovery agreement across 40 ground-truth builds rose from **90.2% → 96.2%**
+(`BENCHMARK.md`), corpus coverage is **95/95 builds across 23 versions with 0
+failures** (`COVERAGE.md`), and `TestDecompileQualityCorpus` emits **100.0%
+valid Dart** (240/240 functions, 0 fabricated lambdas/lists).
+
+### Breaking Changes
+- **Removed `build-fingerprint-dict`, `apply-fingerprint-dict`, and
+  `function_fingerprints.jsonl`.** Cross-sample byte-hash name transfer was
+  removed (details under *Removed* below). Consumers relying on those commands
+  or artifact must stay on `v1.6.0` or earlier.
+- **Replaced `_debug fingerprint` JSON schema.** Removed legacy
+  `flutter_version`, generic `confidence`, and `exec_section_size` fields in
+  favour of source-bounded `file_sha256`, `elf_class`, `snapshot_hash`,
+  `version_evidence`, `version_confidence`, and `mapped_executable_size`, and
+  restricted input scope to validated ELF64 little-endian `ET_DYN` AArch64/x86-64.
+- **Changed `selector_dispatch_xref.jsonl` schema** to one entry per selector
+  row instead of per slot.
+- **Hardened output directory & script discovery contracts:**
+  - `--out` now publishes atomically and refuses to replace non-empty foreign
+    directories that lack `.aotopsy-generation`.
+  - `--graph`, `parity`, and `_debug symbolmap` write into `<out>/graph`,
+    `<out>/parity`, and `<out>/symbolmap` subdirectories instead of replacing
+    `<out>`. `_debug render` no longer emits `reachable.dot`/`reachable.svg`.
+  - `ghidra` and `ida` no longer fall back to untrusted CWD for Python scripts;
+    pass `--scripts <dir>` or install via `make install`. Removed dead
+    `ghidra_scripts/AARCH64_dart.cspec` (versioned `__dartcall` is injected
+    directly by `aotopsy_prescript.py`).
+  - `export-dart` routes progress logs to `stderr` (keeping `stdout` clean),
+    rejects `--workers <= 0`, and CLI flag/usage errors consistently exit with
+    code `2` (`_debug strings --xref` also rejects incompatible `--max-steps`).
+
 ### Added
 - **Typed SSA Expression IR (`internal/decompiler/ir/`).** Replaced text-based
   register maps and regex `simplifyExpressions` with immutable typed AST nodes
@@ -18,24 +62,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`maxVisitCount=4`) with Cooper–Harvey–Kennedy dominator/post-dominator trees
   and natural-loop detection, reducing `gotoLeak` across the 4-binary fidelity
   census from 51–60% down to 6–10% and `unresolvedCF` from 31–82 to 0.
-- **Inverse-compiler semantic passes & SDK-backward recovery (Dart 2.10–3.13,
-  ARM64 + x64).** Added `ObjectPool` Code target calls, `AssertAssignable`/TTS
-  (`x as T` + `dst_name`), `ClosureCallInstr` (`.call`), Thread-cached stubs,
-  `FfiCallInstr`, SDK drift-gated `CoreVMObjectLayout` (`internal/sdk/corelayouts.go`,
-  obfuscate-safe), x64 `SuspendInstr` 5-byte resume-PC CFG rewiring
-  (`async_suspend.go`), `ReturnAsync*` tail-jump folding, `CmpAddOverflow`/
-  `CmpZFSF`/`OptimizedIdenticalWithNumberCheck`, FP/SIMD (`fminnm`/`fmaxnm`,
-  `Float32x4`/`Float64x2`/`Int32x4`), `DartCallingConvention::SimpleAllocator`
+- **Inverse-compiler semantic passes & SDK-backward recovery (M1–M7, Dart
+  2.10–3.13, ARM64 + x64).** Added `ObjectPool` Code targets & rich pool
+  constants (`poolUnresolved = 0`), `AssertAssignable`/TTS (`x as T` +
+  `dst_name`), `SubtypeTestCache`/`InstanceOf` (`x is T` folding hardened
+  against Smi-capable types, side-effectful subjects, `*Verbatim` liveness, and
+  generic/non-void `Function` types), Smi box/unbox folding, Dart 3 named
+  `Record` literals (`AllocateRecordABI`/`AllocateSmallRecordABI`), direct
+  `_StringBase.[]` (`s[i]`) call/tail-jump emission, `ClosureCallInstr`
+  (`.call`), Thread-cached stubs, `FfiCallInstr`, SDK drift-gated
+  `CoreVMObjectLayout` (`internal/sdk/corelayouts.go` including `IsolateGroup`
+  offsets, obfuscate-safe), x64 `SuspendInstr` 5-byte resume-PC CFG rewiring
+  (`async_suspend.go`), `ReturnAsync*` tail-jump folding, IEEE-754/THR math &
+  FP/SIMD (`fminnm`/`fmaxnm`, `Float32x4`/`Float64x2`/`Int32x4`), FPU
+  arguments/returns (`LiveInFpuArgIndices`), noreturn error-stub CFG edges,
+  loop normalization (`while (true)` break → `for`), `CmpAddOverflow`/
+  `CmpZFSF`/`OptimizedIdenticalWithNumberCheck`, `DartCallingConvention::SimpleAllocator`
   live-in parameter recovery, `WriteBarrierWrappers` trampoline naming (F-038),
   Dart 3.13 VM stub handles (F-001), pre-2.16 VM stubs (F-037), isolate stubs
   (F-019), `SymbolAliases` / `// also:` (F-036), `switch` jump-table & search
   reconstruction (F-017), `PcDescriptors`+`ExceptionHandlers` `try`/`catch`/`on`
   (F-018), pre-2.18 async continuations (F-020), closure/context captured
   variables (F-023), `LoadIndexed`/`StoreIndexed` folding (F-025), and static
-  field recovery from THR field tables (F-026). Symtab name-recovery agreement
-  rose from 90.2% (81.3% worst band) to **96.2% (95.0% worst band)** across 40
-  ground-truth builds (`BENCHMARK.md`), while `placeholderIf` dropped to 0/0/0/0,
-  `rawRegCall` from 68–135 to 0–2, and distinct `rawReg` lines fell ~90%.
+  field recovery from THR field tables (F-026).
 - **Parallel `export-dart` & hot-path optimization.** Made
   `AnalysisContext.FuncIRFor`/`EnsureDecompileMaps` race-free (`sync.Once`) and
   synchronized `arm64asm.Decode` via `arm64.DecodeInst`; upgraded `export-dart`
@@ -987,7 +1036,8 @@ mindmap
       Parity reporting
 ```
 
-[Unreleased]: https://github.com/BroNils/aotopsy/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/BroNils/aotopsy/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/BroNils/aotopsy/compare/v1.6.0...v2.0.0
 [1.6.0]: https://github.com/BroNils/aotopsy/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/BroNils/aotopsy/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/BroNils/aotopsy/compare/v1.3.0...v1.4.0
