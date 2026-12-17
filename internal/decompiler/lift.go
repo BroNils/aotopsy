@@ -57,6 +57,14 @@ type LiftState struct {
 	// CurrentAddr is the PC of the instruction currently being lifted, used
 	// to query per-PC typetrack metadata (FuncIR.FieldReceiverClassAt).
 	CurrentAddr uint64
+
+	// FpuRetSpeculative is true when FpuReturnReg only holds a speculative copy
+	// of a non-stub call's return temporary (from bindReturnReg) rather than an
+	// explicit FP write or seeded FPU parameter.
+	FpuRetSpeculative bool
+	// LastReturnIsFpu is true when the most recent explicit write to either
+	// ReturnReg or FpuReturnReg wrote FpuReturnReg.
+	LastReturnIsFpu bool
 }
 
 // AttachSpillSink makes this state materialize over-long expressions into named
@@ -91,14 +99,16 @@ func newLiftState(nullReg string) *LiftState {
 // directly without re-running setReg.
 func (s *LiftState) Clone() *LiftState {
 	c := &LiftState{
-		Regs:        make(map[string]ir.Expr, len(s.Regs)),
-		Locals:      s.Locals,
-		Cmp:         s.Cmp,
-		DivDividend: s.DivDividend,
-		Pool:        s.Pool,
-		ICSite:      s.ICSite,
-		InFfiNative: s.InFfiNative,
-		spillSeq:    s.spillSeq,
+		Regs:              make(map[string]ir.Expr, len(s.Regs)),
+		Locals:            s.Locals,
+		Cmp:               s.Cmp,
+		DivDividend:       s.DivDividend,
+		Pool:              s.Pool,
+		ICSite:            s.ICSite,
+		InFfiNative:       s.InFfiNative,
+		FpuRetSpeculative: s.FpuRetSpeculative,
+		LastReturnIsFpu:   s.LastReturnIsFpu,
+		spillSeq:          s.spillSeq,
 	}
 	for k, v := range s.Regs {
 		c.Regs[k] = v
@@ -125,11 +135,13 @@ func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
 		capHint = len(fall.Regs)
 	}
 	merged := &LiftState{
-		Regs:        make(map[string]ir.Expr, capHint),
-		Locals:      s.Locals,
-		Pool:        s.Pool,
-		InFfiNative: taken.InFfiNative && fall.InFfiNative,
-		spillSeq:    s.spillSeq,
+		Regs:              make(map[string]ir.Expr, capHint),
+		Locals:            s.Locals,
+		Pool:              s.Pool,
+		InFfiNative:       taken.InFfiNative && fall.InFfiNative,
+		FpuRetSpeculative: taken.FpuRetSpeculative || fall.FpuRetSpeculative,
+		LastReturnIsFpu:   taken.LastReturnIsFpu && fall.LastReturnIsFpu,
+		spillSeq:          s.spillSeq,
 	}
 	for reg, tv := range taken.Regs {
 		fv, ok := fall.Regs[reg]

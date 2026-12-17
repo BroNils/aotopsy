@@ -189,19 +189,31 @@ func (e *emitter) isTinyTerminatorTail(id int) bool {
 		return false
 	}
 	blk := &e.fir.Blocks[id]
-	if len(blk.Succs) != 0 || len(blk.Instrs) == 0 {
+	if len(blk.Instrs) == 0 {
 		return false
 	}
 	if e.loopTree != nil && e.loopTree.LoopAtHeader(id) != nil {
-		return false
-	}
-	if !e.inCurrentTryCatchScope(id) {
 		return false
 	}
 	if e.fir.SwitchDispatches[id] != nil {
 		return false
 	}
 	last := blk.Instrs[len(blk.Instrs)-1]
+	isNoRet := isTrapInstr(last) || (last.Op == OpCall && e.isNoReturnErrorStubCall(last))
+	if len(blk.Succs) != 0 {
+		// Packed cold error-stub blocks have a synthetic CFG fallthrough edge
+		// to the next cold block even though the stub never returns.
+		if !(isNoRet && len(blk.Succs) == 1 && blk.Succs[0].Cond == "") {
+			return false
+		}
+	}
+	// Pure return epilogues (no calls, cannot throw) are safe to duplicate
+	// inside a try or catch block (`return null;` instead of `goto block_N;`).
+	// Tail-jumps and throw stubs must remain in the same try/catch scope so
+	// exceptions thrown by them are not moved into or out of a try body.
+	if last.Op != OpReturn && !e.inCurrentTryCatchScope(id) {
+		return false
+	}
 	switch {
 	case last.Op == OpReturn && len(blk.Instrs) <= 6:
 		for i := 0; i < len(blk.Instrs)-1; i++ {
@@ -240,7 +252,7 @@ func (e *emitter) isTinyTerminatorTail(id int) bool {
 			return false
 		}
 		return resolvedTarget
-	case len(blk.Instrs) <= 4 && (isTrapInstr(last) || (last.Op == OpCall && e.isNoReturnErrorStubCall(last))):
+	case len(blk.Instrs) <= 4 && isNoRet:
 		calls := 0
 		for i := 0; i < len(blk.Instrs); i++ {
 			ins := blk.Instrs[i]
@@ -264,6 +276,32 @@ func (e *emitter) isTinyTerminatorTail(id int) bool {
 	return false
 }
 
+// isTinyReturnTail reports whether block id is a tiny pure return epilogue
+// (no calls, cannot throw) that is safe to emit directly inside a try or catch
+// block instead of `goto block_id;`.
+func (e *emitter) isTinyReturnTail(id int) bool {
+	if !e.isTinyTerminatorTail(id) {
+		return false
+	}
+	blk := &e.fir.Blocks[id]
+	return len(blk.Instrs) > 0 && blk.Instrs[len(blk.Instrs)-1].Op == OpReturn
+}
+
+// isNoReturnBlock reports whether block id terminates unconditionally in a trap
+// or an SDK no-return error/throw stub (so any CFG fallthrough edge to the next
+// contiguous cold block is synthetic and never executed).
+func (e *emitter) isNoReturnBlock(id int) bool {
+	if id < 0 || id >= len(e.fir.Blocks) {
+		return false
+	}
+	blk := &e.fir.Blocks[id]
+	if len(blk.Instrs) == 0 {
+		return false
+	}
+	last := blk.Instrs[len(blk.Instrs)-1]
+	return isTrapInstr(last) || (last.Op == OpCall && e.isNoReturnErrorStubCall(last))
+}
+
 func (e *emitter) isNoReturnErrorStubCall(ins Instr) bool {
 	if ins.Op != OpCall || e.symbols == nil {
 		return false
@@ -277,11 +315,41 @@ func (e *emitter) isNoReturnErrorStubCall(ins Instr) bool {
 		return false
 	}
 	name = cleanCalleeName(name)
-	return name == "Throw" || name == "ReThrow" ||
-		strings.HasPrefix(name, "NullCastError") ||
-		strings.HasPrefix(name, "NullError") ||
-		strings.HasPrefix(name, "LateInitializationError") ||
-		strings.HasPrefix(name, "RangeError")
+	for _, prefix := range []string{"stub ", "_iso_stub_", "Stub_"} {
+		name = strings.TrimPrefix(name, prefix)
+	}
+	// Qualified names (e.g. `RangeError.checkNotNegative`, `Class::Throw`) are
+	// ordinary Dart methods that can return normally, never VM error stubs.
+	if strings.ContainsAny(name, ".:") {
+		return false
+	}
+	trimmed := strings.TrimSuffix(name, "Stub")
+	// Verified against SDK runtime/vm/stub_code_list.h (and internal/sdk/stubclass.go):
+	// every stub below unconditionally throws via runtime entry and never returns.
+	switch trimmed {
+	case "Throw", "ReThrow", "DispatchTableNullError",
+		"throw_stub", "re_throw_stub", "dispatch_table_null_error_stub",
+		"LateInitializationErrorSharedWithFPURegs", "LateInitializationErrorSharedWithoutFPURegs",
+		"late_initialization_error_shared_with_fpu_regs_stub", "late_initialization_error_shared_without_fpu_regs_stub",
+		"NullErrorSharedWithFPURegs", "NullErrorSharedWithoutFPURegs",
+		"NullArgErrorSharedWithFPURegs", "NullArgErrorSharedWithoutFPURegs",
+		"NullCastErrorSharedWithFPURegs", "NullCastErrorSharedWithoutFPURegs",
+		"null_error_shared_with_fpu_regs_stub", "null_error_shared_without_fpu_regs_stub",
+		"null_arg_error_shared_with_fpu_regs_stub", "null_arg_error_shared_without_fpu_regs_stub",
+		"null_cast_error_shared_with_fpu_regs_stub", "null_cast_error_shared_without_fpu_regs_stub",
+		"null_error_stub_with_fpu_regs_stub", "null_error_stub_without_fpu_regs_stub",
+		"null_arg_error_stub_with_fpu_regs_stub", "null_arg_error_stub_without_fpu_regs_stub",
+		"null_cast_error_stub_with_fpu_regs_stub", "null_cast_error_stub_without_fpu_regs_stub",
+		"RangeErrorSharedWithFPURegs", "RangeErrorSharedWithoutFPURegs",
+		"range_error_shared_with_fpu_regs_stub", "range_error_shared_without_fpu_regs_stub",
+		"range_error_stub_with_fpu_regs_stub", "range_error_stub_without_fpu_regs_stub",
+		"WriteErrorSharedWithFPURegs", "WriteErrorSharedWithoutFPURegs",
+		"write_error_shared_with_fpu_regs_stub", "write_error_shared_without_fpu_regs_stub",
+		"FieldAccessErrorSharedWithFPURegs", "FieldAccessErrorSharedWithoutFPURegs",
+		"field_access_error_shared_with_fpu_regs_stub", "field_access_error_shared_without_fpu_regs_stub":
+		return true
+	}
+	return false
 }
 
 func isEpilogueInstr(fir *FuncIR, ins Instr) bool {
@@ -330,7 +398,7 @@ func (e *emitter) emitTinyTerminatorTail(id, indent, depth int) {
 		case OpCall:
 			e.dropAfterCall = callDrop(e.fir, blk.Instrs, i, e.state.Pushed, e.isStubCall(ins))
 			e.callReturnsPair = callReturnsPair(e.fir, blk.Instrs, i)
-			e.callNoReturn = i+1 < len(blk.Instrs) && isTrapInstr(blk.Instrs[i+1])
+			e.callNoReturn = (i+1 < len(blk.Instrs) && isTrapInstr(blk.Instrs[i+1])) || e.isNoReturnErrorStubCall(ins)
 			e.emitCall(ins, indent)
 			e.state.ICSite = nil
 		case OpJump:

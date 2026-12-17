@@ -162,6 +162,11 @@ func entryValued(fir *FuncIR, r string) bool {
 			return true
 		}
 	}
+	for _, a := range fir.FpuArgRegs {
+		if canonReg(a) == r {
+			return true
+		}
+	}
 	return r == canonReg(fir.CodeReg) || r == canonReg(fir.ArgsDescReg)
 }
 
@@ -180,7 +185,7 @@ func entryValued(fir *FuncIR, r string) bool {
 // same value as the fast path or never return, so their edge into the
 // continuation is not a choice between values and is left out, like an
 // unreachable block.
-func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[int]bool) map[int][]string {
+func computeJoinPhis(fir *FuncIR, slowPath, noReturn func(blockID int) bool, elided map[int]bool) map[int][]string {
 	n := len(fir.Blocks)
 	if n == 0 {
 		return nil
@@ -343,13 +348,15 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 			for r := range use[bi] {
 				in[r] = true
 			}
-			for _, s := range fir.Blocks[bi].Succs {
-				if s.BlockID < 0 || s.BlockID >= n {
-					continue
-				}
-				for r := range liveIn[s.BlockID] {
-					if !def[bi][r] {
-						in[r] = true
+			if noReturn == nil || !noReturn(bi) {
+				for _, s := range fir.Blocks[bi].Succs {
+					if s.BlockID < 0 || s.BlockID >= n {
+						continue
+					}
+					for r := range liveIn[s.BlockID] {
+						if !def[bi][r] {
+							in[r] = true
+						}
 					}
 				}
 			}
@@ -366,11 +373,12 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 	}
 	idom := dominators(fir)
 	reachable := func(b int) bool { return b >= 0 && b < n && idom[b] >= 0 && !elided[b] }
+	predTakesPart := func(p int) bool { return reachable(p) && (noReturn == nil || !noReturn(p)) }
 
 	// Placement: the iterated dominance frontier of every register's
 	// definition sites (a call's kill is a definition too: the value changes),
 	// kept where the register is live.
-	df := dominanceFrontiers(fir, idom, reachable)
+	df := dominanceFrontiers(fir, idom, reachable, predTakesPart)
 	defSites := map[string][]int{}
 	for bi := range fir.Blocks {
 		for d := range gen[bi] {
@@ -423,7 +431,7 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 	// a dropped variable makes the register undefined (or a plain value) at its
 	// block, which can decide another one.
 	for {
-		incoming := reachingDefsAtJoins(fir, reachable, entryID, universe, gen, phi, phiDef)
+		incoming := reachingDefsAtJoins(fir, reachable, predTakesPart, entryID, universe, gen, phi, phiDef)
 		removed := false
 		for bi := range fir.Blocks {
 			for r := range phi[bi] {
@@ -459,7 +467,7 @@ func computeJoinPhis(fir *FuncIR, slowPath func(blockID int) bool, elided map[in
 // Harvey & Kennedy, "A Simple, Fast Dominance Algorithm", fig. 5). Removing a
 // block whose only predecessor dominates its only successor, as an elided slow
 // path is, leaves every other block's immediate dominator unchanged.
-func dominanceFrontiers(fir *FuncIR, idom []int, takesPart func(int) bool) [][]int {
+func dominanceFrontiers(fir *FuncIR, idom []int, takesPart, predTakesPart func(int) bool) [][]int {
 	n := len(fir.Blocks)
 	df := make([][]int, n)
 	in := make([]map[int]bool, n)
@@ -469,7 +477,7 @@ func dominanceFrontiers(fir *FuncIR, idom []int, takesPart func(int) bool) [][]i
 		}
 		var preds []int
 		for _, p := range fir.Blocks[b].Preds {
-			if takesPart(p) {
+			if predTakesPart(p) {
 				preds = append(preds, p)
 			}
 		}
@@ -497,7 +505,7 @@ func dominanceFrontiers(fir *FuncIR, idom []int, takesPart func(int) bool) [][]i
 // reachingDefsAtJoins returns, for every block, the definitions of each
 // register in universe that reach its entry over its reachable predecessors. A
 // join variable at a block is the definition its own instructions start from.
-func reachingDefsAtJoins(fir *FuncIR, reachable func(int) bool, entryID int, universe map[string]bool,
+func reachingDefsAtJoins(fir *FuncIR, reachable, predTakesPart func(int) bool, entryID int, universe map[string]bool,
 	gen []map[string]int, phi []map[string]bool, phiDef func(int, string) int) []map[string]map[int]bool {
 	n := len(fir.Blocks)
 	incoming := make([]map[string]map[int]bool, n)
@@ -529,7 +537,7 @@ func reachingDefsAtJoins(fir *FuncIR, reachable func(int) bool, entryID int, uni
 			for r := range universe {
 				in := incoming[b][r]
 				for _, p := range fir.Blocks[b].Preds {
-					if !reachable(p) {
+					if !predTakesPart(p) {
 						continue
 					}
 					for d := range out[p][r] {
@@ -568,7 +576,7 @@ func joinPhiName(blockID int, reg string) string {
 func (e *emitter) enterJoinBlock(id int) {
 	real := 0
 	for _, p := range e.fir.Blocks[id].Preds {
-		if !e.idiomSkip[p] {
+		if !e.idiomSkip[p] && !e.isNoReturnBlock(p) {
 			real++
 		}
 	}

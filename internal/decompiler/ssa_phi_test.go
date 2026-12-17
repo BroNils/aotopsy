@@ -44,7 +44,7 @@ func TestComputeJoinPhisDiamond(t *testing.T) {
 	}, Succs: []Succ{{BlockID: 3}}})
 	fir.addBlock(Block{ID: 3, StartVA: 0x1018, Instrs: []Instr{{Op: OpReturn, Src: "ret"}}})
 	fir.ComputePreds()
-	got := computeJoinPhis(fir, nil, nil)
+	got := computeJoinPhis(fir, nil, nil, nil)
 	if want := map[int][]string{3: {"x0"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("join phis = %v, want %v", got, want)
 	}
@@ -70,7 +70,7 @@ func TestComputeJoinPhisSkipsCallClobbered(t *testing.T) {
 		{Op: OpReturn, Src: "ret"},
 	}})
 	fir.ComputePreds()
-	if got := computeJoinPhis(fir, nil, nil); len(got[2]) != 0 {
+	if got := computeJoinPhis(fir, nil, nil, nil); len(got[2]) != 0 {
 		t.Fatalf("call-clobbered x3 got a join variable: %v", got)
 	}
 }
@@ -92,10 +92,10 @@ func TestComputeJoinPhisSlowPathPreservesRegisters(t *testing.T) {
 		{Op: OpCall, Src: "bl 0x2000", Target: "0x2000"},
 	}, Succs: []Succ{{BlockID: 1}}})
 	fir.ComputePreds()
-	if got := computeJoinPhis(fir, nil, nil); len(got[1]) != 1 {
+	if got := computeJoinPhis(fir, nil, nil, nil); len(got[1]) != 1 {
 		t.Fatalf("ordinary call: join phis = %v, want x0 at block 1", got)
 	}
-	if got := computeJoinPhis(fir, func(b int) bool { return b == 2 }, nil); len(got) != 0 {
+	if got := computeJoinPhis(fir, func(b int) bool { return b == 2 }, nil, nil); len(got) != 0 {
 		t.Fatalf("slow-path call took for a definition: %v", got)
 	}
 }

@@ -177,8 +177,29 @@ func rewriteDartCode(s string, rewrite func(string) string) string {
 		}
 		if i+1 < len(s) && s[i] == '/' && s[i+1] == '/' {
 			b.WriteString(rewrite(s[codeStart:i]))
-			b.WriteString(s[i:])
-			return b.String()
+			nl := strings.IndexByte(s[i:], '\n')
+			if nl < 0 {
+				b.WriteString(s[i:])
+				return b.String()
+			}
+			end := i + nl + 1
+			b.WriteString(s[i:end])
+			i = end
+			codeStart = i
+			continue
+		}
+		if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+			b.WriteString(rewrite(s[codeStart:i]))
+			closeIdx := strings.Index(s[i+2:], "*/")
+			if closeIdx < 0 {
+				b.WriteString(s[i:])
+				return b.String()
+			}
+			end := i + 2 + closeIdx + 2
+			b.WriteString(s[i:end])
+			i = end
+			codeStart = i
+			continue
 		}
 		i++
 	}

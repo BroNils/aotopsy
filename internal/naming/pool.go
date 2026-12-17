@@ -1220,7 +1220,7 @@ func ResolvePoolDisplay(pool []cluster.PoolEntry, l *PoolLookups) map[int]string
 			// pool display, affecting every consumer. We render the raw value
 			// here; float interpretation belongs in the decompiler's FP-load
 			// operand path where the type is actually known.
-			display[pe.Index] = fmt.Sprintf("0x%x", pe.Imm)
+			display[pe.Index] = fmt.Sprintf("0x%x", uint64(pe.Imm))
 		case cluster.PoolEmpty, cluster.PoolNative:
 			switch pe.SnapshotBehavior {
 			case cluster.PoolResetToBootstrapNative:

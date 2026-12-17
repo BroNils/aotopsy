@@ -122,7 +122,6 @@ func BuildSymbolNames(
 		out.Sizes[va] = r.Size
 		if r.RefID < 0 {
 			out.Names[va] = fmt.Sprintf("stub_%x", r.PCOffset)
-			out.Stubs[va] = true
 			qualifiedByVA[va] = false
 			continue
 		}
@@ -180,6 +179,9 @@ func BuildSymbolNames(
 		clResult.Named, info.Version.CIDs, table, pl,
 		image.CodeVA, image.CodeOff, info.Version.CodeIndexOneBased) {
 		out.Names[va] = name
+		if !realStubs[va] {
+			delete(out.Stubs, va)
+		}
 		qualifiedByVA[va] = false
 	}
 

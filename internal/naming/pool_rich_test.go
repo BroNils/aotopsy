@@ -123,6 +123,7 @@ func TestResolvePoolDisplayRichConstants(t *testing.T) {
 		{Index: 14, Kind: cluster.PoolTagged, RefID: 75},
 		{Index: 15, Kind: cluster.PoolTagged, RefID: 76},
 		{Index: 16, Kind: cluster.PoolTagged, RefID: 77},
+		{Index: 17, Kind: cluster.PoolImmediate, Imm: -0x4010000000000000}, // IEEE-754 -1.0 (0xbff0000000000000)
 	}
 
 	got := ResolvePoolDisplay(pool, l)
@@ -144,6 +145,7 @@ func TestResolvePoolDisplayRichConstants(t *testing.T) {
 		14: "Enum: CompressedEnum.light",
 		15: "Instance: FakeEnum",
 		16: "<Instance_209>",
+		17: "0xbff0000000000000",
 	}
 	for idx, want := range wants {
 		if got[idx] != want {

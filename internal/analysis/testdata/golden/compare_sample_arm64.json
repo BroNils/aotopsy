@@ -63,7 +63,7 @@
     "evidence.jsonl": "ff6c00cce6e88480b9993dd0141f2bc2d824c740344052e051d771395af21bb5",
     "exception_handlers.jsonl": "2bbda087d4c986be790a3ebc8fcc87026f68a0e65c8d80ff6c54e56063fb142e",
     "field_accessor_xref.jsonl": "c8744e95eeaef6f3e31a15396aae13dcdcc50c1d0131641f27688e2b94d422b2",
-    "flutter_meta.json": "133d7e80f46c4c1423245ac9b146734ef199636b6da3f94677e33f4bb0cc17d6",
+    "flutter_meta.json": "79660fbd79575f4157f2eb1b554fbe92020216154ac3eeb15b30c2e748fc8716",
     "functions.jsonl": "744c508206aa8f63b6a26bedc267a03d53cf0b89042512491aa3b9e508284bf5",
     "index.jsonl": "e87601f11d34ad8a6a3df2e8a513494fc614c24cabb71975d6d98480faf5acf8",
     "instances.jsonl": "4498464295d5a39ae289fc496380a51639d593dfd0aa2ef0b3c088890df17d2a",
@@ -92,6 +92,6 @@
     "asm": 16098
   },
   "tree_sha256": {
-    "asm": "64cab8b000d26156130dfe97014eff89ea17cdc0c793b5029e8642dde1c652f0"
+    "asm": "f8a58d9b9385f26265fd2e9a5aea9a8fccf69a6347770106836395fa9b3718bd"
   }
 }

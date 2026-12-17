@@ -413,6 +413,23 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 			effectiveParamTypes = append(effectiveParamTypes, sp.TypeName)
 		}
 	}
+	if !fir.IsStub && len(fir.FpuArgRegs) > 0 {
+		for _, fi := range LiveInFpuArgIndices(fir) {
+			if fi < 0 || fi >= len(fir.FpuArgRegs) {
+				continue
+			}
+			reg := fir.FpuArgRegs[fi]
+			fpuName := fmt.Sprintf("farg%d", fi)
+			argList = append(argList, fmt.Sprintf("double %s", fpuName))
+			effectiveParamTypes = append(effectiveParamTypes, "double")
+			e.state.setRegFull(reg, ir.ParamVar(fpuName, ir.ValType{Repr: ir.ReprDouble, NonNull: true}))
+			if e.entryParams == nil {
+				e.entryParams = map[string]string{}
+			}
+			e.entryParams[canonReg(reg)] = fpuName
+		}
+	}
+	e.state.LastReturnIsFpu = false
 	seedTypeTestABI(fir, e.state)
 
 	e.idioms = e.idiomPaths()
@@ -436,10 +453,10 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 			handlerEntrySet[ti.HandlerBlockID] = true
 		}
 	}
-	e.lcfg = buildLogicalCFG(fir, e.idioms, e.isRuntimeSlowPathBlock, handlerRoots)
+	e.lcfg = buildLogicalCFG(fir, e.idioms, e.isRuntimeSlowPathBlock, e.isNoReturnBlock, handlerRoots)
 	e.loopTree = buildLoopTree(e.lcfg, e.blockTryIndex, handlerEntrySet)
-	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, e.idiomSkip)
-	entryStates, fixpointConverged := runFixpoint(fir, e.symbols, pool, e.state.Regs, e.joinPhis, e.idioms)
+	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, e.isNoReturnBlock, e.idiomSkip)
+	entryStates, fixpointConverged := runFixpoint(fir, e.symbols, pool, e.state.Regs, e.joinPhis, e.idioms, e.isNoReturnBlock)
 	if fixpointConverged {
 		e.blockEntryState = entryStates
 	}
@@ -804,10 +821,10 @@ func (e *emitter) returnValue(intVal string) string {
 	if e.fir.ReturnType == "void" {
 		return ""
 	}
-	if usableReturnValue(intVal) {
-		return intVal
-	}
-	if e.fir.FpuReturnReg != "" {
+	fpuVal := func() string {
+		if e.fir.FpuReturnReg == "" || e.state.FpuRetSpeculative {
+			return ""
+		}
 		fpuKey := canonReg(e.fir.FpuReturnReg)
 		full, tracked := e.state.Regs[fpuKey]
 		if !tracked || !isTrackedValue(fpuKey, full) || isInternalSentinel(full) {
@@ -817,8 +834,17 @@ func (e *emitter) returnValue(intVal string) string {
 		if usableReturnValue(fp) && fp != e.fir.FpuReturnReg {
 			return fp
 		}
+		return ""
 	}
-	return ""
+	if e.state.LastReturnIsFpu {
+		if fp := fpuVal(); fp != "" {
+			return fp
+		}
+	}
+	if usableReturnValue(intVal) {
+		return intVal
+	}
+	return fpuVal()
 }
 
 func usableReturnValue(v string) bool {

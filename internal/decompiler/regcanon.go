@@ -285,6 +285,15 @@ func (s *LiftState) setReg(dst string, val ir.Expr) {
 		vt.NonNull = true
 		val = val.WithType(vt)
 	}
+	noteReturnWrite := func() {
+		switch key {
+		case "v0", "xmm0":
+			s.FpuRetSpeculative = false
+			s.LastReturnIsFpu = true
+		case "x0", "rax":
+			s.LastReturnIsFpu = false
+		}
+	}
 	if !isInternalSentinel(val) && (ir.NodeCost(val) > maxForwardedExprCost || len(ir.Render(val)) > maxForwardedExprLen) {
 		if s.spillSeq == nil {
 			delete(s.Regs, key)
@@ -294,9 +303,11 @@ func (s *LiftState) setReg(dst string, val ir.Expr) {
 		name := fmt.Sprintf("_t%d", *s.spillSeq)
 		s.Spills = append(s.Spills, fmt.Sprintf("var %s = %s;", name, ir.Render(val)))
 		s.Regs[key] = ir.TempVar(name, val.Type())
+		noteReturnWrite()
 		return
 	}
 	s.Regs[key] = val
+	noteReturnWrite()
 }
 
 // setRegRaw sets a canonical register directly without applying a sub-register

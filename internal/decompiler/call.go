@@ -234,7 +234,7 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 		e.state.clearVolatileVMObjs()
 		e.state.clearRegClass(e.fir.ReturnReg)
 		if bound {
-			e.bindReturnReg(tmpName)
+			e.bindReturnReg(tmpName, true)
 			e.state.setVMObj(e.fir.ReturnReg, ir.VMObjRecord)
 			if hasShape {
 				e.state.setRecordShape(e.fir.ReturnReg, recShape)
@@ -337,9 +337,12 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	case bound && e.callReturnsPair:
 		e.bindPairResult(tmpName)
 	case bound:
-		e.bindReturnReg(tmpName)
+		e.bindReturnReg(tmpName, stub)
 	default:
 		e.clobberReturnReg()
+		if !stub && e.fir.FpuReturnReg != "" {
+			e.state.clobberReg(e.fir.FpuReturnReg)
+		}
 	}
 	if returnsBool && !e.callReturnsPair && !isNamedSTC {
 		e.state.setBoolReg(e.fir.ReturnReg)
@@ -432,26 +435,38 @@ func isTrapInstr(ins Instr) bool {
 	return false
 }
 
-func (e *emitter) bindReturnReg(name string) {
+func (e *emitter) bindReturnReg(name string, stub bool) {
 	rr := e.fir.ReturnReg
-	if rr == "" {
-		return
+	if rr != "" {
+		// Preserve any ClassID established by emitDirectCall (`new <Class>`).
+		var vt ir.ValType
+		if cid := e.state.regClassAt(rr); cid > 0 {
+			vt.ClassID = cid
+			vt.Repr = ir.ReprTaggedPtr
+		}
+		e.state.setRegFull(rr, ir.TempVar(name, vt))
 	}
-	// Preserve any ClassID established by emitDirectCall (`new <Class>`).
-	var vt ir.ValType
-	if cid := e.state.regClassAt(rr); cid > 0 {
-		vt.ClassID = cid
-		vt.Repr = ir.ReprTaggedPtr
+	// SDK constants_{arm64,x64}.h: V0 / XMM0 is caller-saved volatile across
+	// every non-stub Dart call and carries unboxed double return values. Mark
+	// this binding speculative so downstream FP ops consume `name`, while
+	// `OpReturn` will never let an unconsumed speculative copy override a
+	// boxed/integer ReturnReg write or leak across unrelated calls.
+	if !stub && e.fir.FpuReturnReg != "" {
+		e.state.setRegFull(e.fir.FpuReturnReg, ir.TempVar(name, ir.ValType{Repr: ir.ReprDouble}))
+		e.state.FpuRetSpeculative = true
+		e.state.LastReturnIsFpu = false
 	}
-	e.state.setRegFull(rr, ir.TempVar(name, vt))
 }
 
 func (e *emitter) clobberReturnReg() {
-	rr := e.fir.ReturnReg
-	if rr == "" {
-		return
+	if rr := e.fir.ReturnReg; rr != "" {
+		delete(e.state.Regs, canonReg(rr))
 	}
-	delete(e.state.Regs, canonReg(rr))
+	e.state.LastReturnIsFpu = false
+	if e.state.FpuRetSpeculative && e.fir.FpuReturnReg != "" {
+		delete(e.state.Regs, canonReg(e.fir.FpuReturnReg))
+		e.state.FpuRetSpeculative = false
+	}
 }
 
 func (e *emitter) isStubCall(ins Instr) bool {

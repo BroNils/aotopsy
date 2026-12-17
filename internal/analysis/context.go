@@ -1125,24 +1125,33 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 	var cc sdk.RegisterCallingConvention
 	var argRegIndices []int
 	var ci naming.CodeNameInfo
+	hasCI := false
 	cs := c.callSiteEvidence.Load()
 	if c.Pool != nil && r.RefID >= 0 {
-		ci = c.Pool.CodeNames[r.RefID]
-		if ci.MayUseRegisterCC && cs != nil && cs.ArgRegMasks != nil {
-			if masks := cs.ArgRegMasks[payloadVA]; len(masks) > 0 {
-				if idx, confident := disasm.ResolveArgRegIndices(masks); confident {
-					if candidate, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64); ok {
-						valid := true
-						for _, i := range idx {
-							if i < 0 || i >= len(candidate.GPR) {
-								valid = false
-								break
-							}
+		ci, hasCI = c.Pool.CodeNames[r.RefID]
+	}
+	isStubLike := c.StubVAs[payloadVA] || ci.IsAllocationStub
+	// In dwarf_stack_traces_mode (--obfuscate / --split-debug-info), ordinary
+	// Dart functions either have r.RefID < 0 (discarded Code) or a Code with no
+	// CodeNameInfo entry (hasCI == false). Function-owned Codes with unknown kind
+	// already get MayUseRegisterCC from functionCallConventionDisposition; Codes
+	// with hasCI && !MayUseRegisterCC && !MustUseStackCC are non-Function stubs
+	// (such as TypeTestingStub) and must NOT be given Dart register CC.
+	mayUseRegisterCC := !isStubLike && !strings.HasPrefix(name, "TypeTestingStub") && (ci.MayUseRegisterCC || (!hasCI && !ci.MustUseStackCC))
+	if mayUseRegisterCC && cs != nil && cs.ArgRegMasks != nil {
+		if masks := cs.ArgRegMasks[payloadVA]; len(masks) > 0 {
+			if idx, confident := disasm.ResolveArgRegIndices(masks); confident {
+				if candidate, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64); ok {
+					valid := true
+					for _, i := range idx {
+						if i < 0 || i >= len(candidate.GPR) {
+							valid = false
+							break
 						}
-						if valid {
-							cc = candidate
-							argRegIndices = idx
-						}
+					}
+					if valid {
+						cc = candidate
+						argRegIndices = idx
 					}
 				}
 			}
@@ -1158,8 +1167,7 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 	// proves which kCpuRegistersForArgs entries are live-in without trusting
 	// ParamTypeNames or fabricating unread parameters.
 	ownEvidence := false
-	isStubLike := c.StubVAs[payloadVA] || ci.IsAllocationStub
-	if cc.GPRNames == nil && ci.MayUseRegisterCC && !isStubLike && (!ci.ParamCountKnown || ci.FixedParamsWithReceiver > 0) {
+	if cc.GPRNames == nil && mayUseRegisterCC && (!ci.ParamCountKnown || ci.FixedParamsWithReceiver > 0) {
 		if candidate, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64); ok {
 			cc, ownEvidence = candidate, true
 		}
@@ -1180,14 +1188,23 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 		fir = decompiler.BuildX86IR(name, c.DartVersion, compressed, xinsts, cc)
 	}
 	if ownEvidence {
+		hasLiveFpu := len(decompiler.LiveInFpuArgIndices(fir)) > 0
 		if ci.ParamCountKnown && ci.FixedParamsWithReceiver > 0 {
 			if idx, ok := ownRegisterParams(fir, ci.FixedParamsWithReceiver); ok {
 				argRegIndices = idx
 			} else {
-				fir.ArgRegs, fir.FpuArgRegs = nil, nil
+				fir.ArgRegs = nil
+				if !hasLiveFpu {
+					fir.FpuArgRegs = nil
+				}
 			}
-		} else if len(decompiler.LiveInArgIndices(fir)) == 0 {
-			fir.ArgRegs, fir.FpuArgRegs = nil, nil
+		} else {
+			if len(decompiler.LiveInArgIndices(fir)) == 0 {
+				fir.ArgRegs = nil
+			}
+			if !hasLiveFpu {
+				fir.FpuArgRegs = nil
+			}
 		}
 	} else if len(argRegIndices) > 0 && len(fir.ArgRegs) > 0 {
 		// Cross-call-site local windows miss register parameters forwarded

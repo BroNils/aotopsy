@@ -19,7 +19,7 @@ type logicalCFG struct {
 	ipdom       []int
 }
 
-func buildLogicalCFG(fir *FuncIR, idioms map[int]idiomPath, isSlowPath func(int) bool, extraRoots []int) *logicalCFG {
+func buildLogicalCFG(fir *FuncIR, idioms map[int]idiomPath, isSlowPath, isNoReturn func(int) bool, extraRoots []int) *logicalCFG {
 	n := len(fir.Blocks)
 	cfg := &logicalCFG{
 		fir:         fir,
@@ -51,6 +51,9 @@ func buildLogicalCFG(fir *FuncIR, idioms map[int]idiomPath, isSlowPath func(int)
 	for b := 0; b < n; b++ {
 		if p, ok := idioms[b]; ok && p.fast >= 0 && p.fast < n {
 			cfg.succs[b] = []int{p.fast}
+			continue
+		}
+		if isNoReturn != nil && isNoReturn(b) {
 			continue
 		}
 		blk := &fir.Blocks[b]

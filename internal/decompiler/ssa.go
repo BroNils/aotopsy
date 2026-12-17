@@ -49,6 +49,9 @@ func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, symbols SymbolLook
 			s.clearVolatileVMObjs()
 			if !isNamedSTC {
 				s.clobberReg(fir.ReturnReg)
+				if !isStubLikeCallee(calleeName) {
+					s.clobberReg(fir.FpuReturnReg)
+				}
 			}
 			if knownDartCall(fir, ins) {
 				s.clobberReg(fir.SecondReturnReg)
@@ -247,7 +250,7 @@ func joinStates(states []*LiftState) *LiftState {
 	return out
 }
 
-func runFixpoint(fir *FuncIR, symbols SymbolLookup, pool PoolLookup, entryRegs map[string]ir.Expr, phis map[int][]string, idioms map[int]idiomPath) (entry []*LiftState, converged bool) {
+func runFixpoint(fir *FuncIR, symbols SymbolLookup, pool PoolLookup, entryRegs map[string]ir.Expr, phis map[int][]string, idioms map[int]idiomPath, noReturn func(int) bool) (entry []*LiftState, converged bool) {
 	n := len(fir.Blocks)
 	if n == 0 {
 		return nil, true
@@ -274,7 +277,7 @@ func runFixpoint(fir *FuncIR, symbols SymbolLookup, pool PoolLookup, entryRegs m
 			} else {
 				pe := make([]*LiftState, 0, len(preds))
 				for _, p := range preds {
-					if p >= 0 && p < n && exit[p] != nil && !elided[p] {
+					if p >= 0 && p < n && exit[p] != nil && !elided[p] && (noReturn == nil || !noReturn(p)) {
 						pe = append(pe, exit[p])
 					}
 				}

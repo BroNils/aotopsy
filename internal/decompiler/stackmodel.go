@@ -168,7 +168,9 @@ func applyStackOp(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine, h
 			switch {
 			case isFrameLinkReg(fir, r):
 			case ok && !e.opaque:
+				prevLastFpu := s.LastReturnIsFpu
 				s.setReg(r, e.val)
+				s.LastReturnIsFpu = prevLastFpu
 				if e.line != "" {
 					s.Restored = append(s.Restored, e.line)
 				}
@@ -192,7 +194,9 @@ func applyStackOp(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine, h
 	case stackRestore:
 		if top := s.topReservation(op.off); top != nil {
 			if e, ok := top.saved[op.off]; ok {
+				prevLastFpu := s.LastReturnIsFpu
 				s.setReg(op.regs[0], e.val)
+				s.LastReturnIsFpu = prevLastFpu
 				return "", false, true
 			}
 		}

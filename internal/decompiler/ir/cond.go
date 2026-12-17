@@ -1,6 +1,9 @@
 package ir
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
 
 // CmpKind classifies the instruction family that wrote the CPU flags.
 type CmpKind uint8
@@ -87,7 +90,32 @@ func flipIntOp(op BinOp) BinOp {
 	return op
 }
 
+func isNonNaNConst(e Expr) bool {
+	c, ok := e.(*Const)
+	if !ok {
+		return false
+	}
+	switch c.Kind {
+	case ConstInt, ConstSmi, ConstUint:
+		return true
+	case ConstDouble:
+		return !math.IsNaN(math.Float64frombits(c.FloatBits))
+	}
+	return false
+}
+
 func nanExpr(a, b Expr) Expr {
+	aFinite := isNonNaNConst(a)
+	bFinite := isNonNaNConst(b)
+	if aFinite && bFinite {
+		return BoolConst(false)
+	}
+	if bFinite {
+		return &Unary{Op: UnIsNaN, X: a, ValType: boolValType}
+	}
+	if aFinite {
+		return &Unary{Op: UnIsNaN, X: b, ValType: boolValType}
+	}
 	an := &Unary{Op: UnIsNaN, X: a, ValType: boolValType}
 	if EqualValue(a, b) {
 		return an
@@ -279,7 +307,11 @@ func isBinaryExpr(e Expr) bool {
 
 func floatConditionA64(a, b Expr, code string) (Cond, bool) {
 	orNaN := func(op BinOp) Expr {
-		return &Binary{Op: BinLogOr, L: cmpExpr(op, a, b), R: nanExpr(a, b), ValType: boolValType}
+		nan := nanExpr(a, b)
+		if c, ok := nan.(*Const); ok && c.Kind == ConstBool && !c.BoolVal {
+			return cmpExpr(op, a, b)
+		}
+		return &Binary{Op: BinLogOr, L: cmpExpr(op, a, b), R: nan, ValType: boolValType}
 	}
 	switch code {
 	case "eq":
@@ -314,7 +346,11 @@ func floatConditionA64(a, b Expr, code string) (Cond, bool) {
 
 func floatConditionX64(a, b Expr, code string) (Cond, bool) {
 	orNaN := func(op BinOp) Expr {
-		return &Binary{Op: BinLogOr, L: cmpExpr(op, a, b), R: nanExpr(a, b), ValType: boolValType}
+		nan := nanExpr(a, b)
+		if c, ok := nan.(*Const); ok && c.Kind == ConstBool && !c.BoolVal {
+			return cmpExpr(op, a, b)
+		}
+		return &Binary{Op: BinLogOr, L: cmpExpr(op, a, b), R: nan, ValType: boolValType}
 	}
 	ordered := &Binary{Op: BinLogOr, L: cmpExpr(BinLt, a, b), R: cmpExpr(BinGt, a, b), ValType: boolValType}
 	switch code {

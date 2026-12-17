@@ -75,6 +75,43 @@ func LiveInArgIndices(fir *FuncIR) []int {
 		}
 	}
 
+	return liveInIndicesForAliasMap(fir, aliasMap, numArgs, fir.ReturnReg)
+}
+
+// LiveInFpuArgIndices deduces which unboxed-double argument registers
+// (fir.FpuArgRegs: ARM64 v0..v5, x64 xmm1..xmm6; SDK DartCallingConvention::
+// kFpuRegistersForArgs) are read before being written on entry to fir.
+func LiveInFpuArgIndices(fir *FuncIR) []int {
+	if fir == nil || len(fir.FpuArgRegs) == 0 {
+		return nil
+	}
+	numArgs := len(fir.FpuArgRegs)
+	if numArgs > 8 {
+		numArgs = 8
+	}
+	aliasMap := make(map[string]int, numArgs*6)
+	for i := 0; i < numArgs; i++ {
+		reg := strings.ToLower(fir.FpuArgRegs[i])
+		aliasMap[reg] = i
+		if len(reg) >= 2 && (reg[0] == 'v' || reg[0] == 'd' || reg[0] == 's' || reg[0] == 'q') && isAllDigits(reg[1:]) {
+			num := reg[1:]
+			for _, p := range []string{"v", "d", "s", "q", "h", "b"} {
+				aliasMap[p+num] = i
+			}
+		}
+	}
+	// On ARM64, FpuArgRegs[0] and FpuReturnReg are both v0: for a proven
+	// `double`-returning passthrough function (`double id(double x) => x;`),
+	// OpReturn itself reads v0. Leave empty for non-double functions so void/int
+	// functions never fabricate an unused farg0.
+	retReg := ""
+	if fir.ReturnType == "double" {
+		retReg = fir.FpuReturnReg
+	}
+	return liveInIndicesForAliasMap(fir, aliasMap, numArgs, retReg)
+}
+
+func liveInIndicesForAliasMap(fir *FuncIR, aliasMap map[string]int, numArgs int, retReg string) []int {
 	// Compute block-local upward-exposed uses and defs, then solve argument
 	// liveness over the CFG. The old global scan let a write in one block/path
 	// suppress a read in an unrelated block simply because that block appeared
@@ -85,7 +122,7 @@ func LiveInArgIndices(fir *FuncIR) []int {
 	for bi := range fir.Blocks {
 		var seenDef uint16
 		for _, ins := range fir.Blocks[bi].Instrs {
-			reads, writes := inspectInstrRegUsage(ins, fir.ReturnReg)
+			reads, writes := inspectInstrRegUsage(ins, retReg)
 			for _, r := range reads {
 				if idx, ok := aliasMap[r]; ok && idx < 16 {
 					bit := uint16(1) << idx
@@ -172,6 +209,7 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 	}
 
 	tokens := tokenizeOperands(opsText)
+	dstIsMem := len(tokens) > 0 && strings.Contains(tokens[0], "[")
 
 	switch {
 	case mnemonic == "call" || mnemonic == "blr" || mnemonic == "br":
@@ -181,7 +219,9 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 		for _, t := range tokens {
 			reads = append(reads, extractRegsFromToken(t)...)
 		}
-	case mnemonic == "cmp" || mnemonic == "cmn" || mnemonic == "tst" || mnemonic == "test":
+	case mnemonic == "cmp" || mnemonic == "cmn" || mnemonic == "tst" || mnemonic == "test" ||
+		mnemonic == "fcmp" || mnemonic == "fcmpe" ||
+		mnemonic == "ucomisd" || mnemonic == "comisd" || mnemonic == "ucomiss" || mnemonic == "comiss":
 		for _, t := range tokens {
 			reads = append(reads, extractRegsFromToken(t)...)
 		}
@@ -189,8 +229,9 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 		if len(tokens) > 0 {
 			reads = append(reads, extractRegsFromToken(tokens[0])...)
 		}
-	case strings.HasPrefix(mnemonic, "str") || strings.HasPrefix(mnemonic, "stur") || strings.HasPrefix(mnemonic, "stp"):
-		// Stores read all registers (value and address)
+	case strings.HasPrefix(mnemonic, "str") || strings.HasPrefix(mnemonic, "stur") || strings.HasPrefix(mnemonic, "stp") ||
+		mnemonic == "push" || mnemonic == "pushq":
+		// Stores and pushes read all registers (value and address).
 		for _, t := range tokens {
 			reads = append(reads, extractRegsFromToken(t)...)
 		}
@@ -217,7 +258,9 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 		if len(tokens) > 0 {
 			regs := extractRegsFromToken(tokens[0])
 			reads = append(reads, regs...)
-			writes = append(writes, regs...)
+			if !dstIsMem {
+				writes = append(writes, regs...)
+			}
 		}
 		for _, t := range tokens[1:] {
 			reads = append(reads, extractRegsFromToken(t)...)
@@ -247,9 +290,18 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 		for _, t := range tokens[1:] {
 			reads = append(reads, extractRegsFromToken(t)...)
 		}
-	case mnemonic == "mov" || mnemonic == "movz" || mnemonic == "movn" || mnemonic == "fmov":
+	case mnemonic == "mov" || mnemonic == "movz" || mnemonic == "movn" || mnemonic == "fmov" ||
+		mnemonic == "movsd" || mnemonic == "movss" || mnemonic == "movaps" || mnemonic == "movups" ||
+		mnemonic == "movapd" || mnemonic == "movupd" || mnemonic == "movd" || mnemonic == "movq" ||
+		mnemonic == "movzx" || mnemonic == "movsx" || mnemonic == "movsxd":
 		if len(tokens) > 0 {
-			writes = append(writes, extractRegsFromToken(tokens[0])...)
+			regs := extractRegsFromToken(tokens[0])
+			if dstIsMem {
+				// x86 store `mov [rdi+7], rax`: base/index registers in dst are READ, not written.
+				reads = append(reads, regs...)
+			} else {
+				writes = append(writes, regs...)
+			}
 		}
 		if len(tokens) > 1 {
 			reads = append(reads, extractRegsFromToken(tokens[1])...)
@@ -263,15 +315,19 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 			reads = append(reads, extractRegsFromToken(t)...)
 		}
 	case mnemonic == "xor" || mnemonic == "sub" ||
+		mnemonic == "xorps" || mnemonic == "xorpd" || mnemonic == "pxor" ||
 		(len(tokens) == 2 && isX86TwoOperandRMW(mnemonic)):
-		// Check for x86 zeroing idiom: xor reg, reg / sub reg, reg
-		if len(tokens) >= 2 && strings.EqualFold(tokens[0], tokens[1]) {
+		// Check for x86 zeroing idiom: xor reg, reg / sub reg, reg / xorpd xmm, xmm
+		if !dstIsMem && len(tokens) >= 2 && strings.EqualFold(tokens[0], tokens[1]) {
 			writes = append(writes, extractRegsFromToken(tokens[0])...)
 			return reads, writes
 		}
 		if len(tokens) > 0 {
-			writes = append(writes, extractRegsFromToken(tokens[0])...)
-			reads = append(reads, extractRegsFromToken(tokens[0])...)
+			regs := extractRegsFromToken(tokens[0])
+			reads = append(reads, regs...)
+			if !dstIsMem {
+				writes = append(writes, regs...)
+			}
 		}
 		if len(tokens) > 1 {
 			reads = append(reads, extractRegsFromToken(tokens[1])...)
@@ -280,7 +336,9 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 		// x86 INC/DEC/NEG/NOT update their sole operand in place.
 		regs := extractRegsFromToken(tokens[0])
 		reads = append(reads, regs...)
-		writes = append(writes, regs...)
+		if !dstIsMem {
+			writes = append(writes, regs...)
+		}
 	case len(tokens) == 1 && (mnemonic == "mul" || mnemonic == "imul"):
 		// One-operand x86 MUL/IMUL multiply the explicit source by RAX and
 		// write RDX:RAX. The explicit source is not a destination.
@@ -303,7 +361,12 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 	default:
 		// General 3-operand ALU (add Rd, Rn, Rm) on ARM64 or 2-operand on x86
 		if len(tokens) > 0 {
-			writes = append(writes, extractRegsFromToken(tokens[0])...)
+			regs := extractRegsFromToken(tokens[0])
+			if dstIsMem {
+				reads = append(reads, regs...)
+			} else {
+				writes = append(writes, regs...)
+			}
 		}
 		if len(tokens) > 1 {
 			for _, t := range tokens[1:] {

@@ -216,7 +216,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		case OpCall:
 			e.dropAfterCall = callDrop(e.fir, blk.Instrs, i, e.state.Pushed, e.isStubCall(ins))
 			e.callReturnsPair = callReturnsPair(e.fir, blk.Instrs, i)
-			e.callNoReturn = i+1 < len(blk.Instrs) && isTrapInstr(blk.Instrs[i+1])
+			e.callNoReturn = (i+1 < len(blk.Instrs) && isTrapInstr(blk.Instrs[i+1])) || e.isNoReturnErrorStubCall(ins)
 			e.emitCall(ins, indent)
 			e.state.ICSite = nil
 		case OpLoadPool:
@@ -319,7 +319,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		e.drainSpills(indent)
 	}
 
-	if len(blk.Instrs) == 0 || !isControlFlowOp(blk.Instrs[len(blk.Instrs)-1].Op) {
+	if (len(blk.Instrs) == 0 || !isControlFlowOp(blk.Instrs[len(blk.Instrs)-1].Op)) && !e.isNoReturnBlock(blk.ID) {
 		for _, s := range blk.Succs {
 			if s.Cond == "" {
 				e.emitContinuation(s.BlockID, indent, depth)
@@ -392,9 +392,16 @@ func (e *emitter) emitSuccessorOpt(id, indent, depth int, recordEdge bool) {
 	}
 
 	// 3. Respect open try/catch boundaries before stop-frames or normal inlining.
+	// A tiny pure `return` epilogue (no calls, cannot throw) is valid Dart
+	// directly inside `try` or `catch` and avoids `goto block_N;` to a shared
+	// post-try return block.
 	if e.curTryRegion != 0 {
 		want := e.curTryRegion - 1
 		if !e.isBlockInsideTry(id, want) {
+			if e.emittedAnywhere[id] && e.isTinyReturnTail(id) {
+				e.emitTinyTerminatorTail(id, indent, depth)
+				return
+			}
 			e.recordTryExit(id, e.state)
 			e.emitEdgeMoves(id, indent)
 			e.emit(indent, "goto block_%d;", id)
@@ -403,6 +410,10 @@ func (e *emitter) emitSuccessorOpt(id, indent, depth int, recordEdge bool) {
 	}
 	if e.catchStopBlocks != nil {
 		if owner := e.catchStopBlocks[id]; owner != nil {
+			if e.isTinyReturnTail(id) {
+				e.emitTinyTerminatorTail(id, indent, depth)
+				return
+			}
 			owner.mergeState(id, e.state)
 			e.emitEdgeMoves(id, indent)
 			e.emit(indent, "goto block_%d;", id)
