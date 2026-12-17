@@ -132,6 +132,10 @@ type CalleeInfo struct {
 	// ReturnsBool: the callee's exact serialized return type is `bool`, or it
 	// is a known SDK bool-returning stub (`InstanceOf`). Used by F-009.
 	ReturnsBool bool
+	// ReturnClassID is the proven Dart class ID returned by this callee (from
+	// exact serialized Function/FunctionType return type or typetrack
+	// CalleeExitTypes), or 0 when unknown.
+	ReturnClassID int
 }
 
 // FuncIR is one function's arch-neutral intermediate representation, the
@@ -498,13 +502,22 @@ type FuncIR struct {
 	// reaching-definition fixpoint flow into every case body (F-017).
 	SwitchDispatches map[int]*SwitchDispatch `json:"-"`
 
-	// LocalTypeHints maps register/local names to inferred Dart type names.
-	// Populated by the caller from typetrack results (KnownClass → class name)
-	// or from ParamTypeNames. When non-nil, the emitter annotates local
-	// variable declarations with their inferred type.
-	// Key format: "arg0", "arg1", "local_8", "local_m16", "t1", "x0", etc.
-	// Value: Dart type name like "int", "String", "List", "MyClass".
-	LocalTypeHints map[string]string `json:"-"`
+	// MaxSteps overrides the default emitter block-walk step budget for this
+	// function when > 0 (0 uses defaultMaxStepsPerEmitter).
+	MaxSteps int `json:"-"`
+
+	// PoolClassAt returns the exact snapshot ClassID of the object stored in
+	// object-pool slot poolIdx, or 0 when unknown/non-object.
+	PoolClassAt func(poolIdx int) int `json:"-"`
+
+	// IndirectTargetAt returns a typetrack-proven single callee/stub name for
+	// an indirect call instruction at pc, or ("", false) when unresolved or
+	// polymorphic.
+	IndirectTargetAt func(pc uint64) (string, bool) `json:"-"`
+
+	// FieldReceiverClassAt returns a typetrack-proven receiver ClassID for a
+	// field access instruction at pc, or 0 when unknown.
+	FieldReceiverClassAt func(pc uint64) int `json:"-"`
 
 	// ReceiverClassID is the KnownClass ID of the receiver (arg0/this) for
 	// instance methods, resolved from typetrack's FuncOwnerClass. When > 0,

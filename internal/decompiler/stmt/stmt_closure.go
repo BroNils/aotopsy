@@ -70,10 +70,19 @@ func ClosureInliningStmt(stmts []Stmt) ([]Stmt, bool) {
 				continue
 			}
 
-			// Inline into the immediately following single use, verbatim.
+			// Inline into the immediately following single use ONLY when tmpVar
+			// is never referenced anywhere else in the function (total whole-
+			// tree references == 2: this declaration + the single use next).
 			if i+1 < len(body) {
 				nextLine := asLine(body[i+1])
-				if nextLine != nil && isSingleIdentifierUse(nextLine.Text, tmpVar) {
+				if nextLine != nil {
+					if ma := AnyAssignRe.FindStringSubmatch(strings.TrimSpace(nextLine.Text)); ma != nil && ma[1] == tmpVar {
+						continue
+					}
+				}
+				if nextLine != nil &&
+					countIdentOccurrences(nextLine.Text, tmpVar) == 1 &&
+					countIdentInStmts(stmts, tmpVar) == 2 {
 					newText := ReplaceIdent(nextLine.Text, tmpVar, fnTarget)
 					if newText != nextLine.Text {
 						nextLine.Text = newText
@@ -93,7 +102,46 @@ func ClosureInliningStmt(stmts []Stmt) ([]Stmt, bool) {
 	return res, changed || anyChanged
 }
 
-func isSingleIdentifierUse(text, ident string) bool {
-	matches := regexp.MustCompile(`\b`+regexp.QuoteMeta(ident)+`\b`).FindAllString(text, -1)
-	return len(matches) == 1
+func countIdentInStmts(stmts []Stmt, ident string) int {
+	total := 0
+	for _, s := range stmts {
+		switch st := s.(type) {
+		case *Line:
+			total += countIdentOccurrences(st.Text, ident)
+		case *Verbatim:
+			total += countIdentOccurrences(st.Raw, ident)
+		case *Construct:
+			for _, cl := range st.Clauses {
+				total += countIdentOccurrences(cl.Header, ident)
+				total += countIdentInStmts(cl.Body, ident)
+			}
+		}
+	}
+	return total
+}
+
+func countIdentOccurrences(text, ident string) int {
+	if ident == "" || !strings.Contains(text, ident) {
+		return 0
+	}
+	code := CodeOutsideStrings(text)
+	firstWord := isWordChar(ident[0])
+	lastWord := isWordChar(ident[len(ident)-1])
+	count := 0
+	pos := 0
+	for pos < len(code) {
+		idx := strings.Index(code[pos:], ident)
+		if idx < 0 {
+			break
+		}
+		abs := pos + idx
+		end := abs + len(ident)
+		prevWord := abs > 0 && isWordChar(code[abs-1])
+		nextWord := end < len(code) && isWordChar(code[end])
+		if prevWord != firstWord && nextWord != lastWord {
+			count++
+		}
+		pos = end
+	}
+	return count
 }

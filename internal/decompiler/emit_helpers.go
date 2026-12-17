@@ -102,6 +102,7 @@ func (e *emitter) appendHelperFunctions() {
 				sub.state = liveState.Clone()
 			}
 		}
+		sub.state.AttachSpillSink(e.spillSeq)
 		// The join variables of the helper's entry block are its parameters.
 		params := make([]string, len(e.joinPhis[id]))
 		for i, r := range e.joinPhis[id] {
@@ -157,6 +158,11 @@ func (e *emitter) appendHelperFunctions() {
 		e.stats.PlaceholderIfs += sub.stats.PlaceholderIfs
 		e.stats.TotalCalls += sub.stats.TotalCalls
 		e.stats.IndirectCalls += sub.stats.IndirectCalls
+		e.stats.SemanticDirectCalls += sub.stats.SemanticDirectCalls
+		e.stats.SemanticIndirectCalls += sub.stats.SemanticIndirectCalls
+		e.stats.RawRegisterCalls += sub.stats.RawRegisterCalls
+		e.stats.TryBlocks += sub.stats.TryBlocks
+		e.stats.CatchHandlers += sub.stats.CatchHandlers
 		e.stats.NonLastBranch += sub.stats.NonLastBranch
 		e.stats.OrphanBlocks += sub.stats.OrphanBlocks
 		e.duplicatedReturns += sub.duplicatedReturns

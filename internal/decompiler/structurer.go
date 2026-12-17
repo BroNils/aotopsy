@@ -689,8 +689,19 @@ func (e *emitter) emitStructuredBranch(blk *Block, ins Instr, indent, depth int)
 	}
 
 	if sdk.IsWriteBarrierCond(cond) {
-		normalID := takenID
-		if normalID < 0 {
+		normalID := -1
+		takenSlow := takenID >= 0 && e.isRuntimeSlowPathBlock(takenID)
+		fallSlow := fallID >= 0 && e.isRuntimeSlowPathBlock(fallID)
+		switch {
+		case takenSlow && !fallSlow && fallID >= 0:
+			normalID = fallID
+		case fallSlow && !takenSlow && takenID >= 0:
+			normalID = takenID
+		case strings.Contains(cond, "!= 0") && fallID >= 0:
+			normalID = fallID
+		case takenID >= 0:
+			normalID = takenID
+		default:
 			normalID = fallID
 		}
 		if normalID >= 0 {

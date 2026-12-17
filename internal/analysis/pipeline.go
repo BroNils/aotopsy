@@ -772,6 +772,7 @@ func runPipeline(opts Opts) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("decompile context: %w", err)
 		}
+		decompileCtx.SetTypeInference(tiOut)
 		count, err := RunDecompileStage(&opts, decompileCtx)
 		if err != nil {
 			return nil, fmt.Errorf("decompile: %w", err)

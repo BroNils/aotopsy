@@ -52,6 +52,10 @@ type LiftState struct {
 	Spills []string
 	// spillSeq numbers those temporaries (shared pointer per function).
 	spillSeq *int
+
+	// CurrentAddr is the PC of the instruction currently being lifted, used
+	// to query per-PC typetrack metadata (FuncIR.FieldReceiverClassAt).
+	CurrentAddr uint64
 }
 
 // AttachSpillSink makes this state materialize over-long expressions into named
@@ -1096,14 +1100,15 @@ func dartFieldResolver(fir *FuncIR, s *LiftState, baseReg string) func(int64, in
 	if fir.FieldNameResolver == nil {
 		return nil
 	}
-	cid := fir.ReceiverClassID
-	if fir.IsTearOff {
-		cid = 0
-	}
+	cid := 0
 	if s != nil {
-		if c := s.regClassAt(baseReg); c > 0 {
-			cid = c
+		cid = s.regClassAt(baseReg)
+		if cid <= 0 && fir.FieldReceiverClassAt != nil && s.CurrentAddr != 0 {
+			cid = fir.FieldReceiverClassAt(s.CurrentAddr)
 		}
+	}
+	if cid <= 0 {
+		return nil
 	}
 	return func(_ int64, off int64) string {
 		if off < 0 {
@@ -1129,6 +1134,9 @@ func fieldExpr(base ir.Expr, off int64, resolver func(int64, int64) string) ir.E
 // ApplyOther lifts one OpOther instruction, updating s in-place and returning
 // a Dart assignment statement when the instruction stores to non-local memory.
 func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool) {
+	if s != nil {
+		s.CurrentAddr = ins.Addr
+	}
 	base, delta, writesBack := memWriteback(fir, ins.Src)
 	var old ir.Expr
 	if writesBack {

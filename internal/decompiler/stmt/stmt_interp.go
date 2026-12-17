@@ -287,7 +287,7 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 		prevPush := inlinePush
 		nameWord := func(t string) bool {
 			for n := range names {
-				if regexp.MustCompile(`\b` + regexp.QuoteMeta(n) + `\b`).MatchString(t) {
+				if ReferencesIdent(t, n) {
 					return true
 				}
 			}

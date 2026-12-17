@@ -152,11 +152,14 @@ func inlinePre218Continuation(fir *FuncIR, outerArt Artifact, symbols SymbolLook
 		return outerArt
 	}
 
-	// Ensure the continuation IR carries the kind and never recurses.
+	// Ensure the continuation IR carries the kind, step budget, and never recurses.
 	contCopy := *contIR
 	contCopy.Pre218ContinuationIR = nil
 	if contCopy.Pre218ContinuationKind == "" {
 		contCopy.Pre218ContinuationKind = kind
+	}
+	if contCopy.MaxSteps == 0 {
+		contCopy.MaxSteps = fir.MaxSteps
 	}
 	contArt := EmitPseudocode(&contCopy, symbols, pool)
 	contHeader, contBody, contTrailing, okCont := splitFuncBody(contArt.Source)

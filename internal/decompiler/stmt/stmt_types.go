@@ -7,8 +7,9 @@ import (
 )
 
 var (
-	// untypedFinalDeclRe matches `final varName = rhs;` or `var varName = rhs;`
-	untypedFinalDeclRe = regexp.MustCompile(`^(?:final|var)\s+([A-Za-z_]\w*)\s*=\s*(.+);$`)
+	// untypedFinalDeclRe matches `final varName = rhs;` (never mutable `var`,
+	// because promoting a reassigned `var` to `final` emits invalid Dart).
+	untypedFinalDeclRe = regexp.MustCompile(`^final\s+([A-Za-z_]\w*)\s*=\s*(.+);$`)
 
 	// newClassInstanceRe matches `new ClassName(...)` or `ClassName(...)`
 	newClassInstanceRe = regexp.MustCompile(`^(?:new\s+)?([A-Z]\w*)(?:\(.*\))?$`)
@@ -59,8 +60,7 @@ func TypedDeclarationsStmt(stmts []Stmt) ([]Stmt, bool) {
 			}
 
 			t := strings.TrimSpace(line.Text)
-			if !(strings.HasPrefix(t, "final ") || strings.HasPrefix(t, "final\t") ||
-				strings.HasPrefix(t, "var ") || strings.HasPrefix(t, "var\t")) {
+			if !(strings.HasPrefix(t, "final ") || strings.HasPrefix(t, "final\t")) {
 				continue
 			}
 			m := untypedFinalDeclRe.FindStringSubmatch(t)
@@ -106,9 +106,8 @@ func inferTypeFromRHS(rhs string) string {
 		return ""
 	}
 
-	// String literals or string templates
-	if (strings.HasPrefix(rhs, `"`) && strings.HasSuffix(rhs, `"`)) ||
-		(strings.HasPrefix(rhs, `'`) && strings.HasSuffix(rhs, `'`)) {
+	// String literals or string templates: opening quote must close at the final byte.
+	if (rhs[0] == '"' || rhs[0] == '\'') && isSingleQuotedLiteral(rhs) {
 		return "String"
 	}
 
@@ -125,13 +124,13 @@ func inferTypeFromRHS(rhs string) string {
 		return "double"
 	}
 
-	// List literals
-	if strings.HasPrefix(rhs, "[") && strings.HasSuffix(rhs, "]") {
+	// List literals: opening '[' must match the final ']'.
+	if rhs[0] == '[' && closesAtEnd(rhs, '[', ']') {
 		return "List"
 	}
 
-	// Set or Map literals
-	if strings.HasPrefix(rhs, "{") && strings.HasSuffix(rhs, "}") {
+	// Set or Map literals: opening '{' must match the final '}'.
+	if rhs[0] == '{' && closesAtEnd(rhs, '{', '}') {
 		// `{}` is the empty Map literal in Dart; an empty Set requires a type
 		// argument such as `<int>{}`. For non-empty collections, only a colon at
 		// this collection's top level proves a map entry. A colon inside a string,
@@ -142,18 +141,52 @@ func inferTypeFromRHS(rhs string) string {
 		return "Set"
 	}
 
-	// Instantiations: new Foo() or Foo()
+	// Instantiations: `new Foo(...)` where the constructor call closes at the final byte
+	// (rejecting chained calls like `new Foo().bar()`).
 	if strings.HasPrefix(rhs, "new ") {
-		inst := strings.TrimPrefix(rhs, "new ")
-		if m := newClassInstanceRe.FindStringSubmatch(inst); m != nil {
-			cls := m[1]
-			if !strings.HasPrefix(cls, "_") {
+		inst := strings.TrimSpace(strings.TrimPrefix(rhs, "new "))
+		if m := newClassInstanceRe.FindStringSubmatchIndex(inst); m != nil {
+			cls := inst[m[2]:m[3]]
+			rest := inst[m[3]:]
+			if !strings.HasPrefix(cls, "_") && (rest == "" || (rest[0] == '(' && closesAtEnd(rest, '(', ')'))) {
 				return cls
 			}
 		}
 	}
 
 	return ""
+}
+
+func isSingleQuotedLiteral(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	return skipQuotedLiteral(s, 0) == len(s) && s[len(s)-1] == s[0]
+}
+
+func closesAtEnd(s string, open, closeCh byte) bool {
+	if len(s) < 2 || s[0] != open || s[len(s)-1] != closeCh {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c == '"' || c == '\'' {
+			i = skipQuotedLiteral(s, i)
+			continue
+		}
+		switch c {
+		case open:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return i == len(s)-1
+			}
+		}
+		i++
+	}
+	return false
 }
 
 func hasTopLevelMapColon(body string) bool {

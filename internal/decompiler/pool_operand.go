@@ -38,17 +38,33 @@ func poolOperandDispExpr(fir *FuncIR, s *LiftState, disp int64) ir.Expr {
 // metadata proves the pool slot holds a Dart Code object.
 func poolExprWithMeta(fir *FuncIR, display string, poolIdx int) ir.Expr {
 	expr := poolDisplayToExpr(display, poolIdx)
-	if fir != nil && fir.PoolCodeAt != nil && poolIdx >= 0 {
+	if fir == nil || poolIdx < 0 {
+		return expr
+	}
+	vt := expr.Type()
+	changed := false
+	if fir.PoolCodeAt != nil {
 		if codeName, ok := fir.PoolCodeAt(poolIdx); ok && codeName != "" {
-			vt := expr.Type()
 			vt.VMKind = ir.VMObjCode
 			vt.CodeTarget = cleanCalleeName(codeName)
 			vt.NonNull = true
 			if vt.Repr == ir.ReprUnknown {
 				vt.Repr = ir.ReprTaggedPtr
 			}
-			return expr.WithType(vt)
+			changed = true
 		}
+	}
+	if fir.PoolClassAt != nil && vt.ClassID <= 0 {
+		if cid := fir.PoolClassAt(poolIdx); cid > 0 {
+			vt.ClassID = cid
+			if vt.Repr == ir.ReprUnknown {
+				vt.Repr = ir.ReprTaggedPtr
+			}
+			changed = true
+		}
+	}
+	if changed {
+		return expr.WithType(vt)
 	}
 	return expr
 }

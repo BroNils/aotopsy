@@ -294,10 +294,19 @@ func splitInterpolationParts(s string) []string {
 	depth := 0
 	start := 0
 	inQuote := byte(0)
+	escaped := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if inQuote != 0 {
-			if c == inQuote && (i == 0 || s[i-1] != '\\') {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == inQuote {
 				inQuote = 0
 			}
 			continue
@@ -333,10 +342,19 @@ func topLevelCommaCount(s string) int {
 	n := 0
 	depth := 0
 	inQuote := byte(0)
+	escaped := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if inQuote != 0 {
-			if c == inQuote && (i == 0 || s[i-1] != '\\') {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == inQuote {
 				inQuote = 0
 			}
 			continue
@@ -362,10 +380,19 @@ func topLevelCommaCount(s string) int {
 func bracketsBalanced(s string) bool {
 	depth := 0
 	inQuote := byte(0)
+	escaped := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if inQuote != 0 {
-			if c == inQuote && (i == 0 || s[i-1] != '\\') {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == inQuote {
 				inQuote = 0
 			}
 			continue
@@ -567,9 +594,6 @@ func CascadeIdiomStmt(stmts []Stmt) ([]Stmt, bool) {
 
 			varName := m[1]
 			instExpr := m[2]
-			if !strings.HasSuffix(instExpr, ")") {
-				instExpr += "()"
-			}
 
 			var cascades []string
 			k := i + 1
@@ -582,6 +606,13 @@ func CascadeIdiomStmt(stmts []Stmt) ([]Stmt, bool) {
 				// Check if this line is varName.foo = bar; or varName.method(...);
 				if strings.HasPrefix(t, varName+".") && strings.HasSuffix(t, ";") {
 					rest := strings.TrimSuffix(strings.TrimPrefix(t, varName+"."), ";")
+					// If the cascade body itself references varName (e.g.
+					// `p.self = p;` or `p.register(p)`), folding it into the
+					// initializer or `return Paint()..` would reference an
+					// undeclared/uninitialized identifier.
+					if ReferencesIdent(rest, varName) {
+						break
+					}
 					cascades = append(cascades, ".."+rest)
 					k++
 					continue
@@ -603,7 +634,7 @@ func CascadeIdiomStmt(stmts []Stmt) ([]Stmt, bool) {
 					body = append(body[:i], append([]Stmt{newLine}, body[k+1:]...)...)
 					bodyChanged = true
 					anyChanged = true
-					break
+					continue
 				}
 			}
 
@@ -617,7 +648,6 @@ func CascadeIdiomStmt(stmts []Stmt) ([]Stmt, bool) {
 			body = append(body[:i], append([]Stmt{newLine}, body[k:]...)...)
 			bodyChanged = true
 			anyChanged = true
-			break
 		}
 		return body, bodyChanged
 	}

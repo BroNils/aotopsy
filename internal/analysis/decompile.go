@@ -16,6 +16,7 @@ type DecompileNativeDeps struct {
 	Ctx                  *AnalysisContext
 	Libapp               string
 	IsARM64              bool
+	MaxSteps             int
 	SymbolNames          map[uint64]string
 	SymbolAliases        map[uint64][]string
 	SymbolSizes          map[uint64]uint32
@@ -86,8 +87,30 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		poolByIndex[pe.Index] = pe
 	}
 
-	decompileRangeWithIR := func(r cluster.CodeRange) (*decompiler.FuncIR, decompiler.Artifact, error) {
+	deps := &DecompileNativeDeps{
+		Ctx:           ctx,
+		Libapp:        libapp,
+		IsARM64:       ctx.IsARM64,
+		SymbolNames:   symbolNames,
+		SymbolAliases: symbolAliases,
+		SymbolSizes:   symbolSizes,
+		PoolDisplay:   ctx.PoolDisplay,
+		SymbolLookup:  symbolLookup,
+		PoolLookup:    poolLookup,
+	}
+	deps.BuildFuncIR = func(r cluster.CodeRange) (*decompiler.FuncIR, error) {
 		fir, err := buildFuncIR(r)
+		if err != nil {
+			return nil, err
+		}
+		if deps.MaxSteps > 0 {
+			fir.MaxSteps = deps.MaxSteps
+		}
+		return fir, nil
+	}
+
+	decompileRangeWithIR := func(r cluster.CodeRange) (*decompiler.FuncIR, decompiler.Artifact, error) {
+		fir, err := deps.BuildFuncIR(r)
 		if err != nil {
 			return nil, decompiler.Artifact{}, err
 		}
@@ -98,6 +121,7 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		}
 		return fir, artifact, nil
 	}
+	deps.DecompileRangeWithIR = decompileRangeWithIR
 
 	// Library classification for --from-main.
 	ct := info.Version.CIDs
@@ -175,24 +199,12 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		return classRef
 	}
 
-	return &DecompileNativeDeps{
-		Ctx:                       ctx,
-		Libapp:                    libapp,
-		IsARM64:                   ctx.IsARM64,
-		SymbolNames:               symbolNames,
-		SymbolAliases:             symbolAliases,
-		SymbolSizes:               symbolSizes,
-		PoolDisplay:               ctx.PoolDisplay,
-		BuildFuncIR:               buildFuncIR,
-		SymbolLookup:              symbolLookup,
-		PoolLookup:                poolLookup,
-		DecompileRangeWithIR:      decompileRangeWithIR,
-		LibraryURLForCodeRef:      libraryURLForCodeRef,
-		LibraryURLForClassRef:     libraryURLForClassRef,
-		IsFrameworkLibraryURL:     IsFrameworkLibraryURL,
-		FunctionsByOwnerClassRef:  functionsByOwnerClassRef,
-		ClassRefTouchedByPoolLoad: classRefTouchedByPoolLoad,
-	}, nil
+	deps.LibraryURLForCodeRef = libraryURLForCodeRef
+	deps.LibraryURLForClassRef = libraryURLForClassRef
+	deps.IsFrameworkLibraryURL = IsFrameworkLibraryURL
+	deps.FunctionsByOwnerClassRef = functionsByOwnerClassRef
+	deps.ClassRefTouchedByPoolLoad = classRefTouchedByPoolLoad
+	return deps, nil
 }
 
 // FindFunctionsByName searches symbolNames and deduplicated symbolAliases for

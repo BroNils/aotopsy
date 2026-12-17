@@ -89,13 +89,12 @@ func cmdDecompileNative(args []string) error {
 	if !*genFrida && (*genFridaOut != "" || *genFridaStalker || flagWasSet(fs, "gen-frida-stalker-min")) {
 		return fmt.Errorf("--gen-frida-out/--gen-frida-stalker options require --gen-frida")
 	}
-	decompiler.SetMaxStepsPerEmitter(*maxStepsFlag)
-
 	deps, err := analysis.BuildDecompileNativeDeps(*libapp)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = deps.Ctx.Close() }()
+	deps.MaxSteps = *maxStepsFlag
 
 	if *findSubstr != "" {
 		hits := analysis.FindFunctionsByName(deps.SymbolNames, deps.SymbolAliases, deps.SymbolSizes, *findSubstr)

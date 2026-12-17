@@ -249,20 +249,31 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 
 	var bound bool
 	if ins.IsDispatchCall {
-		// A DispatchTable call dispatches on `selector_offset + receiver cid`.
-		// The cid is a runtime value, so there is no single callee to name --
-		// but the selector offset is right there in the instruction, it is
-		// stable, and two sites sharing one call the same selector. Saying
-		// that beats `dynamicCall(indirectTarget__rax_8_rcx_0x200a8_, ...)`,
-		// which named the addressing mode.
-		if ins.DispatchSelector == dispatchSelectorUnknown {
-			e.emit(indent, "final %s = dispatchCall([%s]);", tmpName, argsText)
-		} else {
-			e.emit(indent, "final %s = dispatchCall(selector: %d, [%s]);",
-				tmpName, ins.DispatchSelector, argsText)
+		// If whole-program typetrack resolved this dispatch site to a single
+		// concrete callee, emit that exact target; otherwise preserve the
+		// honest selector offset.
+		if e.fir.IndirectTargetAt != nil && ins.Addr != 0 {
+			if target, ok := e.fir.IndirectTargetAt(ins.Addr); ok && target != "" {
+				target = cleanCalleeName(target)
+				if cid := e.fir.AllocatedClassID(target); cid > 0 {
+					e.state.setRegClass(e.fir.ReturnReg, cid)
+				}
+				e.stats.IndirectCalls++
+				e.stats.SemanticIndirectCalls++
+				e.emit(indent, "final %s = %s(%s);", tmpName, target, argsText)
+				bound = true
+			}
 		}
-		e.stats.IndirectCalls++
-		bound = true
+		if !bound {
+			if ins.DispatchSelector == dispatchSelectorUnknown {
+				e.emit(indent, "final %s = dispatchCall([%s]);", tmpName, argsText)
+			} else {
+				e.emit(indent, "final %s = dispatchCall(selector: %d, [%s]);",
+					tmpName, ins.DispatchSelector, argsText)
+			}
+			e.stats.IndirectCalls++
+			bound = true
+		}
 	} else if text, ok := e.switchableCallExpr(boundArgs); !isDirect && ok {
 		e.stats.IndirectCalls++
 		e.stats.SemanticIndirectCalls++
@@ -271,7 +282,7 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	} else if isDirect {
 		bound = e.emitDirectCall(tmpName, calleeVA, argsText, selectorHint, indent)
 	} else {
-		bound = e.emitIndirectCall(tmpName, ins.Target, argsText, selectorHint, indent)
+		bound = e.emitIndirectCall(tmpName, ins.Addr, ins.Target, argsText, selectorHint, indent)
 	}
 	// Calls clobber volatile registers; drop register bool and VM-object proofs
 	// before re-establishing the callee's own return / SubtypeTestCache result.
@@ -558,6 +569,10 @@ func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHi
 	name = cleanCalleeName(name)
 	if cid := e.fir.AllocatedClassID(name); cid > 0 {
 		e.state.setRegClass(e.fir.ReturnReg, cid)
+	} else if e.fir.CalleeAt != nil {
+		if ci, ok := e.fir.CalleeAt(va); ok && ci.ReturnClassID > 0 {
+			e.state.setRegClass(e.fir.ReturnReg, ci.ReturnClassID)
+		}
 	}
 	if handled, bound := e.emitAsyncStubSemantics(sdk.ClassifyStubRole(e.fir.DartVersion, name), name, tmpName, argsText, indent); handled {
 		return bound
@@ -572,7 +587,7 @@ func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHi
 	return true
 }
 
-func (e *emitter) emitIndirectCall(tmpName, targetText, argsText, selectorHint string, indent int) bool {
+func (e *emitter) emitIndirectCall(tmpName string, callAddr uint64, targetText, argsText, selectorHint string, indent int) bool {
 	e.stats.IndirectCalls++
 
 	if tv := e.state.Regs[canonReg(targetText)]; tv != nil && tv.Type().NativeTransition {
@@ -653,6 +668,22 @@ func (e *emitter) emitIndirectCall(tmpName, targetText, argsText, selectorHint s
 			e.emit(indent, "final %s = ffiCall(%s); // FfiCallInstr native call", tmpName, targetExpr)
 		}
 		return true
+	}
+
+	// Whole-program typetrack single-target resolution (monomorphic or stub).
+	if e.fir.IndirectTargetAt != nil && callAddr != 0 {
+		if target, ok := e.fir.IndirectTargetAt(callAddr); ok && target != "" {
+			target = cleanCalleeName(target)
+			if cid := e.fir.AllocatedClassID(target); cid > 0 {
+				e.state.setRegClass(e.fir.ReturnReg, cid)
+			}
+			if handled, bound := e.emitAsyncStubSemantics(sdk.ClassifyStubRole(e.fir.DartVersion, target), target, tmpName, argsText, indent); handled {
+				return bound
+			}
+			e.stats.SemanticIndirectCalls++
+			e.emit(indent, "final %s = %s(%s);", tmpName, target, argsText)
+			return true
+		}
 	}
 
 	named := namedIndirectTarget(targetText, e.fir)

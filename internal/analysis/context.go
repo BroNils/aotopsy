@@ -17,6 +17,7 @@ import (
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 	"aotopsy/internal/strutil"
+	"aotopsy/internal/typetrack"
 	"aotopsy/internal/vmtables"
 )
 
@@ -95,6 +96,78 @@ type AnalysisContext struct {
 	Enrichment     *DecompileEnrichment
 	enrichmentOnce sync.Once
 	enrichmentErr  error
+
+	// Optional whole-program typetrack indices attached via SetTypeInference
+	// (set before EnsureDecompileMaps/FuncIRFor; read-only afterward).
+	typeIndirectTargets   map[uint64]string
+	typeFieldReceivers    map[uint64]int
+	typeReturnClassByName map[string]int
+}
+
+// SetTypeInference indexes optional whole-program typetrack output so
+// FuncIRFor can wire monomorphic indirect call targets, per-PC field receiver
+// classes, and callee return classes into the decompiler without running
+// typetrack on single-function invocations. Must be called before concurrent
+// FuncIRFor calls.
+func (c *AnalysisContext) SetTypeInference(out *TypeInferenceOutput) {
+	if c == nil || out == nil || out.Inter == nil {
+		return
+	}
+	names := make([]string, 0, len(out.Inter.Functions))
+	for fnName := range out.Inter.Functions {
+		names = append(names, fnName)
+	}
+	sort.Strings(names)
+
+	indirect := make(map[uint64]string)
+	indirectConflict := make(map[uint64]bool)
+	fields := make(map[uint64]int)
+	fieldConflict := make(map[uint64]bool)
+	retClasses := make(map[string]int)
+
+	for _, fnName := range names {
+		fa := out.Inter.Functions[fnName]
+		if fa == nil || fa.Intra == nil {
+			continue
+		}
+		if ret := fa.Intra.ExitTypes[0]; (ret.Kind == typetrack.LatticeExactClass || ret.Kind == typetrack.LatticeClassBound) && ret.ClassID > 0 {
+			retClasses[fnName] = ret.ClassID
+		}
+		for _, res := range fa.Intra.BLRResolutions {
+			if res.PC == 0 || !res.Resolved || res.Polymorphic || res.TargetName == "" {
+				continue
+			}
+			// TypeTestingStub resolutions carry a Dart type name rather than a
+			// normal callable; emitIndirectCall already handles TTS via AST.
+			if strings.HasPrefix(res.TargetName, "TypeTestingStub") ||
+				(res.Confidence == typetrack.ResolutionStub && strings.ContainsAny(res.TargetName, "<> ?")) {
+				continue
+			}
+			if indirectConflict[res.PC] {
+				continue
+			}
+			if prev, exists := indirect[res.PC]; exists && prev != res.TargetName {
+				delete(indirect, res.PC)
+				indirectConflict[res.PC] = true
+				continue
+			}
+			indirect[res.PC] = res.TargetName
+		}
+		for _, acc := range fa.Intra.FieldAccesses {
+			if acc.PC == 0 || acc.ClassID <= 0 || fieldConflict[acc.PC] {
+				continue
+			}
+			if prev, exists := fields[acc.PC]; exists && prev != acc.ClassID {
+				delete(fields, acc.PC)
+				fieldConflict[acc.PC] = true
+				continue
+			}
+			fields[acc.PC] = acc.ClassID
+		}
+	}
+	c.typeIndirectTargets = indirect
+	c.typeFieldReceivers = fields
+	c.typeReturnClassByName = retClasses
 }
 
 // Image returns a CodeImage providing unified function slicing.
@@ -137,6 +210,7 @@ type DecompileEnrichment struct {
 	FuncTypeGenerics           map[int][]naming.TypeParam
 	PoolByIndex                map[int]cluster.PoolEntry
 	PoolCodeByIndex            map[int]string
+	PoolClassByIndex           map[int]int
 	ArgRegMasks                map[uint64][]uint8
 	// PairReturns marks, by payload start, the functions a call site proves
 	// return an unboxed two-field record (BuildCallSiteEvidence).
@@ -358,6 +432,15 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		returnsBool := sym == "InstanceOf" || strings.HasSuffix(sym, "_InstanceOfStub") || sym == "InstanceOfStub"
 		out[va] = decompiler.CalleeInfo{Stub: true, ReturnsBool: returnsBool}
 	}
+	var typeByRef map[int]int32
+	if c.Result != nil && len(c.Result.Types) > 0 {
+		typeByRef = make(map[int]int32, len(c.Result.Types))
+		for i := range c.Result.Types {
+			if c.Result.Types[i].ClassID > 0 {
+				typeByRef[c.Result.Types[i].RefID] = c.Result.Types[i].ClassID
+			}
+		}
+	}
 	img := cluster.CodeImage{CodeVA: c.CodeVA, CodeOff: c.CodeOff}
 	for _, r := range c.Ranges {
 		if r.Size == 0 || r.RefID < 0 {
@@ -372,6 +455,7 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 			continue
 		}
 		returnsBool := false
+		returnClassID := 0
 		if c.Enrichment != nil {
 			ce := cluster.CodeEntry{RefID: r.RefID, OwnerRef: r.OwnerRef, ClusterIndex: r.Index}
 			if owner, okO := naming.ResolveCodeOwner(ce, c.Pool.RefToNamed, c.Enrichment.ParamTypeByCodeIndex, c.Pool.CT); okO && owner != nil {
@@ -381,8 +465,16 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 						resultTypeRef = ft.ResultTypeRefID
 					}
 				}
-				if resultTypeRef > cluster.RefNull && c.Pool.ExactTypeName(resultTypeRef) == "bool" {
-					returnsBool = true
+				if resultTypeRef > cluster.RefNull {
+					if cid := int(typeByRef[resultTypeRef]); cid > 0 {
+						returnClassID = cid
+						if c.Enrichment.BoolClassID > 0 && cid == c.Enrichment.BoolClassID {
+							returnsBool = true
+						}
+					}
+					if !returnsBool && c.Pool.ExactTypeName(resultTypeRef) == "bool" {
+						returnsBool = true
+					}
 				} else if owner.NameRefID >= 0 {
 					if fnName, okN := c.Pool.StringForRef(owner.NameRefID); okN && fnName == "==" {
 						// Dart language specification guarantees `operator ==` returns `bool`.
@@ -391,18 +483,23 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 				}
 			}
 		}
+		if returnClassID == 0 && len(c.typeReturnClassByName) > 0 {
+			if sym := c.SymbolNames[va]; sym != "" {
+				returnClassID = c.typeReturnClassByName[sym]
+			}
+		}
 		switch {
 		case ci.IsAllocationStub || (!ci.MayUseRegisterCC && !ci.MustUseStackCC):
 			// A Function-owned Code always gets one of the two convention
 			// dispositions (naming.functionCallConventionDisposition); a VM,
 			// type-testing or allocation stub gets neither.
-			out[va] = decompiler.CalleeInfo{Stub: true, ReturnsBool: returnsBool}
+			out[va] = decompiler.CalleeInfo{Stub: true, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
 		case ci.MustUseStackCC:
-			out[va] = decompiler.CalleeInfo{MustUseStackCC: true, ReturnsBool: returnsBool}
+			out[va] = decompiler.CalleeInfo{MustUseStackCC: true, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
 		case ci.MayUseRegisterCC && ci.ParamCountKnown:
-			out[va] = decompiler.CalleeInfo{FixedParams: ci.FixedParamsWithReceiver, OptionalParams: ci.OptionalParams, ReturnsBool: returnsBool}
+			out[va] = decompiler.CalleeInfo{FixedParams: ci.FixedParamsWithReceiver, OptionalParams: ci.OptionalParams, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
 		case ci.MayUseRegisterCC:
-			out[va] = decompiler.CalleeInfo{ParamsUnknown: true, ReturnsBool: returnsBool}
+			out[va] = decompiler.CalleeInfo{ParamsUnknown: true, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
 		}
 	}
 	// Calls land on the entry or the unchecked entry, not the payload start.
@@ -442,14 +539,9 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	result := c.Result
 	pl := c.Pool
 	ct := c.Info.Version.CIDs
-	// Field names by (classID, byteOffset), plus a global offset->name fallback
-	// for offsets that are UNAMBIGUOUS across every class (used when the
-	// receiver class of an access is unknown). Same construction as the cmd
-	// path; the offset-only fallback is deliberately restricted to unique
-	// offsets so it never invents a wrong field name.
+	// Field names by (classID, byteOffset) for proven class receivers only.
 	layouts := BuildClassLayouts(result, pl, c.Info.Version.CompressedPointers)
 	perClass := map[int32]map[int32]string{}
-	offsetNames := map[int32]map[string]bool{}
 	c.Enrichment.ClassNameToID = BuildClassNameToID(layouts)
 	c.Enrichment.CallSiteAt = BuildCallSiteLookup(result, pl, c.Info.Version.DartVersion)
 	// Straight from the Class objects, not from layouts: BuildClassLayouts
@@ -478,46 +570,35 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 				continue
 			}
 			perClass[cl.ClassID][f.ByteOffset] = f.Name
-			if offsetNames[f.ByteOffset] == nil {
-				offsetNames[f.ByteOffset] = map[string]bool{}
-			}
-			offsetNames[f.ByteOffset][f.Name] = true
-		}
-	}
-	globalByOffset := map[int32]string{}
-	for off, names := range offsetNames {
-		if len(names) == 1 {
-			for n := range names {
-				globalByOffset[off] = n
-			}
 		}
 	}
 	coreVMFields := sdk.CoreVMFieldTable(c.Info.Version.DartVersion, c.Info.Version.CompressedPointers, ct)
 	c.Enrichment.FieldNameResolver = func(classID int, byteOffset int64) string {
-		if classID > 0 {
-			// Accessor-recovered names first: a get:/set: accessor on this class
-			// names the field it touches, recovering names the AOT precompiler
-			// dropped from the Field objects (see buildAccessorFieldNames).
-			if m, ok := c.Enrichment.AccessorFieldNames[classID]; ok {
-				if n, ok2 := m[byteOffset]; ok2 {
-					return n
-				}
-			}
-			if m, ok := perClass[int32(classID)]; ok {
-				if n, ok2 := m[int32(byteOffset)]; ok2 {
-					return n
-				}
-			}
-			// Drift-gated VM-native Untagged* layouts (Array, GrowableObjectArray,
-			// String, LinkedHashBase/Map/Set, TypedData, Closure, Context, Record,
-			// SuspendState, AbstractType/Type/TypeArguments, Mint, Double).
-			if m, ok := coreVMFields[classID]; ok {
-				if f, ok2 := m[byteOffset]; ok2 && f.Name != "" {
-					return f.Name
-				}
+		if classID <= 0 {
+			return ""
+		}
+		// Accessor-recovered names first: a get:/set: accessor on this class
+		// names the field it touches, recovering names the AOT precompiler
+		// dropped from the Field objects (see buildAccessorFieldNames).
+		if m, ok := c.Enrichment.AccessorFieldNames[classID]; ok {
+			if n, ok2 := m[byteOffset]; ok2 {
+				return n
 			}
 		}
-		return globalByOffset[int32(byteOffset)]
+		if m, ok := perClass[int32(classID)]; ok {
+			if n, ok2 := m[int32(byteOffset)]; ok2 {
+				return n
+			}
+		}
+		// Drift-gated VM-native Untagged* layouts (Array, GrowableObjectArray,
+		// String, LinkedHashBase/Map/Set, TypedData, Closure, Context, Record,
+		// SuspendState, AbstractType/Type/TypeArguments, Mint, Double).
+		if m, ok := coreVMFields[classID]; ok {
+			if f, ok2 := m[byteOffset]; ok2 && f.Name != "" {
+				return f.Name
+			}
+		}
+		return ""
 	}
 
 	// Receiver class per Code, via owner Function -> (PatchClass hop) -> Class.
@@ -638,6 +719,7 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	c.Enrichment.FuncTypeGenerics = naming.BuildFuncTypeParamNames(result, pl)
 	c.Enrichment.PoolByIndex = make(map[int]cluster.PoolEntry, len(result.Pool))
 	c.Enrichment.PoolCodeByIndex = make(map[int]string)
+	c.Enrichment.PoolClassByIndex = make(map[int]int)
 	codeByRef := make(map[int]cluster.CodeEntry, len(result.Codes))
 	for _, ce := range result.Codes {
 		codeByRef[ce.RefID] = ce
@@ -655,6 +737,9 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 		cid, cidOK := pl.RefCID[pe.RefID]
 		if !cidOK && pe.RefID > cluster.RefNull && pe.RefID < pl.BaseObjLimit {
 			cid, cidOK = pl.VmRefCID[pe.RefID]
+		}
+		if cidOK && cid > 0 {
+			c.Enrichment.PoolClassByIndex[pe.Index] = cid
 		}
 		if pl.CT == nil || !cidOK || cid != pl.CT.Code {
 			continue
@@ -1088,6 +1173,22 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 		fir.PoolCodeAt = func(poolIdx int) (string, bool) {
 			name, ok := poolCodes[poolIdx]
 			return name, ok && name != ""
+		}
+	}
+	if poolClasses := c.Enrichment.PoolClassByIndex; len(poolClasses) > 0 {
+		fir.PoolClassAt = func(poolIdx int) int {
+			return poolClasses[poolIdx]
+		}
+	}
+	if indirectTargets := c.typeIndirectTargets; len(indirectTargets) > 0 {
+		fir.IndirectTargetAt = func(pc uint64) (string, bool) {
+			name, ok := indirectTargets[pc]
+			return name, ok && name != ""
+		}
+	}
+	if fieldReceivers := c.typeFieldReceivers; len(fieldReceivers) > 0 {
+		fir.FieldReceiverClassAt = func(pc uint64) int {
+			return fieldReceivers[pc]
 		}
 	}
 	pairs := c.Enrichment.PairReturns

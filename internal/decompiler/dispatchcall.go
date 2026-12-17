@@ -108,14 +108,25 @@ func annotateDispatchCalls(fir *FuncIR) {
 						dstReg, dstOK := arm64RegNumber(m[2])
 						srcReg, srcOK := arm64RegNumber(m[3])
 						if !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
-							haveIndex, dispatchLoadSeen = false, false
+							if m[2] == "x17" {
+								haveTmp2 = false
+							}
+							if m[2] == "x30" {
+								dispatchLoadSeen = false
+							}
+							if m[2] == "x30" || m[2] == lastIndexReg {
+								haveIndex, lastIndexReg = false, ""
+							}
 							break
 						}
 						v := parseImmDec(m[4], m[5])
 						if m[1] == "sub" {
 							v = -v
 						}
-						lastIndexImm, lastIndexReg, haveIndex = v, m[2], true
+						if m[2] == "x17" {
+							haveTmp2 = false
+						}
+						lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = v, m[2], true, false
 					case arm64Tmp2MovzRe.MatchString(ins.Src):
 						m := arm64Tmp2MovzRe.FindStringSubmatch(ins.Src)
 						v := parseImmDec(m[1], m[2])
@@ -124,15 +135,29 @@ func annotateDispatchCalls(fir *FuncIR) {
 							shift, _ = strconv.Atoi(m[3])
 						}
 						tmp2Val, haveTmp2 = v<<shift, true
+						if lastIndexReg == "x17" {
+							haveIndex, lastIndexReg = false, ""
+						}
 					case arm64IndexAddTmp2Re.MatchString(ins.Src):
 						m := arm64IndexAddTmp2Re.FindStringSubmatch(ins.Src)
 						dstReg, dstOK := arm64RegNumber(m[1])
 						srcReg, srcOK := arm64RegNumber(m[2])
 						if !haveTmp2 || !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
-							haveIndex, dispatchLoadSeen = false, false
+							if m[1] == "x17" {
+								haveTmp2 = false
+							}
+							if m[1] == "x30" {
+								dispatchLoadSeen = false
+							}
+							if m[1] == "x30" || m[1] == lastIndexReg {
+								haveIndex, lastIndexReg = false, ""
+							}
 							break
 						}
-						lastIndexImm, lastIndexReg, haveIndex = tmp2Val, m[1], true
+						if m[1] == "x17" {
+							haveTmp2 = false
+						}
+						lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = tmp2Val, m[1], true, false
 					default:
 						// Invalidate tracked constants/facts only on actual writes. Text
 						// mentions of x17/x30 as sources must not destroy provenance.
@@ -140,7 +165,15 @@ func annotateDispatchCalls(fir *FuncIR) {
 							haveTmp2 = false
 						}
 						if definesReg(ins, "x30") {
-							haveIndex, dispatchLoadSeen = false, false
+							dispatchLoadSeen = false
+							if lastIndexReg == "x30" {
+								haveIndex = false
+								lastIndexReg = ""
+							}
+						}
+						if haveIndex && lastIndexReg != "" && definesReg(ins, lastIndexReg) {
+							haveIndex = false
+							lastIndexReg = ""
 						}
 					}
 				}

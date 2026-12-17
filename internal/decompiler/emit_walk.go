@@ -133,7 +133,7 @@ func (e *emitter) emitOrphanBlocks(indent int) {
 // version's 3-tier 14/24/48 budget-by-block-shape scheme).
 func (e *emitter) emitBlock(id, indent, depth int) {
 	e.steps++
-	if e.steps > maxStepsPerEmitter() {
+	if e.steps > e.maxSteps() {
 		if !e.budgetHit {
 			e.budgetHit = true
 			e.emit(indent, "// analysis budget exceeded, remaining control flow omitted")

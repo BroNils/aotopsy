@@ -99,23 +99,16 @@ func TestLocalTypeInference(t *testing.T) {
 // --- maxStepsPerEmitter tests ---
 
 func TestSetMaxStepsPerEmitter(t *testing.T) {
-	// Save original
-	orig := maxStepsPerEmitterOverride
-	defer func() { maxStepsPerEmitterOverride = orig }()
-
-	SetMaxStepsPerEmitter(0)
-	if maxStepsPerEmitter() != defaultMaxStepsPerEmitter {
-		t.Error("maxStepsPerEmitter() should return default when override is 0")
+	if got := (&emitter{fir: &FuncIR{MaxSteps: 0}}).maxSteps(); got != defaultMaxStepsPerEmitter {
+		t.Errorf("maxSteps(0) = %d, want default %d", got, defaultMaxStepsPerEmitter)
 	}
 
-	SetMaxStepsPerEmitter(50000)
-	if maxStepsPerEmitter() != 50000 {
-		t.Errorf("maxStepsPerEmitter() = %d, want 50000", maxStepsPerEmitter())
+	if got := (&emitter{fir: &FuncIR{MaxSteps: 50000}}).maxSteps(); got != 50000 {
+		t.Errorf("maxSteps(50000) = %d, want 50000", got)
 	}
 
-	SetMaxStepsPerEmitter(100)
-	if maxStepsPerEmitter() != 100 {
-		t.Errorf("maxStepsPerEmitter() = %d, want 100", maxStepsPerEmitter())
+	if got := (&emitter{fir: &FuncIR{MaxSteps: 100}}).maxSteps(); got != 100 {
+		t.Errorf("maxSteps(100) = %d, want 100", got)
 	}
 }
 

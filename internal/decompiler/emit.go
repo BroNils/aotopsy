@@ -75,22 +75,11 @@ const (
 	defaultMaxStepsPerEmitter = 20000
 )
 
-// maxStepsPerEmitter returns the configured step budget, or the default
-// if no override is set. This allows adaptive budgets based on function
-// complexity without changing the constant.
-var maxStepsPerEmitterOverride int
-
-func maxStepsPerEmitter() int {
-	if maxStepsPerEmitterOverride > 0 {
-		return maxStepsPerEmitterOverride
+func (e *emitter) maxSteps() int {
+	if e != nil && e.fir != nil && e.fir.MaxSteps > 0 {
+		return e.fir.MaxSteps
 	}
 	return defaultMaxStepsPerEmitter
-}
-
-// SetMaxStepsPerEmitter sets the configurable step budget override.
-// 0 means use the default (20000).
-func SetMaxStepsPerEmitter(n int) {
-	maxStepsPerEmitterOverride = n
 }
 
 type emitter struct {
@@ -691,7 +680,7 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	source = compactLines(source, fir.Pre218ContinuationKind, fir.CompressedPointers)
 	// Hoist long, repeated string literals to function-local consts.
 	source = hoistStringLiterals(source)
-	source = localTypeInference(source, effectiveParamTypes, fir.LocalTypeHints)
+	source = localTypeInference(source, effectiveParamTypes, nil)
 	source = applyNamingPass(source, fir)
 
 	visited := make(map[int]bool, len(e.visits))

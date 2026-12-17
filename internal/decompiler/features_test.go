@@ -98,8 +98,8 @@ func TestFeatureFieldNamesResolve(t *testing.T) {
 	fir := featureFuncIR("field_reader", []Instr{
 		// Access disp is the TAGGED-pointer offset (field byte offset 0x10
 		// minus kHeapObjectTag=1 = 0xf); the resolver is keyed by the real
-		// field offset 0x10.
-		{Addr: 0x1000, Op: OpOther, Src: "ldr x2, [x0, #0xf]"},
+		// field offset 0x10. Receiver arrives in ARM64 ArgRegs[0] (x1).
+		{Addr: 0x1000, Op: OpOther, Src: "ldr x2, [x1, #0xf]"},
 		// The load lands in x2, which nothing reads; move it into the
 		// return register so the expression actually reaches the output.
 		{Addr: 0x1004, Op: OpOther, Src: "mov x0, x2"},
@@ -116,6 +116,28 @@ func TestFeatureFieldNamesResolve(t *testing.T) {
 	art := EmitPseudocode(fir, nil, nil)
 	if !strings.Contains(art.Source, "itemCount") {
 		t.Errorf("a field load must render with its resolved name, got:\n%s", art.Source)
+	}
+}
+
+func TestFeatureFieldNamesDoNotPolluteUntypedRegister(t *testing.T) {
+	fir := featureFuncIR("other_arg_reader", []Instr{
+		// x3 is arg2, NOT the receiver (x1). Its class is unknown so it must
+		// NOT inherit fir.ReceiverClassID (77) and fabricate `.itemCount`.
+		{Addr: 0x1000, Op: OpOther, Src: "ldr x2, [x3, #0xf]"},
+		{Addr: 0x1004, Op: OpOther, Src: "mov x0, x2"},
+		{Addr: 0x1008, Op: OpReturn, Src: "ret"},
+	})
+	fir.ReceiverClassID = 77
+	fir.FieldNameResolver = func(classID int, byteOffset int64) string {
+		if classID == 77 && byteOffset == 0x10 {
+			return "itemCount"
+		}
+		return ""
+	}
+
+	art := EmitPseudocode(fir, nil, nil)
+	if strings.Contains(art.Source, "itemCount") {
+		t.Errorf("untyped register x3 inherited ReceiverClassID field name:\n%s", art.Source)
 	}
 }
 

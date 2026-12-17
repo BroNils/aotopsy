@@ -60,8 +60,7 @@ func LinearizeAsyncStmt(stmts []Stmt) ([]Stmt, bool) {
 				if m := suspendStateAwaitRe.FindStringSubmatch(t); m != nil {
 					resVar := m[1]
 					arg := strings.TrimSpace(m[2])
-					if strings.Contains(arg, ",") {
-						parts := strings.Split(arg, ",")
+					if parts := splitInterpolationParts(arg); len(parts) > 1 {
 						arg = strings.TrimSpace(parts[len(parts)-1])
 					}
 					if resVar != "" {
@@ -75,8 +74,7 @@ func LinearizeAsyncStmt(stmts []Stmt) ([]Stmt, bool) {
 				}
 				if m := suspendStateReturnRe.FindStringSubmatch(t); m != nil {
 					arg := strings.TrimSpace(m[1])
-					if strings.Contains(arg, ",") {
-						parts := strings.Split(arg, ",")
+					if parts := splitInterpolationParts(arg); len(parts) > 1 {
 						arg = strings.TrimSpace(parts[len(parts)-1])
 					}
 					line.Text = fmt.Sprintf("return %s;", arg)
@@ -100,7 +98,7 @@ func LinearizeAsyncStmt(stmts []Stmt) ([]Stmt, bool) {
 									inner := c.body()
 									if len(inner) > 0 {
 										if firstLine := asLine(firstCode(inner)); firstLine != nil {
-											if mCurr := currentAssignRe.FindStringSubmatch(strings.TrimSpace(firstLine.Text)); mCurr != nil {
+											if mCurr := currentAssignRe.FindStringSubmatch(strings.TrimSpace(firstLine.Text)); mCurr != nil && currentAssignIterVar(mCurr) == iterVar {
 												itemVar := mCurr[1]
 												newInner := make([]Stmt, 0, len(inner)-1)
 												firstFound := false
