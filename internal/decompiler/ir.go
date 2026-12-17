@@ -473,6 +473,18 @@ type FuncIR struct {
 	// Prefer serialized Function modifier; SDK-classified stubs are a fallback.
 	IsAsyncStar bool `json:"-"`
 
+	// Pre218ContinuationIR holds the FuncIR of the compiler-generated `:async_op`
+	// (for async/async*) or `:sync_op` (for sync*) closure body on Dart < 2.18.0
+	// (F-020). When non-nil and the outer function is the pre-2.18 continuation
+	// wrapper, EmitPseudocode emits the outer signature with the continuation
+	// body inlined and its helper calls folded to await/return/yield.
+	Pre218ContinuationIR *FuncIR `json:"-"`
+
+	// Pre218ContinuationKind marks a pre-2.18 `:async_op` or `:sync_op`
+	// continuation closure ("async", "async*", or "sync*") so continuation.dart
+	// helper calls fold both when inlined and when decompiled standalone.
+	Pre218ContinuationKind string `json:"-"`
+
 	// SwitchDispatches maps a dispatch block's ID (ending in IndirectGotoInstr's
 	// indirect branch) to its recovered jump-table metadata: the Smi-tagged index
 	// register, where jump-table address computation starts in that block, and

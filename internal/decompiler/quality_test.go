@@ -481,7 +481,7 @@ func TestInlineSingleUseTemps(t *testing.T) {
 		"  return t0;",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if strings.Contains(compacted, "t0") {
 		t.Errorf("D9 violation: single-use temp t0 was not inlined:\n%s", compacted)
 	}
@@ -500,7 +500,7 @@ func TestCollectionIdioms(t *testing.T) {
 		"  return s;",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if strings.Contains(compacted, "new _LinkedHashSet") || strings.Contains(compacted, "s.add(") {
 		t.Errorf("D11 violation: collection constructor + add was not collapsed:\n%s", compacted)
 	}
@@ -524,7 +524,7 @@ func TestStringInterpolationIdiom(t *testing.T) {
 		"  return msg;",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if strings.Contains(compacted, `_StringBase._interpolate(["Hello`) || strings.Contains(compacted, "_interpolateSingle") {
 		t.Errorf("single-argument interpolation call was not converted:\n%s", compacted)
 	}
@@ -623,7 +623,7 @@ func TestForInLoopReconstruction(t *testing.T) {
 		"  }",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if strings.Contains(compacted, "it.iterator") || strings.Contains(compacted, "it.moveNext()") {
 		t.Errorf("Phase 6 violation: for-in loop was not reconstructed:\n%s", compacted)
 	}
@@ -644,7 +644,7 @@ func TestNullAwareAndCascadeReconstruction(t *testing.T) {
 		"  return p;",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if strings.Contains(compacted, "(user != null) ?") {
 		t.Errorf("Phase 6 violation: null-aware was not folded to ?.:\n%s", compacted)
 	}
@@ -676,7 +676,7 @@ func TestAsyncIntegerBranchesAreNotFlattenedAsStateMachine(t *testing.T) {
 		"  }",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if !strings.Contains(compacted, "if (state == 0)") || !strings.Contains(compacted, "} else if (state == 1)") {
 		t.Errorf("ordinary async integer branches were flattened/fabricated:\n%s", compacted)
 	}
@@ -699,7 +699,7 @@ func TestAsyncStreamAwaitFor(t *testing.T) {
 		"  }",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if strings.Contains(compacted, "new _StreamIterator") || strings.Contains(compacted, "it.moveNext()") {
 		t.Errorf("Phase 7 violation: stream loop was not reconstructed into await for:\n%s", compacted)
 	}
@@ -721,7 +721,7 @@ func TestClosureInlining(t *testing.T) {
 		"  return t2;",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if strings.Contains(compacted, "AllocateClosure") {
 		t.Errorf("context-free closure was not inlined:\n%s", compacted)
 	}
@@ -747,7 +747,7 @@ func TestAnonymousClosurePreserved(t *testing.T) {
 		"  return t0;",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if strings.Contains(compacted, "=>") {
 		t.Errorf("A3 violation: a lambda body was fabricated:\n%s", compacted)
 	}
@@ -767,7 +767,7 @@ func TestTypedDeclarations(t *testing.T) {
 		"  return user;",
 		"}",
 	}
-	compacted := compactLines(strings.Join(input, "\n"))
+	compacted := compactLines(strings.Join(input, "\n"), "", false)
 	if !strings.Contains(compacted, `final String title = "Dashboard";`) {
 		t.Errorf("expected typed String declaration, got:\n%s", compacted)
 	}
@@ -793,7 +793,7 @@ func TestTypedCollectionDeclarationsFollowDartLiteralGrammar(t *testing.T) {
 		"  return empty;",
 		"}",
 	}
-	got := compactLines(strings.Join(input, "\n"))
+	got := compactLines(strings.Join(input, "\n"), "", false)
 	for _, want := range []string{
 		"final Map empty = {};",
 		`final Set strings = {"a:b"};`,

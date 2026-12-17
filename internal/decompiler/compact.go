@@ -32,16 +32,19 @@ import (
 // The full ~20-pass flutterdec pipeline (retry-loop synthesis and the rest)
 // is still a documented, not-yet-ported subset -- see
 // knowledge/SESSION_HANDOFF_2026-07-17_AOTOPSY_UNIVERSAL_RE_PLATFORM.md.
-func compactLines(source string) string {
+func compactLines(source, pre218Kind string, compressed bool) string {
 	tree := stmt.ParseStmts(strings.Split(source, "\n"))
 	for pass := 0; pass < 16; pass++ {
 		var changed bool
 		tree, changed = stmt.CompactTree(tree)
-		var c0, c4, c5, c6, c7, c8, c9, c10, c11, c12 bool
+		var c0, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13 bool
 		// Before the cascade/inline passes, while the array element stores are
 		// still separate lines.
 		tree, c12 = stmt.FoldInterpolationArrayStmt(tree)
 		tree, c9 = stmt.LinearizeAsyncStmt(tree)
+		if pre218Kind != "" {
+			tree, c13 = stmt.LinearizePre218AsyncStmt(tree, pre218Kind, compressed)
+		}
 		tree, c6 = stmt.ForInLoopRecoveryStmt(tree)
 		tree, c10 = stmt.ClosureInliningStmt(tree)
 		tree, c0 = stmt.CollectionIdiomsStmt(tree)
@@ -53,7 +56,7 @@ func compactLines(source string) string {
 		tree, c8 = stmt.CascadeIdiomStmt(tree)
 		tree, c11 = stmt.TypedDeclarationsStmt(tree)
 		c3 := stmt.CleanExprs(tree)
-		if !changed && !c0 && !c1 && !c2 && !c3 && !c4 && !c5 && !c6 && !c7 && !c8 && !c9 && !c10 && !c11 && !c12 {
+		if !changed && !c0 && !c1 && !c2 && !c3 && !c4 && !c5 && !c6 && !c7 && !c8 && !c9 && !c10 && !c11 && !c12 && !c13 {
 			break
 		}
 	}
@@ -324,11 +327,28 @@ func localTypeInference(source string, paramTypes []string, irHints map[string]s
 			annotations = append(annotations, fmt.Sprintf("%s: %s", v, t))
 		}
 		sort.Strings(annotations)
-		annotation := "// local types: " + strings.Join(annotations, ", ")
-		if len(out) > 0 {
-			rest := make([]string, len(out)-1)
-			copy(rest, out[1:])
-			out = append([]string{out[0], annotation}, rest...)
+		annotation := "  // local types: " + strings.Join(annotations, ", ")
+		insertIdx := -1
+		for i, l := range out {
+			t := strings.TrimSpace(l)
+			if t == "" || strings.HasPrefix(t, "//") {
+				continue
+			}
+			if strings.HasSuffix(t, "{") {
+				insertIdx = i + 1
+			}
+			break
+		}
+		if insertIdx < 0 && len(out) > 0 {
+			insertIdx = 1
+			annotation = "// local types: " + strings.Join(annotations, ", ")
+		}
+		if insertIdx >= 0 {
+			next := make([]string, 0, len(out)+1)
+			next = append(next, out[:insertIdx]...)
+			next = append(next, annotation)
+			next = append(next, out[insertIdx:]...)
+			out = next
 		}
 	}
 

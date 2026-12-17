@@ -41,6 +41,15 @@ type Artifact struct {
 	// contract; VerifyCFG uses it to compare targets instead of merely comparing
 	// the number of `if` tokens in the rendered text.
 	EmittedEdges []CFGEdge `json:"-"`
+	// VerifiedIR overrides the FuncIR checked by VerifyCFG when the emitted body
+	// comes from an inlined pre-2.18 continuation closure rather than the outer
+	// scaffolding wrapper.
+	VerifiedIR *FuncIR `json:"-"`
+	// Pre218Linearized marks artifacts whose pre-2.18 continuation return
+	// plumbing (`return null;` / `return true;` / `return false;`) was rewritten
+	// into `await` / `yield` / `yield*` / `throw`, so raw OpReturn counts no
+	// longer equal emitted `return` statement counts.
+	Pre218Linearized bool `json:"-"`
 }
 
 type CFGEdge struct {
@@ -665,7 +674,7 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// point -- the expression passes used to be four separate regex sweeps
 	// over the text here (constant folding, negated comparisons, wrapped
 	// member access, outer parens).
-	source = compactLines(source)
+	source = compactLines(source, fir.Pre218ContinuationKind, fir.CompressedPointers)
 	// Hoist long, repeated string literals to function-local consts. The
 	// control-flow walk re-emits blocks, so a compiler-generated character table
 	// can appear dozens of times in one function; naming it once is a large, safe
@@ -706,13 +715,18 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		return emittedEdges[i].To < emittedEdges[j].To
 	})
 
-	return Artifact{
-		FunctionName:  fir.Name,
-		Source:        source,
-		Stats:         e.stats,
-		VisitedBlocks: visited,
-		EmittedEdges:  emittedEdges,
+	art := Artifact{
+		FunctionName:     fir.Name,
+		Source:           source,
+		Stats:            e.stats,
+		VisitedBlocks:    visited,
+		EmittedEdges:     emittedEdges,
+		Pre218Linearized: fir.Pre218ContinuationKind != "",
 	}
+	if fir.Pre218ContinuationIR != nil {
+		art = inlinePre218Continuation(fir, art, symbols, pool)
+	}
+	return art
 }
 
 // gotoRefRe matches a `goto block_N;` reference.

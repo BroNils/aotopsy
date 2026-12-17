@@ -157,6 +157,14 @@ type DecompileEnrichment struct {
 	// Built in ensureDecompileMaps so wireInlineFrames can look up the CSM
 	// ref in O(1) instead of looping through result.Codes per function.
 	CodeSourceMapRefByCodeRef map[int]int
+	// Pre218ContByFunc maps an outer async/async*/sync* Function.RefID to its
+	// compiler-generated `:async_op` / `:sync_op` continuation CodeRange on
+	// Dart < 2.18.0 (F-020).
+	Pre218ContByFunc map[int]pre218ContTarget
+	// Pre218ContKindByFunc maps a `:async_op` / `:sync_op` Function.RefID to
+	// "async", "async*", or "sync*" so standalone continuation decompilation
+	// folds continuation.dart helper calls too.
+	Pre218ContKindByFunc map[int]string
 }
 
 // LoadContext opens libPath and runs the full static-analysis setup
@@ -547,6 +555,10 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	c.Enrichment.BoolFieldOffsets = BuildBoolFieldOffsets(result, pl, c.Info.Version.CompressedPointers, c.Enrichment.BoolClassID)
 
 	c.Enrichment.ClosureParentByFunc = naming.BuildClosureParents(result, pl)
+	if dartVer != "" && !snapshot.VersionAtLeast(dartVer, "2.18.0") {
+		c.Enrichment.Pre218ContByFunc, c.Enrichment.Pre218ContKindByFunc = buildPre218Continuations(
+			result, pl, c.Ranges, c.Enrichment.ParamTypeByCodeIndex)
+	}
 
 	// Signature enrichment (parameter types, generics, named params) + the pool
 	// index needed for SuspendState async detection — the same maps the cmd
@@ -777,6 +789,10 @@ func (c *AnalysisContext) buildAccessorFieldNames() {
 // aggregation pass that's only worth paying for when a caller actually
 // needs it, see resolveArgRegIndices's doc comment in decompile_native_cmd.go).
 func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, error) {
+	return c.funcIRFor(r, true)
+}
+
+func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont bool) (*decompiler.FuncIR, error) {
 	fs, ok := c.Slice(r)
 	if !ok {
 		return nil, fmt.Errorf("empty function range")
@@ -947,7 +963,8 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 				fir.ReceiverClassID = cid
 			}
 		}
-		if len(c.Enrichment.ClosureParentByFunc) > 0 || len(c.Enrichment.ClosureContextOffsetByFunc) > 0 {
+		if len(c.Enrichment.ClosureParentByFunc) > 0 || len(c.Enrichment.ClosureContextOffsetByFunc) > 0 ||
+			len(c.Enrichment.Pre218ContByFunc) > 0 || len(c.Enrichment.Pre218ContKindByFunc) > 0 {
 			ce := cluster.CodeEntry{RefID: r.RefID, OwnerRef: r.OwnerRef, ClusterIndex: r.Index}
 			if owner, ok := naming.ResolveCodeOwner(ce, c.Pool.RefToNamed, c.Enrichment.ParamTypeByCodeIndex, c.Pool.CT); ok {
 				if parent := c.Enrichment.ClosureParentByFunc[owner.RefID]; parent != "" &&
@@ -956,6 +973,17 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 				}
 				if off, okOff := c.Enrichment.ClosureContextOffsetByFunc[owner.RefID]; okOff && off > 0 {
 					fir.ClosureContextOffset = off
+				}
+				if kind := c.Enrichment.Pre218ContKindByFunc[owner.RefID]; kind != "" {
+					fir.Pre218ContinuationKind = kind
+				}
+				if resolvePre218Cont {
+					if target, okCont := c.Enrichment.Pre218ContByFunc[owner.RefID]; okCont && target.Range.RefID != r.RefID {
+						if contIR, errCont := c.funcIRFor(target.Range, false); errCont == nil && contIR != nil {
+							contIR.Pre218ContinuationKind = target.Kind
+							fir.Pre218ContinuationIR = contIR
+						}
+					}
 				}
 			}
 		}

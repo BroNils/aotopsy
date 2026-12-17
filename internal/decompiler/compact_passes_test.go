@@ -233,7 +233,7 @@ func TestConstantFoldDoesNotEatCallParens(t *testing.T) {
 	for _, tt := range tests {
 		src := "void f() {\n" + tt.in + "\n}"
 		want := "void f() {\n" + tt.want + "\n}"
-		if got := compactLines(src); got != want {
+		if got := compactLines(src, "", false); got != want {
 			t.Errorf("constant folding %q gave %q, want %q", tt.in, got, want)
 		}
 	}
@@ -243,12 +243,12 @@ func TestConstantFoldDoesNotEatCallParens(t *testing.T) {
 // the connective too, so `!(a == b || c == d)` is not `a != b || c == d`.
 func TestRewriteNegatedComparisonsSkipsCompound(t *testing.T) {
 	compound := "void f() {\n  if (!(a == b || c == d)) {\n    p();\n  }\n}"
-	if got := compactLines(compound); got != compound {
+	if got := compactLines(compound, "", false); got != compound {
 		t.Errorf("compound condition must be left alone, got:\n%s", got)
 	}
 	simple := "void f() {\n  if (!(a > b)) {\n    p();\n  }\n}"
 	want := "void f() {\n  if (a <= b) {\n    p();\n  }\n}"
-	if got := compactLines(simple); got != want {
+	if got := compactLines(simple, "", false); got != want {
 		t.Errorf("simple negation gave:\n%s\nwant:\n%s", got, want)
 	}
 }

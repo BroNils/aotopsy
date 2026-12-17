@@ -8,7 +8,7 @@ import (
 )
 
 // runCompact is the way these passes are actually reached in production.
-func runCompact(src string) string { return compactLines(src) }
+func runCompact(src string) string { return compactLines(src, "", false) }
 
 func assertBalanced(t *testing.T, got string) {
 	t.Helper()
