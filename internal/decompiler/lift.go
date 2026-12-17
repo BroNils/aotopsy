@@ -35,7 +35,11 @@ type LiftState struct {
 	ClassIDRegs map[string]bool
 	// BoolRegs tracks canonical registers and frame spill slots (`local_mN`)
 	// whose current value is a proven Dart `bool` (F-009).
-	BoolRegs     map[string]bool
+	BoolRegs map[string]bool
+	// VMObj tracks canonical registers and frame spill slots (`local_mN`)
+	// holding proven Dart VM internal objects (Closure, TearOff, Context) so
+	// loads and stores resolve SDK field/capture offsets cleanly (F-023).
+	VMObj        map[string]vmObjKind
 	LastCmp      [2]string
 	HasCmp       bool
 	CmpBits      int // operand width for integer comparison; 0 when unknown/non-integer
@@ -156,6 +160,12 @@ func (s *LiftState) Clone() *LiftState {
 			c.BoolRegs[k] = true
 		}
 	}
+	if len(s.VMObj) > 0 {
+		c.VMObj = make(map[string]vmObjKind, len(s.VMObj))
+		for k, v := range s.VMObj {
+			c.VMObj[k] = v
+		}
+	}
 	if len(s.OutSlots) > 0 {
 		c.OutSlots = make(map[int64]string, len(s.OutSlots))
 		for k, v := range s.OutSlots {
@@ -224,6 +234,11 @@ func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
 	for reg := range taken.BoolRegs {
 		if fall.BoolRegs[reg] {
 			merged.setBoolReg(reg)
+		}
+	}
+	for reg, tk := range taken.VMObj {
+		if fk := fall.VMObj[reg]; fk == tk && tk != vmObjNone {
+			merged.setVMObj(reg, tk)
 		}
 	}
 	return merged
@@ -317,8 +332,34 @@ func instructionClobbersCmp(fir *FuncIR, mnemonic string) bool {
 // is only re-established by an explicit typing event, so a stale class can never
 // survive a redefinition and fabricate a wrong field name. The write set is
 // derived from the same text analysis the arity liveness uses.
-func (s *LiftState) clearWrittenRegClasses(ins Instr) {
-	if len(s.RegClass) == 0 {
+// isInPlacePointerDecompressionInstr reports whether ins is an in-place
+// compressed-pointer decompression (`add xN, xN, x28, lsl #32` on ARM64 or
+// `add rN, [r14+heap_base]` on x86_64). Those instructions preserve the
+// semantic Dart object in dst, so clearWrittenRegClasses must not drop
+// dst's tracked RegClass before ApplyOther runs.
+func isInPlacePointerDecompressionInstr(fir *FuncIR, ins Instr) bool {
+	if fir == nil || ins.Op != OpOther {
+		return false
+	}
+	mnemonic, ops := instrText(ins)
+	if mnemonic != "add" {
+		return false
+	}
+	if len(ops) == 2 {
+		return isPointerDecompression(fir, mnemonic, ops[1], "")
+	}
+	if len(ops) >= 3 && canonReg(ops[0]) == canonReg(ops[1]) {
+		shiftTok := ""
+		if len(ops) >= 4 {
+			shiftTok = ops[3]
+		}
+		return isPointerDecompression(fir, mnemonic, ops[2], shiftTok)
+	}
+	return false
+}
+
+func (s *LiftState) clearWrittenRegClasses(fir *FuncIR, ins Instr) {
+	if len(s.RegClass) == 0 || isInPlacePointerDecompressionInstr(fir, ins) {
 		return
 	}
 	_, writes := inspectInstrRegUsage(ins, "")
@@ -333,7 +374,23 @@ func (s *LiftState) clearWrittenRegClasses(ins Instr) {
 // is what walks a `this.a.b.c` chain -- each load re-establishes the next class.
 // dst's stale class was already cleared before the instruction, so a load with no
 // resolvable field type correctly leaves it unknown.
-func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string) {
+func memBaseVMObj(s *LiftState, memTok string) vmObjKind {
+	if s == nil {
+		return vmObjNone
+	}
+	if _, indexed := parseMemIndex(memTok); indexed {
+		return vmObjNone
+	}
+	if op := parseOperand(memTok); op.isMem {
+		return s.vmObjAt(op.memBase)
+	}
+	return vmObjNone
+}
+
+func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string, baseVMObj vmObjKind) {
+	if _, indexed := parseMemIndex(memTok); indexed {
+		return
+	}
 	op := parseOperand(memTok)
 	if !op.isMem {
 		return
@@ -351,9 +408,20 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string) {
 		if s.BoolRegs[slotKey] || isBoolLiteral(s.Regs[slotKey]) {
 			s.setBoolReg(dst)
 		}
+		if k := s.vmObjAt(slotKey); k != vmObjNone {
+			s.setVMObj(dst, k)
+		}
 	}
 	if baseLower == fir.stackParamBase && baseLower != fir.FrameReg && fir.boolStackSlots[disp] {
 		s.setBoolReg(dst)
+	}
+	if fir.hasClosureParamSlot && baseLower == fir.stackParamBase && baseLower != fir.FrameReg && disp == fir.closureParamSlot {
+		if fir.IsTearOff {
+			s.setVMObj(dst, vmObjTearOff)
+		} else if fir.IsClosure {
+			s.setVMObj(dst, vmObjSelfClosure)
+		}
+		return
 	}
 	if fir.hasReceiverStackSlot && fir.ReceiverClassID > 0 &&
 		baseLower == fir.stackParamBase && disp == fir.receiverStackSlot {
@@ -361,6 +429,16 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string) {
 		return
 	}
 	if !op.hasDisp {
+		return
+	}
+	if baseVMObj != vmObjNone && op.memDisp >= 0 {
+		_, loadedKind, loadRecv := vmObjFieldName(fir, baseVMObj, op.memDisp+1)
+		if loadedKind != vmObjNone {
+			s.setVMObj(dst, loadedKind)
+		}
+		if loadRecv && fir.ReceiverClassID > 0 {
+			s.setRegClass(dst, fir.ReceiverClassID)
+		}
 		return
 	}
 	cid, ok := s.RegClass[canonReg(op.memBase)]
@@ -426,6 +504,9 @@ func (s *LiftState) clearRegClass(reg string) {
 	}
 	if len(s.BoolRegs) > 0 {
 		delete(s.BoolRegs, c)
+	}
+	if len(s.VMObj) > 0 {
+		delete(s.VMObj, c)
 	}
 }
 
@@ -1045,14 +1126,25 @@ func threadFieldExpr(fir *FuncIR, baseReg string, off int64) (string, bool) {
 // (thrfields.go / thrfieldsx86.go), applied by the annotator, not from
 // class layouts.
 func dartFieldResolver(fir *FuncIR, s *LiftState, baseReg string) func(int64, int64) string {
-	if fir.FieldNameResolver == nil || baseReg == fir.ThreadReg ||
-		baseReg == fir.PoolReg || baseReg == fir.StackReg {
+	if baseReg == fir.ThreadReg || baseReg == fir.PoolReg || baseReg == fir.StackReg {
 		return nil
 	}
 	if s != nil {
 		if _, _, isFT := parseFieldTableBase(s.lookupReg(baseReg)); isFT {
 			return nil
 		}
+		if kind := s.vmObjAt(baseReg); kind != vmObjNone {
+			return func(_ int64, off int64) string {
+				if off < 0 {
+					return ""
+				}
+				name, _, _ := vmObjFieldName(fir, kind, off+1)
+				return name
+			}
+		}
+	}
+	if fir.FieldNameResolver == nil {
+		return nil
 	}
 	// Prefer the base register's TRACKED class (from an allocation the value
 	// flowed out of) -- accurate for any object. Fall back to ReceiverClassID
@@ -1060,6 +1152,11 @@ func dartFieldResolver(fir *FuncIR, s *LiftState, baseReg string) func(int64, in
 	// before, so this is strictly additive: it improves typed bases and leaves
 	// the rest unchanged.
 	cid := fir.ReceiverClassID
+	if fir.IsTearOff {
+		// In an instance tear-off, ReceiverClassID belongs to arg0.receiver
+		// (propagated into s.RegClass on load), NOT to arbitrary parameters.
+		cid = 0
+	}
 	if s != nil {
 		if c, ok := s.RegClass[canonReg(baseReg)]; ok && c > 0 {
 			cid = c
@@ -1222,6 +1319,11 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			}
 			srcIsCID := isRegisterToken(ops[1]) && s.ClassIDRegs[canonReg(ops[1])]
 			srcIsBool := isRegisterToken(ops[1]) && s.isBoolReg(ops[1])
+			srcVMObj := vmObjNone
+			if isRegisterToken(ops[1]) {
+				srcVMObj = s.vmObjAt(ops[1])
+			}
+			baseVMObj := memBaseVMObj(s, ops[1])
 			if v, ok := gprView(dst); ok && v.zeroExtendWrite && parseOperand(ops[1]).isMem && mnemonic == "mov" {
 				// `mov eax, [m]` loads a 32-bit field and zero-extends it: the
 				// field already is the 64-bit value (see the ARM64 LDR case).
@@ -1235,6 +1337,9 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			if srcIsBool {
 				s.setBoolReg(dst)
 			}
+			if srcVMObj != vmObjNone {
+				s.setVMObj(dst, srcVMObj)
+			}
 			// A register-to-register move carries the source's tracked class to
 			// the destination (the class was cleared for dst just before this).
 			if cid, ok := s.RegClass[canonReg(ops[1])]; ok && cid > 0 {
@@ -1242,7 +1347,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			} else {
 				// x86_64 uses `mov` for memory loads too: type the destination
 				// from the loaded field's declared type when known.
-				propagateLoadedFieldClass(fir, s, dst, ops[1])
+				propagateLoadedFieldClass(fir, s, dst, ops[1], baseVMObj)
 			}
 		}
 	case "add", "sub":
@@ -1254,13 +1359,18 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			}
 			if isPointerDecompression(fir, mnemonic, ops[2], shiftTok) {
 				srcIsBool := isRegisterToken(ops[1]) && s.isBoolReg(ops[1])
+				srcVMObj := vmObjNone
 				srcClass := 0
 				if isRegisterToken(ops[1]) {
+					srcVMObj = s.vmObjAt(ops[1])
 					srcClass = s.RegClass[canonReg(ops[1])]
 				}
 				s.setReg(dst, operandExpr(fir, s, ops[1]))
 				if srcIsBool {
 					s.setBoolReg(dst)
+				}
+				if srcVMObj != vmObjNone {
+					s.setVMObj(dst, srcVMObj)
 				}
 				if srcClass > 0 {
 					s.setRegClass(dst, srcClass)
@@ -1479,6 +1589,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			delete(s.Regs, c)
 			delete(s.ClassIDRegs, c)
 			delete(s.BoolRegs, c)
+			delete(s.VMObj, c)
 		}
 	}
 	return "", false
@@ -1563,6 +1674,10 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 	if base == fir.FrameReg && op.hasDisp {
 		slotKey := localName(op.memDisp)
 		srcIsBool := (isRegisterToken(srcTok) && s.isBoolReg(srcTok)) || isBoolLiteral(valExpr)
+		srcVMObj := vmObjNone
+		if isRegisterToken(srcTok) {
+			srcVMObj = s.vmObjAt(srcTok)
+		}
 		name, isParam := fir.StackParamAt(base, op.memDisp)
 		if !isParam {
 			if l, ok := s.Locals[op.memDisp]; ok {
@@ -1591,6 +1706,7 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 				} else {
 					delete(s.Regs, k)
 					delete(s.BoolRegs, k)
+					delete(s.VMObj, k)
 				}
 			}
 			if exprMentionsIdent(valExpr, name) {
@@ -1603,6 +1719,11 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 			s.setBoolReg(slotKey)
 		} else {
 			delete(s.BoolRegs, slotKey)
+		}
+		if srcVMObj != vmObjNone {
+			s.setVMObj(slotKey, srcVMObj)
+		} else {
+			delete(s.VMObj, slotKey)
 		}
 		return fmt.Sprintf("%s = %s;", name, valExpr), true
 	}

@@ -271,3 +271,52 @@ func TestBuildSelectorTargetsUsesSelectorImmediate(t *testing.T) {
 		t.Fatalf("selector -3 targets = %#v", got[-3])
 	}
 }
+
+func TestBuildClosureContextOffsetsDart313(t *testing.T) {
+	result := &cluster.Result{
+		Classes: []cluster.ClassInfo{
+			{RefID: 10, ClassID: 50, TypeParamsRefID: cluster.RefNull}, // non-generic class
+			{RefID: 11, ClassID: 51, TypeParamsRefID: 99},              // generic class
+		},
+		FuncTypes: []cluster.FuncTypeInfo{
+			// Plain non-generic closure in non-generic parent: ctxIdx=0 -> 32
+			{RefID: 201, TypeParamsRefID: cluster.RefNull, HasTypeParamCounts: true, NumParentTypeArguments: 0},
+			// Closure in generic parent (parent_function WSR-dropped, no ClosureData!): ctxIdx=1 -> 36
+			{RefID: 202, TypeParamsRefID: cluster.RefNull, HasTypeParamCounts: true, NumParentTypeArguments: 1},
+			// Generic closure in generic parent: hasDelayed + hasFuncTA -> ctxIdx=2 -> 40
+			{RefID: 203, TypeParamsRefID: 98, HasTypeParamCounts: true, NumParentTypeArguments: 2},
+			// Missing packed_type_parameter_counts_: MUST fail closed
+			{RefID: 204, TypeParamsRefID: cluster.RefNull, HasTypeParamCounts: false},
+		},
+	}
+	pl := &naming.PoolLookups{
+		CT: &snapshot.CIDTable{},
+		RefToNamed: map[int]*cluster.NamedObject{
+			1001: {RefID: 1001, OwnerRefID: 10, FuncKind: cluster.FunctionKindClosure, SignatureRefID: 201},
+			1002: {RefID: 1002, OwnerRefID: 10, FuncKind: cluster.FunctionKindClosure, SignatureRefID: 202},
+			1003: {RefID: 1003, OwnerRefID: 10, FuncKind: cluster.FunctionKindClosure, SignatureRefID: 203},
+			1004: {RefID: 1004, OwnerRefID: 10, FuncKind: cluster.FunctionKindClosure, SignatureRefID: 204},
+			1005: {RefID: 1005, OwnerRefID: 11, FuncKind: cluster.FunctionKindClosure, SignatureRefID: 201},
+		},
+	}
+	funcTypes := make(map[int]*cluster.FuncTypeInfo, len(result.FuncTypes))
+	for i := range result.FuncTypes {
+		funcTypes[result.FuncTypes[i].RefID] = &result.FuncTypes[i]
+	}
+	got := BuildClosureContextOffsets(result, pl, funcTypes, "3.13.0", true)
+	if got[1001] != 32 {
+		t.Errorf("plain closure offset = %d, want 32", got[1001])
+	}
+	if got[1002] != 36 {
+		t.Errorf("generic-parent closure (WSR-dropped parent) offset = %d, want 36", got[1002])
+	}
+	if got[1003] != 40 {
+		t.Errorf("generic closure in generic parent offset = %d, want 40", got[1003])
+	}
+	if _, ok := got[1004]; ok {
+		t.Errorf("closure without HasTypeParamCounts MUST fail closed, got %d", got[1004])
+	}
+	if _, ok := got[1005]; ok {
+		t.Errorf("closure in generic class MUST fail closed, got %d", got[1005])
+	}
+}

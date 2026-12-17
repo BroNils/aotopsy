@@ -575,9 +575,11 @@ func (e *emitter) enterJoinBlock(id int) {
 	if real >= 2 {
 		var joined map[string]string
 		var joinedBool map[string]bool
+		var joinedVMObj map[string]vmObjKind
 		if e.blockEntryState != nil && e.blockEntryState[id] != nil {
 			joined = e.blockEntryState[id].Regs
 			joinedBool = e.blockEntryState[id].BoolRegs
+			joinedVMObj = e.blockEntryState[id].VMObj
 		}
 		for k := range e.state.Regs {
 			if isFrameSlotName(k) {
@@ -599,6 +601,16 @@ func (e *emitter) enterJoinBlock(id int) {
 				e.state.setBoolReg(k)
 			}
 		}
+		for k := range e.state.VMObj {
+			if isFrameSlotName(k) {
+				delete(e.state.VMObj, k)
+			}
+		}
+		for k, kind := range joinedVMObj {
+			if isFrameSlotName(k) {
+				e.state.setVMObj(k, kind)
+			}
+		}
 	}
 	for _, r := range e.joinPhis[id] {
 		name := joinPhiName(id, r)
@@ -610,6 +622,12 @@ func (e *emitter) enterJoinBlock(id int) {
 			e.state.setBoolReg(r)
 		} else {
 			delete(e.state.BoolRegs, r)
+		}
+		if e.blockEntryState != nil && id >= 0 && id < len(e.blockEntryState) &&
+			e.blockEntryState[id] != nil && e.blockEntryState[id].VMObj[r] != vmObjNone {
+			e.state.setVMObj(r, e.blockEntryState[id].VMObj[r])
+		} else {
+			delete(e.state.VMObj, r)
 		}
 		e.phiUsed[name] = true
 	}

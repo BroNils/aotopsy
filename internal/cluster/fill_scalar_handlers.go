@@ -30,6 +30,8 @@ type scalarState struct {
 	funcModifier  FunctionModifier
 	hasKindTag    bool
 	funcKind      FunctionKind
+	// FunctionType
+	funcType *FuncTypeInfo
 	// Field
 	fieldKindBits int32
 	// Type
@@ -166,10 +168,11 @@ func captureFunctionKindTag(kindTag uint32, state *scalarState, profile *snapsho
 }
 
 // readFuncTypeScalar reads one scalar for a FunctionType cluster.
-// si is the scalar index. Returns the FuncTypeInfo if this scalar
-// completes the object (si == 1), or nil otherwise.
-func readFuncTypeScalar(s *dartfmt.Stream, si int, ref int, paramTypesRef, typeParamsRef, resultTypeRef, namedParamNamesRef int, i, count int, op ScalarOp, layout PackedParamLayout) (*FuncTypeInfo, error) {
-	if si == 1 {
+// si is the scalar index. Returns the completed FuncTypeInfo on the final
+// scalar of the object, or nil on earlier scalars.
+func readFuncTypeScalar(s *dartfmt.Stream, si, numScalars int, ref int, paramTypesRef, typeParamsRef, resultTypeRef, namedParamNamesRef int, state *scalarState, i, count int, op ScalarOp, layout PackedParamLayout) (*FuncTypeInfo, error) {
+	switch {
+	case si == 1:
 		// packed_parameter_counts is OpTagged32 at scalar index 1.
 		packed, err := s.ReadTagged32()
 		if err != nil {
@@ -184,7 +187,7 @@ func readFuncTypeScalar(s *dartfmt.Stream, si int, ref int, paramTypesRef, typeP
 		if hasImplicit && numFixed > 0 {
 			numFixed-- // subtract implicit 'this'
 		}
-		return &FuncTypeInfo{
+		state.funcType = &FuncTypeInfo{
 			RefID:                     ref,
 			NumFixed:                  numFixed,
 			NumOptional:               numOptional,
@@ -194,11 +197,27 @@ func readFuncTypeScalar(s *dartfmt.Stream, si int, ref int, paramTypesRef, typeP
 			TypeParamsRefID:           typeParamsRef,
 			ResultTypeRefID:           resultTypeRef,
 			NamedParamNamesArrayRefID: namedParamNamesRef,
-		}, nil
+		}
+	case si == 2 && op == OpUint16:
+		// packed_type_parameter_counts_ (Dart >= 2.14.0): low byte is
+		// PackedNumParentTypeArguments, high byte is PackedNumTypeParameters
+		// (runtime/vm/raw_object.h).
+		packed, err := s.ReadTagged16()
+		if err != nil {
+			return nil, fmt.Errorf("obj %d/%d packed_type_param_counts: %w", i, count, err)
+		}
+		if state.funcType != nil {
+			state.funcType.HasTypeParamCounts = true
+			state.funcType.NumParentTypeArguments = int(packed & 0xff)
+			state.funcType.NumTypeParameters = int((packed >> 8) & 0xff)
+		}
+	default:
+		if err := skipScalar(s, op); err != nil {
+			return nil, err
+		}
 	}
-	// Fallback: skip this scalar to keep stream aligned.
-	if err := skipScalar(s, op); err != nil {
-		return nil, err
+	if si == numScalars-1 {
+		return state.funcType, nil
 	}
 	return nil, nil
 }

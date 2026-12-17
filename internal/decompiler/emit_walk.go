@@ -208,7 +208,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		// RegClass invariant: drop the tracked class of any register this
 		// instruction overwrites BEFORE lifting it, so a stale type can never
 		// survive a redefinition (see LiftState.RegClass).
-		e.state.clearWrittenRegClasses(ins)
+		e.state.clearWrittenRegClasses(e.fir, ins)
 		// The CallSiteData in IC_DATA_REG is only meaningful until the register
 		// is overwritten (the instruction that loads it sets it again below).
 		if e.state.ICSite != nil && instrWritesReg(ins, e.fir.ICDataReg) {

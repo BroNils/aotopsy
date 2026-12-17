@@ -223,9 +223,10 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	} else {
 		bound = e.emitIndirectCall(tmpName, ins.Target, argsText, selectorHint, indent)
 	}
-	// Calls clobber volatile registers; drop register bool proofs before
-	// re-establishing the callee's own return / SubtypeTestCache result.
+	// Calls clobber volatile registers; drop register bool and VM-object proofs
+	// before re-establishing the callee's own return / SubtypeTestCache result.
 	e.state.clearVolatileBoolRegs()
+	e.state.clearVolatileVMObjs()
 	// The call clobbers the return register. If it bound a result temp, the
 	// return register now holds that temp's value, so make reads of it render as
 	// the temp (this is the single largest source of raw-register leakage: every
@@ -242,6 +243,9 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 	if returnsBool && !e.callReturnsPair {
 		e.state.setBoolReg(e.fir.ReturnReg)
+	}
+	if allocKind := callAllocVMObj(ins, e.symbols); allocKind != vmObjNone && !e.callReturnsPair {
+		e.state.setVMObj(e.fir.ReturnReg, allocKind)
 	}
 	if isSTC {
 		// Consume the SubtypeTestCache marker so a later unrelated indirect
@@ -306,6 +310,8 @@ func (e *emitter) emitRuntimeCall(tmpName, entry string, args []string, indent i
 			}
 		}
 		e.emit(indent, "%s(%s); // runtime entry, does not return", entry, argsText)
+		e.state.clearVolatileBoolRegs()
+		e.state.clearVolatileVMObjs()
 		e.clobberReturnReg()
 		return
 	}
@@ -318,6 +324,8 @@ func (e *emitter) emitRuntimeCall(tmpName, entry string, args []string, indent i
 		pushed[slot].val = tmpName
 		pushed[slot].reg = ""
 	}
+	e.state.clearVolatileBoolRegs()
+	e.state.clearVolatileVMObjs()
 	e.clobberReturnReg()
 }
 
@@ -357,9 +365,11 @@ func (e *emitter) clobberReturnReg() {
 	if rr == "" {
 		return
 	}
-	delete(e.state.Regs, canonReg(rr))
-	delete(e.state.ClassIDRegs, canonReg(rr))
-	delete(e.state.BoolRegs, canonReg(rr))
+	cr := canonReg(rr)
+	delete(e.state.Regs, cr)
+	delete(e.state.ClassIDRegs, cr)
+	delete(e.state.BoolRegs, cr)
+	delete(e.state.VMObj, cr)
 }
 
 // isStubCall reports whether a call enters a stub rather than a Dart

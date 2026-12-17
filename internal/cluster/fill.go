@@ -116,6 +116,14 @@ type FuncTypeInfo struct {
 	// one anyway invents names for parameters that never had any.
 	HasNamedOptional bool
 
+	// HasTypeParamCounts is true when UntaggedFunctionType::packed_type_parameter_counts_
+	// (scalar index 2, OpUint16, Dart >= 2.14.0) was decoded: low byte is
+	// PackedNumParentTypeArguments (`HasGenericParent() == NumParentTypeArguments > 0`)
+	// and high byte is PackedNumTypeParameters (runtime/vm/raw_object.h).
+	HasTypeParamCounts     bool
+	NumParentTypeArguments int
+	NumTypeParameters      int
+
 	// ParamTypesArrayRefID is the ref ID of this FunctionType's
 	// parameter_types Array object, captured only when
 	// snapshot.VersionProfile.FuncTypeParamTypesIdx is set for this

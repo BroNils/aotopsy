@@ -294,6 +294,14 @@ type FuncIR struct {
 	ParamTypesDroppedImplicit bool `json:"-"`
 	IsStub                    bool `json:"-"`
 	IsFfiTrampoline           bool `json:"-"`
+	// Closure metadata (F-023): IsClosure marks a non-implicit closure
+	// (FunctionKindClosure), IsTearOff marks an implicit-closure tear-off
+	// (FunctionKindImplicitClosure), and ClosureContextOffset supplies the
+	// proven byte offset of the context/receiver element on Dart 3.13+
+	// variable-length Closure layouts (0 = unset / use fixed layout <=3.12).
+	IsClosure            bool  `json:"-"`
+	IsTearOff            bool  `json:"-"`
+	ClosureContextOffset int64 `json:"-"`
 
 	// Resolved stack-parameter slot mapping populated by EmitPseudocode via
 	// resolveStackParams (cleared on return so FuncIR remains reusable).
@@ -302,6 +310,8 @@ type FuncIR struct {
 	boolStackSlots       map[int64]bool
 	receiverStackSlot    int64
 	hasReceiverStackSlot bool
+	closureParamSlot     int64
+	hasClosureParamSlot  bool
 
 	// ThreadStubOffsets maps a THR-relative byte displacement to the
 	// resolved Dart runtime stub name it holds a cached entry point for

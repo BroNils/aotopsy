@@ -308,6 +308,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 				delete(s.Regs, canonReg(dst))
 				delete(s.ClassIDRegs, canonReg(dst))
 				delete(s.BoolRegs, canonReg(dst))
+				delete(s.VMObj, canonReg(dst))
 				return "", false, true
 			}
 			src := operandExpr(fir, s, ops[1])
@@ -358,6 +359,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 				delete(s.Regs, canonReg(dst))
 				delete(s.ClassIDRegs, canonReg(dst))
 				delete(s.BoolRegs, canonReg(dst))
+				delete(s.VMObj, canonReg(dst))
 				return "", false, true
 			}
 			hi, lo := operandExpr(fir, s, ops[1]), operandExpr(fir, s, ops[2])
@@ -419,8 +421,9 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 					return "", false, true
 				}
 			}
+			baseVMObj := memBaseVMObj(s, ops[1])
 			s.setReg(full, operandExpr(fir, s, ops[1]))
-			propagateLoadedFieldClass(fir, s, dst, ops[1])
+			propagateLoadedFieldClass(fir, s, dst, ops[1], baseVMObj)
 		}
 		return "", false, true
 	case "cmn":
@@ -454,15 +457,28 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			if isFrameLinkPair(dst1, dst2) && isNativeStackOperand(ops[2]) {
 				return "", false, true
 			}
-			s.setReg(dst1, operandExpr(fir, s, ops[2]))
-			propagateLoadedFieldClass(fir, s, dst1, ops[2])
-			// Second register gets the next memory location (base+8).
+			stride := int64(8)
+			if regBits(dst1) == 32 {
+				stride = 4
+			}
+			// Compute both operand expressions and the pre-write base VMObj
+			// BEFORE mutating s for dst1 so `ldp x1, x2, [x1, #disp]` does
+			// not clobber the base register read by dst2.
+			baseVMObj := memBaseVMObj(s, ops[2])
+			expr1 := operandExpr(fir, s, ops[2])
+			var memPlus string
+			var expr2 string
 			if op := parseOperand(ops[2]); op.isMem {
-				memPlus8 := fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+8)
-				s.setReg(dst2, operandExpr(fir, s, memPlus8))
-				propagateLoadedFieldClass(fir, s, dst2, memPlus8)
+				memPlus = fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+stride)
+				expr2 = operandExpr(fir, s, memPlus)
 			} else {
-				s.setReg(dst2, fmt.Sprintf("*(%s + 8)", operandExpr(fir, s, ops[2])))
+				expr2 = fmt.Sprintf("*(%s + %d)", expr1, stride)
+			}
+			s.setReg(dst1, expr1)
+			propagateLoadedFieldClass(fir, s, dst1, ops[2], baseVMObj)
+			s.setReg(dst2, expr2)
+			if memPlus != "" {
+				propagateLoadedFieldClass(fir, s, dst2, memPlus, baseVMObj)
 			}
 		}
 		return "", false, true
@@ -475,12 +491,16 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			if isFrameLinkPair(src1, src2) && isNativeStackOperand(ops[2]) {
 				return "", false, true
 			}
+			stride := int64(8)
+			if regBits(src1) == 32 {
+				stride = 4
+			}
 			// Store pair: stp src1, src2, [mem] — emit as two stores.
 			line1, handled := applyStore(fir, s, ops[2], ops[0], 0)
 			op := parseOperand(ops[2])
 			if op.isMem {
-				memPlus8 := fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+8)
-				line2, _ := applyStore(fir, s, memPlus8, ops[1], 0)
+				memPlus := fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+stride)
+				line2, _ := applyStore(fir, s, memPlus, ops[1], 0)
 				if line2 != "" {
 					if line1 != "" {
 						return line1 + "\n" + line2, true, true

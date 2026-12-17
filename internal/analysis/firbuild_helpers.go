@@ -3,6 +3,7 @@ package analysis
 import (
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/naming"
+	"aotopsy/internal/sdk"
 )
 
 // BuildFieldTypeByClassOffset maps (ownerClassID, field byte offset) -> the
@@ -129,4 +130,81 @@ func BuildClassNameToID(layouts []DartClassLayout) map[string]int {
 		m[cl.ClassName] = int(cl.ClassID)
 	}
 	return m
+}
+
+// BuildClosureContextOffsets computes, for Dart 3.13+ variable-length Closure
+// layouts (where ContextOff < 0), the exact byte offset of the context/receiver
+// element (`ElementsStart + ContextIndex * ElementSize`) for each closure
+// Function ref whose three UntaggedClosure::ContextIndex booleans
+// (HasDelayedTypeArgumentsField, HasInstantiatorTypeArgumentsField,
+// HasFunctionTypeArgumentsField) are all provable from snapshot metadata.
+// Functions where any flag is uncertain (e.g. generic owner class or dropped
+// signature) are omitted (fail-closed).
+func BuildClosureContextOffsets(
+	result *cluster.Result,
+	pl *naming.PoolLookups,
+	funcTypes map[int]*cluster.FuncTypeInfo,
+	dartVersion string,
+	compressed bool,
+) map[int]int64 {
+	cloLayout, ok := sdk.ClosureObjectLayout(dartVersion, compressed)
+	if !ok || cloLayout.ContextOff >= 0 || cloLayout.ElementsStart < 0 || cloLayout.ElementSize <= 0 {
+		return nil
+	}
+	classByRef := make(map[int]*cluster.ClassInfo, len(result.Classes))
+	for i := range result.Classes {
+		classByRef[result.Classes[i].RefID] = &result.Classes[i]
+	}
+	owners := NewLibraryResolver(result, pl)
+	out := make(map[int]int64)
+	for refID, no := range pl.RefToNamed {
+		if no == nil || (no.FuncKind != cluster.FunctionKindClosure && no.FuncKind != cluster.FunctionKindImplicitClosure) {
+			continue
+		}
+		// 1. HasDelayedTypeArgumentsField = function.IsGeneric()
+		if no.SignatureRefID <= cluster.RefNull {
+			continue
+		}
+		ft, okFT := funcTypes[no.SignatureRefID]
+		if !okFT {
+			continue
+		}
+		hasDelayed := ft.TypeParamsRefID > cluster.RefNull
+
+		// 2. HasInstantiatorTypeArgumentsField = !function.HasInstantiatedSignature(kCurrentClass)
+		// When the enclosing class has no type parameters, the signature is
+		// guaranteed instantiated with respect to the class (false).
+		ownerClass, okCls := classByRef[owners.EffectiveClassRef(no.OwnerRefID)]
+		if !okCls || ownerClass.TypeParamsRefID > cluster.RefNull {
+			continue
+		}
+		hasInst := false
+
+		// 3. HasFunctionTypeArgumentsField = function.HasGenericParent()
+		// = FunctionType::NumParentTypeArguments() > 0 (raw_object.h:3060,
+		// object.h:3113,10043). Unlike ClosureData.parent_function (which
+		// Precompiler wraps in a WeakSerializationReference under
+		// --dwarf-stack-traces), packed_type_parameter_counts_ is serialized
+		// unconditionally on FunctionType. Fail closed if not captured.
+		hasFuncTA := false
+		if no.FuncKind == cluster.FunctionKindClosure {
+			if !ft.HasTypeParamCounts {
+				continue
+			}
+			hasFuncTA = ft.NumParentTypeArguments > 0
+		}
+
+		ctxIdx := int64(0)
+		if hasDelayed {
+			ctxIdx++
+		}
+		if hasInst {
+			ctxIdx++
+		}
+		if hasFuncTA {
+			ctxIdx++
+		}
+		out[refID] = cloLayout.ElementsStart + ctxIdx*cloLayout.ElementSize
+	}
+	return out
 }

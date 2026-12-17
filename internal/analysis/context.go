@@ -111,26 +111,27 @@ func (c *AnalysisContext) Slice(r cluster.CodeRange) (FuncSlice, bool) {
 // parameter types, generic type parameters, named-parameter names, async
 // detection, and arg-reg masks. Built once on demand by ensureDecompileMaps.
 type DecompileEnrichment struct {
-	FieldNameResolver      func(classID int, byteOffset int64) string
-	StaticFieldResolver    func(fieldID int, shared bool) string
-	ReceiverClassByCode    map[int]int
-	ClosureParentByFunc    map[int]string
-	ExcHandlerInfoByCode   map[int]*cluster.ExceptionHandlerInfo
-	ExcHandledTypesByCode  map[int][][]string
-	PcDescByCode           map[int][]cluster.PcDescriptorEntry
-	ParamTypeByCodeIndex   map[int]*cluster.NamedObject
-	ClassNameToID          map[string]int
-	BoolClassID            int
-	ClassNameForCID        func(cid int) string
-	ClassRangeTypeForCID   func(lo, hi int) string
-	CallSiteAt             func(poolIndex int) (decompiler.CallSite, bool)
-	FieldTypeByClassOffset map[int]map[int64]int
-	BoolFieldOffsets       map[int]map[int64]bool
-	ParamFuncTypeByRef     map[int]*cluster.FuncTypeInfo
-	TypeParams             *naming.TypeParamResolver
-	FuncTypeGenerics       map[int][]naming.TypeParam
-	PoolByIndex            map[int]cluster.PoolEntry
-	ArgRegMasks            map[uint64][]uint8
+	FieldNameResolver          func(classID int, byteOffset int64) string
+	StaticFieldResolver        func(fieldID int, shared bool) string
+	ReceiverClassByCode        map[int]int
+	ClosureParentByFunc        map[int]string
+	ClosureContextOffsetByFunc map[int]int64
+	ExcHandlerInfoByCode       map[int]*cluster.ExceptionHandlerInfo
+	ExcHandledTypesByCode      map[int][][]string
+	PcDescByCode               map[int][]cluster.PcDescriptorEntry
+	ParamTypeByCodeIndex       map[int]*cluster.NamedObject
+	ClassNameToID              map[string]int
+	BoolClassID                int
+	ClassNameForCID            func(cid int) string
+	ClassRangeTypeForCID       func(lo, hi int) string
+	CallSiteAt                 func(poolIndex int) (decompiler.CallSite, bool)
+	FieldTypeByClassOffset     map[int]map[int64]int
+	BoolFieldOffsets           map[int]map[int64]bool
+	ParamFuncTypeByRef         map[int]*cluster.FuncTypeInfo
+	TypeParams                 *naming.TypeParamResolver
+	FuncTypeGenerics           map[int][]naming.TypeParam
+	PoolByIndex                map[int]cluster.PoolEntry
+	ArgRegMasks                map[uint64][]uint8
 	// PairReturns marks, by payload start, the functions a call site proves
 	// return an unboxed two-field record (BuildCallSiteEvidence).
 	PairReturns        map[uint64]bool
@@ -554,6 +555,7 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	for i := range result.FuncTypes {
 		c.Enrichment.ParamFuncTypeByRef[result.FuncTypes[i].RefID] = &result.FuncTypes[i]
 	}
+	c.Enrichment.ClosureContextOffsetByFunc = BuildClosureContextOffsets(result, pl, c.Enrichment.ParamFuncTypeByRef, c.Info.Version.DartVersion, c.Info.Version.CompressedPointers)
 	c.Enrichment.CalleeByVA = c.buildCalleeByVA()
 	c.Enrichment.TypeParams = naming.NewTypeParamResolver(result, pl)
 	c.Enrichment.FuncTypeGenerics = naming.BuildFuncTypeParamNames(result, pl)
@@ -862,6 +864,8 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 	fir.ArgRegIndices = argRegIndices
 	fir.IsStub = c.StubVAs[payloadVA] || ci.IsAllocationStub
 	fir.IsFfiTrampoline = ci.FuncKind == cluster.FunctionKindFfiTrampoline
+	fir.IsClosure = ci.FuncKind == cluster.FunctionKindClosure || (ci.FuncKind == cluster.FunctionKindImplicitClosure && ci.IsStatic)
+	fir.IsTearOff = ci.FuncKind == cluster.FunctionKindImplicitClosure && !ci.IsStatic
 	if ci.ParamCountKnown {
 		if ci.OptionalParams > 0 {
 			fir.HasOptionalParams = true
@@ -938,17 +942,20 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 		}
 	}
 	if r.RefID >= 0 {
-		if !(ci.ReceiverKnown && !ci.HasImplicitReceiver) {
+		if !(ci.ReceiverKnown && !ci.HasImplicitReceiver) || fir.IsTearOff {
 			if cid, ok := c.Enrichment.ReceiverClassByCode[r.RefID]; ok && cid > 0 {
 				fir.ReceiverClassID = cid
 			}
 		}
-		if len(c.Enrichment.ClosureParentByFunc) > 0 {
+		if len(c.Enrichment.ClosureParentByFunc) > 0 || len(c.Enrichment.ClosureContextOffsetByFunc) > 0 {
 			ce := cluster.CodeEntry{RefID: r.RefID, OwnerRef: r.OwnerRef, ClusterIndex: r.Index}
 			if owner, ok := naming.ResolveCodeOwner(ce, c.Pool.RefToNamed, c.Enrichment.ParamTypeByCodeIndex, c.Pool.CT); ok {
 				if parent := c.Enrichment.ClosureParentByFunc[owner.RefID]; parent != "" &&
 					parent != fir.Name && !strings.HasPrefix(fir.Name, parent+"_") {
 					fir.EnclosingFunction = parent
+				}
+				if off, okOff := c.Enrichment.ClosureContextOffsetByFunc[owner.RefID]; okOff && off > 0 {
+					fir.ClosureContextOffset = off
 				}
 			}
 		}

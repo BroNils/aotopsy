@@ -32,19 +32,20 @@ const ssaMaxFixpointRounds = 24
 // emitting the block's instructions would mutate the register state, but emits
 // nothing. It is the reusable "what does this instruction do to the value state"
 // core, separated from the "how do we print it" emission.
-func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, pool PoolLookup) {
+func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, symbols SymbolLookup, pool PoolLookup) {
 	swStart := switchMachineryStart(fir, blk)
 	for i := range blk.Instrs {
 		if i >= swStart && i < len(blk.Instrs)-1 {
 			continue
 		}
 		ins := blk.Instrs[i]
-		s.clearWrittenRegClasses(ins)
+		s.clearWrittenRegClasses(fir, ins)
 		switch ins.Op {
 		case OpCall:
 			isSTC := isSubtypeTestCacheCall(fir, s, ins)
 			returnsBool := isBoolReturningCall(fir, ins)
 			s.clearVolatileBoolRegs()
+			s.clearVolatileVMObjs()
 			// A call result is opaque to a pre-emission pass (its rendered value
 			// is an emission-time temp), so the return register becomes unknown.
 			s.clobberReg(fir.ReturnReg)
@@ -55,6 +56,9 @@ func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, pool PoolLookup) {
 			}
 			if returnsBool {
 				s.setBoolReg(fir.ReturnReg)
+			}
+			if allocKind := callAllocVMObj(ins, symbols); allocKind != vmObjNone {
+				s.setVMObj(fir.ReturnReg, allocKind)
 			}
 			if isSTC {
 				delete(s.Regs, canonReg(fir.SubtypeTestCacheReg))
@@ -99,7 +103,10 @@ func (s *LiftState) clobberReg(reg string) {
 	if reg == "" {
 		return
 	}
-	delete(s.Regs, canonReg(reg))
+	cr := canonReg(reg)
+	delete(s.Regs, cr)
+	delete(s.BoolRegs, cr)
+	delete(s.VMObj, cr)
 	s.clearRegClass(reg)
 }
 
@@ -136,7 +143,7 @@ func seedPinnedState(fir *FuncIR) *LiftState {
 // type-test ABI operands. A parameter register the signature does not declare
 // is not seeded: naming it `arg<i>` declared a parameter the signature did
 // not have, under a name the signature may give a different register.
-func seedEntryState(fir *FuncIR, params map[string]string, entryBoolRegs map[string]bool) *LiftState {
+func seedEntryState(fir *FuncIR, params map[string]string, entryBoolRegs map[string]bool, entryVMObjs map[string]vmObjKind) *LiftState {
 	s := seedPinnedState(fir)
 	if fir.CodeReg != "" {
 		s.setReg(fir.CodeReg, sdk.SymCode)
@@ -149,6 +156,9 @@ func seedEntryState(fir *FuncIR, params map[string]string, entryBoolRegs map[str
 	}
 	for reg := range entryBoolRegs {
 		s.setBoolReg(reg)
+	}
+	for reg, kind := range entryVMObjs {
+		s.setVMObj(reg, kind)
 	}
 	// Do not seed FPU argument registers with invented `fpargN` identifiers.
 	// ComputeCallingConvention allocates GPR and FPU locations from each logical
@@ -243,6 +253,23 @@ func joinStates(states []*LiftState) *LiftState {
 			}
 		}
 	}
+	if len(base.VMObj) > 0 {
+		for reg, kind := range base.VMObj {
+			if kind == vmObjNone {
+				continue
+			}
+			agree := true
+			for _, s := range states[1:] {
+				if s.VMObj[reg] != kind {
+					agree = false
+					break
+				}
+			}
+			if agree {
+				out.setVMObj(reg, kind)
+			}
+		}
+	}
 	// The pending comparison, under the same all-predecessors-agree rule.
 	//
 	// It was simply not carried: joinStates built a fresh state with only
@@ -278,7 +305,7 @@ func joinStates(states []*LiftState) *LiftState {
 // (idiompath.go): their skipped blocks take no part in a join, and A binds the
 // register the walk binds. The result feeds seedFromFixpoint (fill unknown
 // live-ins).
-func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, entryBoolRegs map[string]bool, phis map[int][]string, idioms map[int]idiomPath) (entry []*LiftState, converged bool) {
+func runFixpoint(fir *FuncIR, symbols SymbolLookup, pool PoolLookup, params map[string]string, entryBoolRegs map[string]bool, entryVMObjs map[string]vmObjKind, phis map[int][]string, idioms map[int]idiomPath) (entry []*LiftState, converged bool) {
 	n := len(fir.Blocks)
 	if n == 0 {
 		return nil, true
@@ -301,7 +328,7 @@ func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, entryBo
 			var in *LiftState
 			preds := blk.Preds
 			if bi == entryID {
-				in = seedEntryState(fir, params, entryBoolRegs)
+				in = seedEntryState(fir, params, entryBoolRegs, entryVMObjs)
 			} else if len(preds) == 0 {
 				// A predecessorless non-entry block is not another function entry.
 				// Seeding arg0/CODE/argsDesc here fabricates values for unreachable
@@ -323,7 +350,7 @@ func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, entryBo
 			}
 			in.Pool = pool
 			out := in.Clone()
-			applyBlockToState(fir, out, blk, pool)
+			applyBlockToState(fir, out, blk, symbols, pool)
 			if p, ok := idioms[bi]; ok && p.reg != "" {
 				out.setReg(p.reg, idiomValue(fir, out, p))
 			}
@@ -391,7 +418,7 @@ func liftStatesEqual(a, b *LiftState) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if !regsEqual(a.Regs, b.Regs) || len(a.RegClass) != len(b.RegClass) || len(a.ClassIDRegs) != len(b.ClassIDRegs) || len(a.BoolRegs) != len(b.BoolRegs) {
+	if !regsEqual(a.Regs, b.Regs) || len(a.RegClass) != len(b.RegClass) || len(a.ClassIDRegs) != len(b.ClassIDRegs) || len(a.BoolRegs) != len(b.BoolRegs) || len(a.VMObj) != len(b.VMObj) {
 		return false
 	}
 	for reg, cid := range a.RegClass {
@@ -406,6 +433,11 @@ func liftStatesEqual(a, b *LiftState) bool {
 	}
 	for reg := range a.BoolRegs {
 		if !b.BoolRegs[reg] {
+			return false
+		}
+	}
+	for reg, kind := range a.VMObj {
+		if b.VMObj[reg] != kind {
 			return false
 		}
 	}
@@ -438,8 +470,15 @@ func (e *emitter) seedFromFixpoint(id int) {
 	if st == nil {
 		return
 	}
+	// Snapshot which registers the walk already knew BEFORE populating st.Regs,
+	// so ClassIDRegs, BoolRegs, and VMObj proven alongside st.Regs are not
+	// skipped on the subsequent loops.
+	walkKnown := make(map[string]bool, len(e.state.Regs))
+	for reg := range e.state.Regs {
+		walkKnown[reg] = true
+	}
 	for reg, val := range st.Regs {
-		if _, known := e.state.Regs[reg]; !known {
+		if !walkKnown[reg] {
 			e.state.Regs[reg] = val
 		}
 	}
@@ -449,13 +488,18 @@ func (e *emitter) seedFromFixpoint(id int) {
 		}
 	}
 	for reg := range st.ClassIDRegs {
-		if _, known := e.state.Regs[reg]; !known {
+		if !walkKnown[reg] {
 			e.state.setClassIDReg(reg)
 		}
 	}
 	for reg := range st.BoolRegs {
-		if _, known := e.state.Regs[reg]; !known {
+		if !walkKnown[reg] {
 			e.state.setBoolReg(reg)
+		}
+	}
+	for reg, kind := range st.VMObj {
+		if !walkKnown[reg] && kind != vmObjNone {
+			e.state.setVMObj(reg, kind)
 		}
 	}
 	// Additive here too: only supply a comparison the walk does not

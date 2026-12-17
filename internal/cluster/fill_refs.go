@@ -226,7 +226,7 @@ func readFillRefs(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUns
 					return nil, err
 				}
 			case spec.IsFuncType:
-				fti, err := readFuncTypeScalar(s, si, ref, paramTypesRef, typeParamsRef, resultTypeRef, namedParamNamesRef, i, count, op, spec.PackedParams)
+				fti, err := readFuncTypeScalar(s, si, len(spec.Scalars), ref, paramTypesRef, typeParamsRef, resultTypeRef, namedParamNamesRef, &ss, i, count, op, spec.PackedParams)
 				if err != nil {
 					return nil, err
 				}

@@ -378,6 +378,9 @@ func (s *LiftState) setReg(dst, val string) {
 	if len(s.BoolRegs) > 0 {
 		delete(s.BoolRegs, key)
 	}
+	if len(s.VMObj) > 0 {
+		delete(s.VMObj, key)
+	}
 	if isClassIDExpr(val) {
 		s.setClassIDReg(key)
 	}
@@ -389,6 +392,7 @@ func (s *LiftState) setReg(dst, val string) {
 			delete(s.Regs, key)
 			delete(s.ClassIDRegs, key)
 			delete(s.BoolRegs, key)
+			delete(s.VMObj, key)
 			return
 		}
 		*s.spillSeq++

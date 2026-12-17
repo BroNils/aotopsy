@@ -361,10 +361,12 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	prevStackBase, prevStackSlots := fir.stackParamBase, fir.stackParamSlots
 	prevBoolStackSlots := fir.boolStackSlots
 	prevRecvSlot, prevHasRecvSlot := fir.receiverStackSlot, fir.hasReceiverStackSlot
+	prevCloSlot, prevHasCloSlot := fir.closureParamSlot, fir.hasClosureParamSlot
 	defer func() {
 		fir.stackParamBase, fir.stackParamSlots = prevStackBase, prevStackSlots
 		fir.boolStackSlots = prevBoolStackSlots
 		fir.receiverStackSlot, fir.hasReceiverStackSlot = prevRecvSlot, prevHasRecvSlot
+		fir.closureParamSlot, fir.hasClosureParamSlot = prevCloSlot, prevHasCloSlot
 	}()
 	if spBase, spSlots, spParams, recvSlot, hasRecv := resolveStackParams(fir, len(argRegIdx)); len(spParams) > 0 {
 		fir.stackParamBase = spBase
@@ -372,6 +374,21 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		fir.boolStackSlots = nil
 		fir.receiverStackSlot = recvSlot
 		fir.hasReceiverStackSlot = hasRecv
+		fir.closureParamSlot = 0
+		fir.hasClosureParamSlot = false
+		if (fir.IsClosure || fir.IsTearOff) && len(argRegIdx) == 0 &&
+			fir.KnownFixedParams > 0 && len(spParams) == fir.KnownFixedParams {
+			cloKind := vmObjSelfClosure
+			if fir.IsTearOff {
+				cloKind = vmObjTearOff
+			}
+			if spBase == fir.FrameReg {
+				e.state.setVMObj(localName(spParams[0].Off), cloKind)
+			} else {
+				fir.closureParamSlot = spParams[0].Off
+				fir.hasClosureParamSlot = true
+			}
+		}
 		for _, sp := range spParams {
 			tName := "dynamic"
 			if sp.TypeName != "" {
@@ -423,7 +440,7 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// Pre-emission reaching-definition fixpoint: correct value state at each
 	// block entry regardless of the recursive walk's path (ssa.go). It starts
 	// from the parameters the signature declares, as the walk does.
-	entryStates, fixpointConverged := runFixpoint(fir, pool, e.entryParams, e.state.BoolRegs, e.joinPhis, e.idioms)
+	entryStates, fixpointConverged := runFixpoint(fir, e.symbols, pool, e.entryParams, e.state.BoolRegs, e.state.VMObj, e.joinPhis, e.idioms)
 	if fixpointConverged {
 		e.blockEntryState = entryStates
 	}

@@ -69,6 +69,9 @@ type CodeNameInfo struct {
 	// FuncKind is the decoded UntaggedFunction::Kind when kind_tag_ was
 	// captured (FunctionKindUnknown otherwise).
 	FuncKind cluster.FunctionKind
+	// IsStatic is the decoded UntaggedFunction::IsStaticBit when kind_tag_ was
+	// captured (needed to distinguish static vs instance tear-offs).
+	IsStatic bool
 	// EnclosingFunction is the class-qualified name of the function a closure
 	// was declared inside, from ClosureData.parent_function. Empty for
 	// non-closures. It, not OwnerName, qualifies a closure's displayed name --
@@ -339,6 +342,7 @@ func BuildPoolLookups(result *cluster.Result, ct *snapshot.CIDTable, vmResult *c
 		ci.IsSuspendable = owner.IsSuspendable
 		if owner.HasKindTag {
 			ci.FuncKind = owner.FuncKind
+			ci.IsStatic = owner.IsStatic
 		}
 		var signature *cluster.FuncTypeInfo
 		if owner.SignatureRefID > 0 {
