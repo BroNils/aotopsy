@@ -33,7 +33,7 @@ It is not intended for, and the maintainers do not support: analyzing software y
 | Pseudocode | Architecture-neutral decompiled output from ARM64 or x86_64 machine code |
 | Dart Source Export | Whole-project modular `.dart` files reconstructed with classes, fields, and methods |
 
-Supports **ARM64** and **x86_64**. Covers **Dart 2.10 through 3.13** (3.13.2 is the current stable frontier) — every modeled version parses cleanly on both architectures, see [COVERAGE.md](COVERAGE.md) (93 sample builds, 0 failures).
+Supports **ARM64** and **x86_64**. Covers **Dart 2.10 through 3.13** (3.13.2 is the current stable frontier) — every modeled version parses cleanly on both architectures, see [COVERAGE.md](COVERAGE.md) (95 sample builds, 0 failures).
 
 ## Accuracy & Honesty
 
@@ -42,7 +42,7 @@ the test suite on every change:
 
 | Metric | Value | What it means |
 |--------|-------|---------------|
-| **Name-recovery agreement** | **90.2%** overall (81.3% worst band, ≥ 0.81 gate floor) across 44 ground-truth builds | Recovered function names compared against each build's own ELF `.symtab`, the external ground truth — `TestSymtabDifferential`. Full per-build scoreboard: [BENCHMARK.md](BENCHMARK.md) (`make bench`). |
+| **Name-recovery agreement** | **96.2%** overall (95.0% worst band, ≥ 0.81 gate floor) across 40 ground-truth builds | Recovered function names compared against each build's own ELF `.symtab`, the external ground truth — `TestSymtabDifferential`. Full per-build scoreboard: [BENCHMARK.md](BENCHMARK.md) (`make bench`). |
 | **Decompiler syntax validity** | **100%** valid Dart | Every emitted pseudocode function parses as Dart — `TestDecompileQualityCorpus`. |
 | **Fabrication rate** | **0%** | The §2 rule: never emit a guessed name, type, or call target as fact. Unknowns render honestly (`indirectCall`, `<unknown>`, `dynamic`). |
 

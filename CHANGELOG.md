@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Typed SSA Expression IR (`internal/decompiler/ir/`).** Replaced text-based
+  register maps and regex `simplifyExpressions` with immutable typed AST nodes
+  (`Const`, `Var`, `Field`, `Index`, `Unary`, `Binary`, `Ternary`, `Call`,
+  `TypeOp`, `ClassID`, `Alloc`, `RecordField`, `BitField`, `Deref`, `Raw`), a
+  `ValType` provenance/type lattice, and structured `CmpState` comparisons.
+- **Post-dominator & natural-loop CFG structurer (`postdom.go`, `loops.go`,
+  `structurer.go`).** Replaced bounded recursive-descent duplication
+  (`maxVisitCount=4`) with Cooper–Harvey–Kennedy dominator/post-dominator trees
+  and natural-loop detection, reducing `gotoLeak` across the 4-binary fidelity
+  census from 51–60% down to 6–10% and `unresolvedCF` from 31–82 to 0.
+- **Inverse-compiler semantic passes & SDK-backward recovery (Dart 2.10–3.13,
+  ARM64 + x64).** Added `ObjectPool` Code target calls, `AssertAssignable`/TTS
+  (`x as T` + `dst_name`), `ClosureCallInstr` (`.call`), Thread-cached stubs,
+  `FfiCallInstr`, SDK drift-gated `CoreVMObjectLayout` (`internal/sdk/corelayouts.go`,
+  obfuscate-safe), x64 `SuspendInstr` 5-byte resume-PC CFG rewiring
+  (`async_suspend.go`), `ReturnAsync*` tail-jump folding, `CmpAddOverflow`/
+  `CmpZFSF`/`OptimizedIdenticalWithNumberCheck`, FP/SIMD (`fminnm`/`fmaxnm`,
+  `Float32x4`/`Float64x2`/`Int32x4`), `DartCallingConvention::SimpleAllocator`
+  live-in parameter recovery, `WriteBarrierWrappers` trampoline naming (F-038),
+  Dart 3.13 VM stub handles (F-001), pre-2.16 VM stubs (F-037), isolate stubs
+  (F-019), `SymbolAliases` / `// also:` (F-036), `switch` jump-table & search
+  reconstruction (F-017), `PcDescriptors`+`ExceptionHandlers` `try`/`catch`/`on`
+  (F-018), pre-2.18 async continuations (F-020), closure/context captured
+  variables (F-023), `LoadIndexed`/`StoreIndexed` folding (F-025), and static
+  field recovery from THR field tables (F-026). Symtab name-recovery agreement
+  rose from 90.2% (81.3% worst band) to **96.2% (95.0% worst band)** across 40
+  ground-truth builds (`BENCHMARK.md`), while `placeholderIf` dropped to 0/0/0/0,
+  `rawRegCall` from 68–135 to 0–2, and distinct `rawReg` lines fell ~90%.
+- **Parallel `export-dart` & hot-path optimization.** Made
+  `AnalysisContext.FuncIRFor`/`EnsureDecompileMaps` race-free (`sync.Once`) and
+  synchronized `arm64asm.Decode` via `arm64.DecodeInst`; upgraded `export-dart`
+  with deterministic `--workers`/`--fast`, library-qualified class metadata,
+  accurate constructor/closure/getter routing, Dart 3 named-field Record return
+  types, and method-scoped `_block_N` helpers. Guided by `pprof`, cut
+  `BenchmarkEmitPseudocodeDiamondLoop` from `659µs / 141KB / 2134 allocs` to
+  `575µs / 106KB (-25%) / 1792 allocs (-16%)` with bit-identical output.
+
 ### Fixed
 - **The `gh` fallback tests run on Windows.** `internal/sdktest` faked `gh` with a
   `#!/bin/sh` script, which Windows cannot execute, so four tests failed there on

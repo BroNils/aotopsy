@@ -32,8 +32,8 @@ numbers come only from builds where an independent ground truth exists.
   know"* markers, not name claims, and are **excluded** from the comparison.
   Counting them as disagreements would punish honesty; counting them as agreements
   would reward guessing. Both are wrong, so they are removed.
-- **Gate floor:** 0.81 (`minAgreementRate`). Current: 90.2% overall across 44
-  ground-truth builds, 81.3% worst band, up to Dart 3.13.0 (92.8%).
+- **Gate floor:** 0.81 (`minAgreementRate`). Current: 96.2% overall across 40
+  ground-truth builds, 95.0% worst band, up to Dart 3.13.0 (95.8%).
 - **Reproduce:** `make bench`.
 
 ### 2. Decompiler syntactic validity
@@ -63,7 +63,7 @@ numbers come only from builds where an independent ground truth exists.
 - **Computed by:** `TestCoverageCensus` parses every corpus sample present locally,
   end-to-end (ELF → snapshot → cluster alloc+fill → instructions → disasm). A
   format AOTopsy did not model would raise `unknown CID` and fail.
-- Current: 93 sample builds across 23 Dart versions, both architectures, 0 failures,
+- Current: 95 sample builds across 23 Dart versions, both architectures, 0 failures,
   up to Dart 3.13.0. The Dart 3.13 49-cluster set is verified handled against
   `runtime/vm/app_snapshot.cc@3.13.2`.
 - **Reproduce:** `make coverage`.
@@ -72,7 +72,7 @@ numbers come only from builds where an independent ground truth exists.
 - **Computed by:** every registered sample is run through the emitter and its
   average CFG coverage measured (`VerifyCFG`: blocks emitted / blocks in the
   lifted CFG). Below 95% fails.
-- Current: 93/93 samples, Dart 2.10.0–3.13.0 on both architectures, all at
+- Current: 95/95 samples, Dart 2.10.0–3.13.0 on both architectures, all at
   99.9%–100%.
 - **Why it exists:** the golden gate covers pipeline *artifacts*, and pseudocode
   is not one of them — it is written only under `--decompile`. The emitter
