@@ -1483,10 +1483,20 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 		}
 		if len(ops) >= 3 {
 			dst := strings.ToLower(ops[0])
-			s.setReg(dst, fmt.Sprintf("(%s %s %s)", operandExpr(fir, s, ops[1]), op, operandExpr(fir, s, ops[2])))
+			lhs, rhs := operandExpr(fir, s, ops[1]), operandExpr(fir, s, ops[2])
+			if op == "&" {
+				s.setReg(dst, formatAndExpr(lhs, rhs))
+			} else {
+				s.setReg(dst, fmt.Sprintf("(%s %s %s)", lhs, op, rhs))
+			}
 		} else if len(ops) == 2 {
 			dst := strings.ToLower(ops[0])
-			s.setReg(dst, fmt.Sprintf("(%s %s %s)", s.lookupReg(dst), op, operandExpr(fir, s, ops[1])))
+			lhs, rhs := s.lookupReg(dst), operandExpr(fir, s, ops[1])
+			if op == "&" {
+				s.setReg(dst, formatAndExpr(lhs, rhs))
+			} else {
+				s.setReg(dst, fmt.Sprintf("(%s %s %s)", lhs, op, rhs))
+			}
 		}
 	case "lsl", "shl":
 		if len(ops) >= 2 {
@@ -1567,7 +1577,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				// `x & x` is zero exactly when x is; say that instead.
 				s.setCmp(lhs, "0", ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
 			} else {
-				s.setCmp(fmt.Sprintf("(%s & %s)", lhs, rhs), "0", ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
+				s.setCmp(formatAndExpr(lhs, rhs), "0", ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
 				if ok {
 					if mask, okM := sdk.BoolValueMask(fir.DartVersion); okM {
 						if v, okImm := parseImm(rhs); okImm && v == mask {
@@ -1652,8 +1662,10 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 	if !op.isMem {
 		return "", false
 	}
+	usedSmiConst := false
 	if smi, ok := smiConstantStore(fir, s, op, srcTok, memBytes); ok {
 		valExpr = smi
+		usedSmiConst = true
 	}
 	base := strings.ToLower(op.memBase)
 	if base == fir.ThreadReg && op.hasDisp {
@@ -1768,12 +1780,16 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 			return fmt.Sprintf("%s = %s;", expr, valExpr), true
 		}
 		if expr, ok := foldIndexedMemExpr(fir, s, memTok); ok {
+			if isCompressedArrayStoreDisp(fir, op.memDisp, memBytes) {
+				valExpr = compressedPointerStoreVal(fir, s, srcTok, valExpr, usedSmiConst)
+			}
 			return fmt.Sprintf("%s = %s;", expr, valExpr), true
 		}
 		return fmt.Sprintf("*%s = %s;", addressExpr(fir, s, memTok), valExpr), true
 	}
 	baseExpr := s.lookupReg(base)
 	lhs := baseExpr
+	isCompressedObjSlot := false
 	if op.hasDisp {
 		if ppOff, ok := parsePPOffset(fir, baseExpr); ok {
 			lhs = poolOperandDispExpr(fir, s, ppOff+op.memDisp)
@@ -1783,18 +1799,35 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 			lhs = expr
 		} else if expr, ok := staticFieldExpr(fir, baseExpr, op.memDisp); ok {
 			lhs = expr
-		} else if s != nil {
-			if expr, ok := vmObjAccessExpr(fir, s.vmObjAt(base), baseExpr, op.memDisp); ok {
+		} else if s != nil && s.vmObjAt(base) != vmObjNone {
+			kind := s.vmObjAt(base)
+			if expr, ok := vmObjAccessExpr(fir, kind, baseExpr, op.memDisp); ok {
 				lhs = expr
-			} else if expr, ok := foldIndexedBaseDisp(fir, baseExpr, op.memDisp); ok {
-				lhs = expr
+				isCompressedObjSlot = isCompressedVMObjSlot(fir, kind, op.memDisp)
 			} else {
 				lhs = fieldExpr(baseExpr, op.memDisp, dartFieldResolver(fir, s, base))
+				isCompressedObjSlot = isCompressedVMObjSlot(fir, kind, op.memDisp)
 			}
 		} else if expr, ok := foldIndexedBaseDisp(fir, baseExpr, op.memDisp); ok {
 			lhs = expr
+			isCompressedObjSlot = isCompressedArrayStoreDisp(fir, op.memDisp, memBytes)
 		} else {
-			lhs = fieldExpr(baseExpr, op.memDisp, dartFieldResolver(fir, s, base))
+			resolver := dartFieldResolver(fir, s, base)
+			resolvedName := ""
+			if resolver != nil {
+				resolvedName = resolver(0, op.memDisp)
+			}
+			lhs = fieldExpr(baseExpr, op.memDisp, resolver)
+			// SDK Class::UnboxedFieldSizeInBytesByCid (object.cc:3814-3825):
+			// Dart 64-bit instances never have 32-bit unboxed integer fields
+			// (only 8B int64/double and 16B SIMD). Only unmask when base is
+			// proven to be a Dart class instance (resolved named field or
+			// tracked RegClass) so constant-index Int32List/Uint32List
+			// (`[obj+23]`), ExternalTypedData, and FFI Pointer<Uint32> stores
+			// preserve their `& 0xffffffff` mask.
+			if op.memDisp >= 7 && base != fir.ThreadReg && base != fir.PoolReg && base != fir.StackReg && base != fir.FrameReg && resolvedName != "" {
+				isCompressedObjSlot = true
+			}
 		}
 	} else if expr, ok := staticFieldExpr(fir, baseExpr, 0); ok {
 		lhs = expr
@@ -1805,6 +1838,9 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 		lhs = slot
 	} else if expr, ok := foldIndexedDeref(fir, baseExpr); ok {
 		lhs = expr
+		if d, okD := indexedDerefDisp(baseExpr); okD && isCompressedArrayStoreDisp(fir, d, memBytes) {
+			isCompressedObjSlot = true
+		}
 	} else if !isSimpleLvalueExpr(baseExpr) {
 		// baseExpr is itself a compound expression (e.g. "(x15 - 32)",
 		// found testing against a real libapp.so where a computed
@@ -1826,7 +1862,79 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 		// rendering.
 		lhs = fieldExpr(baseExpr, 0, dartFieldResolver(fir, s, base))
 	}
+	if isCompressedObjSlot {
+		valExpr = compressedPointerStoreVal(fir, s, srcTok, valExpr, usedSmiConst)
+	}
 	return fmt.Sprintf("%s = %s;", lhs, valExpr), true
+}
+
+// isCompressedVMObjSlot reports whether a store at tagged displacement disp on
+// a proven VM internal object (`Array`, `Context`, `Closure`) writes a 4-byte
+// compressed pointer slot (excluding int32 `Context.numVariables`, 64-bit
+// `Closure.entryPoint`, `Closure.hash`, and pre-compression 2.13 Array / 2.14
+// Context 8-byte slots).
+func isCompressedVMObjSlot(fir *FuncIR, kind vmObjKind, disp int64) bool {
+	if fir == nil || !fir.CompressedPointers || disp < 7 {
+		return false
+	}
+	byteOff := disp + 1
+	switch kind {
+	case vmObjArray:
+		layout, ok := sdk.IndexedObjectLayout(fir.DartVersion, true)
+		return ok && layout.ArrayElemSize == 4 && byteOff >= layout.ArrayLengthOff
+	case vmObjContext:
+		ctx, ok := sdk.ContextObjectLayout(fir.DartVersion, true)
+		return ok && ctx.ElementSize == 4 && byteOff != ctx.NumVarsOff && byteOff >= ctx.ParentOff
+	case vmObjSelfClosure, vmObjClosure, vmObjTearOff:
+		clo, ok := sdk.ClosureObjectLayout(fir.DartVersion, true)
+		if !ok || (clo.ContextOff != 24 && clo.ElementSize != 4) {
+			return false
+		}
+		if byteOff == clo.EntryPointOff || byteOff == clo.HashOff || byteOff == clo.LengthAndFlagsOff {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// isCompressedArrayStoreDisp reports whether disp is the compressed Array
+// payload displacement (`Array_data_offset - 1 == 15` on Dart >= 2.14.0),
+// distinct from TypedData payload (`23`, which may store unboxed uint32/int32)
+// and sub-word String stores (`memBytes` 1 or 2).
+func isCompressedArrayStoreDisp(fir *FuncIR, disp int64, memBytes int) bool {
+	if fir == nil || !fir.CompressedPointers {
+		return false
+	}
+	if memBytes != 0 && memBytes != 4 {
+		return false
+	}
+	layout, ok := sdk.IndexedObjectLayout(fir.DartVersion, true)
+	return ok && layout.ArrayElemSize == 4 && disp == layout.ArrayDataOff-1
+}
+
+// indexedDerefDisp extracts the trailing positive constant displacement from a
+// folded ComputeElementAddress / LEA expression (`((base + idx) + disp)` or
+// `(base + idx + disp)`).
+func indexedDerefDisp(baseExpr string) (int64, bool) {
+	terms := splitTopLevelAdd(stripOuterParens(baseExpr))
+	if len(terms) != 2 && len(terms) != 3 {
+		return 0, false
+	}
+	return parsePositiveDecInt(terms[len(terms)-1])
+}
+
+// compressedPointerStoreVal unwraps the 32-bit register view mask (`wN` / `eXX`)
+// on a compressed-pointer store into a Dart heap object slot, while preserving
+// any Smi-constant halving or explicit mask already inside the full register.
+func compressedPointerStoreVal(fir *FuncIR, s *LiftState, srcTok, valExpr string, usedSmiConst bool) string {
+	if usedSmiConst || fir == nil || !fir.CompressedPointers || s == nil {
+		return valExpr
+	}
+	if v, ok := gprView(srcTok); ok && v.width == 32 && v.shift == 0 {
+		return s.lookupReg(canonReg(srcTok))
+	}
+	return valExpr
 }
 
 // parseConstOffsetExpr evaluates a non-negative integer offset literal or
@@ -2084,6 +2192,30 @@ func simplifyBinExpr(mnemonic, lhs, rhs string) string {
 		}
 	}
 	return fmt.Sprintf("(%s %s %s)", lhs, op, rhs)
+}
+
+// formatAndExpr renders a bitwise AND while dropping a mathematically
+// redundant outer `& 0xffffffff` mask when ANDing with a non-negative 32-bit
+// constant `0 <= k <= 0xffffffff`: `(x & 0xffffffff) & k == (x & k)`.
+// Preserves parentheses around any lower-precedence expression (`|`, `^`, `?:`).
+func formatAndExpr(lhs, rhs string) string {
+	wrapIfNeeded := func(u string) string {
+		if hasLowerThanAndTopLevelOp(u) {
+			return "(" + u + ")"
+		}
+		return u
+	}
+	if rv, ok := parseImm(rhs); ok && rv >= 0 && rv <= 0xffffffff {
+		if u := unwrapUint32Mask(lhs); u != stripOuterParens(strings.TrimSpace(lhs)) {
+			lhs = wrapIfNeeded(u)
+		}
+	}
+	if lv, ok := parseImm(lhs); ok && lv >= 0 && lv <= 0xffffffff {
+		if u := unwrapUint32Mask(rhs); u != stripOuterParens(strings.TrimSpace(rhs)) {
+			rhs = wrapIfNeeded(u)
+		}
+	}
+	return fmt.Sprintf("(%s & %s)", lhs, rhs)
 }
 
 // boolFromNullOffset recognises the Dart AOT idiom that materialises `true`

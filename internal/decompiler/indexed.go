@@ -159,11 +159,27 @@ func foldIndexedTerms(fir *FuncIR, layout sdk.IndexedLayout, baseTerm, idxTerm s
 	return formatSubscriptExpr(base, idxExpr), true
 }
 
+// hasLowerThanAndTopLevelOp reports whether s contains a top-level operator
+// with precedence lower than bitwise `&` (`|`, `^`, `?:`, comparisons, `&&`, `||`).
+func hasLowerThanAndTopLevelOp(s string) bool {
+	for _, op := range []string{" | ", " ^ ", " ? ", " ?? ", " == ", " != ", " < ", " > ", " <= ", " >= ", " && ", " || "} {
+		if lastTopLevelOp(s, op) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // unwrapUint32Mask strips a single trailing top-level `& 0xffffffff` 32-bit
 // zero-extension wrapper produced by compressed-pointer 32-bit register views
-// (`wN` / `eXX` / `or ecx, ecx`).
+// (`wN` / `eXX` / `or ecx, ecx`). Rejects expressions with lower-precedence
+// top-level operators (`|`, `^`, `?:`, comparisons) so `a | b & 0xffffffff` is
+// never misread as `(a | b) & 0xffffffff`.
 func unwrapUint32Mask(raw string) string {
 	s := stripOuterParens(strings.TrimSpace(raw))
+	if hasLowerThanAndTopLevelOp(s) {
+		return s
+	}
 	if pos := lastTopLevelOp(s, " & "); pos > 0 {
 		rhs := strings.TrimSpace(s[pos+3:])
 		if rhs == "0xffffffff" {

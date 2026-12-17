@@ -673,7 +673,7 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 			bothBool := ((isRegisterToken(ops[1]) && s.isBoolReg(ops[1])) || isBoolLiteral(src)) &&
 				(s.isBoolReg(dst) || isBoolLiteral(dstVal))
 			suf := strings.TrimPrefix(mnemonic, "cmov")
-			s.setReg(dst, conditionalSelect(s, x86CondCodeFromSuffix(suf), suf, src, dstVal))
+			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, x86CondCodeFromSuffix(suf), suf, src, dstVal))
 			if bothBool {
 				s.setBoolReg(dst)
 			}
@@ -685,7 +685,7 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 		if len(ops) >= 1 {
 			dst := strings.ToLower(ops[0])
 			suf := strings.TrimPrefix(mnemonic, "set")
-			s.setReg(dst, conditionalSelect(s, x86CondCodeFromSuffix(suf), suf, "1", "0"))
+			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, x86CondCodeFromSuffix(suf), suf, "1", "0"))
 		}
 		return "", false, true
 	}

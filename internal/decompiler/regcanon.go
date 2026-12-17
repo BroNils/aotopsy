@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"aotopsy/internal/sdk"
 )
 
 // canonReg maps a register token to the canonical key of its underlying
@@ -206,48 +208,76 @@ func isObjectLiteralExpr(expr string) bool {
 	case "null", "true", "false":
 		return true
 	}
+	if strings.HasPrefix(expr, sdk.SymTHR+".") && strings.HasSuffix(expr, "_sentinel") {
+		return true
+	}
 	return len(expr) >= 2 && expr[0] == '"' && expr[len(expr)-1] == '"' && !strings.Contains(expr[1:len(expr)-1], `"`)
 }
 
-// alreadyMaskedWithin reports whether expr is a parenthesised `(X & 0xM)` whose
-// top-level operator is that AND and whose mask M is a subset of mask: masking
-// it again is the identity, so the second mask is redundant noise.
+// alreadyMaskedWithin reports whether expr's top-level value is already masked
+// by `& M` (hex or decimal, with or without one pair of outer parentheses) where
+// M is a subset of mask: masking it again is the identity, so the second mask
+// is redundant noise. Operators with LOWER precedence than `&` (`|`, `^`, `?`,
+// comparisons, logical ops) at top level disqualify it because `&` binds tighter
+// than them and therefore only masks one side.
 func alreadyMaskedWithin(expr string, mask uint64) bool {
-	if len(expr) < 8 || expr[0] != '(' || expr[len(expr)-1] != ')' {
+	s := stripOuterParens(strings.TrimSpace(expr))
+	if len(s) < 5 {
 		return false
 	}
-	// The outer parentheses must be one matching pair.
 	depth := 0
+	var quote byte
 	andAt := -1
-	for i := 0; i < len(expr); i++ {
-		switch expr[i] {
-		case '(':
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '(', '[':
 			depth++
-		case ')':
-			depth--
-			if depth == 0 && i != len(expr)-1 {
-				return false
+		case ')', ']':
+			if depth > 0 {
+				depth--
 			}
 		case '&':
-			if depth == 1 {
+			if depth == 0 {
+				if i+1 < len(s) && s[i+1] == '&' {
+					return false // logical && has lower precedence than bitwise &
+				}
 				andAt = i
 			}
-		case '|', '^', '+', '-', '*', '/', '<', '>', '=', '!', '?', ':':
-			// Another top-level operator: the AND may bind to only part of
-			// the expression, so the mask proves nothing about the whole.
-			if depth == 1 {
+		case '|', '^', '?', ':', '=':
+			if depth == 0 {
 				return false
+			}
+		case '!', '<', '>':
+			if depth == 0 {
+				// Reject !=, <, <=, >, >=, while allowing <<, >>, >>> (higher precedence than &).
+				if c == '!' || i+1 >= len(s) || s[i+1] != c {
+					return false
+				}
+				// Skip the rest of <<, >>, >>>.
+				for i+1 < len(s) && s[i+1] == c {
+					i++
+				}
 			}
 		}
 	}
 	if andAt < 0 || depth != 0 {
 		return false
 	}
-	rest := strings.TrimSpace(expr[andAt+1 : len(expr)-1])
-	if !strings.HasPrefix(rest, "0x") {
-		return false
-	}
-	m, err := strconv.ParseUint(rest[2:], 16, 64)
+	rest := strings.TrimSpace(s[andAt+1:])
+	m, err := strconv.ParseUint(rest, 0, 64)
 	if err != nil {
 		return false
 	}

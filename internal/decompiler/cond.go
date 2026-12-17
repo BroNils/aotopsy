@@ -100,7 +100,7 @@ func x86CondCodeFromSuffix(suf string) string {
 
 // flagCondition renders condition code `code` against the comparison the
 // state remembers.
-func flagCondition(s *LiftState, code string) (Condition, bool) {
+func flagCondition(compressed bool, s *LiftState, code string) (Condition, bool) {
 	if s == nil || !s.HasCmp || code == "" {
 		return Condition{}, false
 	}
@@ -119,10 +119,32 @@ func flagCondition(s *LiftState, code string) (Condition, bool) {
 	case cmpFloatX64:
 		return floatConditionX64(a, b, code)
 	}
-	return intCondition(s, a, b, code)
+	return intCondition(compressed, s, a, b, code)
 }
 
-func intCondition(s *LiftState, a, b, code string) (Condition, bool) {
+func isCompressedObjectOperand(expr string) bool {
+	s := stripOuterParens(strings.TrimSpace(expr))
+	if isObjectLiteralExpr(s) {
+		return true
+	}
+	// Pool object placeholders (`<ImmutableArray>`, `<List>`, etc.)
+	return len(s) >= 3 && s[0] == '<' && s[len(s)-1] == '>' && !strings.ContainsAny(s, " \t")
+}
+
+func intCondition(compressed bool, s *LiftState, a, b, code string) (Condition, bool) {
+	if (code == "eq" || code == "ne") && s.CmpBits == 32 {
+		// Under DART_COMPRESSED_POINTERS, CompareObject / CompareCompressed
+		// compares 32-bit tagged object pointers (`cmp w0, w22` / `cmp eax, ecx`).
+		// Unwrap the 32-bit view mask when either side is a Dart object literal
+		// (null, true, false, string, sentinel, <...>) or when both sides carry
+		// a 32-bit view mask on a compressed-pointer binary.
+		ua, ub := unwrapUint32Mask(a), unwrapUint32Mask(b)
+		if isCompressedObjectOperand(ua) || isCompressedObjectOperand(ub) ||
+			(compressed && ua != stripOuterParens(strings.TrimSpace(a)) && ub != stripOuterParens(strings.TrimSpace(b)) &&
+				!hasTopLevelBinaryOp(ua) && !hasTopLevelBinaryOp(ub)) {
+			a, b = ua, ub
+		}
+	}
 	signed := func(op string) Condition {
 		return plainCond(fmt.Sprintf("%s %s %s", a, op, b), fmt.Sprintf("%s %s %s", a, cmpFlips[op], b))
 	}
@@ -140,23 +162,31 @@ func intCondition(s *LiftState, a, b, code string) (Condition, bool) {
 	case "ge":
 		return signed(">="), true
 	case "lo", "ls", "hi", "hs":
-		mask := ""
+		var mask string
+		var maskVal uint64
 		switch s.CmpBits {
 		case 8:
-			mask = "0xff"
+			mask, maskVal = "0xff", 0xff
 		case 16:
-			mask = "0xffff"
+			mask, maskVal = "0xffff", 0xffff
 		case 32:
-			mask = "0xffffffff"
+			mask, maskVal = "0xffffffff", 0xffffffff
 		case 64:
-			mask = "0xffffffffffffffff"
+			mask, maskVal = "0xffffffffffffffff", 0xffffffffffffffff
 		default:
 			// Unknown width is not enough evidence to choose unsigned semantics.
 			return Condition{}, false
 		}
 		op := map[string]string{"lo": "<", "ls": "<=", "hi": ">", "hs": ">="}[code]
+		maskSide := func(x string) string {
+			if alreadyMaskedWithin(x, maskVal) {
+				return x
+			}
+			return fmt.Sprintf("((%s) & %s)", x, mask)
+		}
+		ma, mb := maskSide(a), maskSide(b)
 		u := func(op string) string {
-			return fmt.Sprintf("((%s) & %s) %s ((%s) & %s)", a, mask, op, b, mask)
+			return fmt.Sprintf("%s %s %s", ma, op, mb)
 		}
 		return plainCond(u(op), u(cmpFlips[op])), true
 	case "mi", "pl":
@@ -257,8 +287,8 @@ func floatConditionX64(a, b, code string) (Condition, bool) {
 // `cond ? onTrue : onFalse`, printing the negative side with swapped arms when
 // that is the side that needs no NaN term. An unrenderable condition keeps the
 // machine condition token as a placeholder rather than guessing an operator.
-func conditionalSelect(s *LiftState, code, rawToken, onTrue, onFalse string) string {
-	c, ok := flagCondition(s, code)
+func conditionalSelect(compressed bool, s *LiftState, code, rawToken, onTrue, onFalse string) string {
+	c, ok := flagCondition(compressed, s, code)
 	if !ok {
 		return fmt.Sprintf("(/* %s */ ? %s : %s)", strings.ToLower(strings.TrimSpace(rawToken)), onTrue, onFalse)
 	}

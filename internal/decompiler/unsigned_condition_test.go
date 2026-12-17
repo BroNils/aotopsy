@@ -17,11 +17,11 @@ func TestUnsignedAndSignedBranchConditionsRemainDistinct(t *testing.T) {
 
 	s := newLiftState("")
 	s.setCmp("a", "b", true, 32, cmpInt)
-	u, ok := flagCondition(s, "lo")
+	u, ok := flagCondition(false, s, "lo")
 	if !ok || !strings.Contains(u.Pos, "0xffffffff") {
 		t.Fatalf("unsigned 32-bit comparison was not masked: %q ok=%v", u.Pos, ok)
 	}
-	signed, ok := flagCondition(s, "lt")
+	signed, ok := flagCondition(false, s, "lt")
 	if !ok || signed.Pos != "a < b" || signed.Neg != "a >= b" {
 		t.Fatalf("signed comparison changed unexpectedly: %+v ok=%v", signed, ok)
 	}
@@ -33,7 +33,7 @@ func TestUnsignedAndSignedBranchConditionsRemainDistinct(t *testing.T) {
 func TestUnsignedConditionWithoutWidthDegradesToUnknown(t *testing.T) {
 	s := newLiftState("")
 	s.setCmp("memoryValue", "7", true, 0, cmpInt)
-	if got, ok := flagCondition(s, "hi"); ok {
+	if got, ok := flagCondition(false, s, "hi"); ok {
 		t.Fatalf("unknown-width unsigned comparison was guessed: %+v", got)
 	}
 }

@@ -787,7 +787,7 @@ func (e *emitter) markElidedSlowPath(takenID, fallID, normalID int) {
 func (e *emitter) buildCondition(ins Instr) (Condition, bool) {
 	switch ins.CondKind {
 	case "cmp":
-		c, ok := flagCondition(e.state, ins.CondCode)
+		c, ok := flagCondition(e.fir.CompressedPointers, e.state, ins.CondCode)
 		if ok {
 			c.Pos = annotateClassIDCondition(e.fir, e.state.CmpIsClassID, c.Pos)
 			c.Neg = annotateClassIDCondition(e.fir, e.state.CmpIsClassID, c.Neg)
@@ -812,6 +812,12 @@ func (e *emitter) buildCondition(ins Instr) (Condition, bool) {
 			return c, true
 		}
 		v := e.state.lookupReg(ins.CondReg)
+		// Bit k in [0, 31] of a 32-bit view (`wN`) is identical to bit k of
+		// the full 64-bit register (`xN`), so `((x & 0xffffffff) >> k) & 1`
+		// is always redundant noise (e.g. `tbz w0, #0` Smi tag checks).
+		if vView, ok := gprView(ins.CondReg); ok && vView.shift == 0 && ins.CondBit >= 0 && ins.CondBit < int(vView.width) {
+			v = e.state.lookupReg(canonReg(ins.CondReg))
+		}
 		var c Condition
 		if ins.CondBit == 63 && cmpBitWidthFromOperand(ins.CondReg) == 64 {
 			// TBZ/TBNZ on bit 63 of an X register is the SDK's compare-with-zero

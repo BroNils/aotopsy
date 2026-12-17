@@ -530,7 +530,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			case "csneg":
 				elseExpr = fmt.Sprintf("(-%s)", src2)
 			}
-			s.setReg(dst, conditionalSelect(s, arm64CondCode(ops[3]), ops[3], src1, elseExpr))
+			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, arm64CondCode(ops[3]), ops[3], src1, elseExpr))
 			if bothBool {
 				s.setBoolReg(dst)
 			}
@@ -543,7 +543,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			if mnemonic == "csetm" {
 				one = "-1"
 			}
-			s.setReg(dst, conditionalSelect(s, arm64CondCode(ops[1]), ops[1], one, "0"))
+			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, arm64CondCode(ops[1]), ops[1], one, "0"))
 		}
 		return "", false, true
 		// SIMD&FP mnemonics are handled by applyFloat, shared with x86_64.
