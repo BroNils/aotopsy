@@ -126,12 +126,23 @@ const (
 	PoolEmpty                          // non-snapshotable (v3.x behavior != 0)
 )
 
+// ObjectPoolBuilderEntry::SnapshotBehavior values (SDK @3.9.2
+// runtime/vm/compiler/assembler/object_pool_builder.h:29-50, Dart 3.3+).
+const (
+	PoolSnapshotable              uint8 = 0
+	PoolNotSnapshotable           uint8 = 1
+	PoolResetToBootstrapNative    uint8 = 2
+	PoolResetToSwitchableCallMiss uint8 = 3
+	PoolSetToZero                 uint8 = 4
+)
+
 // PoolEntry is one entry in the isolate ObjectPool.
 type PoolEntry struct {
-	Index int
-	Kind  PoolEntryKind
-	RefID int   // valid when Kind == PoolTagged
-	Imm   int64 // valid when Kind == PoolImmediate
+	Index            int
+	Kind             PoolEntryKind
+	SnapshotBehavior uint8 // valid for v3.3+ non-snapshotable entries and 2.10..2.14 native wrappers
+	RefID            int   // valid when Kind == PoolTagged
+	Imm              int64 // valid when Kind == PoolImmediate
 }
 
 // Result holds all parsed cluster data.

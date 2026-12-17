@@ -9,6 +9,8 @@ const (
 	CmpInt CmpKind = iota
 	CmpFloatA64
 	CmpFloatX64
+	CmpAddOverflow
+	CmpZFSF // ZF/SF-only flag setter (x86 and/or/xor/shift/inc/dec/neg): eq/ne/mi/pl only
 )
 
 // CmpState is the typed comparison carried in LiftState for flag-reading
@@ -112,8 +114,74 @@ func FlagCondition(compressed bool, cmp CmpState, code string) (Cond, bool) {
 		return floatConditionA64(cmp.LHS, cmp.RHS, code)
 	case CmpFloatX64:
 		return floatConditionX64(cmp.LHS, cmp.RHS, code)
+	case CmpAddOverflow:
+		return addOverflowCondition(compressed, cmp, code)
+	case CmpZFSF:
+		switch code {
+		case "eq", "ne", "mi", "pl":
+			c := cmp
+			c.Kind = CmpInt
+			return intCondition(compressed, c, code)
+		default:
+			return Cond{}, false
+		}
 	}
 	return intCondition(compressed, cmp, code)
+}
+
+func maskToBits(x Expr, bits int) (Expr, bool) {
+	var maskVal uint64
+	switch bits {
+	case 8:
+		maskVal = 0xff
+	case 16:
+		maskVal = 0xffff
+	case 32:
+		maskVal = 0xffffffff
+	case 64:
+		maskVal = 0xffffffffffffffff
+	default:
+		return nil, false
+	}
+	if AlreadyMaskedWithin(x, maskVal) {
+		return x, true
+	}
+	return &Binary{Op: BinBitAnd, L: x, R: HexConst(maskVal), Width: bits, Unsigned: true, ValType: ValType{Repr: ReprUint32, NonNull: true}}, true
+}
+
+func addOverflowCondition(compressed bool, cmp CmpState, code string) (Cond, bool) {
+	sum := Simplify(&Binary{Op: BinAdd, L: cmp.LHS, R: cmp.RHS, ValType: ValType{Repr: ReprInt64, NonNull: true}})
+	switch code {
+	case "lo", "hs": // CF == 1 / CF == 0: unsigned addition wrapped around at cmp.Bits width
+		msum, ok1 := maskToBits(sum, cmp.Bits)
+		mlhs, ok2 := maskToBits(cmp.LHS, cmp.Bits)
+		if !ok1 || !ok2 {
+			return Cond{}, false
+		}
+		if code == "lo" {
+			pos := &Binary{Op: BinLt, L: msum, R: mlhs, Width: cmp.Bits, Unsigned: true, ValType: boolValType}
+			neg := &Binary{Op: BinGe, L: msum, R: mlhs, Width: cmp.Bits, Unsigned: true, ValType: boolValType}
+			return PlainCond(pos, neg), true
+		}
+		pos := &Binary{Op: BinGe, L: msum, R: mlhs, Width: cmp.Bits, Unsigned: true, ValType: boolValType}
+		neg := &Binary{Op: BinLt, L: msum, R: mlhs, Width: cmp.Bits, Unsigned: true, ValType: boolValType}
+		return PlainCond(pos, neg), true
+	case "vs": // OF == 1: signed addition overflow
+		pos := &Call{Kind: CallDirect, Target: "addOverflow", Args: []CallArg{{Value: cmp.LHS}, {Value: cmp.RHS}}, ValType: boolValType}
+		return PlainCond(pos, NegateBool(pos)), true
+	case "vc": // OF == 0: no signed addition overflow
+		neg := &Call{Kind: CallDirect, Target: "addOverflow", Args: []CallArg{{Value: cmp.LHS}, {Value: cmp.RHS}}, ValType: boolValType}
+		return PlainCond(NegateBool(neg), neg), true
+	case "eq", "ne", "mi", "pl":
+		cmpZero := cmp
+		cmpZero.Kind = CmpInt
+		cmpZero.LHS = sum
+		cmpZero.RHS = IntConst(0)
+		return intCondition(compressed, cmpZero, code)
+	default:
+		// hi/ls (CF||ZF) and signed lt/le/gt/ge (SF vs OF) are not simple sum vs 0.
+		return Cond{}, false
+	}
 }
 
 func intCondition(compressed bool, cmp CmpState, code string) (Cond, bool) {
@@ -194,6 +262,12 @@ func intCondition(compressed bool, cmp CmpState, code string) (Cond, bool) {
 			c.Pos, c.Neg = c.Neg, c.Pos
 		}
 		return c, true
+	case "vs", "vc":
+		ov := &Call{Kind: CallDirect, Target: "overflow", Args: []CallArg{{Value: a}, {Value: b}}, ValType: boolValType}
+		if code == "vc" {
+			return PlainCond(NegateBool(ov), ov), true
+		}
+		return PlainCond(ov, NegateBool(ov)), true
 	}
 	return Cond{}, false
 }

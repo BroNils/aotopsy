@@ -249,6 +249,7 @@ func (e *emitter) annotateInlineFrames(va uint64, indent int) {
 // loop headers (blocks that are targets of back-edges) and wraps loop
 // bodies in `while (true) { ... break; }` instead of bare `continue;`.
 func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact {
+	fir = wireX64SuspendResumeEdges(fir, symbols)
 	fir.ComputePreds()         // A3: compute predecessors for if/else inlining
 	annotateDispatchCalls(fir) // mark DispatchTable calls and recover their selector
 	e := &emitter{
@@ -345,6 +346,16 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 			if cid := e.state.regClassAt(fir.ArgRegs[ri]); cid > 0 {
 				vt.ClassID = cid
 				vt.Repr = ir.ReprTaggedPtr
+			} else if effectiveParamTypes[i] != "" && fir.ClassNameToID != nil {
+				baseType := effectiveParamTypes[i]
+				if lt := strings.IndexByte(baseType, '<'); lt >= 0 {
+					baseType = baseType[:lt]
+				}
+				baseType = strings.TrimSuffix(baseType, "?")
+				if cid := fir.ClassNameToID[baseType]; cid > 0 {
+					vt.ClassID = cid
+					vt.Repr = ir.ReprTaggedPtr
+				}
 			}
 			if paramIsNonNullBool(fir, i, effectiveParamTypes[i]) {
 				vt.IsBool = true

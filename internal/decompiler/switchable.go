@@ -73,7 +73,7 @@ func (e *emitter) applyPairedPoolLoad(ins Instr) {
 	for _, l := range ins.PoolLoads {
 		if e.pool != nil {
 			if disp, ok := e.pool(l.Index); ok {
-				e.state.setRegFull(l.Reg, poolDisplayToExpr(disp, l.Index))
+				e.state.setRegFull(l.Reg, poolExprWithMeta(e.fir, disp, l.Index))
 			}
 		}
 		switch canonReg(l.Reg) {

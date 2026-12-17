@@ -1276,7 +1276,7 @@ func (e *emitter) tryEmitTypedCatchClauses(ti *tryInfo, hid int, hState *LiftSta
 			}
 			st.clearWrittenRegClasses(e.fir, ii)
 			if ii.Op == OpLoadPool {
-				applyLoadPoolState(st, ii, e.pool)
+				applyLoadPoolState(e.fir, st, ii, e.pool)
 			} else if ii.Op == OpOther {
 				ApplyOther(e.fir, st, ii)
 			}

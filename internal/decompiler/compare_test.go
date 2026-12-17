@@ -183,8 +183,14 @@ func TestFlagClobberInvalidatesRememberedComparison(t *testing.T) {
 		t.Fatal("cmp did not establish comparison state")
 	}
 	ApplyOther(x64, s, Instr{Src: "add rcx, 1"})
+	// x86 ADD sets EFLAGS (CF/OF/ZF/SF) for its own sum (CmpAddOverflow),
+	// never leaving the stale `rax vs rbx` comparison live.
+	if !s.Cmp.Valid || s.Cmp.Kind != ir.CmpAddOverflow || ir.Render(s.Cmp.LHS) != "rcx" || ir.Render(s.Cmp.RHS) != "1" {
+		t.Fatalf("x86 ADD comparison = [%q, %q] (kind=%v, has=%v), want CmpAddOverflow(rcx, 1)", ir.Render(s.Cmp.LHS), ir.Render(s.Cmp.RHS), s.Cmp.Kind, s.Cmp.Valid)
+	}
+	ApplyOther(x64, s, Instr{Src: "imul rax, rdx"})
 	if s.Cmp.Valid {
-		t.Fatal("x86 ADD left stale comparison state live")
+		t.Fatal("x86 IMUL left stale comparison state live")
 	}
 
 	arm := &FuncIR{ThreadReg: sdk.ARM64ThreadRegStr}

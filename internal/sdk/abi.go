@@ -289,3 +289,68 @@ func SubtypeTestCacheRegs(dartVersion string, isARM64 bool) (cacheReg, resultReg
 	}
 	return cacheReg, resultReg, true
 }
+
+// TTSInternalScratchReg returns TTSInternalRegs::kScratchReg (R9 on ARM64, R8
+// on x64), the scratch register ARM64's GenerateTTSCall loads the AbstractType
+// type_test_stub_entry_point_ into before `blr`.
+// SDK @3.9.2 runtime/vm/constants_arm64.h:202, runtime/vm/constants_x64.h:176,
+// runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc:190-201.
+func TTSInternalScratchReg(dartVersion string, isARM64 bool) (int, bool) {
+	if !isSupportedDartVersion(dartVersion) {
+		return AbsentRegister, false
+	}
+	if isARM64 {
+		return 9, true // R9
+	}
+	return 8, true // R8
+}
+
+// AbstractTypeTTSEntryPointOffset returns the 64-bit byte offset of
+// AbstractType::type_test_stub_entry_point_ (always 8 across Dart 2.10..3.13;
+// tagged displacement = 7).
+// SDK @3.9.2 runtime/vm/compiler/runtime_offsets_extracted.h.
+func AbstractTypeTTSEntryPointOffset(dartVersion string) (int64, bool) {
+	if !isSupportedDartVersion(dartVersion) {
+		return -1, false
+	}
+	return 8, true
+}
+
+// IsCodeEntryPointOffset reports whether untagged byteOff matches one of the
+// four 64-bit Code::entry_point_offset(CodeEntryKind) slots ({8, 16, 24, 32},
+// i.e. normal/unchecked/monomorphic/monomorphic_unchecked; tagged displacements
+// {7, 15, 23, 31}) across Dart 2.10..3.13.
+// SDK @3.9.2 runtime/vm/compiler/assembler/assembler_x64.cc:66-76,
+// runtime/vm/compiler/assembler/assembler_arm64.cc:756-768.
+func IsCodeEntryPointOffset(dartVersion string, byteOff int64) bool {
+	if !isSupportedDartVersion(dartVersion) {
+		return false
+	}
+	return byteOff == 8 || byteOff == 16 || byteOff == 24 || byteOff == 32
+}
+
+// ClosureCallEntryReg returns the register ClosureCallInstr loads the
+// closure's cached entry point into before calling it (R2 on ARM64, RCX on x64).
+// SDK @3.9.2 runtime/vm/compiler/backend/il_arm64.cc:649-672,
+// runtime/vm/compiler/backend/il_x64.cc:6424-6450.
+func ClosureCallEntryReg(dartVersion string, isARM64 bool) (int, bool) {
+	if !isSupportedDartVersion(dartVersion) {
+		return AbsentRegister, false
+	}
+	if isARM64 {
+		return 2, true // R2
+	}
+	return 1, true // RCX
+}
+
+// SuspendStubResumePCDistance returns SuspendStubABI::kResumePcDistance: the
+// byte distance skipped after a SuspendInstr call on x64 (Dart 2.18+) to jump
+// past the synthetic `mov rsp, rbp; pop rbp; ret` (5 bytes) epilogue when
+// ResumeStub resumes the suspended frame. Returns 0 on ARM64 or Dart < 2.18.
+// SDK @2.18.0..3.13.0 runtime/vm/constants_x64.h:388, runtime/vm/compiler/backend/il.cc:8582-8595.
+func SuspendStubResumePCDistance(dartVersion string, isARM64 bool) int {
+	if isARM64 || !isSupportedDartVersion(dartVersion) || !snapshot.VersionAtLeast(dartVersion, "2.18.0") {
+		return 0
+	}
+	return 5
+}

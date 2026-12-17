@@ -248,6 +248,10 @@ type FuncIR struct {
 	// such shape -- it must load first -- which is why the placeholder was
 	// invisible there and showed up only on x64 samples.
 	PoolIndexOf func(disp int64) (int, bool)
+	// PoolCodeAt returns the resolved callee/stub name when object-pool slot
+	// poolIdx holds a Dart Code object (isolate or VM Code, used by
+	// Assembler::CallCodeThroughPool / Assembler::BranchLink).
+	PoolCodeAt func(poolIdx int) (string, bool) `json:"-"`
 
 	// StackReg is the Dart stack pointer -- SPREG in the SDK's terms:
 	// `const Register SPREG = R15;` on ARM64 (constants_arm64.h also spells

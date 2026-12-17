@@ -218,7 +218,7 @@ func readFillRefs(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUns
 		}
 
 		// Read scalars; extract type-specific data for FunctionType and Field clusters.
-		var ss scalarState
+		ss := scalarState{numFixed: -1, numOptional: -1}
 		for si, op := range spec.Scalars {
 			switch {
 			case spec.IsFunction:

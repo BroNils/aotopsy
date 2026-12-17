@@ -77,6 +77,17 @@ func (e *emitter) callArgs(calleeVA uint64, stub bool, stack []string) []string 
 	// did, also dropped a parameter the function moved into the register to
 	// forward it (`int.parse(input)` -> `int.parse()`, F-016). A known callee
 	// never reaches here; its count is exact.
+	// DartCallingConvention::SimpleAllocator allocates kCpuRegistersForArgs
+	// sequentially from index 0 with no gaps (SDK @3.9.2 runtime/vm/compiler/
+	// backend/dart_calling_conventions.cc:28). An unwritten raw register at
+	// index j therefore proves any written register above j (e.g. x64 rbx/r8
+	// scratch) is not a positional call argument.
+	for j := range out {
+		if out[j] == regs[j] {
+			out = out[:j]
+			break
+		}
+	}
 	for len(out) > 0 {
 		i := len(out) - 1
 		if out[i] != regs[i] && out[i] != e.entryParams[canonReg(regs[i])] {
@@ -175,6 +186,41 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 		if sym, ok := e.symbols(calleeVA); ok {
 			calleeName = cleanCalleeName(sym)
 		}
+	} else if !isDirect {
+		if codeName, ok := e.resolvePoolCodeCallTarget(ins.Target); ok {
+			calleeName = cleanCalleeName(codeName)
+		}
+	}
+	// OptimizedIdenticalWithNumberCheck / UnoptimizedIdenticalWithNumberCheck
+	// returns identical(left, right) in CPU Z flag (EQ = identical, NE = not)
+	// with the two operands pushed on the stack before the call and popped
+	// immediately after.
+	// SDK @3.9.2 runtime/vm/compiler/backend/flow_graph_compiler_x64.cc:618-662,
+	// runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc:632-676.
+	if calleeName == "OptimizedIdenticalWithNumberCheck" || calleeName == "UnoptimizedIdenticalWithNumberCheck" {
+		e.callIdx--
+		var idArgs []ir.CallArg
+		if n := len(e.state.Pushed); n >= 2 {
+			a, b := e.state.Pushed[n-2].val, e.state.Pushed[n-1].val
+			if a != nil && b != nil {
+				idArgs = []ir.CallArg{{Value: a}, {Value: b}}
+			}
+		}
+		// GenerateIdenticalWithNumberCheckStub overwrites R0/R1 (ARM64) or
+		// RAX/RDX (x64); the subsequent pop/ldp restores any popped register.
+		e.clobberReturnReg()
+		e.state.clobberReg(e.fir.SecondReturnReg)
+		e.state.Cmp = ir.CmpState{
+			Valid: true,
+			Kind:  ir.CmpInt,
+			BoolExpr: &ir.Call{
+				Kind:    ir.CallDirect,
+				Target:  "identical",
+				Args:    idArgs,
+				ValType: ir.ValType{Repr: ir.ReprBool, IsBool: true, NonNull: true},
+			},
+		}
+		return
 	}
 	// A stub is not a Dart call; its registers are the stub's own ABI.
 	stub := e.isStubCall(ins)
@@ -191,12 +237,15 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 
 	// Check bool-returning and SubtypeTestCache calls before clobbering state.
 	isSTC := isSubtypeTestCacheCall(e.fir, e.state, ins)
+	isNamedSTC := isSubtypeTestCacheStubName(calleeName) && e.fir.SubtypeTestCacheResultReg != ""
 	returnsBool := isBoolReturningCall(e.fir, ins)
 
 	// A call overwrites the return register with a result of unknown class;
 	// drop any stale tracked type. emitDirectCall re-establishes it only when the
 	// callee is an allocation stub (`new <Class>`).
-	e.state.clearRegClass(e.fir.ReturnReg)
+	if !isNamedSTC {
+		e.state.clearRegClass(e.fir.ReturnReg)
+	}
 
 	var bound bool
 	if ins.IsDispatchCall {
@@ -235,6 +284,10 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	// Otherwise the register holds an untracked/void result -- drop any stale
 	// value so it is not read as a prior expression.
 	switch {
+	case isNamedSTC && bound:
+		// Named Subtype*TestCache stub returns bool? in SubtypeTestCacheResultReg
+		// (x7 ARM64 / r8 x64), preserving InstanceReg (x0 / rax).
+		e.state.setRegFull(e.fir.SubtypeTestCacheResultReg, ir.TempVar(tmpName, ir.ValType{Repr: ir.ReprTaggedPtr, IsBool: true}))
 	case bound && e.callReturnsPair:
 		e.bindPairResult(tmpName)
 	case bound:
@@ -242,15 +295,15 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	default:
 		e.clobberReturnReg()
 	}
-	if returnsBool && !e.callReturnsPair {
+	if returnsBool && !e.callReturnsPair && !isNamedSTC {
 		e.state.setBoolReg(e.fir.ReturnReg)
 	}
-	if allocKind := callAllocVMObj(ins, e.symbols); allocKind != ir.VMObjNone && !e.callReturnsPair {
+	if allocKind := callAllocVMObj(ins, e.symbols); allocKind != ir.VMObjNone && !e.callReturnsPair && !isNamedSTC {
 		e.state.setVMObj(e.fir.ReturnReg, allocKind)
 	}
 	if isSTC {
 		delete(e.state.Regs, canonReg(e.fir.SubtypeTestCacheReg))
-		if e.fir.SubtypeTestCacheResultReg != "" {
+		if !isNamedSTC && e.fir.SubtypeTestCacheResultReg != "" {
 			e.state.clobberReg(e.fir.SubtypeTestCacheResultReg)
 			e.state.setBoolReg(e.fir.SubtypeTestCacheResultReg)
 		}
@@ -381,12 +434,8 @@ func thrStubTargetIn(fir *FuncIR, s *LiftState, targetText string) (string, bool
 			return v.Type().THRStub, true
 		}
 	}
-	if fir.ThreadStubOffsets == nil {
-		return "", false
-	}
 	if memOp := parseOperand(targetText); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == fir.ThreadReg {
-		name, ok := fir.ThreadStubOffsets[memOp.memDisp]
-		return name, ok
+		return thrStubAtOffset(fir, memOp.memDisp)
 	}
 	return "", false
 }
@@ -453,7 +502,7 @@ func markSuspendableStubRole(fir *FuncIR, role sdk.StubRole) bool {
 	}
 }
 
-func (e *emitter) emitAsyncStubSemantics(role sdk.StubRole, tmpName, argsText string, indent int) (handled, bound bool) {
+func (e *emitter) emitAsyncStubSemantics(role sdk.StubRole, stubName, tmpName, argsText string, indent int) (handled, bound bool) {
 	markSuspendableStubRole(e.fir, role)
 	if e.fir.SuspendModifierKnown && !e.fir.IsAsync {
 		return false, false
@@ -474,6 +523,31 @@ func (e *emitter) emitAsyncStubSemantics(role sdk.StubRole, tmpName, argsText st
 	}
 }
 
+// emitAsyncReturnTailJump translates DartReturnInstr's tail-jump to
+// ReturnAsyncStub / ReturnAsyncNotFutureStub / ReturnAsyncStarStub /
+// ReturnSyncStar into a Dart `return` statement using CallingConventions::kReturnReg.
+// SDK @3.9.2 runtime/vm/compiler/backend/il_arm64.cc:530-536, il_x64.cc:432-438.
+func (e *emitter) emitAsyncReturnTailJump(role sdk.StubRole, indent int) bool {
+	if e.fir.SuspendModifierKnown && !e.fir.IsAsync && !e.fir.IsAsyncStar && !e.fir.IsSyncStar {
+		return false
+	}
+	switch role {
+	case sdk.StubRoleAsyncReturn:
+		retExpr := e.state.lookupReg(e.fir.ReturnReg)
+		if retExpr == "" || retExpr == e.fir.ReturnReg {
+			e.emit(indent, "return;")
+		} else {
+			e.emit(indent, "return %s;", retExpr)
+		}
+		return true
+	case sdk.StubRoleAsyncStarReturn, sdk.StubRoleSyncStarReturn:
+		e.emit(indent, "return;")
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHint string, indent int) bool {
 	name := fmt.Sprintf("sub_%x", va)
 	if e.symbols != nil {
@@ -485,7 +559,7 @@ func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHi
 	if cid := e.fir.AllocatedClassID(name); cid > 0 {
 		e.state.setRegClass(e.fir.ReturnReg, cid)
 	}
-	if handled, bound := e.emitAsyncStubSemantics(sdk.ClassifyStubRole(e.fir.DartVersion, name), tmpName, argsText, indent); handled {
+	if handled, bound := e.emitAsyncStubSemantics(sdk.ClassifyStubRole(e.fir.DartVersion, name), name, tmpName, argsText, indent); handled {
 		return bound
 	}
 	intent := resolveCallIntent(name, selectorHint)
@@ -508,22 +582,9 @@ func (e *emitter) emitIndirectCall(tmpName, targetText, argsText, selectorHint s
 		return true
 	}
 
-	// A second structural signal, same priority as the native-transition check above:
-	// the target register was just loaded from a KNOWN Thread-cached stub
-	// entry-point offset (see lift.go's ldr/mov THR-stub-offset check) --
-	// Dart AOT's fast path for calling a small set of extremely hot
-	// runtime stubs (WriteBarrier, AllocateObject, StackOverflow checks,
-	// etc.) without going through the object pool. Verified on a real
-	// sample: the resolved offset for
-	// call_native_through_safepoint_entry_point_ matched the single most
-	// frequent THR-relative ldr+blr pattern found in an FFI-heavy
-	// function, cross-checked against dart-lang/sdk's generated
-	// runtime_offsets_extracted.h (ground truth, not a guess).
-	if stubName, ok := e.thrStubTarget(targetText); ok && !parseOperand(targetText).isMem {
-		// P7: Detect async/await stubs loaded from THR. Same classifier as
-		// emitDirectCall -- this is the path that actually sees the
-		// snake_case Thread-table spellings.
-		if handled, bound := e.emitAsyncStubSemantics(sdk.ClassifyStubRole(e.fir.DartVersion, stubName), tmpName, argsText, indent); handled {
+	// Thread-cached VM/function stub entry points (ARM64 ldr+blr and x64 call [r14+off]).
+	if stubName, ok := e.thrStubTarget(targetText); ok {
+		if handled, bound := e.emitAsyncStubSemantics(sdk.ClassifyStubRole(e.fir.DartVersion, stubName), stubName, tmpName, argsText, indent); handled {
 			return bound
 		}
 		e.stats.SemanticIndirectCalls++
@@ -531,19 +592,66 @@ func (e *emitter) emitIndirectCall(tmpName, targetText, argsText, selectorHint s
 		return true
 	}
 
-	// x86_64-specific variant of the same check: unlike ARM64 (BLR always
-	// takes a register, so the THR-cached load is always a separate prior
-	// "ldr"), x86_64's CALL can address memory directly
-	// ("call [r14+0x240]") -- confirmed on a real sample
-	// (StringTools.countVowels, compare_sample x86_64/Dart 3.9.2): the
-	// stack-overflow-check prologue calls THR-cached
-	// stack_overflow_shared_without_fpu_regs_entry_point_ this way, which
-	// the register-mediated check above cannot see since no register ever
-	// holds the loaded value. Checked structurally on targetText itself,
-	// not via e.state.Regs.
-	if stubName, ok := e.thrStubTarget(targetText); ok {
+	// Pool-loaded Code object call (Assembler::BranchLink / CallCodeThroughPool).
+	// SDK @3.9.2 runtime/vm/compiler/assembler/assembler_arm64.cc:756-768,
+	// runtime/vm/compiler/assembler/assembler_x64.cc:66-76.
+	if codeName, ok := e.resolvePoolCodeCallTarget(targetText); ok {
+		if cid := e.fir.AllocatedClassID(codeName); cid > 0 {
+			e.state.setRegClass(e.fir.ReturnReg, cid)
+		}
+		if handled, bound := e.emitAsyncStubSemantics(sdk.ClassifyStubRole(e.fir.DartVersion, codeName), codeName, tmpName, argsText, indent); handled {
+			return bound
+		}
+		if strings.HasPrefix(codeName, "TypeTestingStub") {
+			typeName := strings.TrimPrefix(codeName, "TypeTestingStub_")
+			if typeName == codeName {
+				typeName = ""
+			}
+			return e.emitTTSSemanticCall(tmpName, typeName, "", indent)
+		}
 		e.stats.SemanticIndirectCalls++
-		e.emit(indent, "final %s = %s(%s); // Dart AOT runtime stub call (Thread cached entry point)", tmpName, stubName, argsText)
+		e.emit(indent, "final %s = %s(%s);", tmpName, codeName, argsText)
+		return true
+	}
+
+	// AssertAssignableInstr / TypeTestingStub indirect call:
+	// ARM64: ldr x9, [x8/x4, #7]; blr x9
+	// x64:   call [rbx/rsi + 0x7]
+	// SDK @3.9.2 runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc:190-201,
+	// runtime/vm/compiler/backend/flow_graph_compiler_x64.cc:192-200.
+	if typeName, dstTypeExpr, ok := e.resolveTTSCallTarget(targetText); ok {
+		return e.emitTTSSemanticCall(tmpName, typeName, dstTypeExpr, indent)
+	}
+
+	// ClosureCallInstr:
+	// ARM64: ldr x2, [x0, #Closure::entry_point_offset()-1]; blr x2
+	// x64:   mov rcx, [rax + #Closure::entry_point_offset()-1]; call rcx
+	// SDK @3.9.2 runtime/vm/compiler/backend/il_arm64.cc:639-676,
+	// runtime/vm/compiler/backend/il_x64.cc:6414-6454.
+	if tv := e.state.Regs[canonReg(targetText)]; tv != nil && tv.Type().IsClosureEntry {
+		closureExpr := e.state.lookupReg(e.fir.ReturnReg)
+		if closureExpr == "" {
+			closureExpr = e.fir.ReturnReg
+		}
+		callArgs := stripLeadingClosureArg(argsText, closureExpr)
+		e.stats.SemanticIndirectCalls++
+		e.emit(indent, "final %s = %s.call(%s);", tmpName, wrapClosureReceiver(closureExpr), callArgs)
+		return true
+	}
+
+	// FfiCallInstr native call (THR.exit_through_ffi == 1).
+	// SDK @3.9.2..3.13.0 runtime/vm/compiler/backend/il_{arm64,x64}.cc FfiCallInstr.
+	if e.state.InFfiNative {
+		targetExpr := e.state.lookupReg(targetText)
+		if targetExpr == "" {
+			targetExpr = targetText
+		}
+		e.stats.SemanticIndirectCalls++
+		if argsText != "" {
+			e.emit(indent, "final %s = ffiCall(%s, %s); // FfiCallInstr native call", tmpName, targetExpr, argsText)
+		} else {
+			e.emit(indent, "final %s = ffiCall(%s); // FfiCallInstr native call", tmpName, targetExpr)
+		}
 		return true
 	}
 
@@ -568,6 +676,164 @@ func (e *emitter) emitIndirectCall(tmpName, targetText, argsText, selectorHint s
 	e.stats.RawRegisterCalls++
 	e.emit(indent, "final %s = dynamicCall(%s, [%s]);", tmpName, named, argsText)
 	return true
+}
+
+func (e *emitter) resolvePoolCodeCallTarget(targetText string) (string, bool) {
+	if tv := e.state.Regs[canonReg(targetText)]; tv != nil && tv.Type().IsCodeEntry && tv.Type().CodeTarget != "" {
+		return tv.Type().CodeTarget, true
+	}
+	op := parseOperand(targetText)
+	if op.isMem && op.hasDisp && sdk.IsCodeEntryPointOffset(e.fir.DartVersion, op.memDisp+1) {
+		if bv := e.state.Regs[canonReg(op.memBase)]; bv != nil && bv.Type().VMKind == ir.VMObjCode && bv.Type().CodeTarget != "" {
+			return bv.Type().CodeTarget, true
+		}
+	}
+	return "", false
+}
+
+func (e *emitter) resolveTTSCallTarget(targetText string) (typeName, dstTypeExpr string, ok bool) {
+	isARM64 := e.fir.LinkReg != ""
+	ttABI, hasABI := sdk.TypeTestRegs(e.fir.DartVersion, isARM64)
+	dstTypeReg := ""
+	ttScratchReg := ""
+	if hasABI {
+		dstTypeReg = regNameForABI(isARM64, ttABI.DstTypeReg)
+		ttScratchReg = regNameForABI(isARM64, ttABI.ScratchReg)
+	}
+
+	// ARM64: register loaded from [AbstractType + 7] into x9.
+	if tv := e.state.Regs[canonReg(targetText)]; tv != nil && tv.Type().IsTTSEntry {
+		typeName = tv.Type().TTSTypeName
+		ok = true
+	}
+	if !ok && isARM64 {
+		if ttsScratch, okS := sdk.TTSInternalScratchReg(e.fir.DartVersion, true); okS &&
+			canonReg(targetText) == canonReg(regNameForABI(true, ttsScratch)) {
+			if e.fir.SubtypeTestCacheReg != "" {
+				if stc := e.state.Regs[canonReg(e.fir.SubtypeTestCacheReg)]; stc != nil && stc.Type().VMKind == ir.VMObjSubtypeTestCache {
+					ok = true
+				}
+			}
+		}
+	}
+
+	// x64: memory-indirect `call [rbx+0x7]` or `call [rsi+0x7]` (or any VMObjType base).
+	if !ok && !isARM64 {
+		op := parseOperand(targetText)
+		if atOff, hasOff := sdk.AbstractTypeTTSEntryPointOffset(e.fir.DartVersion); hasOff &&
+			op.isMem && op.hasDisp && op.memDisp+1 == atOff {
+			baseCanon := canonReg(op.memBase)
+			bv := e.state.Regs[baseCanon]
+			if (bv != nil && bv.Type().VMKind == ir.VMObjType) ||
+				(dstTypeReg != "" && baseCanon == canonReg(dstTypeReg)) ||
+				(ttScratchReg != "" && baseCanon == canonReg(ttScratchReg)) {
+				ok = true
+				if bv != nil && bv.Type().TTSTypeName != "" {
+					typeName = bv.Type().TTSTypeName
+				}
+				if bv != nil && typeName == "" {
+					dstTypeExpr = ir.Render(bv)
+				}
+			}
+		}
+	}
+	if !ok {
+		return "", "", false
+	}
+
+	if typeName == "" && dstTypeReg != "" {
+		if dt := e.state.Regs[canonReg(dstTypeReg)]; dt != nil {
+			if dt.Type().TTSTypeName != "" {
+				typeName = dt.Type().TTSTypeName
+			} else if dstTypeExpr == "" {
+				dstTypeExpr = ir.Render(dt)
+			}
+		}
+	}
+	if dstTypeExpr == "" && ttScratchReg != "" {
+		if st := e.state.Regs[canonReg(ttScratchReg)]; st != nil {
+			if st.Type().TTSTypeName != "" {
+				typeName = st.Type().TTSTypeName
+			} else {
+				dstTypeExpr = ir.Render(st)
+			}
+		}
+	}
+	return typeName, dstTypeExpr, true
+}
+
+// emitTTSSemanticCall emits a recovered AssertAssignable / TypeTestingStub call
+// as `(instance as Type)` (or `assertAssignable(instance, dstType)` when the
+// target type is a runtime TypeParameter). Preserves class provenance when the
+// static target type maps to a known class ID.
+func (e *emitter) emitTTSSemanticCall(tmpName, typeName, dstTypeExpr string, indent int) bool {
+	isARM64 := e.fir.LinkReg != ""
+	instReg := e.fir.ReturnReg
+	if ttABI, ok := sdk.TypeTestRegs(e.fir.DartVersion, isARM64); ok {
+		if rn := regNameForABI(isARM64, ttABI.InstanceReg); rn != "" {
+			instReg = rn
+		}
+	}
+	instance := e.state.lookupReg(instReg)
+	if instance == "" {
+		instance = instReg
+	}
+	// GenerateTTSCall adds SubtypeTestCache at stcIdx and dst_name String at stcIdx+1
+	// (SDK @3.9.2 runtime/vm/compiler/backend/flow_graph_compiler.cc:2820).
+	dstComment := ""
+	if e.pool != nil && e.fir.SubtypeTestCacheReg != "" {
+		if stc := e.state.Regs[canonReg(e.fir.SubtypeTestCacheReg)]; stc != nil && stc.Type().VMKind == ir.VMObjSubtypeTestCache && stc.Type().HasPoolIndex {
+			if nextDisp, ok := e.pool(stc.Type().PoolIndex + 1); ok && strings.HasPrefix(nextDisp, `"`) && strings.HasSuffix(nextDisp, `"`) && nextDisp != `""` {
+				dstComment = " // dst: " + nextDisp
+			}
+		}
+	}
+	e.stats.SemanticIndirectCalls++
+	if typeName != "" {
+		if e.fir.ClassNameToID != nil {
+			baseType := typeName
+			if lt := strings.IndexByte(baseType, '<'); lt >= 0 {
+				baseType = baseType[:lt]
+			}
+			baseType = strings.TrimSuffix(baseType, "?")
+			if cid := e.fir.ClassNameToID[baseType]; cid > 0 {
+				e.state.setRegClass(e.fir.ReturnReg, cid)
+			}
+		}
+		e.emit(indent, "final %s = (%s as %s);%s", tmpName, instance, typeName, dstComment)
+		return true
+	}
+	if dstTypeExpr == "" {
+		dstTypeExpr = "dynamic"
+	}
+	e.emit(indent, "final %s = assertAssignable(%s, %s);%s", tmpName, instance, dstTypeExpr, dstComment)
+	return true
+}
+
+func wrapClosureReceiver(expr string) string {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return "closure"
+	}
+	if strings.ContainsAny(expr, " +-*/%&|^<>?=") && !(strings.HasPrefix(expr, "(") && strings.HasSuffix(expr, ")")) {
+		return "(" + expr + ")"
+	}
+	return expr
+}
+
+func stripLeadingClosureArg(argsText, closureExpr string) string {
+	trimmed := strings.TrimSpace(argsText)
+	if trimmed == "" || closureExpr == "" {
+		return argsText
+	}
+	if trimmed == closureExpr {
+		return ""
+	}
+	prefix := closureExpr + ", "
+	if strings.HasPrefix(trimmed, prefix) {
+		return strings.TrimSpace(trimmed[len(prefix):])
+	}
+	return argsText
 }
 
 // countArgs counts the number of comma-separated arguments in an args string.
@@ -610,4 +876,11 @@ func CallTargetsOf(fir *FuncIR) []uint64 {
 		}
 	}
 	return out
+}
+
+func isSubtypeTestCacheStubName(name string) bool {
+	if name == "" {
+		return false
+	}
+	return strings.HasPrefix(name, "Subtype") && strings.HasSuffix(name, "TestCache")
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -134,6 +135,7 @@ type DecompileEnrichment struct {
 	TypeParams                 *naming.TypeParamResolver
 	FuncTypeGenerics           map[int][]naming.TypeParam
 	PoolByIndex                map[int]cluster.PoolEntry
+	PoolCodeByIndex            map[int]string
 	ArgRegMasks                map[uint64][]uint8
 	// PairReturns marks, by payload start, the functions a call site proves
 	// return an unboxed two-field record (BuildCallSiteEvidence).
@@ -324,6 +326,25 @@ func ownRegisterParams(fir *decompiler.FuncIR, fixed int) ([]int, bool) {
 	return idx, true
 }
 
+func mergeSortedInts(a, b []int) []int {
+	seen := make(map[int]bool, len(a)+len(b))
+	out := make([]int, 0, len(a)+len(b))
+	for _, v := range a {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for _, v := range b {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
 // buildCalleeByVA maps each code range's entry address to what a call into it
 // needs: the Function's fixed and optional parameter counts, and whether it
 // must use the stack calling convention. A Function whose parameter counts the
@@ -460,6 +481,7 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 			}
 		}
 	}
+	coreVMFields := sdk.CoreVMFieldTable(c.Info.Version.DartVersion, c.Info.Version.CompressedPointers, ct)
 	c.Enrichment.FieldNameResolver = func(classID int, byteOffset int64) string {
 		if classID > 0 {
 			// Accessor-recovered names first: a get:/set: accessor on this class
@@ -473,6 +495,14 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 			if m, ok := perClass[int32(classID)]; ok {
 				if n, ok2 := m[int32(byteOffset)]; ok2 {
 					return n
+				}
+			}
+			// Drift-gated VM-native Untagged* layouts (Array, GrowableObjectArray,
+			// String, LinkedHashBase/Map/Set, TypedData, Closure, Context, Record,
+			// SuspendState, AbstractType/Type/TypeArguments, Mint, Double).
+			if m, ok := coreVMFields[classID]; ok {
+				if f, ok2 := m[byteOffset]; ok2 && f.Name != "" {
+					return f.Name
 				}
 			}
 		}
@@ -556,6 +586,26 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	// class ID, for typing field-load chains (`this.a.b`). Shared helper so the
 	// cmd decompile path types chains identically.
 	c.Enrichment.FieldTypeByClassOffset = BuildFieldTypeByClassOffset(result, pl, c.Info.Version.CompressedPointers)
+	if len(coreVMFields) > 0 {
+		if c.Enrichment.FieldTypeByClassOffset == nil {
+			c.Enrichment.FieldTypeByClassOffset = make(map[int]map[int64]int, len(coreVMFields))
+		}
+		for cid, fm := range coreVMFields {
+			for off, cf := range fm {
+				if cf.FieldCID <= 0 {
+					continue
+				}
+				m := c.Enrichment.FieldTypeByClassOffset[cid]
+				if m == nil {
+					m = make(map[int64]int)
+					c.Enrichment.FieldTypeByClassOffset[cid] = m
+				}
+				if _, exists := m[off]; !exists {
+					m[off] = cf.FieldCID
+				}
+			}
+		}
+	}
 	c.Enrichment.BoolFieldOffsets = BuildBoolFieldOffsets(result, pl, c.Info.Version.CompressedPointers, c.Enrichment.BoolClassID)
 
 	c.Enrichment.ClosureParentByFunc = naming.BuildClosureParents(result, pl)
@@ -576,8 +626,48 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	c.Enrichment.TypeParams = naming.NewTypeParamResolver(result, pl)
 	c.Enrichment.FuncTypeGenerics = naming.BuildFuncTypeParamNames(result, pl)
 	c.Enrichment.PoolByIndex = make(map[int]cluster.PoolEntry, len(result.Pool))
+	c.Enrichment.PoolCodeByIndex = make(map[int]string)
+	codeByRef := make(map[int]cluster.CodeEntry, len(result.Codes))
+	for _, ce := range result.Codes {
+		codeByRef[ce.RefID] = ce
+	}
 	for i := range result.Pool {
-		c.Enrichment.PoolByIndex[result.Pool[i].Index] = result.Pool[i]
+		pe := result.Pool[i]
+		c.Enrichment.PoolByIndex[pe.Index] = pe
+		if pe.SnapshotBehavior == cluster.PoolResetToBootstrapNative {
+			c.Enrichment.PoolCodeByIndex[pe.Index] = "CallBootstrapNative"
+			continue
+		}
+		if pe.Kind != cluster.PoolTagged {
+			continue
+		}
+		cid, cidOK := pl.RefCID[pe.RefID]
+		if !cidOK && pe.RefID > cluster.RefNull && pe.RefID < pl.BaseObjLimit {
+			cid, cidOK = pl.VmRefCID[pe.RefID]
+		}
+		if pl.CT == nil || !cidOK || cid != pl.CT.Code {
+			continue
+		}
+		if name := pl.ResolveObjectName(pe.RefID); name != "" {
+			c.Enrichment.PoolCodeByIndex[pe.Index] = name
+			continue
+		}
+		if ce, ok2 := codeByRef[pe.RefID]; ok2 && ce.TextOffset > 0 && uint64(ce.TextOffset) >= c.CodeOff {
+			delta := uint64(ce.TextOffset) - c.CodeOff
+			if delta <= ^uint64(0)-c.CodeVA {
+				if name, ok3 := c.SymbolNames[c.CodeVA+delta]; ok3 && name != "" {
+					c.Enrichment.PoolCodeByIndex[pe.Index] = name
+					continue
+				}
+			}
+		}
+		if name, ok2 := pl.CodeRefDisplay[pe.RefID]; ok2 && name != "" {
+			c.Enrichment.PoolCodeByIndex[pe.Index] = name
+			continue
+		}
+		if ci, ok2 := pl.CodeNames[pe.RefID]; ok2 && ci.FuncName != "" {
+			c.Enrichment.PoolCodeByIndex[pe.Index] = ci.DisplayName()
+		}
 	}
 
 	// Exception handlers + PcDescriptors per Code, for ground-truth try/catch.
@@ -861,10 +951,15 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont bool)
 
 	// Without call-site agreement, the function's own code is evidence too:
 	// built with the candidate convention, see whether it reads parameter
-	// registers. ownRegisterParams decides; the convention is dropped again
-	// when it does not hold.
+	// registers. ownRegisterParams decides when ParamCountKnown is set; when
+	// Function.signature_ was dropped in PRODUCT AOT (ParamCountKnown == false)
+	// on a non-stub MayUseRegisterCC function (SDK @3.9.2 runtime/vm/object.cc:
+	// 27945-28005 Function::MaxNumberOfParametersInRegisters), LiveInArgIndices
+	// proves which kCpuRegistersForArgs entries are live-in without trusting
+	// ParamTypeNames or fabricating unread parameters.
 	ownEvidence := false
-	if cc.GPRNames == nil && ci.MayUseRegisterCC && ci.ParamCountKnown && ci.FixedParamsWithReceiver > 0 {
+	isStubLike := c.StubVAs[payloadVA] || ci.IsAllocationStub
+	if cc.GPRNames == nil && ci.MayUseRegisterCC && !isStubLike && (!ci.ParamCountKnown || ci.FixedParamsWithReceiver > 0) {
 		if candidate, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64); ok {
 			cc, ownEvidence = candidate, true
 		}
@@ -885,10 +980,34 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont bool)
 		fir = decompiler.BuildX86IR(name, c.DartVersion, compressed, xinsts, cc)
 	}
 	if ownEvidence {
-		if idx, ok := ownRegisterParams(fir, ci.FixedParamsWithReceiver); ok {
-			argRegIndices = idx
-		} else {
+		if ci.ParamCountKnown && ci.FixedParamsWithReceiver > 0 {
+			if idx, ok := ownRegisterParams(fir, ci.FixedParamsWithReceiver); ok {
+				argRegIndices = idx
+			} else {
+				fir.ArgRegs, fir.FpuArgRegs = nil, nil
+			}
+		} else if len(decompiler.LiveInArgIndices(fir)) == 0 {
 			fir.ArgRegs, fir.FpuArgRegs = nil, nil
+		}
+	} else if len(argRegIndices) > 0 && len(fir.ArgRegs) > 0 {
+		// Cross-call-site local windows miss register parameters forwarded
+		// verbatim from a caller's own entry register. Merge any proven
+		// live-in register parameter from the callee's CFG, bounded by
+		// FixedParamsWithReceiver when the snapshot knows the fixed count.
+		if live := decompiler.LiveInArgIndices(fir); len(live) > 0 {
+			if ci.ParamCountKnown {
+				limit := min(ci.FixedParamsWithReceiver, len(fir.ArgRegs))
+				filtered := live[:0]
+				for _, idx := range live {
+					if idx < limit {
+						filtered = append(filtered, idx)
+					}
+				}
+				live = filtered
+			}
+			if len(live) > 0 {
+				argRegIndices = mergeSortedInts(argRegIndices, live)
+			}
 		}
 	}
 	fir.ArgRegIndices = argRegIndices
@@ -951,6 +1070,12 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont bool)
 	fir.ExceptionReg = sdk.ExceptionObjectReg(c.IsARM64)
 	fir.StackTraceReg = sdk.StackTraceObjectReg(c.IsARM64)
 	fir.CallSiteAt = c.Enrichment.CallSiteAt
+	if poolCodes := c.Enrichment.PoolCodeByIndex; len(poolCodes) > 0 {
+		fir.PoolCodeAt = func(poolIdx int) (string, bool) {
+			name, ok := poolCodes[poolIdx]
+			return name, ok && name != ""
+		}
+	}
 	pairs := c.Enrichment.PairReturns
 	fir.ReturnsPair = pairs[payloadVA]
 	if callees := c.Enrichment.CalleeByVA; len(callees) > 0 {

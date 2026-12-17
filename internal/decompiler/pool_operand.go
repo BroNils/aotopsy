@@ -27,10 +27,30 @@ func poolOperandDispExpr(fir *FuncIR, s *LiftState, disp int64) ir.Expr {
 	}
 	if s != nil && s.Pool != nil {
 		if display, found := s.Pool(idx); found {
-			return poolDisplayToExpr(display, idx)
+			return poolExprWithMeta(fir, display, idx)
 		}
 	}
-	return ir.PoolObjConst(fmt.Sprintf("pool[%d]", idx), idx, ir.ValType{})
+	return poolExprWithMeta(fir, fmt.Sprintf("pool[%d]", idx), idx)
+}
+
+// poolExprWithMeta converts a PoolLookup display string and pool index into a
+// typed ir.Expr, additionally attaching VMObjCode + CodeTarget when FuncIR
+// metadata proves the pool slot holds a Dart Code object.
+func poolExprWithMeta(fir *FuncIR, display string, poolIdx int) ir.Expr {
+	expr := poolDisplayToExpr(display, poolIdx)
+	if fir != nil && fir.PoolCodeAt != nil && poolIdx >= 0 {
+		if codeName, ok := fir.PoolCodeAt(poolIdx); ok && codeName != "" {
+			vt := expr.Type()
+			vt.VMKind = ir.VMObjCode
+			vt.CodeTarget = cleanCalleeName(codeName)
+			vt.NonNull = true
+			if vt.Repr == ir.ReprUnknown {
+				vt.Repr = ir.ReprTaggedPtr
+			}
+			return expr.WithType(vt)
+		}
+	}
+	return expr
 }
 
 // poolDisplayToExpr converts a PoolLookup display string and pool index into a
@@ -91,8 +111,9 @@ func poolDisplayToExpr(display string, poolIdx int) ir.Expr {
 			return c
 		}
 	}
-	if strings.HasPrefix(d, "<Type: ") && strings.HasSuffix(d, ">") {
-		typeName := strings.TrimSuffix(strings.TrimPrefix(d, "<Type: "), ">")
+	// ResolvePoolDisplay formats Type pool entries as "Type: Foo" (naming/pool.go:1049);
+	// accept both "Type: Foo" and "<Type: Foo>" forms.
+	if typeName, isType := parsePoolTypeDisplay(d); isType {
 		vt := poolVT
 		vt.Repr = ir.ReprTaggedPtr
 		vt.VMKind = ir.VMObjType
@@ -104,10 +125,29 @@ func poolDisplayToExpr(display string, poolIdx int) ir.Expr {
 		}
 		return &ir.Const{Kind: ir.ConstTypeRef, StrVal: d, ValType: vt}
 	}
+	if strings.HasPrefix(d, "TypeArgs: ") {
+		vt := poolVT
+		vt.Repr = ir.ReprTaggedPtr
+		vt.VMKind = ir.VMObjTypeArguments
+		vt.NonNull = true
+		return ir.PoolObjConst(d, poolIdx, vt)
+	}
 	vt := poolVT
 	vt.Repr = ir.ReprTaggedPtr
 	vt.NonNull = true
 	return ir.PoolObjConst(d, poolIdx, vt)
+}
+
+func parsePoolTypeDisplay(d string) (string, bool) {
+	if strings.HasPrefix(d, "Type: ") {
+		t := strings.TrimSpace(strings.TrimPrefix(d, "Type: "))
+		return t, t != ""
+	}
+	if strings.HasPrefix(d, "<Type: ") && strings.HasSuffix(d, ">") {
+		t := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(d, "<Type: "), ">"))
+		return t, t != ""
+	}
+	return "", false
 }
 
 // dartPoolDisplay converts naming's Go-quoted string display into valid Dart

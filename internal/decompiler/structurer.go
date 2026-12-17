@@ -426,7 +426,7 @@ func (e *emitter) emitTinyPureBridge(id, succ, indent, depth int) bool {
 		}
 		st.clearWrittenRegClasses(e.fir, ins)
 		if ins.Op == OpLoadPool {
-			applyLoadPoolState(st, ins, e.pool)
+			applyLoadPoolState(e.fir, st, ins, e.pool)
 		} else if ins.Op == OpOther {
 			ApplyOther(e.fir, st, ins)
 		}
@@ -537,7 +537,7 @@ func (e *emitter) tryFoldShortCircuit(blk *Block, c Condition, takenID, fallID i
 			ii := nb.Instrs[i]
 			st.clearWrittenRegClasses(e.fir, ii)
 			if ii.Op == OpLoadPool {
-				applyLoadPoolState(st, ii, e.pool)
+				applyLoadPoolState(e.fir, st, ii, e.pool)
 			} else if ii.Op == OpOther {
 				ApplyOther(e.fir, st, ii)
 			}
@@ -1215,7 +1215,7 @@ func (e *emitter) tryHeaderWhile(lp *NaturalLoop, breakTarget int) (stayCond str
 		ii := blk.Instrs[i]
 		e.state.clearWrittenRegClasses(e.fir, ii)
 		if ii.Op == OpLoadPool {
-			applyLoadPoolState(e.state, ii, e.pool)
+			applyLoadPoolState(e.fir, e.state, ii, e.pool)
 		} else if ii.Op == OpOther {
 			ApplyOther(e.fir, e.state, ii)
 		}

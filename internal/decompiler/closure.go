@@ -45,55 +45,195 @@ func (s *LiftState) clearVolatileVMObjs() {
 		return
 	}
 	for k, e := range s.Regs {
-		if isFrameSlotName(k) || e == nil || e.Type().VMKind == ir.VMObjNone {
+		if isFrameSlotName(k) || e == nil {
 			continue
 		}
 		vt := e.Type()
-		vt.VMKind = ir.VMObjNone
-		if !isTrackedValue(k, e) && vt.ClassID == 0 && !vt.IsBool && !vt.IsClassID && vt.THRStub == "" && !vt.NativeTransition && vt.TTSTypeName == "" {
+		cleared := vt.ClearVolatileProofs()
+		cleared.VMKind = ir.VMObjNone
+		if cleared == vt {
+			continue
+		}
+		if !isTrackedValue(k, e) && !cleared.HasSemanticProof() {
 			delete(s.Regs, k)
 		} else {
-			s.Regs[k] = e.WithType(vt)
+			s.Regs[k] = e.WithType(cleared)
 		}
 	}
 }
 
-// vmObjAccessExpr builds an ir.Index node for a constant-index Array element
-// access `base[k]` via ElementAddressForIntIndex (F-025).
+// vmObjAccessExpr builds an ir.Index node for a constant-index Array or
+// TypeArguments element access `base[k]` (F-025).
 func vmObjAccessExpr(fir *FuncIR, kind ir.VMObjKind, baseExpr ir.Expr, disp int64) (ir.Expr, bool) {
-	if fir == nil || kind != ir.VMObjArray || disp < 0 {
+	if fir == nil || disp < 0 {
 		return nil, false
 	}
-	layout, ok := sdk.IndexedObjectLayout(fir.DartVersion, fir.CompressedPointers)
-	if !ok {
-		return nil, false
-	}
-	if idx, okIdx := layout.ArrayElementIndex(disp + 1); okIdx {
-		return &ir.Index{
-			Base:     baseExpr,
-			Idx:      ir.IntConst(int64(idx)),
-			Scale:    layout.ArrayElemSize,
-			DataDisp: layout.ArrayDataOff - 1,
-		}, true
+	switch kind {
+	case ir.VMObjArray:
+		layout, ok := sdk.IndexedObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return nil, false
+		}
+		if idx, okIdx := layout.ArrayElementIndex(disp + 1); okIdx {
+			return &ir.Index{
+				Base:     baseExpr,
+				Idx:      ir.IntConst(int64(idx)),
+				Scale:    layout.ArrayElemSize,
+				DataDisp: layout.ArrayDataOff - 1,
+			}, true
+		}
+	case ir.VMObjTypeArguments:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok || core.TypeArgsTypesOff < 0 || core.TypeArgsElemSize <= 0 {
+			return nil, false
+		}
+		byteOff := disp + 1
+		if byteOff >= core.TypeArgsTypesOff && (byteOff-core.TypeArgsTypesOff)%core.TypeArgsElemSize == 0 {
+			idx := (byteOff - core.TypeArgsTypesOff) / core.TypeArgsElemSize
+			return &ir.Index{
+				Base:     baseExpr,
+				Idx:      ir.IntConst(idx),
+				Scale:    core.TypeArgsElemSize,
+				DataDisp: core.TypeArgsTypesOff - 1,
+				ValType:  ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjType},
+			}, true
+		}
 	}
 	return nil, false
 }
 
 // vmObjFieldName resolves an untagged byte offset (raw disp + 1) on a proven
-// Closure, Context, or Array object to its semantic Dart field name, along with
-// the VM-object kind (if any) or receiver-class hint carried by the loaded value.
+// VM-native Untagged* object to its semantic Dart field name, along with the
+// VM-object kind (if any) or receiver-class hint carried by the loaded value.
 func vmObjFieldName(fir *FuncIR, kind ir.VMObjKind, byteOff int64) (name string, loadedKind ir.VMObjKind, loadReceiverClass bool) {
 	if fir == nil || byteOff < 0 {
 		return "", ir.VMObjNone, false
 	}
 	switch kind {
 	case ir.VMObjArray:
-		layout, ok := sdk.IndexedObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
 		if !ok {
 			return "", ir.VMObjNone, false
 		}
-		if byteOff == layout.ArrayLengthOff {
+		switch byteOff {
+		case core.ArrayTypeArgsOff:
+			return "typeArguments", ir.VMObjTypeArguments, false
+		case core.ArrayLengthOff:
 			return "length", ir.VMObjNone, false
+		}
+		return "", ir.VMObjNone, false
+
+	case ir.VMObjGrowableList:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", ir.VMObjNone, false
+		}
+		switch byteOff {
+		case core.GrowableTypeArgsOff:
+			return "typeArguments", ir.VMObjTypeArguments, false
+		case core.GrowableLengthOff:
+			return "length", ir.VMObjNone, false
+		case core.GrowableDataOff:
+			return "data", ir.VMObjArray, false
+		}
+		return "", ir.VMObjNone, false
+
+	case ir.VMObjOneByteString, ir.VMObjTwoByteString:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", ir.VMObjNone, false
+		}
+		if byteOff == core.StringLengthOff {
+			return "length", ir.VMObjNone, false
+		}
+		return "", ir.VMObjNone, false
+
+	case ir.VMObjMap, ir.VMObjSet:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", ir.VMObjNone, false
+		}
+		switch byteOff {
+		case core.LinkedHashTypeArgsOff:
+			return "typeArguments", ir.VMObjTypeArguments, false
+		case core.LinkedHashIndexOff:
+			return "index", ir.VMObjNone, false
+		case core.LinkedHashHashMaskOff:
+			return "hashMask", ir.VMObjNone, false
+		case core.LinkedHashDataOff:
+			return "data", ir.VMObjArray, false
+		case core.LinkedHashUsedDataOff:
+			return "usedData", ir.VMObjNone, false
+		case core.LinkedHashDeletedKeysOff:
+			return "deletedKeys", ir.VMObjNone, false
+		}
+		return "", ir.VMObjNone, false
+
+	case ir.VMObjTypedData:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", ir.VMObjNone, false
+		}
+		switch byteOff {
+		case core.PointerBaseDataOff:
+			return "data", ir.VMObjNone, false
+		case core.TypedDataBaseLengthOff:
+			return "length", ir.VMObjNone, false
+		}
+		return "", ir.VMObjNone, false
+
+	case ir.VMObjRecord:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", ir.VMObjNone, false
+		}
+		if core.RecordShapeOff > 0 && byteOff == core.RecordShapeOff {
+			return "shape", ir.VMObjNone, false
+		}
+		return "", ir.VMObjNone, false
+
+	case ir.VMObjSuspendState:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", ir.VMObjNone, false
+		}
+		switch byteOff {
+		case core.SuspendStatePCOff:
+			return "pc", ir.VMObjNone, false
+		case core.SuspendStateFuncDataOff:
+			return "functionData", ir.VMObjNone, false
+		case core.SuspendStateThenCallbackOff:
+			return "thenCallback", ir.VMObjClosure, false
+		case core.SuspendStateErrorCallbackOff:
+			return "errorCallback", ir.VMObjClosure, false
+		}
+		return "", ir.VMObjNone, false
+
+	case ir.VMObjType:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", ir.VMObjNone, false
+		}
+		switch byteOff {
+		case core.AbstractTypeTTSEntryOff:
+			return "typeTestStubEntryPoint", ir.VMObjNone, false
+		case core.AbstractTypeFlagsOff:
+			return "flags", ir.VMObjNone, false
+		case core.TypeArgumentsFieldOff:
+			return "typeArguments", ir.VMObjTypeArguments, false
+		}
+		return "", ir.VMObjNone, false
+
+	case ir.VMObjTypeArguments:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", ir.VMObjNone, false
+		}
+		switch byteOff {
+		case core.TypeArgsLengthOff:
+			return "length", ir.VMObjNone, false
+		case core.TypeArgsHashOff:
+			return "hash", ir.VMObjNone, false
 		}
 		return "", ir.VMObjNone, false
 
@@ -138,18 +278,18 @@ func vmObjFieldName(fir *FuncIR, kind ir.VMObjKind, byteOff int64) (name string,
 		case clo.LengthAndFlagsOff > 0 && byteOff == clo.LengthAndFlagsOff:
 			return "lengthAndFlags", ir.VMObjNone, false
 		case clo.InstantiatorTAOff > 0 && byteOff == clo.InstantiatorTAOff:
-			return "instantiatorTypeArguments", ir.VMObjNone, false
+			return "instantiatorTypeArguments", ir.VMObjTypeArguments, false
 		case clo.FunctionTAOff > 0 && byteOff == clo.FunctionTAOff:
-			return "functionTypeArguments", ir.VMObjNone, false
+			return "functionTypeArguments", ir.VMObjTypeArguments, false
 		case clo.DelayedTAOff > 0 && byteOff == clo.DelayedTAOff:
-			return "delayedTypeArguments", ir.VMObjNone, false
+			return "delayedTypeArguments", ir.VMObjTypeArguments, false
 		}
 	}
 	return "", ir.VMObjNone, false
 }
 
-// allocVMObjForStub identifies Dart VM allocation stubs that return a Context,
-// Closure, or Array object in ReturnReg across Dart 2.10..3.13.
+// allocVMObjForStub identifies Dart VM allocation stubs that return a known
+// VM-native Untagged* object in ReturnReg across Dart 2.10..3.13.
 func allocVMObjForStub(symName string) ir.VMObjKind {
 	raw := strings.TrimSpace(cleanCalleeName(symName))
 	if raw == "new _Closure" {
@@ -185,6 +325,16 @@ func allocVMObjForStub(symName string) ir.VMObjKind {
 		return ir.VMObjClosure
 	case trimmed == "AllocateArray":
 		return ir.VMObjArray
+	case trimmed == "AllocateGrowableArray" || trimmed == "AllocationStub__GrowableList":
+		return ir.VMObjGrowableList
+	case trimmed == "AllocateOneByteString" || trimmed == "allocateOneByteString":
+		return ir.VMObjOneByteString
+	case trimmed == "AllocateTwoByteString" || trimmed == "allocateTwoByteString":
+		return ir.VMObjTwoByteString
+	case strings.HasPrefix(trimmed, "AllocateRecord"):
+		return ir.VMObjRecord
+	case trimmed == "AllocateSuspendState" || trimmed == "CloneSuspendState":
+		return ir.VMObjSuspendState
 	}
 	return ir.VMObjNone
 }

@@ -187,6 +187,14 @@ func TestRegisterABIMatchSDK(t *testing.T) {
 						suspendWant = map[string]int{"kArgumentReg": suspend.ArgumentReg, "kTypeArgsReg": suspend.TypeArgsReg}
 					}
 					checkSDKABI(t, src, "SuspendStubABI", suspendOK, suspendWant)
+					resumeDist := SuspendStubResumePCDistance(version, arch.isARM64)
+					if resumeDist > 0 {
+						if !strings.Contains(src, "kResumePcDistance = 5;") {
+							t.Errorf("%s@%s missing SuspendStubABI::kResumePcDistance = 5", arch.header, version)
+						}
+					} else if strings.Contains(src, "kResumePcDistance") && !strings.Contains(src, "kResumePcDistance = 0;") {
+						t.Errorf("%s@%s defines non-zero kResumePcDistance while SuspendStubResumePCDistance=0", arch.header, version)
+					}
 
 					dispatch, dispatchOK := DispatchTableNullErrorRegs(version, arch.isARM64)
 					dispatchWant := map[string]int{}
@@ -194,7 +202,34 @@ func TestRegisterABIMatchSDK(t *testing.T) {
 						dispatchWant["kClassIdReg"] = dispatch.ClassIDReg
 					}
 					checkSDKABI(t, src, "DispatchTableNullErrorABI", dispatchOK, dispatchWant)
+
+					ttsScratch, ttsOK := TTSInternalScratchReg(version, arch.isARM64)
+					if !ttsOK {
+						t.Fatal("TTSInternalScratchReg missing for supported version")
+					}
+					checkSDKABI(t, src, "TTSInternalRegs", true, map[string]int{
+						"kScratchReg": ttsScratch,
+					})
 				})
+			}
+
+			// Verify 64-bit AbstractType::type_test_stub_entry_point_offset and
+			// Code::entry_point_offset[] against runtime_offsets_extracted.h.
+			offSrc, err := sdktest.SDKFileAtTag("runtime/vm/compiler/runtime_offsets_extracted.h", version)
+			if err != nil {
+				t.Fatalf("verify runtime_offsets_extracted.h@%s: %v", version, err)
+			}
+			atOff, atOK := AbstractTypeTTSEntryPointOffset(version)
+			if !atOK || atOff != 8 {
+				t.Fatalf("AbstractTypeTTSEntryPointOffset(%s) = (%d, %v), want (8, true)", version, atOff, atOK)
+			}
+			if !strings.Contains(offSrc, "AbstractType_type_test_stub_entry_point_offset = 8;") &&
+				!strings.Contains(offSrc, "AbstractType_type_test_stub_entry_point_offset = 0x8;") {
+				t.Errorf("runtime_offsets_extracted.h@%s missing 64-bit AbstractType_type_test_stub_entry_point_offset = 8", version)
+			}
+			if !strings.Contains(offSrc, "8, 24, 16, 32};") &&
+				!strings.Contains(offSrc, "0x8, 0x18, 0x10, 0x20};") {
+				t.Errorf("runtime_offsets_extracted.h@%s missing 64-bit Code_entry_point_offset = {8, 24, 16, 32}", version)
 			}
 		})
 	}

@@ -18,12 +18,12 @@ func (e *emitter) emitLoadPool(ins Instr) {
 	}
 	if e.pool != nil && ins.PoolIndex >= 0 {
 		if disp, ok := e.pool(ins.PoolIndex); ok {
-			e.state.setRegFull(dst, poolDisplayToExpr(disp, ins.PoolIndex))
+			e.state.setRegFull(dst, poolExprWithMeta(e.fir, disp, ins.PoolIndex))
 			return
 		}
 	}
 	if ins.PoolIndex >= 0 {
-		e.state.setRegFull(dst, ir.PoolObjConst(fmt.Sprintf("pool[%d]", ins.PoolIndex), ins.PoolIndex, ir.ValType{}))
+		e.state.setRegFull(dst, poolExprWithMeta(e.fir, fmt.Sprintf("pool[%d]", ins.PoolIndex), ins.PoolIndex))
 		return
 	}
 	e.state.setRegFull(dst, ir.PoolObjConst("pool[?]", -1, ir.ValType{}))

@@ -208,7 +208,7 @@ func (e *emitter) implicitErrorSlowPathKind(blk *Block) sdk.ImplicitCheckErrorKi
 			kind = k
 			called = true
 		case OpLoadPool:
-			applyLoadPoolState(s, ins, e.pool)
+			applyLoadPoolState(e.fir, s, ins, e.pool)
 		case OpOther:
 			if mem, isStore := storeMemOperand(e.fir, ins); isStore {
 				if !isFrameBookkeeping(e.fir, ins) &&

@@ -19,21 +19,47 @@ func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, symbols SymbolLook
 		s.clearWrittenRegClasses(fir, ins)
 		switch ins.Op {
 		case OpCall:
+			calleeName := ssaCallTargetName(fir, s, ins, symbols)
+			if calleeName == "OptimizedIdenticalWithNumberCheck" || calleeName == "UnoptimizedIdenticalWithNumberCheck" {
+				var idArgs []ir.CallArg
+				if n := len(s.Pushed); n >= 2 {
+					a, b := s.Pushed[n-2].val, s.Pushed[n-1].val
+					if a != nil && b != nil {
+						idArgs = []ir.CallArg{{Value: a}, {Value: b}}
+					}
+				}
+				s.clobberReg(fir.ReturnReg)
+				s.clobberReg(fir.SecondReturnReg)
+				s.Cmp = ir.CmpState{
+					Valid: true,
+					Kind:  ir.CmpInt,
+					BoolExpr: &ir.Call{
+						Kind:    ir.CallDirect,
+						Target:  "identical",
+						Args:    idArgs,
+						ValType: ir.ValType{Repr: ir.ReprBool, IsBool: true, NonNull: true},
+					},
+				}
+				continue
+			}
 			isSTC := isSubtypeTestCacheCall(fir, s, ins)
+			isNamedSTC := isSubtypeTestCacheStubName(calleeName) && fir.SubtypeTestCacheResultReg != ""
 			returnsBool := isBoolReturningCall(fir, ins)
 			s.clearVolatileBoolRegs()
 			s.clearVolatileVMObjs()
-			s.clobberReg(fir.ReturnReg)
+			if !isNamedSTC {
+				s.clobberReg(fir.ReturnReg)
+			}
 			if knownDartCall(fir, ins) {
 				s.clobberReg(fir.SecondReturnReg)
 			}
-			if returnsBool {
+			if returnsBool && !isNamedSTC {
 				s.setBoolReg(fir.ReturnReg)
 			}
-			if allocKind := callAllocVMObj(ins, symbols); allocKind != ir.VMObjNone {
+			if allocKind := callAllocVMObj(ins, symbols); allocKind != ir.VMObjNone && !isNamedSTC {
 				s.setVMObj(fir.ReturnReg, allocKind)
 			}
-			if isSTC {
+			if isSTC || isNamedSTC {
 				delete(s.Regs, canonReg(fir.SubtypeTestCacheReg))
 				if fir.SubtypeTestCacheResultReg != "" {
 					s.clobberReg(fir.SubtypeTestCacheResultReg)
@@ -42,7 +68,7 @@ func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, symbols SymbolLook
 			}
 			s.clearCmp()
 		case OpLoadPool:
-			applyLoadPoolState(s, ins, pool)
+			applyLoadPoolState(fir, s, ins, pool)
 		case OpBranch, OpJump, OpReturn:
 		default:
 			ApplyOther(fir, s, ins)
@@ -50,19 +76,44 @@ func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, symbols SymbolLook
 	}
 }
 
-func applyLoadPoolState(s *LiftState, ins Instr, pool PoolLookup) {
+func ssaCallTargetName(fir *FuncIR, s *LiftState, ins Instr, symbols SymbolLookup) string {
+	if va, isDirect := parseHexVA(ins.Target); isDirect {
+		if symbols != nil {
+			if sym, ok := symbols(va); ok {
+				return cleanCalleeName(sym)
+			}
+		}
+		return ""
+	}
+	if tv := s.Regs[canonReg(ins.Target)]; tv != nil {
+		vt := tv.Type()
+		if vt.IsCodeEntry && vt.CodeTarget != "" {
+			return cleanCalleeName(vt.CodeTarget)
+		}
+	}
+	if op := parseOperand(ins.Target); op.isMem {
+		if _, hasIdx := parseMemIndex(ins.Target); !hasIdx && sdk.IsCodeEntryPointOffset(fir.DartVersion, op.memDisp+1) {
+			if base := s.Regs[canonReg(op.memBase)]; base != nil && base.Type().VMKind == ir.VMObjCode && base.Type().CodeTarget != "" {
+				return cleanCalleeName(base.Type().CodeTarget)
+			}
+		}
+	}
+	return ""
+}
+
+func applyLoadPoolState(fir *FuncIR, s *LiftState, ins Instr, pool PoolLookup) {
 	if ins.Target == "" {
 		return
 	}
 	dst := ins.Target
 	if pool != nil && ins.PoolIndex >= 0 {
 		if disp, ok := pool(ins.PoolIndex); ok {
-			s.setRegFull(dst, poolDisplayToExpr(disp, ins.PoolIndex))
+			s.setRegFull(dst, poolExprWithMeta(fir, disp, ins.PoolIndex))
 			return
 		}
 	}
 	if ins.PoolIndex >= 0 {
-		s.setRegFull(dst, ir.PoolObjConst(fmt.Sprintf("pool[%d]", ins.PoolIndex), ins.PoolIndex, ir.ValType{}))
+		s.setRegFull(dst, poolExprWithMeta(fir, fmt.Sprintf("pool[%d]", ins.PoolIndex), ins.PoolIndex))
 		return
 	}
 	s.setRegFull(dst, ir.PoolObjConst("pool[?]", -1, ir.ValType{}))
@@ -101,10 +152,11 @@ func seedPinnedState(fir *FuncIR) *LiftState {
 func seedEntryState(fir *FuncIR, entryRegs map[string]ir.Expr) *LiftState {
 	s := seedPinnedState(fir)
 	if fir.CodeReg != "" {
-		s.Regs[canonReg(fir.CodeReg)] = ir.PinnedVar(sdk.SymCode, ir.ValType{})
+		s.Regs[canonReg(fir.CodeReg)] = ir.PinnedVar(sdk.SymCode, ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjCode, NonNull: true})
 	}
 	if fir.ArgsDescReg != "" {
-		s.Regs[canonReg(fir.ArgsDescReg)] = ir.PinnedVar(sdk.SymArgsDesc, ir.ValType{})
+		// SDK @3.9.2 runtime/vm/dart_entry.h: ArgumentsDescriptor wraps an UntaggedArray.
+		s.Regs[canonReg(fir.ArgsDescReg)] = ir.PinnedVar(sdk.SymArgsDesc, ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjArray, NonNull: true})
 	}
 	for key, expr := range entryRegs {
 		if expr != nil {
@@ -120,7 +172,16 @@ func seedTypeTestABI(fir *FuncIR, s *LiftState) {
 		return
 	}
 	for reg, role := range fir.TypeTestABIRegs {
-		s.Regs[canonReg(reg)] = ir.ParamVar(role, ir.ValType{})
+		var vt ir.ValType
+		switch role {
+		case "dstType":
+			vt = ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjType, NonNull: true}
+		case "instantiatorTypeArgs", "functionTypeArgs":
+			vt = ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjTypeArguments}
+		case "subtypeTestCache":
+			vt = ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjSubtypeTestCache}
+		}
+		s.Regs[canonReg(reg)] = ir.ParamVar(role, vt)
 	}
 }
 
@@ -168,6 +229,16 @@ func joinStates(states []*LiftState) *LiftState {
 		if cmpOK {
 			out.Cmp = base.Cmp
 		}
+	}
+	if base.InFfiNative {
+		ffiOK := true
+		for _, s := range states[1:] {
+			if !s.InFfiNative {
+				ffiOK = false
+				break
+			}
+		}
+		out.InFfiNative = ffiOK
 	}
 	return out
 }
@@ -285,7 +356,7 @@ func liftStatesEqual(a, b *LiftState) bool {
 			return false
 		}
 	}
-	return a.Cmp.Equal(b.Cmp)
+	return a.InFfiNative == b.InFfiNative && a.Cmp.Equal(b.Cmp)
 }
 
 func mergeValType(primary, fallback ir.ValType) ir.ValType {
@@ -324,6 +395,18 @@ func mergeValType(primary, fallback ir.ValType) ir.ValType {
 	if !out.HasTTSPool && fallback.HasTTSPool {
 		out.TTSPoolIndex = fallback.TTSPoolIndex
 		out.HasTTSPool = true
+	}
+	if out.CodeTarget == "" {
+		out.CodeTarget = fallback.CodeTarget
+	}
+	if !out.IsCodeEntry {
+		out.IsCodeEntry = fallback.IsCodeEntry
+	}
+	if !out.IsTTSEntry {
+		out.IsTTSEntry = fallback.IsTTSEntry
+	}
+	if !out.IsClosureEntry {
+		out.IsClosureEntry = fallback.IsClosureEntry
 	}
 	return out
 }
@@ -368,5 +451,8 @@ func (e *emitter) seedFromFixpoint(id int) {
 	}
 	if !e.state.Cmp.Valid && st.Cmp.Valid {
 		e.state.Cmp = st.Cmp
+	}
+	if !e.state.InFfiNative && st.InFfiNative {
+		e.state.InFfiNative = true
 	}
 }

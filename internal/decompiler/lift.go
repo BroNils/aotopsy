@@ -42,6 +42,11 @@ type LiftState struct {
 	// sequence loaded into IC_DATA_REG in the CURRENT block, nil when none.
 	ICSite *CallSite
 
+	// InFfiNative is true between `THR.exit_through_ffi = 1` and
+	// `THR.exit_through_ffi = 0` inside FfiCallInstr (SDK @3.9.2..3.13.0
+	// il_{arm64,x64}.cc). Preserved across safepoint stub calls and CFG joins.
+	InFfiNative bool
+
 	// Spills holds `var _tN = <expr>;` declarations produced by setReg when a
 	// forwarded expression outgrew maxForwardedExprLen / maxForwardedExprCost.
 	Spills []string
@@ -87,6 +92,7 @@ func (s *LiftState) Clone() *LiftState {
 		DivDividend: s.DivDividend,
 		Pool:        s.Pool,
 		ICSite:      s.ICSite,
+		InFfiNative: s.InFfiNative,
 		spillSeq:    s.spillSeq,
 	}
 	for k, v := range s.Regs {
@@ -110,10 +116,11 @@ func (s *LiftState) Clone() *LiftState {
 // shared type provenance (e.g. both arms produce a bool or same ClassID).
 func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
 	merged := &LiftState{
-		Regs:     make(map[string]ir.Expr),
-		Locals:   s.Locals,
-		Pool:     s.Pool,
-		spillSeq: s.spillSeq,
+		Regs:        make(map[string]ir.Expr),
+		Locals:      s.Locals,
+		Pool:        s.Pool,
+		InFfiNative: taken.InFfiNative && fall.InFfiNative,
+		spillSeq:    s.spillSeq,
 	}
 	for reg, tv := range taken.Regs {
 		fv, ok := fall.Regs[reg]
@@ -343,20 +350,54 @@ func (s *LiftState) clearWrittenRegClasses(fir *FuncIR, ins Instr) {
 	}
 }
 
-func memBaseVMObj(s *LiftState, memTok string) ir.VMObjKind {
-	if s == nil {
-		return ir.VMObjNone
+// thrStubAtOffset resolves a Thread-relative byte offset to a VM/cached stub
+// name using both ThreadStubOffsets (CACHED_VM_STUBS_ADDRESSES_LIST) and
+// ThreadFieldNames (CACHED_FUNCTION_ENTRY_POINTS_LIST such as
+// suspend_state_*_entry_point).
+func thrStubAtOffset(fir *FuncIR, off int64) (string, bool) {
+	if fir == nil {
+		return "", false
 	}
-	if _, indexed := parseMemIndex(memTok); indexed {
-		return ir.VMObjNone
+	if fir.ThreadStubOffsets != nil {
+		if name, ok := fir.ThreadStubOffsets[off]; ok {
+			return name, true
+		}
 	}
-	if op := parseOperand(memTok); op.isMem {
-		return s.vmObjAt(op.memBase)
+	if fir.ThreadFieldNames != nil {
+		if name, ok := fir.ThreadFieldNames[off]; ok &&
+			strings.HasPrefix(name, "suspend_state_") && strings.HasSuffix(name, "_entry_point") {
+			return name, true
+		}
 	}
-	return ir.VMObjNone
+	return "", false
 }
 
-func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string, baseVMObj ir.VMObjKind, baseClassID int) {
+func memBaseValType(s *LiftState, memTok string) ir.ValType {
+	if s == nil {
+		return ir.ValType{}
+	}
+	if _, indexed := parseMemIndex(memTok); indexed {
+		return ir.ValType{}
+	}
+	if op := parseOperand(memTok); op.isMem {
+		if e := s.Regs[canonReg(op.memBase)]; e != nil {
+			return e.Type()
+		}
+	}
+	return ir.ValType{}
+}
+
+func regNameForABI(isARM64 bool, reg int) string {
+	if reg < 0 {
+		return ""
+	}
+	if isARM64 {
+		return sdk.ARM64RegName(reg)
+	}
+	return sdk.X86RegName(reg)
+}
+
+func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string, baseVT ir.ValType) {
 	if _, indexed := parseMemIndex(memTok); indexed {
 		return
 	}
@@ -403,11 +444,75 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string, ba
 		s.setRegClass(dst, fir.ReceiverClassID)
 		return
 	}
-	if !op.hasDisp {
+	if !op.hasDisp || op.memDisp < 0 {
 		return
 	}
-	if baseVMObj != ir.VMObjNone && op.memDisp >= 0 {
-		_, loadedKind, loadRecv := vmObjFieldName(fir, baseVMObj, op.memDisp+1)
+	fieldOff := op.memDisp + 1
+	isARM64 := fir.LinkReg != ""
+
+	// 1. Assembler::BranchLink / CallCodeThroughPool: loading Code::entry_point_offset()
+	// from a pool-loaded Code object (SDK @3.9.2 assembler_arm64.cc:756-768).
+	if baseVT.VMKind == ir.VMObjCode && baseVT.CodeTarget != "" && sdk.IsCodeEntryPointOffset(fir.DartVersion, fieldOff) {
+		if cur := s.Regs[canonReg(dst)]; cur != nil {
+			vt := cur.Type()
+			vt.CodeTarget = baseVT.CodeTarget
+			vt.IsCodeEntry = true
+			s.Regs[canonReg(dst)] = cur.WithType(vt)
+		}
+		return
+	}
+
+	// 2. ClosureCallInstr: loading Closure::entry_point_offset() from ReturnReg (R0/RAX)
+	// into ClosureCallEntryReg (R2/RCX) (SDK @3.9.2 il_arm64.cc:649-672, il_x64.cc:6424-6450).
+	if cloLayout, ok := sdk.ClosureObjectLayout(fir.DartVersion, fir.CompressedPointers); ok &&
+		cloLayout.EntryPointOff > 0 && fieldOff == cloLayout.EntryPointOff {
+		if epReg, ok2 := sdk.ClosureCallEntryReg(fir.DartVersion, isARM64); ok2 &&
+			canonReg(dst) == canonReg(regNameForABI(isARM64, epReg)) &&
+			canonReg(op.memBase) == canonReg(fir.ReturnReg) {
+			if cur := s.Regs[canonReg(dst)]; cur != nil {
+				vt := cur.Type()
+				vt.IsClosureEntry = true
+				s.Regs[canonReg(dst)] = cur.WithType(vt)
+			}
+			return
+		}
+	}
+
+	// 3. FlowGraphCompiler::GenerateTTSCall (ARM64): loading
+	// AbstractType::type_test_stub_entry_point_offset() (8, disp=7) into
+	// TTSInternalRegs::kScratchReg (R9) from TypeTestABI::kDstTypeReg (R8) or
+	// TypeTestABI::kScratchReg (R4, TypeParameter) or any proven VMObjType.
+	// SDK @3.9.2 flow_graph_compiler_arm64.cc:190-201.
+	if atOff, ok := sdk.AbstractTypeTTSEntryPointOffset(fir.DartVersion); ok && fieldOff == atOff {
+		isTTSLoad := baseVT.VMKind == ir.VMObjType
+		if !isTTSLoad && isARM64 {
+			if ttsScratch, okS := sdk.TTSInternalScratchReg(fir.DartVersion, true); okS &&
+				canonReg(dst) == canonReg(regNameForABI(true, ttsScratch)) {
+				if ttABI, okA := sdk.TypeTestRegs(fir.DartVersion, true); okA {
+					bCanon := canonReg(op.memBase)
+					if bCanon == canonReg(regNameForABI(true, ttABI.DstTypeReg)) ||
+						bCanon == canonReg(regNameForABI(true, ttABI.ScratchReg)) ||
+						(fir.DartVersion == "2.10.0" && bCanon == canonReg(regNameForABI(true, ttsScratch))) {
+						isTTSLoad = true
+					}
+				}
+			}
+		}
+		if isTTSLoad {
+			if cur := s.Regs[canonReg(dst)]; cur != nil {
+				vt := cur.Type()
+				vt.IsTTSEntry = true
+				if baseVT.TTSTypeName != "" {
+					vt.TTSTypeName = baseVT.TTSTypeName
+				}
+				s.Regs[canonReg(dst)] = cur.WithType(vt)
+			}
+			return
+		}
+	}
+
+	if baseVT.VMKind != ir.VMObjNone {
+		_, loadedKind, loadRecv := vmObjFieldName(fir, baseVT.VMKind, fieldOff)
 		if loadedKind != ir.VMObjNone {
 			s.setVMObj(dst, loadedKind)
 		}
@@ -416,14 +521,13 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string, ba
 		}
 		return
 	}
-	cid := baseClassID
+	cid := baseVT.ClassID
 	if cid <= 0 {
 		cid = s.regClassAt(op.memBase)
 	}
-	if cid <= 0 || op.memDisp < 0 {
+	if cid <= 0 {
 		return
 	}
-	fieldOff := op.memDisp + 1
 	if fir.FieldTypeResolver != nil {
 		if ft := fir.FieldTypeResolver(cid, fieldOff); ft > 0 {
 			s.setRegClass(dst, ft)
@@ -946,11 +1050,18 @@ func threadFieldExpr(fir *FuncIR, baseReg string, off int64) (ir.Expr, bool) {
 		}
 	}
 	var vt ir.ValType
-	switch name {
-	case "field_table_values":
+	switch {
+	case name == "field_table_values":
 		vt.VMKind = ir.VMObjFieldTable
-	case "shared_field_table_values":
+	case name == "shared_field_table_values":
 		vt.VMKind = ir.VMObjSharedFieldTable
+	case strings.HasSuffix(name, "_stub"):
+		// CACHED_VM_STUBS_LIST holds CodePtr objects (SDK @3.9.2 runtime/vm/thread.h:201),
+		// invoked via `mov r11, [THR+off]; mov r11, [r11+7]; call r11`.
+		vt.VMKind = ir.VMObjCode
+		vt.CodeTarget = name
+		vt.NonNull = true
+		vt.Repr = ir.ReprTaggedPtr
 	}
 	return &ir.Field{
 		Base:    ir.PinnedVar(sdk.SymTHR, ir.ValType{VMKind: ir.VMObjThread}),
@@ -1103,19 +1214,13 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				return applyStore(fir, s, ops[0], ops[1], ins.MemBytes)
 			}
 			dst := strings.ToLower(ops[0])
-			if fir.ThreadStubOffsets != nil {
-				if memOp := parseOperand(ops[1]); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == fir.ThreadReg {
-					if name, ok := fir.ThreadStubOffsets[memOp.memDisp]; ok {
-						s.setTHRStub(dst, name)
-						return "", false
-					}
+			if memOp := parseOperand(ops[1]); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == fir.ThreadReg {
+				if name, ok := thrStubAtOffset(fir, memOp.memDisp); ok {
+					s.setTHRStub(dst, name)
+					return "", false
 				}
 			}
-			baseVMObj := memBaseVMObj(s, ops[1])
-			baseClassID := 0
-			if memOp := parseOperand(ops[1]); memOp.isMem {
-				baseClassID = s.regClassAt(memOp.memBase)
-			}
+			baseVT := memBaseValType(s, ops[1])
 			val := operandExpr(fir, s, ops[1])
 			if v, ok := gprView(dst); ok && v.zeroExtendWrite && parseOperand(ops[1]).isMem && mnemonic == "mov" {
 				s.setRegFull(dst, val)
@@ -1123,7 +1228,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				s.setReg(dst, val)
 			}
 			if !isRegisterToken(ops[1]) {
-				propagateLoadedFieldClass(fir, s, dst, ops[1], baseVMObj, baseClassID)
+				propagateLoadedFieldClass(fir, s, dst, ops[1], baseVT)
 			}
 		}
 	case "add", "sub":
@@ -1193,9 +1298,18 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 					break
 				}
 			}
-			s.setReg(dst, ir.Simplify(&ir.Binary{Op: op, L: lhs, R: rhs, ValType: intVT}))
+			res := ir.Simplify(&ir.Binary{Op: op, L: lhs, R: rhs, ValType: intVT})
+			s.setReg(dst, res)
 			if srcIsCID {
 				s.setClassIDReg(dst)
+			}
+			if fir != nil && fir.ThreadReg == sdk.X86ThreadRegStr {
+				bits := cmpBitWidthFromOperand(ops[0])
+				if mnemonic == "sub" {
+					s.setCmp(lhs, rhs, true, bits, ir.CmpInt)
+				} else {
+					s.setCmp(lhs, rhs, true, bits, ir.CmpAddOverflow)
+				}
 			}
 		}
 	case "mul", "imul", "and", "orr", "or", "eor", "xor":
@@ -1207,10 +1321,15 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 		op := binOpKind(mnemonic)
 		if self, ok := selfOperand(mnemonic, ops); ok {
 			dst := strings.ToLower(ops[0])
+			var res ir.Expr
 			if op == ir.BinBitXor {
-				s.setReg(dst, ir.IntConst(0))
+				res = ir.IntConst(0)
 			} else {
-				s.setReg(dst, s.lookupRegExpr(self))
+				res = s.lookupRegExpr(self)
+			}
+			s.setReg(dst, res)
+			if fir != nil && fir.ThreadReg == sdk.X86ThreadRegStr && (mnemonic == "and" || mnemonic == "or" || mnemonic == "xor") {
+				s.setCmp(res, ir.IntConst(0), true, cmpBitWidthFromOperand(ops[0]), ir.CmpZFSF)
 			}
 			break
 		}
@@ -1221,7 +1340,11 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 		} else if len(ops) == 2 {
 			dst := strings.ToLower(ops[0])
 			lhs, rhs := s.lookupRegExpr(dst), operandExpr(fir, s, ops[1])
-			s.setReg(dst, ir.Simplify(&ir.Binary{Op: op, L: lhs, R: rhs, ValType: intVT}))
+			res := ir.Simplify(&ir.Binary{Op: op, L: lhs, R: rhs, ValType: intVT})
+			s.setReg(dst, res)
+			if fir != nil && fir.ThreadReg == sdk.X86ThreadRegStr && (mnemonic == "and" || mnemonic == "or" || mnemonic == "xor") {
+				s.setCmp(res, ir.IntConst(0), true, cmpBitWidthFromOperand(ops[0]), ir.CmpZFSF)
+			}
 		}
 	case "lsl", "shl":
 		if len(ops) >= 2 {
@@ -1232,7 +1355,14 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				lhs = operandExpr(fir, s, ops[1])
 				idx = 2
 			}
-			s.setReg(dst, ir.Simplify(&ir.Binary{Op: ir.BinShl, L: lhs, R: operandExpr(fir, s, ops[idx]), ValType: intVT}))
+			amt := operandExpr(fir, s, ops[idx])
+			res := ir.Simplify(&ir.Binary{Op: ir.BinShl, L: lhs, R: amt, ValType: intVT})
+			s.setReg(dst, res)
+			if fir != nil && fir.ThreadReg == sdk.X86ThreadRegStr && mnemonic == "shl" {
+				if v, okV := ir.IntValOf(amt); okV && v != 0 {
+					s.setCmp(res, ir.IntConst(0), true, cmpBitWidthFromOperand(ops[0]), ir.CmpZFSF)
+				}
+			}
 		}
 	case "lsr", "asr", "shr", "sar":
 		op := ir.BinShr
@@ -1258,7 +1388,13 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 					break
 				}
 			}
-			s.setReg(dst, ir.Simplify(&ir.Binary{Op: op, L: lhs, R: amount, ValType: intVT}))
+			res := ir.Simplify(&ir.Binary{Op: op, L: lhs, R: amount, ValType: intVT})
+			s.setReg(dst, res)
+			if fir != nil && fir.ThreadReg == sdk.X86ThreadRegStr && (mnemonic == "shr" || mnemonic == "sar") {
+				if v, okV := ir.IntValOf(amount); okV && v != 0 {
+					s.setCmp(res, ir.IntConst(0), true, cmpBitWidthFromOperand(ops[0]), ir.CmpZFSF)
+				}
+			}
 		}
 	case "cmp":
 		if len(ops) >= 2 {
@@ -1294,11 +1430,21 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
 			s.setReg(dst, ir.Simplify(&ir.Unary{Op: ir.UnBitNot, X: operandExpr(fir, s, ops[1]), ValType: intVT}))
+		} else if len(ops) == 1 && mnemonic == "not" {
+			dst := strings.ToLower(ops[0])
+			s.setReg(dst, ir.Simplify(&ir.Unary{Op: ir.UnBitNot, X: s.lookupRegExpr(dst), ValType: intVT}))
 		}
 	case "neg":
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
 			s.setReg(dst, negateExpr(operandExpr(fir, s, ops[1])))
+		} else if len(ops) == 1 {
+			dst := strings.ToLower(ops[0])
+			res := negateExpr(s.lookupRegExpr(dst))
+			s.setReg(dst, res)
+			if fir != nil && fir.ThreadReg == sdk.X86ThreadRegStr {
+				s.setCmp(res, ir.IntConst(0), true, cmpBitWidthFromOperand(ops[0]), ir.CmpZFSF)
+			}
 		}
 	default:
 		for _, d := range ins.DefRegs {
@@ -1328,9 +1474,16 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 	base := strings.ToLower(op.memBase)
 	if base == fir.ThreadReg && op.hasDisp {
 		if fir.ThreadFieldNames != nil {
-			if name, ok := fir.ThreadFieldNames[op.memDisp]; ok && name == "vm_tag" {
-				s.setNativeTransition(strings.ToLower(srcTok))
-				return "", false
+			if name, ok := fir.ThreadFieldNames[op.memDisp]; ok {
+				if name == "vm_tag" {
+					s.setNativeTransition(strings.ToLower(srcTok))
+					return "", false
+				}
+				if name == "exit_through_ffi" {
+					if v, okV := ir.IntValOf(valExpr); okV {
+						s.InFfiNative = v != 0
+					}
+				}
 			}
 		}
 	}

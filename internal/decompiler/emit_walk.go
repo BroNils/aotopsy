@@ -585,14 +585,12 @@ func (e *emitter) slowPathCalleeName(ins Instr, thrLoaded map[string]string) str
 // thrStubAt resolves a memory operand `[THR + disp]` to its Thread-cached stub
 // name, or "".
 func (e *emitter) thrStubAt(operand string) string {
-	if e.fir.ThreadStubOffsets == nil {
-		return ""
-	}
 	op := parseOperand(operand)
 	if !op.isMem || !op.hasDisp || strings.ToLower(op.memBase) != e.fir.ThreadReg {
 		return ""
 	}
-	return e.fir.ThreadStubOffsets[op.memDisp]
+	name, _ := thrStubAtOffset(e.fir, op.memDisp)
+	return name
 }
 
 // isSlowPathStubName reports whether a stub name is a GC write-barrier or
@@ -704,8 +702,21 @@ func (e *emitter) emitJump(blk *Block, ins Instr, indent, depth int) {
 	// P6: Indirect branch (br xN / jmp [r14+off]) — not a wired jump-table dispatch.
 	if ins.Target != "" && !strings.HasPrefix(ins.Target, "0x") {
 		if stubName, ok := e.thrStubTarget(ins.Target); ok {
-			markSuspendableStubRole(e.fir, sdk.ClassifyStubRole(e.fir.DartVersion, stubName))
+			role := sdk.ClassifyStubRole(e.fir.DartVersion, stubName)
+			markSuspendableStubRole(e.fir, role)
+			if e.emitAsyncReturnTailJump(role, indent) {
+				return
+			}
 			e.emit(indent, "return %s(); // Thread-cached stub tail-jump", stubName)
+			return
+		}
+		if codeName, ok := e.resolvePoolCodeCallTarget(ins.Target); ok {
+			role := sdk.ClassifyStubRole(e.fir.DartVersion, codeName)
+			markSuspendableStubRole(e.fir, role)
+			if e.emitAsyncReturnTailJump(role, indent) {
+				return
+			}
+			e.emit(indent, "return %s();", codeName)
 			return
 		}
 		// Calling every unresolved indirect jump a "switch dispatch" was a
@@ -727,6 +738,11 @@ func (e *emitter) emitJump(blk *Block, ins Instr, indent, depth int) {
 				}
 			}
 			name = cleanCalleeName(name)
+			role := sdk.ClassifyStubRole(e.fir.DartVersion, name)
+			markSuspendableStubRole(e.fir, role)
+			if e.emitAsyncReturnTailJump(role, indent) {
+				return
+			}
 			// A tail call is a call: bound its arguments by the callee's
 			// calling convention too. Its stack arguments are this function's
 			// own incoming ones, which are not tracked as outgoing slots.

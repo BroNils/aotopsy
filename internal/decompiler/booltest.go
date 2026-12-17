@@ -118,7 +118,7 @@ func (s *LiftState) clearVolatileBoolRegs() {
 		if vt.Repr == ir.ReprBool {
 			vt.Repr = ir.ReprUnknown
 		}
-		if !isTrackedValue(k, e) && vt.ClassID == 0 && vt.VMKind == ir.VMObjNone && !vt.IsClassID && vt.THRStub == "" && !vt.NativeTransition && vt.TTSTypeName == "" {
+		if !isTrackedValue(k, e) && !vt.HasSemanticProof() {
 			delete(s.Regs, k)
 		} else {
 			s.Regs[k] = e.WithType(vt)

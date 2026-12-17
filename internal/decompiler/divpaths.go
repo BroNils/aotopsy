@@ -466,7 +466,7 @@ func chainState(fir *FuncIR, pool PoolLookup, a int, skipped map[int]bool) *Lift
 			case OpCall:
 				s = newLiftState(fir.NullReg)
 			case OpLoadPool:
-				applyLoadPoolState(s, ins, pool)
+				applyLoadPoolState(fir, s, ins, pool)
 			case OpOther:
 				ApplyOther(fir, s, ins)
 			}

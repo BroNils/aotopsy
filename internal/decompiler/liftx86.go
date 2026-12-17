@@ -130,10 +130,7 @@ func BuildX86IR(name, dartVersion string, compressedPointers bool, insts []x86.D
 		}
 		blocks[i] = Block{ID: i, StartVA: insts[start].VA}
 		for j := start; j < end; j++ {
-			var prev *x86.Decoded
-			if j > start {
-				prev = &insts[j-1]
-			}
+			prev := prevX86FlagSetter(insts, start, j)
 			blocks[i].Instrs = append(blocks[i].Instrs, liftX86Instr(insts[j], kind[j], target[j], hasTarget[j], prev))
 		}
 		leaderToBlock[start] = i
@@ -624,6 +621,18 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 			s.DivDividend = [2]ir.Expr{}
 		}
 		return "", false, true
+	case "inc", "dec":
+		if len(ops) >= 1 && !parseOperand(ops[0]).isMem {
+			dst := strings.ToLower(ops[0])
+			delta := int64(1)
+			if mnemonic == "dec" {
+				delta = -1
+			}
+			res := addConstExpr(s.lookupRegExpr(dst), delta)
+			s.setReg(dst, res)
+			s.setCmp(res, ir.IntConst(0), true, cmpBitWidthFromOperand(ops[0]), ir.CmpZFSF)
+		}
+		return "", false, true
 	case "xchg":
 		if len(ops) == 2 && !parseOperand(ops[0]).isMem && !parseOperand(ops[1]).isMem {
 			a, b := strings.ToLower(ops[0]), strings.ToLower(ops[1])
@@ -661,4 +670,30 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 	}
 
 	return "", false, false
+}
+
+// prevX86FlagSetter returns the nearest instruction before j within [start, j)
+// that modifies EFLAGS, skipping flag-preserving instructions (MOV/MOVZX/MOVSX/
+// LEA/PUSH/POP/NOP/XCHG/CMOVcc/SETcc and SSE moves/arithmetic).
+func prevX86FlagSetter(insts []x86.Decoded, start, j int) *x86.Decoded {
+	for k := j - 1; k >= start; k-- {
+		if isX86FlagPreserving(insts[k].Inst.Op) {
+			continue
+		}
+		return &insts[k]
+	}
+	return nil
+}
+
+func isX86FlagPreserving(op x86asm.Op) bool {
+	switch op {
+	case x86asm.MOV, x86asm.MOVZX, x86asm.MOVSX, x86asm.MOVSXD,
+		x86asm.LEA, x86asm.PUSH, x86asm.POP, x86asm.NOP, x86asm.XCHG,
+		x86asm.MOVSD, x86asm.MOVSS, x86asm.MOVAPD, x86asm.MOVAPS,
+		x86asm.MOVUPD, x86asm.MOVUPS, x86asm.MOVDQA, x86asm.MOVDQU,
+		x86asm.MOVQ, x86asm.MOVD, x86asm.CDQ, x86asm.CQO, x86asm.NOT:
+		return true
+	}
+	name := strings.ToLower(op.String())
+	return strings.HasPrefix(name, "cmov") || strings.HasPrefix(name, "set") || strings.HasPrefix(name, "cvt")
 }

@@ -52,6 +52,7 @@ const (
 	VMObjThread
 	VMObjFieldTable
 	VMObjSharedFieldTable
+	VMObjCode
 )
 
 // ValType carries provenance and type-lattice facts attached to an Expr.
@@ -76,6 +77,10 @@ type ValType struct {
 	TTSTypeName      string
 	TTSPoolIndex     int
 	HasTTSPool       bool
+	CodeTarget       string // resolved Code object name loaded from object pool
+	IsCodeEntry      bool   // loaded Code::entry_point_offset() ready for indirect call
+	IsTTSEntry       bool   // loaded AbstractType::type_test_stub_entry_point_offset()
+	IsClosureEntry   bool   // loaded Closure::entry_point_offset() ready for ClosureCallInstr
 }
 
 // IsObjectRef reports whether this type proves a Dart heap object / tagged
@@ -123,6 +128,12 @@ func (t ValType) Join(other ValType) ValType {
 		out.HasTTSPool = true
 		out.TTSPoolIndex = t.TTSPoolIndex
 	}
+	if t.CodeTarget != "" && t.CodeTarget == other.CodeTarget {
+		out.CodeTarget = t.CodeTarget
+	}
+	out.IsCodeEntry = t.IsCodeEntry && other.IsCodeEntry
+	out.IsTTSEntry = t.IsTTSEntry && other.IsTTSEntry
+	out.IsClosureEntry = t.IsClosureEntry && other.IsClosureEntry
 	return out
 }
 
@@ -162,5 +173,17 @@ func (t ValType) ClearVolatileProofs() ValType {
 	t.TTSTypeName = ""
 	t.TTSPoolIndex = 0
 	t.HasTTSPool = false
+	t.CodeTarget = ""
+	t.IsCodeEntry = false
+	t.IsTTSEntry = false
+	t.IsClosureEntry = false
 	return t
+}
+
+// HasSemanticProof reports whether t carries any semantic proof worth keeping
+// on an otherwise untracked RawRegVar placeholder.
+func (t ValType) HasSemanticProof() bool {
+	return t.ClassID != 0 || t.VMKind != VMObjNone || t.IsBool || t.IsClassID ||
+		t.THRStub != "" || t.NativeTransition || t.TTSTypeName != "" ||
+		t.CodeTarget != "" || t.IsCodeEntry || t.IsTTSEntry || t.IsClosureEntry
 }

@@ -421,12 +421,10 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 		"ldar", "ldarb", "ldarh", "ldapr":
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
-			if fir.ThreadStubOffsets != nil {
-				if memOp := parseOperand(ops[1]); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == fir.ThreadReg {
-					if name, ok := fir.ThreadStubOffsets[memOp.memDisp]; ok {
-						s.setTHRStub(dst, name)
-						return "", false, true
-					}
+			if memOp := parseOperand(ops[1]); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == fir.ThreadReg {
+				if name, ok := thrStubAtOffset(fir, memOp.memDisp); ok {
+					s.setTHRStub(dst, name)
+					return "", false, true
 				}
 			}
 			if strings.HasSuffix(mnemonic, "h") && !strings.Contains(mnemonic, "s") {
@@ -435,13 +433,9 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 					return "", false, true
 				}
 			}
-			baseVMObj := memBaseVMObj(s, ops[1])
-			baseClassID := 0
-			if memOp := parseOperand(ops[1]); memOp.isMem {
-				baseClassID = s.regClassAt(memOp.memBase)
-			}
+			baseVT := memBaseValType(s, ops[1])
 			s.setRegFull(dst, operandExpr(fir, s, ops[1]))
-			propagateLoadedFieldClass(fir, s, dst, ops[1], baseVMObj, baseClassID)
+			propagateLoadedFieldClass(fir, s, dst, ops[1], baseVT)
 		}
 		return "", false, true
 	case "cmn":
@@ -473,11 +467,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			if regBits(dst1) == 32 {
 				stride = 4
 			}
-			baseVMObj := memBaseVMObj(s, ops[2])
-			baseClassID := 0
-			if op := parseOperand(ops[2]); op.isMem {
-				baseClassID = s.regClassAt(op.memBase)
-			}
+			baseVT := memBaseValType(s, ops[2])
 			expr1 := operandExpr(fir, s, ops[2])
 			var memPlus string
 			var expr2 ir.Expr
@@ -488,10 +478,10 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 				expr2 = &ir.Deref{Addr: addConstExpr(expr1, stride)}
 			}
 			s.setRegFull(dst1, expr1)
-			propagateLoadedFieldClass(fir, s, dst1, ops[2], baseVMObj, baseClassID)
+			propagateLoadedFieldClass(fir, s, dst1, ops[2], baseVT)
 			s.setRegFull(dst2, expr2)
 			if memPlus != "" {
-				propagateLoadedFieldClass(fir, s, dst2, memPlus, baseVMObj, baseClassID)
+				propagateLoadedFieldClass(fir, s, dst2, memPlus, baseVT)
 			}
 		}
 		return "", false, true

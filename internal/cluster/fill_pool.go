@@ -78,9 +78,12 @@ func readFillObjectPool(s *dartfmt.Stream, cm *ClusterMeta, profile *snapshot.Ve
 				case 2: // kNativeFunction → nothing
 					pe.Kind = PoolNative
 				case 3:
-					// 2.10-2.14: kNativeFunctionWrapper; 2.15-3.2:
-					// kSwitchableCallMissEntryPoint. Neither writes payload bytes.
+					// 2.10-2.14: kNativeFunctionWrapper (raw entry-point uword, not a tagged Code);
+					// 2.15-3.2: kSwitchableCallMissEntryPoint. Neither writes payload bytes.
 					pe.Kind = PoolNative
+					if snapshot.VersionAtLeast(profile.DartVersion, "2.15.0") {
+						pe.SnapshotBehavior = PoolResetToSwitchableCallMiss
+					}
 				case 4:
 					switch {
 					case profile.PreCanonicalSplit:
@@ -136,6 +139,7 @@ func readFillObjectPool(s *dartfmt.Stream, cm *ClusterMeta, profile *snapshot.Ve
 					return nil, fmt.Errorf("pool %d entry %d: kNotSnapshotable entry cannot appear in a snapshot", i, j)
 				case 2, 3, 4: // reset/bootstrap/switchable or set-to-zero: no payload
 					pe.Kind = PoolEmpty
+					pe.SnapshotBehavior = behaviorBits
 				default:
 					return nil, fmt.Errorf("pool %d entry %d: unknown snapshot behavior %d", i, j, behaviorBits)
 				}

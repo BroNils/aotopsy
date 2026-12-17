@@ -824,7 +824,7 @@ func (e *emitter) tryEmitComparisonSwitch(blk *Block, ins Instr, indent, depth i
 			ii := b.Instrs[i]
 			st.clearWrittenRegClasses(e.fir, ii)
 			if ii.Op == OpLoadPool {
-				applyLoadPoolState(st, ii, e.pool)
+				applyLoadPoolState(e.fir, st, ii, e.pool)
 			} else if ii.Op == OpOther {
 				ApplyOther(e.fir, st, ii)
 			}
@@ -903,7 +903,7 @@ func (e *emitter) tryEmitComparisonSwitch(blk *Block, ins Instr, indent, depth i
 						ii := db.Instrs[i]
 						dispState.clearWrittenRegClasses(e.fir, ii)
 						if ii.Op == OpLoadPool {
-							applyLoadPoolState(dispState, ii, e.pool)
+							applyLoadPoolState(e.fir, dispState, ii, e.pool)
 						} else if ii.Op == OpOther {
 							ApplyOther(e.fir, dispState, ii)
 						}

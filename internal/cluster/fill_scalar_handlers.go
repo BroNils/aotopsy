@@ -123,14 +123,17 @@ func readFunctionScalar(s *dartfmt.Stream, si int, numScalars int, state *scalar
 	}
 	if si == 1 && numScalars == 3 {
 		// Dart 2.x only: Read<uint32_t>(packed_fields_). The bit positions
-		// moved at 2.12; see FuncPackedFieldsLayout.
+		// moved at 2.12; at 2.14.0 arity moved to FunctionType and packed_fields_
+		// holds only optimizable flags (fillspec.go:1184).
 		packed, err := s.ReadTagged32()
 		if err != nil {
 			return fmt.Errorf("obj %d/%d packed_fields: %w", i, count, err)
 		}
-		u := uint64(packed)
-		state.numFixed = int((u >> layout.FixedShift) & layout.FixedMask)
-		state.numOptional = int((u >> layout.OptionalShift) & layout.OptionalMask)
+		if !snapshot.VersionAtLeast(profile.DartVersion, "2.14.0") {
+			u := uint64(packed)
+			state.numFixed = int((u >> layout.FixedShift) & layout.FixedMask)
+			state.numOptional = int((u >> layout.OptionalShift) & layout.OptionalMask)
+		}
 		return nil
 	}
 	if si == 2 && numScalars == 3 {

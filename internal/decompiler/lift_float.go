@@ -64,7 +64,7 @@ func applyFloat(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line 
 		}
 		return "", false, true
 
-	case "fmax", "fmin", "maxsd", "minsd", "maxss", "minss":
+	case "fmax", "fmin", "fmaxnm", "fminnm", "maxsd", "minsd", "maxss", "minss", "maxps", "minps", "maxpd", "minpd":
 		op := ir.BinMax
 		if strings.Contains(mnemonic, "min") {
 			op = ir.BinMin
@@ -122,14 +122,18 @@ func applyFloat(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line 
 
 func floatBinOp(mnemonic string) (ir.BinOp, bool) {
 	switch mnemonic {
-	case "fadd", "addsd", "addss":
+	case "fadd", "addsd", "addss", "addps", "addpd", "paddd":
 		return ir.BinAdd, true
-	case "fsub", "subsd", "subss":
+	case "fsub", "subsd", "subss", "subps", "subpd", "psubd":
 		return ir.BinSub, true
-	case "fmul", "mulsd", "mulss":
+	case "fmul", "mulsd", "mulss", "mulps", "mulpd":
 		return ir.BinMul, true
-	case "fdiv", "divsd", "divss":
+	case "fdiv", "divsd", "divss", "divps", "divpd":
 		return ir.BinDiv, true
+	case "andps", "andpd", "pand":
+		return ir.BinBitAnd, true
+	case "orps", "orpd", "por":
+		return ir.BinBitOr, true
 	}
 	return 0, false
 }
