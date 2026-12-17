@@ -194,51 +194,150 @@ func TestRemoveEmptyIfStmt(t *testing.T) {
 	}
 }
 
-func TestFoldCoreOperatorIdiomsStmtAndGenerics(t *testing.T) {
+func TestCleanExprsPreservesGenericTypesAndFoldInstanceOfHardening(t *testing.T) {
 	in := strings.Join([]string{
-		"dynamic f(dynamic s, dynamic i) {",
-		"  final t1 = _StringBase.[](s, i);",
-		`  final t2 = "_StringBase.[](a, b)";`,
+		"dynamic f(dynamic s) {",
 		"  final t3 = InstanceOf(s, Map<Object, Object>);",
-		"  return t1;",
+		"  return t3;",
 		"}",
 	}, "\n")
 	tree := ParseStmts(strings.Split(in, "\n"))
-	tree, ch := FoldCoreOperatorIdiomsStmt(tree)
-	if !ch {
-		t.Fatal("expected _StringBase.[] to fold")
-	}
 	CleanExprs(tree)
 	got := strings.Join(PrintStmts(tree), "\n")
-	if !strings.Contains(got, "final t1 = s[i];") {
-		t.Errorf("expected s[i], got:\n%s", got)
-	}
-	if !strings.Contains(got, `final t2 = "_StringBase.[](a, b)";`) {
-		t.Errorf("string literal was mutated:\n%s", got)
-	}
 	if !strings.Contains(got, "InstanceOf(s, Map<Object, Object>)") {
 		t.Errorf("generic type argument mangled by CleanExprs:\n%s", got)
 	}
-	// Earlier string literal containing `_StringBase.[](` must not stop a later real call on the same line,
-	// and `(a) + (b)` must be wrapped as `((a) + (b))[i]`, and `"a\\"` must not confuse arg splitting.
-	inEdge := strings.Join([]string{
-		"dynamic g(dynamic a, dynamic b, dynamic i) {",
-		`  final t1 = foo("_StringBase.[](x, y)", _StringBase.[]((a) + (b), i));`,
-		`  final t2 = _StringBase.[](a, "x\\");`,
-		"  return t1;",
+
+	// Soundness 1: Smi-false guard must NOT fold when T can be satisfied by a Smi (int/num/Object/Comparable).
+	for _, smiType := range []string{"int", "num", "Object", "Comparable<num>", "FutureOr<int>"} {
+		smiIn := strings.Join([]string{
+			"dynamic f(dynamic arg0) {",
+			"  var r;",
+			"  if (arg0 == null || (arg0 >> 0 & 1) == 0) {",
+			"    r = false;",
+			"  } else {",
+			"    r = arg0 is " + smiType + ";",
+			"  }",
+			"  return r;",
+			"}",
+		}, "\n")
+		st := ParseStmts(strings.Split(smiIn, "\n"))
+		if out, ch := FoldInstanceOfStmt(st); ch {
+			t.Errorf("wrongly folded Smi-false guard on Smi-capable type %s:\n%s", smiType, strings.Join(PrintStmts(out), "\n"))
+		}
+	}
+
+	// Soundness 2: side-effectful subject must NOT fold SubtypeTestCache + InstanceOf into one call.
+	sideEffIn := strings.Join([]string{
+		"dynamic f() {",
+		"  var r;",
+		"  final t1 = Subtype2TestCache(next());",
+		"  if (t1 == null) {",
+		"    r = InstanceOf(next(), List<int>);",
+		"  } else if (!t1) {",
+		"    r = false;",
+		"  } else {",
+		"    r = true;",
+		"  }",
+		"  return r;",
 		"}",
 	}, "\n")
-	tree2 := ParseStmts(strings.Split(inEdge, "\n"))
-	tree2, ch2 := FoldCoreOperatorIdiomsStmt(tree2)
-	if !ch2 {
-		t.Fatal("expected edge _StringBase.[] to fold")
+	if out, ch := FoldInstanceOfStmt(ParseStmts(strings.Split(sideEffIn, "\n"))); ch {
+		t.Errorf("folded side-effectful subject:\n%s", strings.Join(PrintStmts(out), "\n"))
 	}
-	got2 := strings.Join(PrintStmts(tree2), "\n")
-	if !strings.Contains(got2, `final t1 = foo("_StringBase.[](x, y)", ((a) + (b))[i]);`) {
-		t.Errorf("expected second call folded with balanced parens, got:\n%s", got2)
+
+	// Soundness 3: non-blank Verbatim referencing tmpVar must prevent dropping tmpVar.
+	verbIn := []Stmt{
+		&Line{Ind: 1, Text: "final t1 = Subtype2TestCache(arg0);"},
+		&Construct{
+			Ind:    1,
+			Closer: "}",
+			Clauses: []Clause{
+				{Header: "if (t1 == null) {", Body: []Stmt{&Line{Ind: 2, Text: "r = InstanceOf(arg0, List<int>);"}}},
+				{Header: "} else if (!t1) {", Body: []Stmt{&Line{Ind: 2, Text: "r = false;"}}},
+				{Header: "} else {", Body: []Stmt{&Line{Ind: 2, Text: "r = true;"}}},
+			},
+		},
+		&Verbatim{Raw: "\tuse(t1);"},
 	}
-	if !strings.Contains(got2, `final t2 = a["x\\"];`) {
-		t.Errorf("expected escaped backslash arg handled cleanly, got:\n%s", got2)
+	if out, ch := FoldInstanceOfStmt(verbIn); ch {
+		t.Errorf("folded despite Verbatim reference to t1:\n%s", strings.Join(PrintStmts(out), "\n"))
+	}
+
+	// Soundness 3b: Pattern C with Smi-false disjunct must NOT fold for Smi-capable types.
+	patCSmi := strings.Join([]string{
+		"dynamic f(dynamic arg0) {",
+		"  var r;",
+		"  if (arg0 == null || (arg0 >> 0 & 1) == 0 || (*(THR.isolate_group.f24 + (classId(arg0) << 3))).f43 == null) {",
+		"    r = false;",
+		"  } else if ((*(THR.isolate_group.f24 + (classId(arg0) << 3))).f43.f15 >>> 3 == 2187) {",
+		"    r = true;",
+		"  } else {",
+		"    r = arg0 is Comparable<Object>;",
+		"  }",
+		"  return r;",
+		"}",
+	}, "\n")
+	if out, ch := FoldInstanceOfStmt(ParseStmts(strings.Split(patCSmi, "\n"))); ch {
+		t.Errorf("Pattern C wrongly folded Smi-false guard on Comparable<Object>:\n%s", strings.Join(PrintStmts(out), "\n"))
+	}
+
+	// Soundness 3c: Verbatim referencing phi_1 must prevent inlinePhiIsIntoNextIf from dropping phi_1.
+	verbPhi := []Stmt{
+		&Line{Ind: 1, Text: "var phi_1;"},
+		&Line{Ind: 1, Text: "phi_1 = arg0 is String;"},
+		&Construct{
+			Ind:    1,
+			Closer: "}",
+			Clauses: []Clause{
+				{Header: "if (phi_1) {", Body: []Stmt{&Line{Ind: 2, Text: "foo();"}}},
+			},
+		},
+		&Verbatim{Raw: "\tlog(phi_1);"},
+	}
+	if out, ch := FoldInstanceOfStmt(verbPhi); ch {
+		t.Errorf("inlined phi_1 despite Verbatim reference:\n%s", strings.Join(PrintStmts(out), "\n"))
+	}
+
+	// Soundness 3d: Pattern B must NOT fold when subj has side effects (`next() == null` vs `next() is List<int>`).
+	patBSideEff := strings.Join([]string{
+		"dynamic f() {",
+		"  var r;",
+		"  if (next() == null) {",
+		"    r = false;",
+		"  } else {",
+		"    r = next() is List<int>;",
+		"  }",
+		"  return r;",
+		"}",
+	}, "\n")
+	if out, ch := FoldInstanceOfStmt(ParseStmts(strings.Split(patBSideEff, "\n"))); ch {
+		t.Errorf("Pattern B wrongly folded side-effectful subj:\n%s", strings.Join(PrintStmts(out), "\n"))
+	}
+
+	// Completeness 4: non-void and generic Dart function types are valid types.
+	for _, fnType := range []string{"int Function(String)", "Future<void> Function(int)", "bool Function()", "int Function<T>(T)", "void Function<T>(T)"} {
+		fnTypeIn := strings.Join([]string{
+			"dynamic f(dynamic arg0) {",
+			"  var r;",
+			"  final t1 = Subtype2TestCache(arg0);",
+			"  if (t1 == null) {",
+			"    r = InstanceOf(arg0, " + fnType + ");",
+			"  } else if (!t1) {",
+			"    r = false;",
+			"  } else {",
+			"    r = true;",
+			"  }",
+			"  return r;",
+			"}",
+		}, "\n")
+		outFn, chFn := FoldInstanceOfStmt(ParseStmts(strings.Split(fnTypeIn, "\n")))
+		if !chFn {
+			t.Errorf("expected FoldInstanceOfStmt to fold %s", fnType)
+		}
+		if !strings.Contains(strings.Join(PrintStmts(outFn), "\n"), "r = arg0 is "+fnType+";") {
+			t.Errorf("failed to fold non-void Function type %s:\n%s", fnType, strings.Join(PrintStmts(outFn), "\n"))
+		}
 	}
 }
 

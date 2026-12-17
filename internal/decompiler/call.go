@@ -295,7 +295,11 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 				}
 				e.stats.IndirectCalls++
 				e.stats.SemanticIndirectCalls++
-				e.emit(indent, "final %s = %s(%s);", tmpName, target, argsText)
+				if expr, okOp := formatCoreOperatorCall(target, args); okOp {
+					e.emit(indent, "final %s = %s;", tmpName, expr)
+				} else {
+					e.emit(indent, "final %s = %s(%s);", tmpName, target, argsText)
+				}
 				bound = true
 			}
 		}
@@ -315,9 +319,9 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 		e.emit(indent, "final %s = %s;", tmpName, text)
 		bound = true
 	} else if isDirect {
-		bound = e.emitDirectCall(tmpName, calleeVA, argsText, selectorHint, indent)
+		bound = e.emitDirectCall(tmpName, calleeVA, args, argsText, selectorHint, indent)
 	} else {
-		bound = e.emitIndirectCall(tmpName, ins.Addr, ins.Target, argsText, selectorHint, indent)
+		bound = e.emitIndirectCall(tmpName, ins.Addr, ins.Target, args, argsText, selectorHint, indent)
 	}
 	// Calls clobber volatile registers; drop register bool and VM-object proofs
 	// before re-establishing the callee's own return / SubtypeTestCache result.
@@ -612,7 +616,7 @@ func (e *emitter) emitAsyncReturnTailJump(role sdk.StubRole, indent int) bool {
 	}
 }
 
-func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHint string, indent int) bool {
+func (e *emitter) emitDirectCall(tmpName string, va uint64, args []string, argsText, selectorHint string, indent int) bool {
 	name := fmt.Sprintf("sub_%x", va)
 	if e.symbols != nil {
 		if sym, ok := e.symbols(va); ok && sym != "" {
@@ -630,6 +634,10 @@ func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHi
 	if handled, bound := e.emitAsyncStubSemantics(sdk.ClassifyStubRole(e.fir.DartVersion, name), name, tmpName, argsText, indent); handled {
 		return bound
 	}
+	if expr, ok := formatCoreOperatorCall(name, args); ok {
+		e.emit(indent, "final %s = %s;", tmpName, expr)
+		return true
+	}
 	intent := resolveCallIntent(name, selectorHint)
 	if intent != "" {
 		e.stats.SemanticDirectCalls++
@@ -640,7 +648,7 @@ func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHi
 	return true
 }
 
-func (e *emitter) emitIndirectCall(tmpName string, callAddr uint64, targetText, argsText, selectorHint string, indent int) bool {
+func (e *emitter) emitIndirectCall(tmpName string, callAddr uint64, targetText string, args []string, argsText, selectorHint string, indent int) bool {
 	e.stats.IndirectCalls++
 
 	if tv := e.state.Regs[canonReg(targetText)]; tv != nil && tv.Type().NativeTransition {
@@ -678,7 +686,11 @@ func (e *emitter) emitIndirectCall(tmpName string, callAddr uint64, targetText, 
 			return e.emitTTSSemanticCall(tmpName, typeName, "", indent)
 		}
 		e.stats.SemanticIndirectCalls++
-		e.emit(indent, "final %s = %s(%s);", tmpName, codeName, argsText)
+		if expr, okOp := formatCoreOperatorCall(codeName, args); okOp {
+			e.emit(indent, "final %s = %s;", tmpName, expr)
+		} else {
+			e.emit(indent, "final %s = %s(%s);", tmpName, codeName, argsText)
+		}
 		return true
 	}
 
@@ -734,7 +746,11 @@ func (e *emitter) emitIndirectCall(tmpName string, callAddr uint64, targetText, 
 				return bound
 			}
 			e.stats.SemanticIndirectCalls++
-			e.emit(indent, "final %s = %s(%s);", tmpName, target, argsText)
+			if expr, okOp := formatCoreOperatorCall(target, args); okOp {
+				e.emit(indent, "final %s = %s;", tmpName, expr)
+			} else {
+				e.emit(indent, "final %s = %s(%s);", tmpName, target, argsText)
+			}
 			return true
 		}
 	}
@@ -894,12 +910,23 @@ func (e *emitter) emitTTSSemanticCall(tmpName, typeName, dstTypeExpr string, ind
 	return true
 }
 
+func formatCoreOperatorCall(name string, args []string) (string, bool) {
+	if name == "_StringBase.[]" && len(args) == 2 {
+		recv := strings.TrimSpace(args[0])
+		idx := strings.TrimSpace(args[1])
+		if recv != "" && idx != "" {
+			return wrapClosureReceiver(recv) + "[" + idx + "]", true
+		}
+	}
+	return "", false
+}
+
 func wrapClosureReceiver(expr string) string {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
 		return "closure"
 	}
-	if strings.ContainsAny(expr, " +-*/%&|^<>?=") && !(strings.HasPrefix(expr, "(") && strings.HasSuffix(expr, ")")) {
+	if strings.ContainsAny(expr, " +-*/%&|^<>?=!~") && !hasBalancedOuterParens(expr) {
 		return "(" + expr + ")"
 	}
 	return expr

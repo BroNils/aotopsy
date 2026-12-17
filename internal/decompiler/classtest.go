@@ -53,6 +53,22 @@ func hasBalancedOuterParens(s string) bool {
 	depth := 0
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
+		case '"', '\'':
+			q := s[i]
+			i++
+			for i < len(s) {
+				if s[i] == '\\' {
+					i += 2
+					continue
+				}
+				if s[i] == q {
+					break
+				}
+				i++
+			}
+			if i >= len(s) {
+				return false
+			}
 		case '(':
 			depth++
 		case ')':

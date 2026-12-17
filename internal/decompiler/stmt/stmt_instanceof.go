@@ -6,10 +6,9 @@ import (
 )
 
 var (
-	stcAssignRe   = regexp.MustCompile(`^final\s+(t\d+)\s*=\s*Subtype\d*TestCache\((.+)\);$`)
-	instOfCallRe  = regexp.MustCompile(`^InstanceOf\((.+)\)$`)
-	stringIndexRe = regexp.MustCompile(`\b_StringBase\.\[\]\(`)
-	intLitOnlyRe  = regexp.MustCompile(`^-?(?:0[xX][0-9a-fA-F]+|\d+)$`)
+	stcAssignRe  = regexp.MustCompile(`^final\s+(t\d+)\s*=\s*Subtype\d*TestCache\((.+)\);$`)
+	instOfCallRe = regexp.MustCompile(`^InstanceOf\((.+)\)$`)
+	intLitOnlyRe = regexp.MustCompile(`^-?(?:0[xX][0-9a-fA-F]+|\d+)$`)
 )
 
 // FoldInstanceOfStmt collapses FlowGraphCompiler::GenerateInstanceOf's
@@ -171,8 +170,9 @@ func isValidDartTypeName(s string) bool {
 	case "int?", "double?", "num?", "bool?":
 		return true
 	}
-	if strings.HasPrefix(s, "void Function(") {
-		return balancedTypeDelims(s)
+	if idx := topLevelFunctionKeyword(s); idx > 0 {
+		retType := strings.TrimSpace(s[:idx])
+		return isValidDartTypeName(retType) && balancedTypeDelims(s[idx+1:])
 	}
 	// Record type: `(int, String)` or `({int x})?`.
 	if s[0] == '(' {
@@ -188,6 +188,37 @@ func isValidDartTypeName(s string) bool {
 		return false
 	}
 	return balancedTypeDelims(s)
+}
+
+func topLevelFunctionKeyword(s string) int {
+	angle, paren, brace := 0, 0, 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '<':
+			angle++
+		case '>':
+			if angle > 0 {
+				angle--
+			}
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		case '{':
+			brace++
+		case '}':
+			if brace > 0 {
+				brace--
+			}
+		case ' ':
+			if angle == 0 && paren == 0 && brace == 0 && (strings.HasPrefix(s[i:], " Function(") || strings.HasPrefix(s[i:], " Function<")) {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func balancedTypeDelims(s string) bool {
@@ -217,9 +248,9 @@ func balancedTypeDelims(s string) bool {
 				return false
 			}
 		case c == ' ':
-			// Spaces are only valid inside `<...>`, `(...)`, `{...}`, or around ` Function(`.
+			// Spaces are only valid inside `<...>`, `(...)`, `{...}`, or around ` Function(` / ` Function<`.
 			if angle == 0 && paren == 0 && brace == 0 {
-				if !strings.HasPrefix(s[i:], " Function(") {
+				if !strings.HasPrefix(s[i:], " Function(") && !strings.HasPrefix(s[i:], " Function<") {
 					return false
 				}
 			}
@@ -406,6 +437,10 @@ func countIdentRefs(stmts []Stmt, ident string) int {
 				total += countIdentRefs(cl.Body, ident)
 			}
 			total += countIdentInText(n.Closer, ident)
+		case *Verbatim:
+			if strings.TrimSpace(n.Raw) != "" {
+				total += countIdentInText(n.Raw, ident)
+			}
 		}
 	}
 	return total
@@ -440,7 +475,7 @@ func matchSTCDiamond(root, body []Stmt, i int) (*Line, bool) {
 	}
 	tmpVar := m[1]
 	subj, ok := firstTypeTestArg(m[2])
-	if !ok {
+	if !ok || HasSideEffect(subj) {
 		return nil, false
 	}
 	if ReferencesIdent(m[2], tmpVar) {
@@ -516,22 +551,47 @@ func splitTopLevelOr(cond string) []string {
 	return parts
 }
 
-func isNullOrSmiDisjunct(t, subj string) bool {
-	return t == subj+" == null" || t == "null == "+subj ||
-		t == "("+subj+" >> 0 & 1) == 0" || t == "("+subj+" & 1) == 0"
+func isSmiDisjunct(t, subj string) bool {
+	return t == "("+subj+" >> 0 & 1) == 0" || t == "("+subj+" & 1) == 0"
 }
 
-func isNullOrSmiGuardOn(cond, subj string) bool {
+func isNullOrSmiDisjunct(t, subj string) bool {
+	return t == subj+" == null" || t == "null == "+subj || isSmiDisjunct(t, subj)
+}
+
+func isNullOrSmiGuardOn(cond, subj string) (ok bool, hasSmi bool) {
 	parts := splitTopLevelOr(cond)
 	if len(parts) == 0 {
-		return false
+		return false, false
 	}
 	for _, p := range parts {
 		if !isNullOrSmiDisjunct(p, subj) {
-			return false
+			return false, false
+		}
+		if isSmiDisjunct(p, subj) {
+			hasSmi = true
 		}
 	}
-	return true
+	return true, hasSmi
+}
+
+// canTypeMatchSmi reports whether a Dart type can be satisfied by a Smi integer
+// (`int`, `num`, `Object`, `Comparable`, `dynamic`, or `FutureOr<...>` thereof).
+// Dropping a Smi-false guard `(x >> 0 & 1) == 0 -> false` into `x is T` is
+// unsound when a Smi satisfies T.
+func canTypeMatchSmi(typeName string) bool {
+	t := strings.TrimSuffix(strings.TrimSpace(typeName), "?")
+	if strings.HasPrefix(t, "FutureOr<") && strings.HasSuffix(t, ">") {
+		return canTypeMatchSmi(t[len("FutureOr<") : len(t)-1])
+	}
+	if i := strings.IndexByte(t, '<'); i >= 0 {
+		t = t[:i]
+	}
+	switch t {
+	case "int", "num", "Object", "Comparable", "dynamic":
+		return true
+	}
+	return false
 }
 
 // isDeclTypeHashExpr checks a pure IsolateGroup class-table declaration-type
@@ -588,7 +648,7 @@ func matchOuterInstanceOfGuard(s Stmt) (*Line, bool) {
 		return nil, false
 	}
 	subj, typeName, okIs := parseIsTypeExpr(rhsElse)
-	if !okIs {
+	if !okIs || HasSideEffect(subj) {
 		return nil, false
 	}
 
@@ -601,8 +661,10 @@ func matchOuterInstanceOfGuard(s Stmt) (*Line, bool) {
 		if !ok0 || !sameOutcomeTarget(lhs0, ret0, lhsElse, retElse) {
 			return nil, false
 		}
-		if !isTypeNullable(typeName) && rhs0 == "false" && isNullOrSmiGuardOn(c0, subj) {
-			return formatIsTypeStmt(c.Ind, lhsElse, retElse, subj, typeName), true
+		if !isTypeNullable(typeName) && rhs0 == "false" {
+			if okGuard, hasSmi := isNullOrSmiGuardOn(c0, subj); okGuard && (!hasSmi || !canTypeMatchSmi(typeName)) {
+				return formatIsTypeStmt(c.Ind, lhsElse, retElse, subj, typeName), true
+			}
 		}
 		if isTypeNullable(typeName) && rhs0 == "true" && (c0 == subj+" == null" || c0 == "null == "+subj) {
 			return formatIsTypeStmt(c.Ind, lhsElse, retElse, subj, typeName), true
@@ -630,100 +692,23 @@ func matchOuterInstanceOfGuard(s Stmt) (*Line, bool) {
 			return nil, false
 		}
 		parts := splitTopLevelOr(c0)
-		hasNull, hasDeclNull := false, false
+		hasNull, hasSmi, hasDeclNull := false, false, false
 		allValid := len(parts) >= 2
 		for _, p := range parts {
 			switch {
 			case p == subj+" == null" || p == "null == "+subj:
 				hasNull = true
-			case isNullOrSmiDisjunct(p, subj):
+			case isSmiDisjunct(p, subj):
+				hasSmi = true
 			case isDeclTypeFastPathCond(p, subj, true):
 				hasDeclNull = true
 			default:
 				allValid = false
 			}
 		}
-		if allValid && hasNull && hasDeclNull && isDeclTypeFastPathCond(c1, subj, false) {
+		if allValid && hasNull && hasDeclNull && (!hasSmi || !canTypeMatchSmi(typeName)) && isDeclTypeFastPathCond(c1, subj, false) {
 			return formatIsTypeStmt(c.Ind, lhsElse, retElse, subj, typeName), true
 		}
 	}
 	return nil, false
-}
-
-// FoldCoreOperatorIdiomsStmt rewrites explicit core VM operator calls into
-// idiomatic Dart syntax:
-//   - `_StringBase.[](s, i)` -> `s[i]`
-func FoldCoreOperatorIdiomsStmt(stmts []Stmt) ([]Stmt, bool) {
-	return mapBodies(stmts, foldCoreOperatorBody)
-}
-
-func foldCoreOperatorBody(body []Stmt) ([]Stmt, bool) {
-	changed := false
-	for _, s := range body {
-		l := asLine(s)
-		if l == nil || !strings.Contains(l.Text, "_StringBase.[](") {
-			continue
-		}
-		rewritten := rewriteStringIndexCalls(l.Text)
-		if rewritten != l.Text {
-			l.Text = rewritten
-			changed = true
-		}
-	}
-	return body, changed
-}
-
-func rewriteStringIndexCalls(text string) string {
-	searchFrom := 0
-	for searchFrom < len(text) {
-		rel := stringIndexRe.FindStringIndex(text[searchFrom:])
-		if rel == nil {
-			return text
-		}
-		loc0 := searchFrom + rel[0]
-		loc1 := searchFrom + rel[1]
-		codePrefix := CodePrefix(text)
-		if loc0 >= len(codePrefix) {
-			return text
-		}
-		if insideStringLiteral(codePrefix, loc0) {
-			searchFrom = loc1
-			continue
-		}
-		openParen := loc1 - 1
-		closeParen, ok := matchParen(text, openParen)
-		if !ok {
-			searchFrom = loc1
-			continue
-		}
-		args := splitArgList(text[openParen+1 : closeParen])
-		if len(args) != 2 {
-			searchFrom = loc1
-			continue
-		}
-		recv := strings.TrimSpace(args[0])
-		idx := strings.TrimSpace(args[1])
-		if recv == "" || idx == "" {
-			searchFrom = loc1
-			continue
-		}
-		recv = wrapForCompoundSubject(recv)
-		replacement := recv + "[" + idx + "]"
-		text = text[:loc0] + replacement + text[closeParen+1:]
-		searchFrom = loc0 + len(replacement)
-	}
-	return text
-}
-
-func insideStringLiteral(s string, pos int) bool {
-	for i := 0; i < pos && i < len(s); i++ {
-		if s[i] == '\'' || s[i] == '"' {
-			end := skipStringLiteral(s, i)
-			if pos <= end {
-				return true
-			}
-			i = end
-		}
-	}
-	return false
 }

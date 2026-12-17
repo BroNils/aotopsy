@@ -758,6 +758,10 @@ func (e *emitter) emitJump(blk *Block, ins Instr, indent, depth int) {
 			// calling convention too. Its stack arguments are this function's
 			// own incoming ones, which are not tracked as outgoing slots.
 			args := e.callArgs(va, isStubLikeCallee(name), nil)
+			if expr, okOp := formatCoreOperatorCall(name, args); okOp {
+				e.emit(indent, "return %s;", expr)
+				return
+			}
 			argsText := strings.Join(args, ", ")
 			e.emit(indent, "return %s(%s);", name, argsText)
 			return
