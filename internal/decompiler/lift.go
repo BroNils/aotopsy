@@ -2,6 +2,7 @@ package decompiler
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -935,6 +936,9 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) ir.Expr {
 		if ppOff, ok := parsePPOffsetExpr(fir, baseExpr); ok {
 			return poolOperandDispExpr(fir, s, ppOff)
 		}
+		if isTHRFieldNamed(baseExpr, "double_nan_address") {
+			return ir.DoubleConst(math.NaN())
+		}
 		if expr, ok := staticFieldExpr(fir, baseExpr, 0); ok {
 			return expr
 		}
@@ -951,6 +955,9 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) ir.Expr {
 			return &ir.Deref{Addr: baseExpr}
 		}
 		return fieldExpr(baseExpr, 0, dartFieldResolver(fir, s, base))
+	}
+	if op.memDisp == 0 && isTHRFieldNamed(baseExpr, "double_nan_address") {
+		return ir.DoubleConst(math.NaN())
 	}
 	if expr, ok := threadFieldExpr(fir, base, op.memDisp); ok {
 		return expr
@@ -1061,6 +1068,8 @@ func threadFieldExpr(fir *FuncIR, baseReg string, off int64) (ir.Expr, bool) {
 	}
 	var vt ir.ValType
 	switch {
+	case name == "isolate_group":
+		vt.VMKind = ir.VMObjIsolateGroup
 	case name == "field_table_values":
 		vt.VMKind = ir.VMObjFieldTable
 	case name == "shared_field_table_values":
@@ -1095,7 +1104,12 @@ func dartFieldResolver(fir *FuncIR, s *LiftState, baseReg string) func(int64, in
 				if off < 0 {
 					return ""
 				}
-				name, _, _ := vmObjFieldName(fir, baseVT, off+1)
+				byteOff := off + 1
+				if baseVT.VMKind == ir.VMObjIsolateGroup {
+					// IsolateGroup* is a raw C++ pointer (untagged), not a HeapObject.
+					byteOff = off
+				}
+				name, _, _ := vmObjFieldName(fir, baseVT, byteOff)
 				return name
 			}
 		}

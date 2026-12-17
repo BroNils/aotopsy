@@ -132,6 +132,10 @@ func TestCoreVMLayoutsMatchSDK(t *testing.T) {
 					checkField("TypeArguments_length_offset", l.TypeArgsLengthOff)
 					checkField("TypeArguments_hash_offset", l.TypeArgsHashOff)
 					checkField("TypeArguments_types_offset", l.TypeArgsTypesOff)
+
+					checkField("IsolateGroup_class_table_offset", l.IsolateGroupClassTableOff)
+					checkField("IsolateGroup_cached_class_table_table_offset", l.IsolateGroupCachedClassTableOff)
+					checkField("IsolateGroup_object_store_offset", l.IsolateGroupObjectStoreOff)
 				}
 				checkMode(false, uncompBlock)
 				if compBlock != "" {

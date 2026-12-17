@@ -59,6 +59,10 @@ type CoreVMLayout struct {
 	TypeArgsHashOff         int64 // TypeArguments::hash_offset()
 	TypeArgsTypesOff        int64 // TypeArguments::types_offset() (-1 on 2.10)
 	TypeArgsElemSize        int64 // 4 (compressed >= 2.14) / 8 (uncompressed)
+
+	IsolateGroupClassTableOff       int64 // IsolateGroup::class_table_offset() (2.19+)
+	IsolateGroupCachedClassTableOff int64 // IsolateGroup::cached_class_table_table_offset() (2.13+)
+	IsolateGroupObjectStoreOff      int64 // IsolateGroup::object_store_offset() (2.13+)
 }
 
 // CoreVMObjectLayout returns the 64-bit AOT Untagged* field offsets for
@@ -74,45 +78,53 @@ func CoreVMObjectLayout(dartVersion string, compressed bool) (CoreVMLayout, bool
 	compFields := compressed && snapshot.VersionAtLeast(dartVersion, "2.14.0")
 
 	l := CoreVMLayout{
-		ArrayTypeArgsOff:             8,
-		ArrayLengthOff:               16,
-		ArrayDataOff:                 24,
-		GrowableTypeArgsOff:          8,
-		GrowableLengthOff:            16,
-		GrowableDataOff:              24,
-		StringLengthOff:              8,
-		OneByteStringData:            16,
-		TwoByteStringData:            16,
-		LinkedHashTypeArgsOff:        8,
-		LinkedHashIndexOff:           16,
-		LinkedHashHashMaskOff:        24,
-		LinkedHashDataOff:            32,
-		LinkedHashUsedDataOff:        40,
-		LinkedHashDeletedKeysOff:     48,
-		PointerBaseDataOff:           -1,
-		TypedDataBaseLengthOff:       16,
-		TypedDataViewTypedDataOff:    -1,
-		TypedDataViewOffsetOff:       32,
-		MintValueOff:                 8,
-		DoubleValueOff:               8,
-		RecordShapeOff:               -1,
-		RecordElementsStartOff:       -1,
-		RecordFieldSize:              -1,
-		SuspendStatePCOff:            -1,
-		SuspendStateFuncDataOff:      -1,
-		SuspendStateThenCallbackOff:  -1,
-		SuspendStateErrorCallbackOff: -1,
-		AbstractTypeTTSEntryOff:      8,
-		AbstractTypeFlagsOff:         -1,
-		TypeArgumentsFieldOff:        32,
-		TypeArgsLengthOff:            16,
-		TypeArgsHashOff:              -1,
-		TypeArgsTypesOff:             -1,
-		TypeArgsElemSize:             8,
+		ArrayTypeArgsOff:                8,
+		ArrayLengthOff:                  16,
+		ArrayDataOff:                    24,
+		GrowableTypeArgsOff:             8,
+		GrowableLengthOff:               16,
+		GrowableDataOff:                 24,
+		StringLengthOff:                 8,
+		OneByteStringData:               16,
+		TwoByteStringData:               16,
+		LinkedHashTypeArgsOff:           8,
+		LinkedHashIndexOff:              16,
+		LinkedHashHashMaskOff:           24,
+		LinkedHashDataOff:               32,
+		LinkedHashUsedDataOff:           40,
+		LinkedHashDeletedKeysOff:        48,
+		PointerBaseDataOff:              -1,
+		TypedDataBaseLengthOff:          16,
+		TypedDataViewTypedDataOff:       -1,
+		TypedDataViewOffsetOff:          32,
+		MintValueOff:                    8,
+		DoubleValueOff:                  8,
+		RecordShapeOff:                  -1,
+		RecordElementsStartOff:          -1,
+		RecordFieldSize:                 -1,
+		SuspendStatePCOff:               -1,
+		SuspendStateFuncDataOff:         -1,
+		SuspendStateThenCallbackOff:     -1,
+		SuspendStateErrorCallbackOff:    -1,
+		AbstractTypeTTSEntryOff:         8,
+		AbstractTypeFlagsOff:            -1,
+		TypeArgumentsFieldOff:           32,
+		TypeArgsLengthOff:               16,
+		TypeArgsHashOff:                 -1,
+		TypeArgsTypesOff:                -1,
+		TypeArgsElemSize:                8,
+		IsolateGroupClassTableOff:       -1,
+		IsolateGroupCachedClassTableOff: -1,
+		IsolateGroupObjectStoreOff:      -1,
 	}
 
 	if snapshot.VersionAtLeast(dartVersion, "2.12.0") {
 		l.TypeArgsTypesOff = 40
+	}
+
+	if snapshot.VersionAtLeast(dartVersion, "2.13.0") {
+		l.IsolateGroupCachedClassTableOff = 32
+		l.IsolateGroupObjectStoreOff = 40
 	}
 
 	if compressed && dartVersion == "2.13.0" {
@@ -171,6 +183,9 @@ func CoreVMObjectLayout(dartVersion string, compressed bool) (CoreVMLayout, bool
 
 	if snapshot.VersionAtLeast(dartVersion, "2.19.0") {
 		l.AbstractTypeFlagsOff = 16
+		l.IsolateGroupClassTableOff = 16
+		l.IsolateGroupCachedClassTableOff = 24
+		l.IsolateGroupObjectStoreOff = 32
 		if compFields {
 			l.RecordElementsStartOff = 16
 			l.RecordFieldSize = 4

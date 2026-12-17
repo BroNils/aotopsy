@@ -382,13 +382,13 @@ func isCodePosition(s string, pos int) bool {
 }
 
 // ExtractIterVarFromCond extracts the iterator variable name from a condition
-// like "local_8 < 10" or "local_m8 != arg0".
+// like "local_8 < 10", "local_m8 != arg0", or "phi_b2_x1 < n".
 func ExtractIterVarFromCond(cond string) string {
 	for _, op := range []string{" < ", " <= ", " != ", " > ", " >= ", " == "} {
 		idx := strings.Index(cond, op)
 		if idx > 0 {
 			left := strings.TrimSpace(cond[:idx])
-			if strings.HasPrefix(left, "local_") {
+			if isSimpleIdent(left) && (strings.HasPrefix(left, "local_") || strings.HasPrefix(left, "phi_")) {
 				return left
 			}
 		}

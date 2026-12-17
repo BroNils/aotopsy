@@ -106,6 +106,123 @@ func assignTarget(l *Line) string {
 	return m[1]
 }
 
+// normalizeWhileTrueBreakStmt rewrites a `while (true)` whose very first
+// statement is a single-clause `if (cond) { break; }` into `while (!cond)`,
+// exposing counted loops to `forLoopRecoveryStmt` right after.
+func normalizeWhileTrueBreakStmt(body []Stmt) ([]Stmt, bool) {
+	changed := false
+	for _, s := range body {
+		c := asConstruct(s)
+		if c == nil || !c.isWhileTrue() || len(c.Clauses) != 1 {
+			continue
+		}
+		inner := c.body()
+		firstIdx := -1
+		for idx, st := range inner {
+			if isCode(st) {
+				firstIdx = idx
+				break
+			}
+		}
+		if firstIdx < 0 {
+			continue
+		}
+		guard := asConstruct(inner[firstIdx])
+		if guard == nil || !guard.isIf() || len(guard.Clauses) != 1 {
+			continue
+		}
+		// Require the guard body to be solely `break;` with no comments lost.
+		if len(guard.Clauses[0].Body) != 1 {
+			continue
+		}
+		bl := asLine(guard.Clauses[0].Body[0])
+		if bl == nil || bl.Text != "break;" {
+			continue
+		}
+		cond := guard.cond()
+		if cond == "" || cond == "true" {
+			continue
+		}
+		tree, ok := parseExpr(cond)
+		if !ok {
+			continue
+		}
+		var negTree Expr
+		switch n := tree.(type) {
+		case *Binary:
+			flipped, okFlip := negatedComparison[n.Op]
+			if !okFlip {
+				continue
+			}
+			// Ordered comparisons (<, <=, >, >=) invert NaN semantics when flipped:
+			// `if (NaN >= 10.0) break;` continues, while `while (NaN < 10.0)` exits.
+			if n.Op != "==" && n.Op != "!=" && (looksFloatExpr(n.L) || looksFloatExpr(n.R)) {
+				continue
+			}
+			negTree = &Binary{Op: flipped, L: n.L, R: n.R}
+		case *Unary:
+			if n.Op != "!" {
+				continue
+			}
+			negTree = n.X
+		default:
+			continue
+		}
+		negCond := printExpr(negTree)
+		if negCond == "" {
+			continue
+		}
+		c.Clauses[0].Header = "while (" + negCond + ") {"
+		newBody := make([]Stmt, 0, len(inner)-1)
+		newBody = append(newBody, inner[:firstIdx]...)
+		newBody = append(newBody, inner[firstIdx+1:]...)
+		c.Clauses[0].Body = newBody
+		changed = true
+	}
+	return body, changed
+}
+
+func looksFloatExpr(e Expr) bool {
+	switch n := e.(type) {
+	case *Atom:
+		t := strings.TrimSpace(n.Text)
+		if t == "double.nan" || t == "double.infinity" || t == "double.negativeInfinity" ||
+			strings.HasSuffix(t, ".toDouble()") {
+			return true
+		}
+		// Float literal (`10.0`, `3.14`, `1e5`) or FP register (`d0`, `s0`, `xmm0`).
+		if len(t) >= 3 && (t[0] >= '0' && t[0] <= '9') && strings.ContainsAny(t, ".eE") && !strings.HasPrefix(t, "0x") && !strings.HasPrefix(t, "0X") {
+			return true
+		}
+		if strings.HasPrefix(t, "xmm") && len(t) > 3 && isAllDigitsStmt(t[3:]) {
+			return true
+		}
+		if len(t) >= 2 && (t[0] == 'd' || t[0] == 's') && isAllDigitsStmt(t[1:]) {
+			return true
+		}
+		return false
+	case *Unary:
+		return looksFloatExpr(n.X)
+	case *Binary:
+		return n.Op == "/" || looksFloatExpr(n.L) || looksFloatExpr(n.R)
+	case *Paren:
+		return looksFloatExpr(n.X)
+	}
+	return false
+}
+
+func isAllDigitsStmt(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // forLoopRecoveryStmt rewrites a counted while-loop into a for-loop:
 //
 //	v = 0;

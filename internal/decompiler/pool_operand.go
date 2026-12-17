@@ -142,6 +142,39 @@ func poolDisplayToExpr(display string, poolIdx int) ir.Expr {
 		vt.NonNull = true
 		return ir.PoolObjConst(d, poolIdx, vt)
 	}
+	if fnName, ok := strings.CutPrefix(d, "Closure: "); ok && fnName != "" {
+		vt := poolVT
+		vt.Repr = ir.ReprTaggedPtr
+		vt.VMKind = ir.VMObjClosure
+		vt.NonNull = true
+		clean := cleanCalleeName(fnName)
+		if parent, isAnon := strings.CutSuffix(clean, ".<anonymous closure>"); isAnon && parent != "" {
+			clean = "closure(" + parent + ")"
+		}
+		return ir.PoolObjConst(clean, poolIdx, vt)
+	}
+	if enumVal, ok := strings.CutPrefix(d, "Enum: "); ok && enumVal != "" {
+		vt := poolVT
+		vt.Repr = ir.ReprTaggedPtr
+		vt.NonNull = true
+		return ir.PoolObjConst(enumVal, poolIdx, vt)
+	}
+	if instSpec, ok := strings.CutPrefix(d, "Instance: "); ok && instSpec != "" {
+		vt := poolVT
+		vt.Repr = ir.ReprTaggedPtr
+		vt.NonNull = true
+		if strings.HasSuffix(instSpec, "()") {
+			return ir.PoolObjConst("const "+instSpec, poolIdx, vt)
+		}
+		return ir.PoolObjConst("constInstance("+instSpec+")", poolIdx, vt)
+	}
+	if strings.HasPrefix(d, "const [") && strings.HasSuffix(d, "]") {
+		vt := poolVT
+		vt.Repr = ir.ReprTaggedPtr
+		vt.VMKind = ir.VMObjArray
+		vt.NonNull = true
+		return ir.PoolObjConst(escapeDartDollarsInConstList(d), poolIdx, vt)
+	}
 	vt := poolVT
 	vt.Repr = ir.ReprTaggedPtr
 	vt.NonNull = true
@@ -178,6 +211,43 @@ func escapeDartLiteralDollars(s string) string {
 	backslashes := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if c == '$' && backslashes%2 == 0 {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+		if c == '\\' {
+			backslashes++
+		} else {
+			backslashes = 0
+		}
+	}
+	return b.String()
+}
+
+func escapeDartDollarsInConstList(s string) string {
+	if !strings.ContainsRune(s, '$') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	inStr := false
+	backslashes := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !inStr {
+			if c == '"' {
+				inStr = true
+				backslashes = 0
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if c == '"' && backslashes%2 == 0 {
+			inStr = false
+			backslashes = 0
+			b.WriteByte(c)
+			continue
+		}
 		if c == '$' && backslashes%2 == 0 {
 			b.WriteByte('\\')
 		}

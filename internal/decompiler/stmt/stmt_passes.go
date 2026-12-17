@@ -29,6 +29,7 @@ func CompactTree(stmts []Stmt) ([]Stmt, bool) {
 			unwrapDeadWhileTrueStmt,
 			collapseIfElseReturnStmt,
 			mergeGuardsStmt,
+			normalizeWhileTrueBreakStmt,
 			forLoopRecoveryStmt,
 			deadStoreEliminationStmt,
 		} {

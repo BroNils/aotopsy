@@ -50,6 +50,7 @@ const (
 	VMObjTypeArguments
 	VMObjSubtypeTestCache
 	VMObjThread
+	VMObjIsolateGroup
 	VMObjFieldTable
 	VMObjSharedFieldTable
 	VMObjCode

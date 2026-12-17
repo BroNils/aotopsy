@@ -273,6 +273,21 @@ func vmObjFieldName(fir *FuncIR, baseVT ir.ValType, byteOff int64) (name string,
 		}
 		return "", ir.VMObjNone, false
 
+	case ir.VMObjIsolateGroup:
+		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", ir.VMObjNone, false
+		}
+		switch {
+		case core.IsolateGroupClassTableOff >= 0 && byteOff == core.IsolateGroupClassTableOff:
+			return "classTable", ir.VMObjNone, false
+		case core.IsolateGroupCachedClassTableOff >= 0 && byteOff == core.IsolateGroupCachedClassTableOff:
+			return "cachedClassTable", ir.VMObjNone, false
+		case core.IsolateGroupObjectStoreOff >= 0 && byteOff == core.IsolateGroupObjectStoreOff:
+			return "objectStore", ir.VMObjNone, false
+		}
+		return "", ir.VMObjNone, false
+
 	case ir.VMObjContext:
 		ctx, ok := sdk.ContextObjectLayout(fir.DartVersion, fir.CompressedPointers)
 		if !ok {

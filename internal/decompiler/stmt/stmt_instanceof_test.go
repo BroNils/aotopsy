@@ -369,3 +369,61 @@ func TestM5ReviewSoundnessRegressions(t *testing.T) {
 		t.Errorf("misparsed lower-precedence `a || b is int`:\n%s", strings.Join(PrintStmts(tree5), "\n"))
 	}
 }
+
+func TestNormalizeWhileTrueBreakStmt(t *testing.T) {
+	inFor := strings.Join([]string{
+		"void f(dynamic n) {",
+		"  phi_b1_x1 = 0;",
+		"  while (true) {",
+		"    if (phi_b1_x1 >= n) {",
+		"      break;",
+		"    }",
+		"    work(phi_b1_x1);",
+		"    phi_b1_x1 = phi_b1_x1 + 1;",
+		"  }",
+		"}",
+	}, "\n")
+	tree := ParseStmts(strings.Split(inFor, "\n"))
+	tree, ch := CompactTree(tree)
+	if !ch {
+		t.Fatal("expected while(true){if(phi>=n){break;}} to fold into for-loop")
+	}
+	got := strings.Join(PrintStmts(tree), "\n")
+	if !strings.Contains(got, "for (phi_b1_x1 = 0; phi_b1_x1 < n; phi_b1_x1 = phi_b1_x1 + 1) {") {
+		t.Errorf("expected for-loop recovery, got:\n%s", got)
+	}
+
+	inCompound := strings.Join([]string{
+		"void g(dynamic a, dynamic b) {",
+		"  while (true) {",
+		"    if (a || b) {",
+		"      break;",
+		"    }",
+		"    work();",
+		"  }",
+		"}",
+	}, "\n")
+	tree2 := ParseStmts(strings.Split(inCompound, "\n"))
+	tree2, _ = CompactTree(tree2)
+	got2 := strings.Join(PrintStmts(tree2), "\n")
+	if !strings.Contains(got2, "while (true) {") {
+		t.Errorf("compound break guard should stay while (true), got:\n%s", got2)
+	}
+
+	inFloat := strings.Join([]string{
+		"void h(dynamic d0) {",
+		"  while (true) {",
+		"    if (d0 >= 10.0) {",
+		"      break;",
+		"    }",
+		"    work();",
+		"  }",
+		"}",
+	}, "\n")
+	tree3 := ParseStmts(strings.Split(inFloat, "\n"))
+	tree3, _ = CompactTree(tree3)
+	got3 := strings.Join(PrintStmts(tree3), "\n")
+	if !strings.Contains(got3, "while (true) {") {
+		t.Errorf("float ordered break guard must not be flipped (NaN semantics), got:\n%s", got3)
+	}
+}

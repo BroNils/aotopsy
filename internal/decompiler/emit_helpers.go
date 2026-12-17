@@ -18,7 +18,11 @@ func (e *emitter) emitLoadPool(ins Instr) {
 	}
 	if e.pool != nil && ins.PoolIndex >= 0 {
 		if disp, ok := e.pool(ins.PoolIndex); ok {
-			e.state.setRegFull(dst, poolExprWithMeta(e.fir, disp, ins.PoolIndex))
+			expr := poolExprWithMeta(e.fir, disp, ins.PoolIndex)
+			if fp, fp32 := isFPReg(dst); fp {
+				expr = reinterpretIntConstAsFloat(expr, fp32)
+			}
+			e.state.setRegFull(dst, expr)
 			return
 		}
 	}

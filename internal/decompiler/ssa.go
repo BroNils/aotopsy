@@ -108,7 +108,11 @@ func applyLoadPoolState(fir *FuncIR, s *LiftState, ins Instr, pool PoolLookup) {
 	dst := ins.Target
 	if pool != nil && ins.PoolIndex >= 0 {
 		if disp, ok := pool(ins.PoolIndex); ok {
-			s.setRegFull(dst, poolExprWithMeta(fir, disp, ins.PoolIndex))
+			expr := poolExprWithMeta(fir, disp, ins.PoolIndex)
+			if fp, fp32 := isFPReg(dst); fp {
+				expr = reinterpretIntConstAsFloat(expr, fp32)
+			}
+			s.setRegFull(dst, expr)
 			return
 		}
 	}

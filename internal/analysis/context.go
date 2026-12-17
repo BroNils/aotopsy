@@ -566,11 +566,7 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 			if ci.ClassID <= 0 || ci.NameRefID < 0 {
 				continue
 			}
-			s, ok := pl.StringForRef(ci.NameRefID)
-			if !ok {
-				s, ok = pl.VmRefToStr[ci.NameRefID]
-			}
-			if ok && s != "" {
+			if s, ok := pl.VmRefToStr[ci.NameRefID]; ok && s != "" {
 				cidNames[int(ci.ClassID)] = s
 			}
 		}

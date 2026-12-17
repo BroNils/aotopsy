@@ -2,10 +2,12 @@ package naming
 
 import (
 	"fmt"
+	"strings"
 
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
+	"aotopsy/internal/strutil"
 	"aotopsy/internal/vmtables"
 )
 
@@ -207,6 +209,15 @@ type PoolLookups struct {
 	// all identical). Implicit closures (tear-offs) are absent from this map
 	// by construction, so they keep their single, un-doubled name.
 	ClosureParents map[int]string
+
+	// M6 rich pool-constant resolution maps (built once from parsed clusters).
+	ClosureFuncByRef map[int]int
+	ClassNameByCID   map[int]string
+	EnumCIDs         map[int]bool
+	HasEnumBase      bool // true when dart:core._Enum is present (Dart >= 2.17)
+	InstanceByRef    map[int]*cluster.InstanceInfo
+	ArrayByRef       map[int]*cluster.ArrayInfo
+	MintValues       map[int]int64
 }
 
 // BuildPoolLookups builds the lookup maps from a fill result.
@@ -227,16 +238,22 @@ type PoolLookups struct {
 // scalar there, not a ref) silently switched TTS naming on for that version.
 func BuildPoolLookups(result *cluster.Result, ct *snapshot.CIDTable, vmResult *cluster.Result, codeIndexOneBased bool, firstEntryWithCode int, dartVersion string) *PoolLookups {
 	l := &PoolLookups{
-		RefToStr:        make(map[int]string),
-		RefToNamed:      make(map[int]*cluster.NamedObject),
-		RefCID:          make(map[int]int),
-		CodeRefDisplay:  make(map[int]string),
-		VmRefToStr:      make(map[int]string),
-		VmRefCID:        make(map[int]int),
-		VmRefToNamed:    make(map[int]*cluster.NamedObject),
-		CT:              ct,
-		BaseObjLimit:    int(result.Header.NumBaseObjects) + 1,
-		BaseObjectNames: snapshot.BaseObjectNames(dartVersion),
+		RefToStr:         make(map[int]string),
+		RefToNamed:       make(map[int]*cluster.NamedObject),
+		RefCID:           make(map[int]int),
+		CodeRefDisplay:   make(map[int]string),
+		VmRefToStr:       make(map[int]string),
+		VmRefCID:         make(map[int]int),
+		VmRefToNamed:     make(map[int]*cluster.NamedObject),
+		CT:               ct,
+		BaseObjLimit:     int(result.Header.NumBaseObjects) + 1,
+		BaseObjectNames:  snapshot.BaseObjectNames(dartVersion),
+		ClosureFuncByRef: make(map[int]int, len(result.Closures)),
+		ClassNameByCID:   make(map[int]string, len(result.Classes)),
+		EnumCIDs:         make(map[int]bool),
+		InstanceByRef:    make(map[int]*cluster.InstanceInfo, len(result.Instances)),
+		ArrayByRef:       make(map[int]*cluster.ArrayInfo, len(result.Arrays)),
+		MintValues:       result.MintValues,
 	}
 
 	for _, ps := range result.Strings {
@@ -264,6 +281,77 @@ func BuildPoolLookups(result *cluster.Result, ct *snapshot.CIDTable, vmResult *c
 		for _, cm := range vmResult.Clusters {
 			for ref := cm.StartRef; ref < cm.StopRef; ref++ {
 				l.VmRefCID[ref] = cm.CID
+			}
+		}
+	}
+
+	for _, clo := range result.Closures {
+		if clo.RefID > cluster.RefNull && clo.FunctionRef > cluster.RefNull {
+			l.ClosureFuncByRef[clo.RefID] = clo.FunctionRef
+		}
+	}
+	for i := range result.Instances {
+		inst := &result.Instances[i]
+		if inst.RefID > cluster.RefNull {
+			l.InstanceByRef[inst.RefID] = inst
+		}
+	}
+	for i := range result.Arrays {
+		arr := &result.Arrays[i]
+		if arr.RefID > cluster.RefNull {
+			l.ArrayByRef[arr.RefID] = arr
+		}
+	}
+	enumBaseCID := 0
+	isCoreEnum := func(clean string, libRef int, isVM bool) bool {
+		if clean != "_Enum" {
+			return false
+		}
+		if libRef <= cluster.RefNull {
+			return isVM
+		}
+		if isVM {
+			return l.ResolveVMObjectName(libRef) == "dart:core"
+		}
+		return l.ResolveObjectName(libRef) == "dart:core"
+	}
+	if vmResult != nil {
+		for _, ci := range vmResult.Classes {
+			if ci.ClassID <= 0 || ci.NameRefID < 0 {
+				continue
+			}
+			if s, ok := l.VmRefToStr[ci.NameRefID]; ok && s != "" {
+				clean := strutil.ScrubDartPrivateKeys(s)
+				l.ClassNameByCID[int(ci.ClassID)] = clean
+				if isCoreEnum(clean, ci.LibraryRefID, true) {
+					enumBaseCID = int(ci.ClassID)
+				}
+			}
+		}
+	}
+	for _, ci := range result.Classes {
+		if ci.ClassID <= 0 || ci.NameRefID < 0 {
+			continue
+		}
+		if s, ok := l.StringForRef(ci.NameRefID); ok && s != "" {
+			clean := strutil.ScrubDartPrivateKeys(s)
+			l.ClassNameByCID[int(ci.ClassID)] = clean
+			if isCoreEnum(clean, ci.LibraryRefID, false) {
+				enumBaseCID = int(ci.ClassID)
+			}
+		}
+	}
+	if enumBaseCID > 0 {
+		l.HasEnumBase = true
+	}
+	if enumBaseCID > 0 && len(result.Instances) > 0 {
+		h := cluster.NewClassHierarchy(result, vmResult)
+		if h.Unresolved == 0 {
+			for _, ci := range result.Classes {
+				cid := int(ci.ClassID)
+				if cid > 0 && cid != enumBaseCID && !ci.IsAbstract() && h.IsSubclassOrImplementor(cid, enumBaseCID) {
+					l.EnumCIDs[cid] = true
+				}
 			}
 		}
 	}
@@ -1050,10 +1138,19 @@ func ResolvePoolDisplay(pool []cluster.PoolEntry, l *PoolLookups) map[int]string
 			} else if args := l.TypeArgumentNames[pe.RefID]; args != "" {
 				// A bare TypeArguments object: render the list it holds.
 				display[pe.Index] = "TypeArgs: " + args
+			} else if fnRef, ok := l.ClosureFuncByRef[pe.RefID]; ok {
+				if fnName := l.FunctionDisplayName(fnRef); fnName != "" && fnName != "<anonymous closure>" {
+					display[pe.Index] = "Closure: " + fnName
+				} else {
+					display[pe.Index] = "<Closure>"
+				}
 			} else if cidNum, ok := l.RefCID[pe.RefID]; ok {
-				cidName := cluster.CidNameV(cidNum, l.CT)
-				if cidName != "" {
+				if s, okArr := l.resolveSmallImmutableArray(pe.RefID, cidNum); okArr {
+					display[pe.Index] = s
+				} else if cidName := cluster.CidNameV(cidNum, l.CT); cidName != "" {
 					display[pe.Index] = fmt.Sprintf("<%s>", cidName)
+				} else if s, okInst := l.resolveConstInstance(pe.RefID, cidNum); okInst {
+					display[pe.Index] = s
 				} else {
 					display[pe.Index] = fmt.Sprintf("<Instance_%d>", cidNum)
 				}
@@ -1124,7 +1221,161 @@ func ResolvePoolDisplay(pool []cluster.PoolEntry, l *PoolLookups) map[int]string
 			// here; float interpretation belongs in the decompiler's FP-load
 			// operand path where the type is actually known.
 			display[pe.Index] = fmt.Sprintf("0x%x", pe.Imm)
+		case cluster.PoolEmpty, cluster.PoolNative:
+			switch pe.SnapshotBehavior {
+			case cluster.PoolResetToBootstrapNative:
+				display[pe.Index] = "CallBootstrapNative"
+			case cluster.PoolResetToSwitchableCallMiss:
+				display[pe.Index] = "SwitchableCallMiss"
+			case cluster.PoolSetToZero:
+				display[pe.Index] = "0"
+			}
 		}
 	}
 	return display
+}
+
+func isSimplePoolIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+		} else if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *PoolLookups) resolveEnumValue(refID, cidNum int, clsName string) (string, bool) {
+	inst, ok := l.InstanceByRef[refID]
+	if !ok || inst == nil || len(inst.Fields) == 0 {
+		return "", false
+	}
+	// Plain Dart enum (`index` + `_name`): 2 slots uncompressed (or boxed index
+	// under compressed pointers), or 3 compressed slots with 1 tagged ref when
+	// `index` is an unboxed 64-bit int occupying two 4-byte slots.
+	isPlainEnumLayout := inst.NumFieldSlots == 2 || (inst.NumFieldSlots == 3 && len(inst.Fields) == 1)
+	if l.EnumCIDs[cidNum] {
+		if isPlainEnumLayout {
+			var foundStr string
+			strCount := 0
+			for _, f := range inst.Fields {
+				if s, okS := l.StringForRef(f.Ref); okS && s != "" {
+					foundStr = s
+					strCount++
+				}
+			}
+			if strCount == 1 && isSimplePoolIdent(foundStr) {
+				return clsName + "." + foundStr, true
+			}
+			return "", false
+		}
+		// Enhanced Dart 2.17+ enum (`class E extends _Enum` with extra fields):
+		// `_Enum` declares `final int index; final String _name;` first, so
+		// `_name` is Fields[0] when `index` is unboxed, or Fields[1] when
+		// `index` is a boxed Smi/Mint (Fields[0] is non-String).
+		if inst.NumFieldSlots > 2 {
+			if s, okS := l.StringForRef(inst.Fields[0].Ref); okS && isSimplePoolIdent(s) {
+				return clsName + "." + s, true
+			}
+			if len(inst.Fields) >= 2 {
+				if _, isStr0 := l.StringForRef(inst.Fields[0].Ref); !isStr0 {
+					if s, okS := l.StringForRef(inst.Fields[1].Ref); okS && isSimplePoolIdent(s) {
+						return clsName + "." + s, true
+					}
+				}
+			}
+		}
+		return "", false
+	}
+	// Dart 2.10..2.16 pre-`_Enum` snapshots have no `dart:core._Enum` base class;
+	// enums store `_name` as `"ClassName.value"`. Gate strictly on `!HasEnumBase`
+	// so 2.17+ non-enum classes with a `"ClassName.x"` string field are never
+	// misclassified as enums.
+	if !l.HasEnumBase && isPlainEnumLayout {
+		var foundStr string
+		strCount := 0
+		for _, f := range inst.Fields {
+			if s, okS := l.StringForRef(f.Ref); okS && s != "" {
+				foundStr = s
+				strCount++
+			}
+		}
+		if strCount == 1 {
+			if suffix, okP := strings.CutPrefix(foundStr, clsName+"."); okP && isSimplePoolIdent(suffix) {
+				return foundStr, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (l *PoolLookups) resolveConstInstance(refID, cidNum int) (string, bool) {
+	clsName := l.ClassNameByCID[cidNum]
+	if clsName == "" || strings.ContainsAny(clsName, " \t\r\n&") {
+		return "", false
+	}
+	if enumVal, okE := l.resolveEnumValue(refID, cidNum, clsName); okE {
+		return "Enum: " + enumVal, true
+	}
+	if inst, ok := l.InstanceByRef[refID]; ok && inst != nil && inst.NumFieldSlots == 0 {
+		return "Instance: " + clsName + "()", true
+	}
+	return "Instance: " + clsName, true
+}
+
+func (l *PoolLookups) resolvePoolElem(refID int) (string, bool) {
+	if refID == cluster.RefNull {
+		return "null", true
+	}
+	if name := l.baseObjectName(refID); name == "null" || name == "true" || name == "false" {
+		return name, true
+	}
+	if v, ok := l.MintValues[refID]; ok {
+		return fmt.Sprintf("%d", v), true
+	}
+	if s, ok := l.StringForRef(refID); ok {
+		return fmt.Sprintf("%q", s), true
+	}
+	if cidNum, ok := l.RefCID[refID]; ok && cluster.CidNameV(cidNum, l.CT) == "" {
+		if clsName := l.ClassNameByCID[cidNum]; clsName != "" && !strings.ContainsAny(clsName, " \t\r\n&") {
+			if enumVal, okE := l.resolveEnumValue(refID, cidNum, clsName); okE {
+				return enumVal, true
+			}
+			if inst, okI := l.InstanceByRef[refID]; okI && inst != nil && inst.NumFieldSlots == 0 {
+				return clsName + "()", true
+			}
+		}
+	}
+	return "", false
+}
+
+func (l *PoolLookups) resolveSmallImmutableArray(refID, cidNum int) (string, bool) {
+	if l.CT == nil || cidNum != l.CT.ImmutableArray {
+		return "", false
+	}
+	arr, ok := l.ArrayByRef[refID]
+	if !ok || arr == nil || len(arr.ElementRefIDs) > 8 {
+		return "", false
+	}
+	if len(arr.ElementRefIDs) == 0 {
+		return "const []", true
+	}
+	elems := make([]string, 0, len(arr.ElementRefIDs))
+	for _, elemRef := range arr.ElementRefIDs {
+		s, okE := l.resolvePoolElem(elemRef)
+		if !okE {
+			return "", false
+		}
+		elems = append(elems, s)
+	}
+	return "const [" + strings.Join(elems, ", ") + "]", true
 }

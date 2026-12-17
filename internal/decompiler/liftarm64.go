@@ -434,7 +434,11 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 				}
 			}
 			baseVT := memBaseValType(s, ops[1])
-			s.setRegFull(dst, operandExpr(fir, s, ops[1]))
+			val := operandExpr(fir, s, ops[1])
+			if fp, fp32 := isFPReg(dst); fp {
+				val = reinterpretIntConstAsFloat(val, fp32)
+			}
+			s.setRegFull(dst, val)
 			propagateLoadedFieldClass(fir, s, dst, ops[1], baseVT)
 		}
 		return "", false, true
