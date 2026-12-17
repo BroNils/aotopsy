@@ -48,8 +48,15 @@ import (
 // element must block the fold), every piece survives being evaluated at the call
 // (pieceSurvivesMove), and -- when AllocateArray still shows its length -- the
 // length agrees (n, or 2n for a Smi-tagged immediate).
+type elemStore struct {
+	isIndex bool // true for V[k] = val, false for byte-offset V.fN / *((V + N)) / V.fN.f0
+	num     int
+	val     string
+}
+
 var (
 	allocArrayDeclRe = regexp.MustCompile(`^(?:final\s+)?([A-Za-z_]\w*)\s*=\s*AllocateArray\(`)
+	elemIndexStoreRe = regexp.MustCompile(`^([A-Za-z_]\w*)\[(\d+)\]\s*=\s*(.+);$`)
 	elemStoreRe      = regexp.MustCompile(`^([A-Za-z_]\w*)\.f(\d+)\s*=\s*(.+);$`)
 	rawElemStoreRe   = regexp.MustCompile(`^\*\(\(([A-Za-z_]\w*) \+ (\d+)\)\) = (.+);$`)
 	// `V.fN.f0 = e;` is how the emitter prints a store through the computed
@@ -63,7 +70,7 @@ var (
 
 // parseAllocArray parses `[final ]V = AllocateArray(args)[..fN = e]...;`.
 // It returns the variable, the top-level args, and the cascade stores in order.
-func parseAllocArray(text string) (v string, args []string, offs []int, vals []string, ok bool) {
+func parseAllocArray(text string) (v string, args []string, stores []elemStore, ok bool) {
 	m := allocArrayDeclRe.FindStringSubmatchIndex(text)
 	if m == nil || !strings.HasSuffix(text, ";") {
 		return
@@ -72,35 +79,45 @@ func parseAllocArray(text string) (v string, args []string, offs []int, vals []s
 	open := m[1] - 1
 	closeIdx, balanced := matchParen(text, open)
 	if !balanced {
-		return "", nil, nil, nil, false
+		return "", nil, nil, false
 	}
 	args = splitInterpolationParts(text[open+1 : closeIdx])
 	rest := strings.TrimSuffix(text[closeIdx+1:], ";")
 	if rest == "" {
-		return v, args, nil, nil, true
+		return v, args, nil, true
 	}
 	if !strings.HasPrefix(rest, "..f") {
-		return "", nil, nil, nil, false
+		return "", nil, nil, false
 	}
 	locs := cascadeStoreRe.FindAllStringSubmatchIndex(rest, -1)
 	for i, l := range locs {
 		off, err := strconv.Atoi(rest[l[2]:l[3]])
 		if err != nil {
-			return "", nil, nil, nil, false
+			return "", nil, nil, false
 		}
 		end := len(rest)
 		if i+1 < len(locs) {
 			end = locs[i+1][0]
 		}
-		offs = append(offs, off)
-		vals = append(vals, strings.TrimSpace(rest[l[1]:end]))
+		stores = append(stores, elemStore{
+			isIndex: false,
+			num:     off,
+			val:     strings.TrimSpace(rest[l[1]:end]),
+		})
 	}
-	return v, args, offs, vals, true
+	return v, args, stores, true
 }
 
 // parseElemStore recognises an element store into any of the names that refer
-// to the array: `N.fK = e;`, `*((N + K)) = e;`, `N.fK.f0 = e;`.
-func parseElemStore(t string, names map[string]bool) (off int, val string, ok bool) {
+// to the array: `N[k] = e;`, `N.fK = e;`, `*((N + K)) = e;`, `N.fK.f0 = e;`.
+func parseElemStore(t string, names map[string]bool) (elemStore, bool) {
+	if m := elemIndexStoreRe.FindStringSubmatch(t); m != nil && names[m[1]] {
+		n, err := strconv.Atoi(m[2])
+		if err != nil {
+			return elemStore{}, false
+		}
+		return elemStore{isIndex: true, num: n, val: strings.TrimSpace(m[3])}, true
+	}
 	for _, re := range []*regexp.Regexp{elemStoreRe, rawElemStoreRe, derefElemStoreRe} {
 		m := re.FindStringSubmatch(t)
 		if m == nil || !names[m[1]] {
@@ -108,11 +125,11 @@ func parseElemStore(t string, names map[string]bool) (off int, val string, ok bo
 		}
 		n, err := strconv.Atoi(m[2])
 		if err != nil {
-			return 0, "", false
+			return elemStore{}, false
 		}
-		return n, strings.TrimSpace(m[3]), true
+		return elemStore{isIndex: false, num: n, val: strings.TrimSpace(m[3])}, true
 	}
-	return 0, "", false
+	return elemStore{}, false
 }
 
 // stripCompressedMask removes the 32-bit zero-extension of a compressed object
@@ -192,30 +209,52 @@ func isMemoryStore(t string) bool {
 	return strings.HasPrefix(t, "*") || memoryStoreRe.MatchString(t) && strings.Contains(t, "=")
 }
 
-func elementIndices(offs []int) ([]int, bool) {
-	if len(offs) == 0 {
+func elementIndices(stores []elemStore) ([]int, bool) {
+	if len(stores) == 0 {
 		return nil, false
 	}
-	var base, stride int
-	switch {
-	case offs[0] == 23:
-		base, stride = 23, 8
-	case offs[0] == 15:
-		base, stride = 15, 4
-	default:
-		return nil, false
-	}
-	idx := make([]int, len(offs))
-	for i, o := range offs {
-		if (o-base) < 0 || (o-base)%stride != 0 {
-			return nil, false
-		}
-		idx[i] = (o - base) / stride
-		if idx[i] != i { // exactly 0..n-1, in order
-			return nil, false
+	hasByteOff := false
+	for _, st := range stores {
+		if !st.isIndex {
+			hasByteOff = true
+			break
 		}
 	}
-	return idx, true
+	if !hasByteOff {
+		idx := make([]int, len(stores))
+		for i, st := range stores {
+			if st.num != i { // exactly 0..n-1, in order
+				return nil, false
+			}
+			idx[i] = i
+		}
+		return idx, true
+	}
+	// Try both SDK Array layouts: compressed (15 + 4*i) and uncompressed (23 + 8*i).
+	// For every i >= 0, 15 + 4*i != 23 + 8*i, so at most one layout can match.
+	for _, layout := range [][2]int{{15, 4}, {23, 8}} {
+		base, stride := layout[0], layout[1]
+		ok := true
+		for i, st := range stores {
+			if st.isIndex {
+				if st.num != i {
+					ok = false
+					break
+				}
+			} else if st.num != base+i*stride {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			idx := make([]int, len(stores))
+			for i := range idx {
+				idx[i] = i
+			}
+			return idx, true
+		}
+	}
+	return nil, false
 }
 
 // FoldInterpolationArrayStmt rebuilds string templates from the array element
@@ -231,7 +270,7 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 		if decl == nil {
 			continue
 		}
-		v, args, offs, vals, ok := parseAllocArray(decl.Text)
+		v, args, stores, ok := parseAllocArray(decl.Text)
 		if !ok {
 			continue
 		}
@@ -240,7 +279,7 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 		drop := map[int]bool{i: true}
 		callIdx := -1
 		aliasVar := ""
-		storeAt := make([]int, len(offs)) // body index of each piece's store (decl cascade = i)
+		storeAt := make([]int, len(stores)) // body index of each piece's store (decl cascade = i)
 		for k := range storeAt {
 			storeAt[k] = i
 		}
@@ -266,9 +305,8 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 			if t == "" || strings.HasPrefix(t, "//") || LabelDeclRe.MatchString(t) {
 				continue
 			}
-			if off, val, ok := parseElemStore(t, names); ok && !inlinePush {
-				offs = append(offs, off)
-				vals = append(vals, val)
+			if st, ok := parseElemStore(t, names); ok && !inlinePush {
+				stores = append(stores, st)
 				storeAt = append(storeAt, j)
 				drop[j] = true
 				prevPush = false
@@ -276,7 +314,7 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 			}
 			if !inlinePush {
 				// `local_mN = V;` copies the array into a frame slot.
-				if m := aliasCopyRe.FindStringSubmatch(t); m != nil && m[2] == v && aliasVar == "" && len(offs) == len(storeAt) && strings.HasPrefix(m[1], "local_") {
+				if m := aliasCopyRe.FindStringSubmatch(t); m != nil && m[2] == v && aliasVar == "" && len(stores) == len(storeAt) && strings.HasPrefix(m[1], "local_") {
 					aliasVar = m[1]
 					names[aliasVar] = true
 					drop[j] = true
@@ -340,10 +378,10 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 		if inlinePush && len(others) > 0 {
 			continue // the call must directly follow the pushed array
 		}
-		if _, ok := elementIndices(offs); !ok {
+		if _, ok := elementIndices(stores); !ok {
 			continue
 		}
-		n := len(offs)
+		n := len(stores)
 		if len(args) >= 2 { // the length is still shown: it must agree
 			if length, err := strconv.Atoi(strings.TrimSpace(args[1])); err == nil && length != n && length != 2*n {
 				continue
@@ -351,8 +389,8 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 		}
 		pieces := make([]string, n)
 		pure := true
-		for k, val := range vals {
-			pieces[k] = stripCompressedMask(val)
+		for k, st := range stores {
+			pieces[k] = stripCompressedMask(st.val)
 			if !pieceSurvivesMove(pieces[k], storeAt[k], others, body) {
 				pure = false
 				break

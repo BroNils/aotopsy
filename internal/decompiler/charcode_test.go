@@ -32,8 +32,8 @@ func TestOneCharSymbolLoadIsFromCharCode(t *testing.T) {
 	for _, c := range []struct{ arch, got, code string }{
 		// x4 is ARGS_DESC_REG, seeded `argsDesc` at entry; this snippet is
 		// cut out of the loop, where it holds the string.
-		{"arm64", a64, "(argsDesc + x5).f15"},
-		{"x64", x64, "*(rdx + r8 + 15)"},
+		{"arm64", a64, "argsDesc[x5]"},
+		{"x64", x64, "rdx[r8]"},
 	} {
 		wantIn(t, c.arch, c.got, "return String.fromCharCode("+c.code+");")
 		if strings.Contains(c.got, "predefined_symbols_address") {

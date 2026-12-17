@@ -275,7 +275,7 @@ func TestAllocVMObjStubVariants(t *testing.T) {
 		{"AllocateClosureTAGeneric", vmObjClosure},
 		{"new _Closure", vmObjClosure},
 		{"stub _iso_stub_AllocationStub__Closure", vmObjClosure},
-		{"AllocateArray", vmObjNone},
+		{"AllocateArray", vmObjArray},
 		{"AllocateObject", vmObjNone},
 	}
 	for _, tc := range cases {

@@ -23,7 +23,12 @@ func TestRegisterOffsetLoadKeepsItsIndex(t *testing.T) {
 		0x48, 0x8B, 0x44, 0x8A, 0x17, // mov rax, [rdx+4*rcx+0x17]
 		0xC3, // ret
 	})
-	wantIn(t, "x64 SIB", got, "return *(rdx + (rcx << 2) + 23);")
+	wantIn(t, "x64 SIB (TypedData disp 0x17)", got, "return rdx[rcx];")
+	got = emitX64(t, "3.9.2", 0x1000, []byte{
+		0x48, 0x8B, 0x44, 0x8A, 0x20, // mov rax, [rdx+4*rcx+0x20]
+		0xC3, // ret
+	})
+	wantIn(t, "x64 SIB (non-container disp 0x20)", got, "return *(rdx + (rcx << 2) + 32);")
 }
 
 // LEA computes an address; it printed a field read (`rbx.m60`, the x64

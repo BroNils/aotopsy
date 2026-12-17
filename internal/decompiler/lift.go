@@ -914,6 +914,9 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 		if expr, ok := staticFieldIndexedExpr(fir, s, base, idx, op.memDisp); ok {
 			return expr
 		}
+		if expr, ok := foldIndexedMemExpr(fir, s, tok); ok {
+			return expr
+		}
 		return "*" + addressExpr(fir, s, tok)
 	}
 	baseExpr := s.lookupReg(base)
@@ -942,6 +945,9 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 		if slot, ok := stackComputedSlot(baseExpr); ok {
 			return slot
 		}
+		if expr, ok := foldIndexedDeref(fir, baseExpr); ok {
+			return expr
+		}
 		if !isSimpleLvalueExpr(baseExpr) {
 			return fmt.Sprintf("*(%s)", baseExpr)
 		}
@@ -954,6 +960,14 @@ func operandExpr(fir *FuncIR, s *LiftState, tok string) string {
 		return expr
 	}
 	if expr, ok := staticFieldExpr(fir, baseExpr, op.memDisp); ok {
+		return expr
+	}
+	if s != nil {
+		if expr, ok := vmObjAccessExpr(fir, s.vmObjAt(base), baseExpr, op.memDisp); ok {
+			return expr
+		}
+	}
+	if expr, ok := foldIndexedBaseDisp(fir, baseExpr, op.memDisp); ok {
 		return expr
 	}
 	return fieldExpr(baseExpr, op.memDisp, dartFieldResolver(fir, s, base))
@@ -1753,6 +1767,9 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 		if expr, ok := staticFieldIndexedExpr(fir, s, base, idx, op.memDisp); ok {
 			return fmt.Sprintf("%s = %s;", expr, valExpr), true
 		}
+		if expr, ok := foldIndexedMemExpr(fir, s, memTok); ok {
+			return fmt.Sprintf("%s = %s;", expr, valExpr), true
+		}
 		return fmt.Sprintf("*%s = %s;", addressExpr(fir, s, memTok), valExpr), true
 	}
 	baseExpr := s.lookupReg(base)
@@ -1766,6 +1783,16 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 			lhs = expr
 		} else if expr, ok := staticFieldExpr(fir, baseExpr, op.memDisp); ok {
 			lhs = expr
+		} else if s != nil {
+			if expr, ok := vmObjAccessExpr(fir, s.vmObjAt(base), baseExpr, op.memDisp); ok {
+				lhs = expr
+			} else if expr, ok := foldIndexedBaseDisp(fir, baseExpr, op.memDisp); ok {
+				lhs = expr
+			} else {
+				lhs = fieldExpr(baseExpr, op.memDisp, dartFieldResolver(fir, s, base))
+			}
+		} else if expr, ok := foldIndexedBaseDisp(fir, baseExpr, op.memDisp); ok {
+			lhs = expr
 		} else {
 			lhs = fieldExpr(baseExpr, op.memDisp, dartFieldResolver(fir, s, base))
 		}
@@ -1776,6 +1803,8 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 		// str src, [xN]) is a stack slot -- render it like the direct
 		// [SP-k] form stackSlotExpr produces, not a raw pointer deref.
 		lhs = slot
+	} else if expr, ok := foldIndexedDeref(fir, baseExpr); ok {
+		lhs = expr
 	} else if !isSimpleLvalueExpr(baseExpr) {
 		// baseExpr is itself a compound expression (e.g. "(x15 - 32)",
 		// found testing against a real libapp.so where a computed
@@ -1974,7 +2003,7 @@ func smiConstantStore(fir *FuncIR, s *LiftState, op operand, srcTok string, memB
 // unwrapped on the left of an assignment.
 func isSimpleLvalueExpr(expr string) bool {
 	for _, r := range expr {
-		if r == '(' || r == ' ' || r == '+' || r == '-' || r == '*' {
+		if r == '(' || r == ' ' || r == '+' || r == '-' || r == '*' || r == '~' || r == '!' {
 			return false
 		}
 	}

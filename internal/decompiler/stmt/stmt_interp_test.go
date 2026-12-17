@@ -134,3 +134,35 @@ func TestFoldInterpolationAliasKeptWhenCallDoesNotOverwriteIt(t *testing.T) {
 		t.Fatalf("folded although the alias slot stays live:\n%s", got)
 	}
 }
+
+func TestFoldInterpolationSubscriptAndMixedStores(t *testing.T) {
+	t.Run("pure_subscript_stores", func(t *testing.T) {
+		src := "dynamic f(dynamic arg0, dynamic arg1) {\n" +
+			"  final t1 = AllocateArray();\n" +
+			"  t1[0] = arg0 & 0xffffffff;\n" +
+			"  t1[1] = \" v\";\n" +
+			"  t1[2] = arg1 & 0xffffffff;\n" +
+			"  return _StringBase._interpolate(t1);\n" +
+			"}"
+		got, changed := foldInterp(src)
+		want := "dynamic f(dynamic arg0, dynamic arg1) {\n  return \"$arg0 v$arg1\";\n}"
+		if !changed || got != want {
+			t.Fatalf("changed=%v\n got:\n%s\nwant:\n%s", changed, got, want)
+		}
+	})
+
+	t.Run("mixed_subscript_and_barriered_byte_offset_stores", func(t *testing.T) {
+		src := "dynamic f(dynamic arg0) {\n" +
+			"  final t1 = AllocateArray();\n" +
+			"  t1[0] = \"(elided one frame from \";\n" +
+			"  *((t1 + 19)) = (arg0 & 0xffffffff);\n" +
+			"  t1[2] = \")\";\n" +
+			"  return _StringBase._interpolate(t1);\n" +
+			"}"
+		got, changed := foldInterp(src)
+		want := "dynamic f(dynamic arg0) {\n  return \"(elided one frame from $arg0)\";\n}"
+		if !changed || got != want {
+			t.Fatalf("changed=%v\n got:\n%s\nwant:\n%s", changed, got, want)
+		}
+	})
+}

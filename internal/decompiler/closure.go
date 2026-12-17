@@ -19,6 +19,7 @@ const (
 	vmObjClosure
 	vmObjTearOff
 	vmObjContext
+	vmObjArray
 )
 
 func (s *LiftState) setVMObj(reg string, kind vmObjKind) {
@@ -52,14 +53,41 @@ func (s *LiftState) clearVolatileVMObjs() {
 	}
 }
 
+// vmObjAccessExpr renders a tagged displacement access on a proven VM object
+// when the access uses non-dot syntax (currently constant-index Array element
+// access `base[k]` via ElementAddressForIntIndex, F-025).
+func vmObjAccessExpr(fir *FuncIR, kind vmObjKind, baseExpr string, disp int64) (string, bool) {
+	if fir == nil || kind != vmObjArray || disp < 0 {
+		return "", false
+	}
+	layout, ok := sdk.IndexedObjectLayout(fir.DartVersion, fir.CompressedPointers)
+	if !ok {
+		return "", false
+	}
+	if idx, okIdx := layout.ArrayElementIndex(disp + 1); okIdx {
+		return formatSubscriptExpr(baseExpr, fmt.Sprintf("%d", idx)), true
+	}
+	return "", false
+}
+
 // vmObjFieldName resolves an untagged byte offset (raw disp + 1) on a proven
-// Closure or Context object to its semantic Dart field name, along with the
-// VM-object kind (if any) or receiver-class hint carried by the loaded value.
+// Closure, Context, or Array object to its semantic Dart field name, along with
+// the VM-object kind (if any) or receiver-class hint carried by the loaded value.
 func vmObjFieldName(fir *FuncIR, kind vmObjKind, byteOff int64) (name string, loadedKind vmObjKind, loadReceiverClass bool) {
 	if fir == nil || byteOff < 0 {
 		return "", vmObjNone, false
 	}
 	switch kind {
+	case vmObjArray:
+		layout, ok := sdk.IndexedObjectLayout(fir.DartVersion, fir.CompressedPointers)
+		if !ok {
+			return "", vmObjNone, false
+		}
+		if byteOff == layout.ArrayLengthOff {
+			return "length", vmObjNone, false
+		}
+		return "", vmObjNone, false
+
 	case vmObjContext:
 		ctx, ok := sdk.ContextObjectLayout(fir.DartVersion, fir.CompressedPointers)
 		if !ok {
@@ -115,12 +143,13 @@ func vmObjFieldName(fir *FuncIR, kind vmObjKind, byteOff int64) (name string, lo
 	return "", vmObjNone, false
 }
 
-// allocVMObjForStub identifies Dart VM allocation stubs that return a Context
-// or Closure object in ReturnReg across Dart 2.10..3.13:
+// allocVMObjForStub identifies Dart VM allocation stubs that return a Context,
+// Closure, or Array object in ReturnReg across Dart 2.10..3.13:
 //   - Context: AllocateContext, AllocateContext1..8, CloneContext
 //   - Closure: AllocateClosure, AllocateClosure1..4, AllocateClosureGeneric,
 //     AllocateClosureTA, AllocateClosureTAGeneric, new _Closure,
 //     AllocationStub__Closure (with optional ELF `stub `, `_iso_stub_`, `Stub_` prefixes).
+//   - Array: AllocateArray (fixed-length VM Array backed by Array::data_offset).
 func allocVMObjForStub(symName string) vmObjKind {
 	raw := strings.TrimSpace(cleanCalleeName(symName))
 	if raw == "new _Closure" {
@@ -154,6 +183,8 @@ func allocVMObjForStub(symName string) vmObjKind {
 		trimmed == "AllocateClosureTAGeneric" ||
 		isAllocStubWithOptionalDigits(trimmed, "AllocateClosure"):
 		return vmObjClosure
+	case trimmed == "AllocateArray":
+		return vmObjArray
 	}
 	return vmObjNone
 }
