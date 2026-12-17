@@ -16,7 +16,10 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"aotopsy/internal/disasm"
 	"aotopsy/internal/elfx"
 	"aotopsy/internal/jsonutil"
 )
@@ -42,9 +45,9 @@ var cryptoAlgorithmID = map[string]string{
 	// MD5
 	"0xd76aa478": "MD5 T[0]", "0xe8c7b756": "MD5 T[1]",
 	"0x242070db": "MD5 T[2]", "0xc1bdceee": "MD5 T[3]",
-	// AES S-box (first 4 entries as 32-bit words)
-	"0x637c777b": "AES S-box[0-3]", "0x7b777c63": "AES S-box[4-7]",
-	"0xf2b8669f": "AES S-box[8-11]", "0x6dc9a7b6": "AES S-box[12-15]",
+	// AES S-box (FIPS 197 Table 7: 63 7c 77 7b | f2 6b 6f c5 | 30 01 67 2b | fe d7 ab 76)
+	"0x637c777b": "AES S-box[0-3]", "0xf26b6fc5": "AES S-box[4-7]",
+	"0x3001672b": "AES S-box[8-11]", "0xfed7ab76": "AES S-box[12-15]",
 	// AES Rcon
 	"0x01000000": "AES Rcon[0]", "0x02000000": "AES Rcon[1]",
 	"0x04000000": "AES Rcon[2]", "0x08000000": "AES Rcon[3]",
@@ -355,9 +358,19 @@ func decodeMoveWide(raw uint32) (kind moveWideKind, rd int, imm uint64, shift ui
 }
 
 func identifyCryptoFromARM64Code(code []byte, baseOffset int, patterns []cryptoPattern, acc *cryptoAccumulator) {
-	byValue := make(map[uint64][]cryptoPattern)
+	byValue32 := make(map[uint64][]cryptoPattern)
+	byValue64 := make(map[uint64][]cryptoPattern)
 	for _, p := range patterns {
-		byValue[p.value] = append(byValue[p.value], p)
+		if p.width == 4 {
+			byValue32[p.value] = append(byValue32[p.value], p)
+		} else {
+			byValue64[p.value] = append(byValue64[p.value], p)
+		}
+	}
+	match32 := func(v uint64, absOff int) {
+		for _, p := range byValue32[v] {
+			acc.add(p, absOff)
+		}
 	}
 	for off := 0; off+4 <= len(code); off += 4 {
 		raw := binary.LittleEndian.Uint32(code[off : off+4])
@@ -385,9 +398,34 @@ func identifyCryptoFromARM64Code(code []byte, baseOffset int, patterns []cryptoP
 			value &= mask
 			end += 4
 		}
-		for _, p := range byValue[value] {
-			if p.width*8 == width {
-				acc.add(p, baseOffset+off)
+		absOff := baseOffset + off
+		if width == 32 {
+			match32(value, absOff)
+			if value&1 == 0 {
+				match32(value>>1, absOff)
+			}
+			continue
+		}
+		// Dart's ARM64 Assembler::LoadImmediate always materializes into 64-bit
+		// Xd registers (even for 32-bit constants, sign-extended 32-bit
+		// constants via MOVN, and Smi-tagged constants `c << 1`).
+		for _, p := range byValue64[value] {
+			acc.add(p, absOff)
+		}
+		if value <= 0xFFFFFFFF {
+			match32(value, absOff)
+		} else if (value >> 32) == 0xFFFFFFFF {
+			// Sign-extended 32-bit constant loaded via MOVN Xd + MOVK Xd.
+			match32(uint64(uint32(value)), absOff)
+		}
+		if value&1 == 0 {
+			// Smi-tagged 32-bit constant: positive (`c << 1`, up to 33 bits)
+			// or signed negative (`int64(int32(c)) << 1`).
+			untagged := value >> 1
+			if untagged <= 0xFFFFFFFF {
+				match32(untagged, absOff)
+			} else if signed := uint64(int64(value) >> 1); (signed >> 32) == 0xFFFFFFFF {
+				match32(uint64(uint32(signed)), absOff)
 			}
 		}
 	}
@@ -434,7 +472,7 @@ var methodChannelRe = regexp.MustCompile(`MethodChannel\s*\(\s*["']([^"']+)["']\
 
 // EnumerateMethodChannels scans string refs for MethodChannel("name") patterns
 // and also detects Flutter platform channel names by pattern matching.
-func EnumerateMethodChannels(stringRefs []StringRefRecord) []MethodChannelFinding {
+func EnumerateMethodChannels(stringRefs []disasm.StringRefRecord) []MethodChannelFinding {
 	funcsByChannel := map[string]map[string]bool{}
 	confidenceByChannel := map[string]string{}
 	add := func(channel, fn, confidence string) {
@@ -518,7 +556,7 @@ var pluginPatterns = []string{
 }
 
 // EnumeratePlugins scans string refs for Flutter plugin package names.
-func EnumeratePlugins(stringRefs []StringRefRecord) []PluginFinding {
+func EnumeratePlugins(stringRefs []disasm.StringRefRecord) []PluginFinding {
 	funcsByPlugin := map[string]map[string]bool{}
 	for _, sr := range stringRefs {
 		if sr.Value == "" {
@@ -618,7 +656,7 @@ func isNotADomain(m string) bool {
 }
 
 // ExtractNetworkEndpoints scans string refs for URLs, IPs, and domains.
-func ExtractNetworkEndpoints(stringRefs []StringRefRecord) []NetworkEndpointFinding {
+func ExtractNetworkEndpoints(stringRefs []disasm.StringRefRecord) []NetworkEndpointFinding {
 	type endpointKey struct{ typ, value string }
 	funcsByEndpoint := map[endpointKey]map[string]bool{}
 	confidenceByEndpoint := map[endpointKey]string{}
@@ -719,7 +757,7 @@ var (
 )
 
 // DetectObfuscatedStrings scans string refs for potential obfuscated strings.
-func DetectObfuscatedStrings(stringRefs []StringRefRecord) []DeobfuscationFinding {
+func DetectObfuscatedStrings(stringRefs []disasm.StringRefRecord) []DeobfuscationFinding {
 	var findings []DeobfuscationFinding
 	for _, sr := range stringRefs {
 		if sr.Value == "" || len(sr.Value) < 8 {
@@ -742,22 +780,37 @@ func DetectObfuscatedStrings(stringRefs []StringRefRecord) []DeobfuscationFindin
 			})
 			continue
 		}
-		// XOR pattern: string with high proportion of non-printable chars
-		// but with some printable structure (suggests XOR with a key)
-		printable := 0
+		// XOR pattern: string mixing printable ASCII with non-printable control
+		// characters or invalid UTF-8 bytes. Evaluate at the Unicode rune level
+		// for valid UTF-8 so ordinary international text (accents, currency,
+		// CJK, curly quotes — zero control chars) is never misclassified, while
+		// requiring >50% ASCII printable runes so Dart TwoByteString bitmask
+		// tables (e.g. dart:core _Uri's NUL + U+03xx/U+04xx lookup tables) are
+		// not misclassified as XOR obfuscation either.
+		asciiPrintable := 0
 		nonPrintable := 0
-		// Iterate BYTES (not runes): len(sr.Value) is a byte count, so the
-		// printable/nonPrintable counts must also be per-byte to stay
-		// consistent with the len-based threshold below.
-		for i := 0; i < len(sr.Value); i++ {
-			c := sr.Value[i]
-			if c >= 32 && c <= 126 {
-				printable++
-			} else {
-				nonPrintable++
+		total := 0
+		if utf8.ValidString(sr.Value) {
+			for _, r := range sr.Value {
+				total++
+				if (r >= 32 && r <= 126) || r == '\n' || r == '\r' || r == '\t' {
+					asciiPrintable++
+				} else if !unicode.IsPrint(r) {
+					nonPrintable++
+				}
+			}
+		} else {
+			for i := 0; i < len(sr.Value); i++ {
+				total++
+				c := sr.Value[i]
+				if (c >= 32 && c <= 126) || c == '\n' || c == '\r' || c == '\t' {
+					asciiPrintable++
+				} else {
+					nonPrintable++
+				}
 			}
 		}
-		if nonPrintable > 0 && len(sr.Value) > 10 && printable > len(sr.Value)/2 {
+		if nonPrintable > 0 && total > 10 && asciiPrintable > total/2 {
 			findings = append(findings, DeobfuscationFinding{
 				Type:       "xor_pattern",
 				Value:      sr.Value,
@@ -793,16 +846,6 @@ func tryBase64Decode(s string) string {
 	return ""
 }
 
-// StringRefRecord is a minimal string ref record for signal analysis.
-// Matches disasm.StringRefRecord but avoids importing disasm package.
-type StringRefRecord struct {
-	Func    string `json:"func"`
-	PC      string `json:"pc"`
-	Kind    string `json:"kind"`
-	PoolIdx int    `json:"pool_idx"`
-	Value   string `json:"value"`
-}
-
 // WriteCryptoFindings writes crypto findings to crypto_findings.jsonl.
 func WriteCryptoFindings(outDir string, findings []CryptoFinding) error {
 	return writeSignalJSONL(filepath.Join(outDir, "crypto_findings.jsonl"), findings)
@@ -811,7 +854,7 @@ func WriteCryptoFindings(outDir string, findings []CryptoFinding) error {
 // WriteSignalExpansionJSONL writes all signal expansion findings to JSONL files.
 // Crypto findings are written separately by WriteCryptoFindings (called from
 // pipeline with binary scan results).
-func WriteSignalExpansionJSONL(outDir string, stringRefs []StringRefRecord) error {
+func WriteSignalExpansionJSONL(outDir string, stringRefs []disasm.StringRefRecord) error {
 	// 1. Method Channel enumeration
 	mcFindings := EnumerateMethodChannels(stringRefs)
 	if err := writeSignalJSONL(filepath.Join(outDir, "method_channels.jsonl"), mcFindings); err != nil {

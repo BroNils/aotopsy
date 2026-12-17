@@ -27,7 +27,12 @@ import (
 // not duplicated here.
 // H-3 fix: thrFields parameter added to annotate THR loads with field names.
 func ScanX86FunctionCFG(dartVersion string, closure ClosureEntry, funcCode []byte, funcVA uint64, symbols SymbolLookup, poolDisplay map[int]string, funcName string, thrFields map[int]string) X86ScanResult {
-	insts := decodeX86Flat(funcCode, funcVA)
+	return ScanX86DecodedCFG(dartVersion, closure, decodeX86Flat(funcCode, funcVA), symbols, poolDisplay, funcName, thrFields)
+}
+
+// ScanX86DecodedCFG runs CFG-wide x86_64 call/string provenance analysis on a
+// pre-decoded instruction slice so callers avoid redundant decoding.
+func ScanX86DecodedCFG(dartVersion string, closure ClosureEntry, insts []x86.Decoded, symbols SymbolLookup, poolDisplay map[int]string, funcName string, thrFields map[int]string) X86ScanResult {
 	if len(insts) == 0 {
 		return X86ScanResult{}
 	}
@@ -196,7 +201,11 @@ func buildX86Blocks(insts []x86.Decoded) []x86BlockCFG {
 
 // BuildX86CFG constructs a FuncCFG for an x86_64 function's byte stream.
 func BuildX86CFG(name string, funcCode []byte, funcVA uint64) FuncCFG {
-	decInsts := decodeX86Flat(funcCode, funcVA)
+	return BuildX86CFGFromDecoded(name, decodeX86Flat(funcCode, funcVA))
+}
+
+// BuildX86CFGFromDecoded constructs a FuncCFG from pre-decoded x86 instructions.
+func BuildX86CFGFromDecoded(name string, decInsts []x86.Decoded) FuncCFG {
 	if len(decInsts) == 0 {
 		return FuncCFG{Name: name}
 	}

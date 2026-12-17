@@ -199,7 +199,11 @@ func cmdRefInfo(args []string) error {
 	}
 
 	if *codeRefFlag >= 0 {
-		if err := analysis.FindOwnerViaCodeIndex(*codeRefFlag, result, pl, ct, *walk, info.Version.CodeIndexOneBased); err != nil {
+		firstEntryWithCode := -1
+		if sc.Table != nil {
+			firstEntryWithCode = int(sc.Table.FirstEntryWithCode)
+		}
+		if err := analysis.FindOwnerViaCodeIndex(*codeRefFlag, result, pl, ct, *walk, info.Version.CodeIndexOneBased, firstEntryWithCode); err != nil {
 			return err
 		}
 	}

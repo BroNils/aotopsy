@@ -77,6 +77,13 @@ func collectExtendedSARIF(outDir string, crypto []signal.CryptoFinding) ([]outpu
 		})
 	}
 
+	if crypto == nil {
+		loadedCrypto, err := readOptionalJSONL[signal.CryptoFinding](filepath.Join(outDir, "crypto_findings.jsonl"))
+		if err != nil {
+			return nil, fmt.Errorf("read crypto findings for SARIF: %w", err)
+		}
+		crypto = loadedCrypto
+	}
 	for _, f := range crypto {
 		out = append(out, output.SignalFinding{
 			Category:           signal.CatCryptoConst,

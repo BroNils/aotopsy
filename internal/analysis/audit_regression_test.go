@@ -1722,12 +1722,12 @@ func TestDecompileRuntimeLimitsAreRestored(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := runtime.GOMAXPROCS(0); got != 3 {
-		t.Fatalf("RunDecompileLoop leaked GOMAXPROCS=%d, want 3", got)
+		t.Fatalf("RunDecompileLoop mutated/leaked GOMAXPROCS=%d, want 3", got)
 	}
 	gotLimit := debug.SetMemoryLimit(-1)
 	debug.SetMemoryLimit(gotLimit)
 	if gotLimit != 777<<20 {
-		t.Fatalf("RunDecompileLoop leaked memory limit=%d, want %d", gotLimit, 777<<20)
+		t.Fatalf("RunDecompileLoop mutated/leaked memory limit=%d, want %d", gotLimit, 777<<20)
 	}
 
 	if err := RunFromMain(FromMainDeps{
@@ -1739,12 +1739,12 @@ func TestDecompileRuntimeLimitsAreRestored(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := runtime.GOMAXPROCS(0); got != 3 {
-		t.Fatalf("RunFromMain leaked GOMAXPROCS=%d, want 3", got)
+		t.Fatalf("RunFromMain mutated/leaked GOMAXPROCS=%d, want 3", got)
 	}
 	gotLimit = debug.SetMemoryLimit(-1)
 	debug.SetMemoryLimit(gotLimit)
 	if gotLimit != 777<<20 {
-		t.Fatalf("RunFromMain leaked memory limit=%d, want %d", gotLimit, 777<<20)
+		t.Fatalf("RunFromMain mutated/leaked memory limit=%d, want %d", gotLimit, 777<<20)
 	}
 }
 

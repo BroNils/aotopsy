@@ -67,11 +67,6 @@ type DecompLoopDeps struct {
 // standalone functions directly, and periodically GC + report
 // progress. Writes one combined.dart file.
 func RunDecompileLoop(d DecompLoopDeps) error {
-	oldProcs := runtime.GOMAXPROCS(2)
-	defer runtime.GOMAXPROCS(oldProcs)
-	oldLimit := debug.SetMemoryLimit(1536 << 20)
-	defer debug.SetMemoryLimit(oldLimit)
-
 	if d.GcEveryN <= 0 {
 		d.GcEveryN = 100
 	}

@@ -233,9 +233,10 @@ func scanDartDWARFProducers(ef *elfx.File) (evidence []VersionEvidence, markers 
 	if err != nil {
 		return nil, nil, status, err
 	}
+	const maxVersionEvidence = 16
 	r := d.Reader()
 	seenMarkers := make(map[string]bool)
-	seenEvidence := make(map[string]bool, 2)
+	seenEvidence := make(map[string]bool, 4)
 	entries := 0
 	for ; entries < maxDWARFEntries; entries++ {
 		entry, err := r.Next()
@@ -254,11 +255,11 @@ func scanDartDWARFProducers(ef *elfx.File) (evidence []VersionEvidence, markers 
 			continue
 		}
 		key := v + "\x00" + arch
-		if !seenEvidence[key] && len(seenEvidence) < 2 {
+		if !seenEvidence[key] && len(seenEvidence) < maxVersionEvidence {
 			seenEvidence[key] = true
 			evidence = append(evidence, VersionEvidence{Source: "dwarf_producer", Version: v, Arch: arch})
 		}
-		if !seenMarkers[producer] && len(markers) < 2 {
+		if !seenMarkers[producer] && len(markers) < maxVersionEvidence {
 			seenMarkers[producer] = true
 			markers = append(markers, producer)
 		}
@@ -334,9 +335,10 @@ type markerScanResult struct {
 }
 
 func scanEngineMarkers(r io.Reader) (markerScanResult, error) {
+	const maxVersionEvidence = 16
 	seenFlutter := make(map[string]bool)
 	seenDart := make(map[string]bool)
-	seenEvidence := make(map[string]bool, 2)
+	seenEvidence := make(map[string]bool, 4)
 	var result markerScanResult
 
 	consume := func(s string) {
@@ -348,7 +350,7 @@ func scanEngineMarkers(r io.Reader) (markerScanResult, error) {
 
 		if v, arch, ok := dartBannerEvidence(s); ok {
 			key := v + "\x00" + arch
-			if !seenEvidence[key] && len(seenEvidence) < 2 {
+			if !seenEvidence[key] && len(seenEvidence) < maxVersionEvidence {
 				seenEvidence[key] = true
 				result.VersionEvidence = append(result.VersionEvidence, VersionEvidence{
 					Source: "mapped_dart_banner", Version: v, Arch: arch,
@@ -368,7 +370,7 @@ func scanEngineMarkers(r io.Reader) (markerScanResult, error) {
 
 	const (
 		minRun = 10
-		maxRun = 240
+		maxRun = 4096
 	)
 	buf := make([]byte, 64<<10)
 	run := make([]byte, 0, maxRun)

@@ -190,7 +190,7 @@ func FindSiblingsByOwner(classRef int, result *cluster.Result, pl *naming.PoolLo
 // FindOwnerViaCodeIndex looks up the CodeEntry for codeRef, then searches
 // all Function NamedObjects for one whose CodeIndex matches the code's
 // ClusterIndex — bypasses Code.OwnerRef entirely.
-func FindOwnerViaCodeIndex(codeRef int, result *cluster.Result, pl *naming.PoolLookups, ct *snapshot.CIDTable, walk bool, codeIndexOneBased bool) error {
+func FindOwnerViaCodeIndex(codeRef int, result *cluster.Result, pl *naming.PoolLookups, ct *snapshot.CIDTable, walk bool, codeIndexOneBased bool, firstEntryWithCode int) error {
 	var target *cluster.CodeEntry
 	for i := range result.Codes {
 		if result.Codes[i].RefID == codeRef {
@@ -203,28 +203,35 @@ func FindOwnerViaCodeIndex(codeRef int, result *cluster.Result, pl *naming.PoolL
 	}
 	fmt.Printf("code ref %d: ClusterIndex=%d (buggy OwnerRef=%d)\n", codeRef, target.ClusterIndex, target.OwnerRef)
 
+	// SDK @3.9.2 runtime/vm/app_snapshot.cc:1861-1870:
+	// CodeIndexToClusterIndex(code_index) = code_index - 1 - first_entry_with_code.
+	codeIndexOffset := 0
+	if codeIndexOneBased {
+		codeIndexOffset = 1
+		if firstEntryWithCode > 0 {
+			codeIndexOffset += firstEntryWithCode
+		}
+	}
+
 	var matches []cluster.NamedObject
 	for _, no := range result.Named {
 		if no.CID != ct.Function {
 			continue
 		}
-		clusterIdx := no.CodeIndex
-		if codeIndexOneBased {
-			clusterIdx = no.CodeIndex - 1
-		}
+		clusterIdx := no.CodeIndex - codeIndexOffset
 		if clusterIdx == target.ClusterIndex {
 			matches = append(matches, no)
 		}
 	}
-	fmt.Printf("Function(s) with CodeIndex==%d: %d match(es)\n", target.ClusterIndex, len(matches))
+	fmt.Printf("Function(s) with CodeIndex==%d (offset=%d): %d match(es)\n", target.ClusterIndex, codeIndexOffset, len(matches))
 	if len(matches) == 0 {
 		const window = 5
-		fmt.Printf("no exact match; scanning CodeIndex in [%d, %d]:\n", target.ClusterIndex-window, target.ClusterIndex+window)
+		fmt.Printf("no exact match; scanning ClusterIndex in [%d, %d]:\n", target.ClusterIndex-window, target.ClusterIndex+window)
 		for _, no := range result.Named {
 			if no.CID != ct.Function {
 				continue
 			}
-			d := no.CodeIndex - target.ClusterIndex
+			d := (no.CodeIndex - codeIndexOffset) - target.ClusterIndex
 			if d >= -window && d <= window {
 				fmt.Printf("  candidate ref=%d name=%q codeIndex=%d (delta=%d) ownerRefID=%d\n",
 					no.RefID, pl.FunctionDisplayName(no.RefID), no.CodeIndex, d, no.OwnerRefID)

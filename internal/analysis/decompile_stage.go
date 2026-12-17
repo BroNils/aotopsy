@@ -6,7 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
+	"sync"
+	"sync/atomic"
 
 	"aotopsy/internal/cli"
 	"aotopsy/internal/cluster"
@@ -32,23 +33,22 @@ func RunDecompileStage(opts *Opts, ctx *AnalysisContext) (int, error) {
 	if ctx == nil || ctx.EF == nil {
 		return 0, fmt.Errorf("decompile: missing analysis context")
 	}
-	oldProcs := runtime.GOMAXPROCS(2)
-	defer runtime.GOMAXPROCS(oldProcs)
-	oldLimit := debug.SetMemoryLimit(1536 << 20)
-	defer debug.SetMemoryLimit(oldLimit)
 
 	// FuncIRFor only wires register-CC parameters and record returns after the
 	// whole-binary call-site evidence is available. The standalone batch
 	// decompiler builds it before entering its loop; the pipeline path must use
 	// the same enrichment or the two surfaces produce different pseudocode.
 	ctx.BuildCallSiteEvidence()
+	if err := ctx.EnsureDecompileMaps(); err != nil {
+		return 0, fmt.Errorf("decompile maps: %w", err)
+	}
 	dartDir := filepath.Join(opts.OutDir, "dart")
 	if err := os.MkdirAll(dartDir, 0o755); err != nil {
 		return 0, fmt.Errorf("mkdir dart: %w", err)
 	}
 
 	symLk := func(va uint64) (string, bool) {
-		s, ok := ctx.SymbolNames[va]
+		s, ok := ctx.SymbolLookup(va)
 		return s, ok && s != ""
 	}
 	poolLk := func(i int) (string, bool) {
@@ -61,57 +61,144 @@ func RunDecompileStage(opts *Opts, ctx *AnalysisContext) (int, error) {
 		n = opts.Limit
 	}
 
+	type workResult struct {
+		written      bool
+		orphanBlocks int
+		failVA       uint64
+		failRefID    int
+		failName     string
+		failErr      error
+		writeErr     error
+	}
+
+	results := make([]workResult, n)
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	if n < workers {
+		workers = n
+	}
+
+	image := cluster.CodeImage{CodeVA: ctx.CodeVA, CodeOff: ctx.CodeOff}
+	var nextIdx atomic.Int64
+	var stopFlag atomic.Bool
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if stopFlag.Load() {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				r := ctx.Ranges[i]
+				if r.Size == 0 {
+					continue
+				}
+				fir, err := func() (fir *decompiler.FuncIR, err error) {
+					defer func() {
+						if rec := recover(); rec != nil {
+							err = fmt.Errorf("panic: %v", rec)
+						}
+					}()
+					return ctx.FuncIRFor(r)
+				}()
+				if err == nil && fir == nil {
+					err = fmt.Errorf("FuncIRFor returned nil IR without error")
+				}
+				if err != nil {
+					funcVA, _ := image.FuncVA(r)
+					results[i] = workResult{
+						failVA:    funcVA,
+						failRefID: r.RefID,
+						failName:  ctx.SymbolNames[funcVA],
+						failErr:   err,
+					}
+					if opts.Strict {
+						stopFlag.Store(true)
+						return
+					}
+					continue
+				}
+				if len(fir.Blocks) == 0 {
+					continue
+				}
+				var art decompiler.Artifact
+				emitErr := func() (err error) {
+					defer func() {
+						if rec := recover(); rec != nil {
+							err = fmt.Errorf("panic: %v", rec)
+						}
+					}()
+					art = decompiler.EmitPseudocode(fir, symLk, poolLk)
+					return nil
+				}()
+				if emitErr != nil {
+					funcVA, _ := image.FuncVA(r)
+					results[i] = workResult{
+						failVA:    funcVA,
+						failRefID: r.RefID,
+						failName:  ctx.SymbolNames[funcVA],
+						failErr:   emitErr,
+					}
+					if opts.Strict {
+						stopFlag.Store(true)
+						return
+					}
+					continue
+				}
+
+				var ownerName, funcName string
+				if r.RefID >= 0 && ctx.Pool != nil {
+					ci := ctx.Pool.CodeNames[r.RefID]
+					ownerName, funcName = ci.OwnerName, ci.FuncName
+				}
+				if funcName == "" {
+					funcName = fmt.Sprintf("stub_%x", r.PCOffset)
+				}
+				rel := naming.FuncRelPath(ownerName, funcName, r.PCOffset)
+				if err := writeDartFile(opts.OutDir, "dart/"+rel+".dart", art.Source); err != nil {
+					results[i] = workResult{writeErr: err}
+					stopFlag.Store(true)
+					return
+				}
+				results[i] = workResult{
+					written:      true,
+					orphanBlocks: art.Stats.OrphanBlocks,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
 	written, orphanBlocks, orphanFuncs := 0, 0, 0
 	failures := FailureLog{Strict: opts.Strict}
-	image := cluster.CodeImage{CodeVA: ctx.CodeVA, CodeOff: ctx.CodeOff}
 	for i := 0; i < n; i++ {
-		r := ctx.Ranges[i]
-		if r.Size == 0 {
-			continue
+		res := results[i]
+		if res.writeErr != nil {
+			return written, res.writeErr
 		}
-		fir, err := func() (fir *decompiler.FuncIR, err error) {
-			defer func() {
-				if rec := recover(); rec != nil {
-					err = fmt.Errorf("panic: %v", rec)
-				}
-			}()
-			return ctx.FuncIRFor(r)
-		}()
-		if err == nil && fir == nil {
-			err = fmt.Errorf("FuncIRFor returned nil IR without error")
-		}
-		if err != nil {
-			funcVA, _ := image.FuncVA(r)
-			if ferr := failures.Record(funcVA, r.RefID, ctx.SymbolNames[funcVA], err); ferr != nil {
+		if res.failErr != nil {
+			if ferr := failures.Record(res.failVA, res.failRefID, res.failName, res.failErr); ferr != nil {
 				return written, ferr
 			}
 			continue
 		}
-		if len(fir.Blocks) == 0 {
-			continue
-		}
-		art := decompiler.EmitPseudocode(fir, symLk, poolLk)
-		if art.Stats.OrphanBlocks > 0 {
-			orphanFuncs++
-			orphanBlocks += art.Stats.OrphanBlocks
-		}
-
-		var ownerName, funcName string
-		if r.RefID >= 0 {
-			ci := ctx.Pool.CodeNames[r.RefID]
-			ownerName, funcName = ci.OwnerName, ci.FuncName
-		}
-		if funcName == "" {
-			funcName = fmt.Sprintf("stub_%x", r.PCOffset)
-		}
-		rel := naming.FuncRelPath(ownerName, funcName, r.PCOffset)
-		if err := writeDartFile(opts.OutDir, "dart/"+rel+".dart", art.Source); err != nil {
-			return written, err
-		}
-		written++
-		if written%100 == 0 {
-			runtime.GC()
-			debug.FreeOSMemory()
+		if res.written {
+			written++
+			if res.orphanBlocks > 0 {
+				orphanFuncs++
+				orphanBlocks += res.orphanBlocks
+			}
 		}
 	}
 	if err := failures.Finish(opts.OutDir, opts.log()); err != nil {

@@ -98,18 +98,7 @@ func RunSignalStage(inDir, outDir string, k int, noAsm bool, quiet bool, log io.
 	}
 
 	// Signal expansion: crypto ID, MethodChannel, plugins, deobfuscation, network endpoints.
-	// Convert disasm.StringRefRecord to signal.StringRefRecord for the signal package.
-	sigStringRefs := make([]signal.StringRefRecord, len(stringRefs))
-	for i, sr := range stringRefs {
-		sigStringRefs[i] = signal.StringRefRecord{
-			Func:    sr.Func,
-			PC:      sr.PC,
-			Kind:    sr.Kind,
-			PoolIdx: sr.PoolIdx,
-			Value:   sr.Value,
-		}
-	}
-	if err := signal.WriteSignalExpansionJSONL(outDir, sigStringRefs); err != nil {
+	if err := signal.WriteSignalExpansionJSONL(outDir, stringRefs); err != nil {
 		return nil, fmt.Errorf("signal expansion: %w", err)
 	}
 

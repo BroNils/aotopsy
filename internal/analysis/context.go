@@ -3,11 +3,10 @@ package analysis
 import (
 	"encoding/binary"
 	"fmt"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
@@ -98,11 +97,25 @@ type AnalysisContext struct {
 	enrichmentOnce sync.Once
 	enrichmentErr  error
 
+	// Whole-binary call-site evidence (ArgRegMasks, PairReturns), guarded by
+	// its own sync.Once so BuildCallSiteEvidence never races with or deadlocks
+	// against ensureDecompileMaps.
+	callSiteOnce     sync.Once
+	callSiteEvidence atomic.Pointer[CallSiteEvidence]
+
 	// Optional whole-program typetrack indices attached via SetTypeInference
 	// (set before EnsureDecompileMaps/FuncIRFor; read-only afterward).
 	typeIndirectTargets   map[uint64]string
 	typeFieldReceivers    map[uint64]int
 	typeReturnClassByName map[string]int
+}
+
+// CallSiteEvidence holds whole-binary facts gathered across all direct call
+// sites: argument-register masks (register CC) and two-register pair returns.
+// Keyed by canonical payload start VA (normalized via EntryAliases).
+type CallSiteEvidence struct {
+	ArgRegMasks map[uint64][]uint8
+	PairReturns map[uint64]bool
 }
 
 // SetTypeInference indexes optional whole-program typetrack output so
@@ -213,11 +226,7 @@ type DecompileEnrichment struct {
 	PoolByIndex                map[int]cluster.PoolEntry
 	PoolCodeByIndex            map[int]string
 	PoolClassByIndex           map[int]int
-	ArgRegMasks                map[uint64][]uint8
-	// PairReturns marks, by payload start, the functions a call site proves
-	// return an unboxed two-field record (BuildCallSiteEvidence).
-	PairReturns        map[uint64]bool
-	AccessorFieldNames map[int]map[int64]string
+	AccessorFieldNames         map[int]map[int64]string
 	// CalleeByVA describes the Function each code range's entry belongs to,
 	// for binding the arguments of calls to it (decompiler.CalleeInfo).
 	CalleeByVA map[uint64]decompiler.CalleeInfo
@@ -994,13 +1003,27 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 // binary that no existing tool (blutter included) recovers. Only unambiguous
 // accessors (exactly one distinct field offset in the body) are accepted, so it
 // never fabricates.
+func isASCIIIdent(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+		} else if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *AnalysisContext) buildAccessorFieldNames() {
 	c.Enrichment.AccessorFieldNames = map[int]map[int64]string{}
-	identRe := regexp.MustCompile(`^[A-Za-z_]\w*$`)
-	thrFieldRe := regexp.MustCompile(`\bTHR[\w.]*\.f\d+\b`)
-	fieldDispRe := regexp.MustCompile(`\.f(\d+)\b`)
-	symLk := func(va uint64) (string, bool) { s, ok := c.SymbolLookup(va); return s, ok && s != "" }
-	poolLk := func(idx int) (string, bool) { s, ok := c.PoolDisplay[idx]; return s, ok }
 
 	for _, r := range c.Ranges {
 		if r.RefID < 0 || r.Size == 0 {
@@ -1017,12 +1040,16 @@ func (c *AnalysisContext) buildAccessorFieldNames() {
 		if owner, okO := naming.ResolveCodeOwner(ce, c.Pool.RefToNamed, c.Enrichment.ParamTypeByCodeIndex, c.Pool.CT); okO && owner != nil && owner.IsStatic {
 			continue
 		}
-		funcVA, ok := c.Image().FuncVA(r)
-		if !ok {
+		// Resolve the accessor name from THIS CodeRange's own CodeNames entry
+		// (r.RefID), NOT c.SymbolNames[funcVA]: when Dart deduplicates identical
+		// getters/setters across distinct classes (DedupInstructions),
+		// SymbolNames[funcVA] holds only the first class's symbol and would stamp
+		// the wrong field name onto the other class.
+		ci, okCI := c.Pool.CodeNames[r.RefID]
+		if !okCI {
 			continue
 		}
-		nm := c.SymbolNames[funcVA]
-		base := nm
+		base := ci.FuncName
 		if i := strings.LastIndex(base, "."); i >= 0 {
 			base = base[i+1:]
 		}
@@ -1035,48 +1062,24 @@ func (c *AnalysisContext) buildAccessorFieldNames() {
 		default:
 			continue
 		}
-		if !identRe.MatchString(fieldName) {
+		if !isASCIIIdent(fieldName) {
 			continue
 		}
 		fir, err := c.funcIRFor(r, true, false) // already inside enrichmentOnce.Do
 		if err != nil || fir == nil {
 			continue
 		}
-		art := decompiler.EmitPseudocode(fir, symLk, poolLk)
-		// Require EXACTLY ONE distinct instance-field displacement in the
-		// accessor body (excluding comments such as `// also: ...` and
-		// THR.* / THR.field_table_values.fNNN).
-		distinct := map[int64]bool{}
-		for _, line := range strings.Split(art.Source, "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "//") {
-				continue
-			}
-			if idx := strings.Index(trimmed, "//"); idx >= 0 {
-				trimmed = trimmed[:idx]
-			}
-			cleaned := thrFieldRe.ReplaceAllString(trimmed, "")
-			for _, m := range fieldDispRe.FindAllStringSubmatch(cleaned, -1) {
-				if d, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-					distinct[d] = true
-				}
-			}
-		}
-		if len(distinct) != 1 {
+		off, okOff := decompiler.SingleReceiverFieldOffset(fir)
+		if !okOff {
 			continue
 		}
-		for disp := range distinct {
-			// disp is the tagged-pointer displacement; the field byte offset is
-			// disp+1 (see dartFieldResolver).
-			off := disp + 1
-			if c.Enrichment.AccessorFieldNames[classID] == nil {
-				c.Enrichment.AccessorFieldNames[classID] = map[int64]string{}
-			}
-			// A getter and setter agree on the name; first writer wins, and both
-			// map to the same name anyway.
-			if _, exists := c.Enrichment.AccessorFieldNames[classID][off]; !exists {
-				c.Enrichment.AccessorFieldNames[classID][off] = fieldName
-			}
+		if c.Enrichment.AccessorFieldNames[classID] == nil {
+			c.Enrichment.AccessorFieldNames[classID] = map[int64]string{}
+		}
+		// A getter and setter agree on the name; first writer wins, and both
+		// map to the same name anyway.
+		if _, exists := c.Enrichment.AccessorFieldNames[classID][off]; !exists {
+			c.Enrichment.AccessorFieldNames[classID][off] = fieldName
 		}
 	}
 }
@@ -1126,10 +1129,11 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 	var cc sdk.RegisterCallingConvention
 	var argRegIndices []int
 	var ci naming.CodeNameInfo
+	cs := c.callSiteEvidence.Load()
 	if c.Pool != nil && r.RefID >= 0 {
 		ci = c.Pool.CodeNames[r.RefID]
-		if ci.MayUseRegisterCC && c.Enrichment != nil && c.Enrichment.ArgRegMasks != nil {
-			if masks := c.Enrichment.ArgRegMasks[fs.VA]; len(masks) > 0 {
+		if ci.MayUseRegisterCC && cs != nil && cs.ArgRegMasks != nil {
+			if masks := cs.ArgRegMasks[payloadVA]; len(masks) > 0 {
 				if idx, confident := disasm.ResolveArgRegIndices(masks); confident {
 					if candidate, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64); ok {
 						valid := true
@@ -1290,7 +1294,10 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 			return fieldReceivers[pc]
 		}
 	}
-	pairs := c.Enrichment.PairReturns
+	var pairs map[uint64]bool
+	if cs != nil {
+		pairs = cs.PairReturns
+	}
 	fir.ReturnsPair = pairs[payloadVA]
 	if callees := c.Enrichment.CalleeByVA; len(callees) > 0 {
 		fir.CalleeAt = func(va uint64) (decompiler.CalleeInfo, bool) {
@@ -1580,7 +1587,7 @@ func (c *AnalysisContext) wireTryCatch(fir *decompiler.FuncIR, r cluster.CodeRan
 // code is usually not a switch at all. dart-3.7.0-sampleapp2-x64 has 45 jump
 // tables in the whole binary against 270 indirect jumps in 400 functions.
 func (c *AnalysisContext) wireSwitchCases(fir *decompiler.FuncIR, r cluster.CodeRange) {
-	if len(fir.Blocks) == 0 || len(c.Result.Int32Arrays) == 0 {
+	if len(fir.Blocks) == 0 || c.Result == nil || len(c.Result.Int32Arrays) == 0 {
 		return
 	}
 	// The offsets are from the start of the code the assembler emitted, the
@@ -1850,95 +1857,96 @@ func extractSwitchIndexRegAt(blk *decompiler.Block, loadIdx int, tableReg string
 // It is opt-in (a caller that decompiles calls it once before its loop)
 // because it disassembles every function.
 func (c *AnalysisContext) BuildCallSiteEvidence() {
-	if c.Enrichment == nil {
-		c.Enrichment = &DecompileEnrichment{}
-	}
-	if c.Enrichment.ArgRegMasks != nil {
-		return
-	}
-	c.Enrichment.ArgRegMasks = make(map[uint64][]uint8)
-	c.Enrichment.PairReturns = make(map[uint64]bool)
-	_, registerCC := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64)
-	_, pairReturns := sdk.PairReturnSecondReg(c.DartVersion, c.IsARM64)
-	if !registerCC && !pairReturns {
-		return
-	}
-	var isFunction func(va uint64) bool
-	compressed := c.Info != nil && c.Info.Version != nil && c.Info.Version.CompressedPointers
-	if pairReturns {
-		// Only a call into a Dart function proves anything: a stub keeps its
-		// own ABI and may preserve every register. buildCalleeByVA knows which
-		// targets are Functions.
-		if err := c.ensureDecompileMaps(); err != nil || c.Enrichment.CalleeByVA == nil {
-			pairReturns = false
-		} else {
-			callees := c.Enrichment.CalleeByVA
-			isFunction = func(va uint64) bool {
-				ci, ok := callees[va]
-				return ok && !ci.Stub
+	c.callSiteOnce.Do(func() {
+		ev := &CallSiteEvidence{
+			ArgRegMasks: make(map[uint64][]uint8),
+			PairReturns: make(map[uint64]bool),
+		}
+		defer func() {
+			c.callSiteEvidence.Store(ev)
+		}()
+		_, registerCC := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64)
+		_, pairReturns := sdk.PairReturnSecondReg(c.DartVersion, c.IsARM64)
+		if !registerCC && !pairReturns {
+			return
+		}
+		var isFunction func(va uint64) bool
+		compressed := c.Info != nil && c.Info.Version != nil && c.Info.Version.CompressedPointers
+		if pairReturns {
+			// Only a call into a Dart function proves anything: a stub keeps its
+			// own ABI and may preserve every register. buildCalleeByVA knows which
+			// targets are Functions.
+			if err := c.ensureDecompileMaps(); err != nil || c.Enrichment == nil || c.Enrichment.CalleeByVA == nil {
+				pairReturns = false
+			} else {
+				callees := c.Enrichment.CalleeByVA
+				isFunction = func(va uint64) bool {
+					ci, ok := callees[va]
+					return ok && !ci.Stub
+				}
 			}
 		}
-	}
-	symLk := func(va uint64) (string, bool) { s, ok := c.SymbolLookup(va); return s, ok && s != "" }
-	var thrFields map[int]string
-	if c.Info != nil {
-		if target, ok := vmtables.TargetProfileFromVersion(c.Info.Version, c.IsARM64); ok {
-			thrFields = vmtables.THRFields(target)
+		symLk := func(va uint64) (string, bool) { s, ok := c.SymbolLookup(va); return s, ok && s != "" }
+		var thrFields map[int]string
+		if c.Info != nil {
+			if target, ok := vmtables.TargetProfileFromVersion(c.Info.Version, c.IsARM64); ok {
+				thrFields = vmtables.THRFields(target)
+			}
 		}
-	}
-	for _, r := range c.Ranges {
-		fs, ok := c.Slice(r)
-		if !ok {
-			continue
-		}
-		fVA := fs.VA
-		var fir *decompiler.FuncIR
-		if c.IsARM64 {
-			insts := disasm.Disassemble(fs.Code, disasm.Options{BaseAddr: fVA})
-			if len(insts) == 0 {
+		for _, r := range c.Ranges {
+			fs, ok := c.Slice(r)
+			if !ok {
 				continue
 			}
-			if registerCC {
-				for _, e := range disasm.ExtractCallEdgesCFG(c.SymbolNames[fVA], insts, symLk, nil, nil) {
-					if e.Kind == "bl" && e.TargetValid && e.ArgRegMask != 0 {
-						c.Enrichment.ArgRegMasks[e.TargetPC] = append(c.Enrichment.ArgRegMasks[e.TargetPC], e.ArgRegMask)
+			fVA := fs.VA
+			var fir *decompiler.FuncIR
+			if c.IsARM64 {
+				insts := disasm.Disassemble(fs.Code, disasm.Options{BaseAddr: fVA})
+				if len(insts) == 0 {
+					continue
+				}
+				if registerCC {
+					for _, e := range disasm.ExtractCallEdgesCFG(c.SymbolNames[fVA], insts, symLk, nil, nil) {
+						if e.Kind == "bl" && e.TargetValid && e.ArgRegMask != 0 {
+							target := canonicalVA(e.TargetPC, c.EntryAliases)
+							ev.ArgRegMasks[target] = append(ev.ArgRegMasks[target], e.ArgRegMask)
+						}
+					}
+				}
+				if pairReturns {
+					fir = decompiler.BuildARM64IR(c.SymbolNames[fVA], c.DartVersion, compressed, insts, sdk.RegisterCallingConvention{})
+				}
+			} else {
+				if registerCC {
+					scan := disasm.ScanX86FunctionCFG(c.DartVersion, disasm.ClosureEntryFor(c.DartVersion, compressed), fs.Code, fVA, symLk, c.PoolDisplay, c.SymbolNames[fVA], thrFields)
+					for _, e := range scan.Edges {
+						if e.Kind == "call" && e.TargetValid && e.ArgRegMask != 0 {
+							target := canonicalVA(e.TargetPC, c.EntryAliases)
+							ev.ArgRegMasks[target] = append(ev.ArgRegMasks[target], e.ArgRegMask)
+						}
+					}
+				}
+				if pairReturns {
+					if xinsts, err := decompiler.DecodeX86Range(fs.Code, fVA); err == nil {
+						fir = decompiler.BuildX86IR(c.SymbolNames[fVA], c.DartVersion, compressed, xinsts, sdk.RegisterCallingConvention{})
 					}
 				}
 			}
-			if pairReturns {
-				fir = decompiler.BuildARM64IR(c.SymbolNames[fVA], c.DartVersion, compressed, insts, sdk.RegisterCallingConvention{})
+			if fir == nil {
+				continue
 			}
-		} else {
-			if registerCC {
-				scan := disasm.ScanX86FunctionCFG(c.DartVersion, disasm.ClosureEntryFor(c.DartVersion, compressed), fs.Code, fVA, symLk, c.PoolDisplay, c.SymbolNames[fVA], thrFields)
-				for _, e := range scan.Edges {
-					if e.Kind == "call" && e.TargetValid && e.ArgRegMask != 0 {
-						c.Enrichment.ArgRegMasks[e.TargetPC] = append(c.Enrichment.ArgRegMasks[e.TargetPC], e.ArgRegMask)
-					}
-				}
-			}
-			if pairReturns {
-				if xinsts, err := decompiler.DecodeX86Range(fs.Code, fVA); err == nil {
-					fir = decompiler.BuildX86IR(c.SymbolNames[fVA], c.DartVersion, compressed, xinsts, sdk.RegisterCallingConvention{})
-				}
+			for _, va := range decompiler.PairReturnCallTargets(fir, isFunction) {
+				va = canonicalVA(va, c.EntryAliases)
+				ev.PairReturns[va] = true
 			}
 		}
-		if fir == nil {
-			continue
-		}
-		for _, va := range decompiler.PairReturnCallTargets(fir, isFunction) {
-			if start, ok := c.EntryAliases[va]; ok {
-				va = start
-			}
-			c.Enrichment.PairReturns[va] = true
-		}
-	}
+	})
 }
 
 // FindStringRefs returns every ref ID (app-isolate OR VM-isolate --
 // both tables, per this session's own VM-string resolution fixes)
-// whose string value contains substr (case-insensitive). Cheap: a
-// linear scan over the already-parsed string tables, no function
+// whose string value contains substr (case-insensitive), sorted ascending.
+// Cheap: a linear scan over the already-parsed string tables, no function
 // disassembly involved.
 func (c *AnalysisContext) FindStringRefs(substr string) []int {
 	needle := strings.ToLower(substr)
@@ -1965,6 +1973,7 @@ func (c *AnalysisContext) FindStringRefs(substr string) []int {
 			refs = append(refs, refID)
 		}
 	}
+	sort.Ints(refs)
 	return refs
 }
 

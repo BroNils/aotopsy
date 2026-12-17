@@ -64,11 +64,32 @@ func BuildPlatformChannels(cl *cluster.Result, pl *naming.PoolLookups, layouts [
 		return rec
 	}
 
-	// 0. Const channel instances (exact).
+	// 0. Const channel instances (exact), including custom subclasses of
+	// MethodChannel / EventChannel / BasicMessageChannel via ClassHierarchy.
 	channelByCID := make(map[int]string)
 	for _, l := range layouts {
 		if typ, ok := channelClassTypes[l.ClassName]; ok {
 			channelByCID[int(l.ClassID)] = typ
+		}
+	}
+	if len(channelByCID) > 0 && len(cl.Classes) > 0 {
+		hierarchy := cluster.NewClassHierarchy(cl, nil)
+		baseCIDs := make([]int, 0, len(channelByCID))
+		for cid := range channelByCID {
+			baseCIDs = append(baseCIDs, cid)
+		}
+		sort.Ints(baseCIDs)
+		for _, ci := range cl.Classes {
+			subCID := int(ci.ClassID)
+			if _, exists := channelByCID[subCID]; exists {
+				continue
+			}
+			for _, baseCID := range baseCIDs {
+				if hierarchy.IsSubclassOrImplementor(subCID, baseCID) {
+					channelByCID[subCID] = channelByCID[baseCID]
+					break
+				}
+			}
 		}
 	}
 	constInstances := make(map[string]int)

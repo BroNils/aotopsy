@@ -178,8 +178,7 @@ func TestEnumerateMethodChannels(t *testing.T) {
 		{Value: "not a channel", Func: "testFunc4"},
 		{Value: "MethodChannel(\"my_channel\")", Func: "testFunc5"},
 	}
-	sigRefs := convertToSigRefs(refs)
-	findings := EnumerateMethodChannels(sigRefs)
+	findings := EnumerateMethodChannels(refs)
 	if len(findings) < 4 {
 		t.Errorf("expected at least 4 method channel findings, got %d", len(findings))
 	}
@@ -206,8 +205,7 @@ func TestEnumeratePlugins(t *testing.T) {
 		{Value: "MissingPluginException", Func: "testFunc3"},
 		{Value: "not a plugin", Func: "testFunc4"},
 	}
-	sigRefs := convertToSigRefs(refs)
-	findings := EnumeratePlugins(sigRefs)
+	findings := EnumeratePlugins(refs)
 	// "not a plugin" contains "plugin" but not any of the specific patterns
 	// video_player, path_provider, MissingPluginException should match
 	if len(findings) != 3 {
@@ -221,7 +219,7 @@ func TestEnumeratePlugins(t *testing.T) {
 }
 
 func TestEnumeratePluginsRejectsGenericPackageURI(t *testing.T) {
-	refs := []StringRefRecord{
+	refs := []disasm.StringRefRecord{
 		{Value: "package:flutter/widgets.dart", Func: "framework"},
 		{Value: "camera", Func: "feature"},
 		{Value: "WebView", Func: "feature2"},
@@ -245,8 +243,7 @@ func TestExtractNetworkEndpoints(t *testing.T) {
 		{Value: "0.0.0.0", Func: "testFunc5"},
 		{Value: "127.0.0.1", Func: "testFunc6"},
 	}
-	sigRefs := convertToSigRefs(refs)
-	findings := ExtractNetworkEndpoints(sigRefs)
+	findings := ExtractNetworkEndpoints(refs)
 	if len(findings) < 2 {
 		t.Errorf("expected at least 2 network endpoint findings, got %d", len(findings))
 	}
@@ -264,7 +261,7 @@ func TestExtractNetworkEndpoints(t *testing.T) {
 }
 
 func TestExtractNetworkEndpointsValidatesIPv4(t *testing.T) {
-	refs := []StringRefRecord{
+	refs := []disasm.StringRefRecord{
 		{Value: "999.999.999.999", Func: "invalid"},
 		{Value: "127.0.0.2", Func: "loopback"},
 		{Value: "10.1.2.3", Func: "private"},
@@ -283,8 +280,7 @@ func TestDetectObfuscatedStrings(t *testing.T) {
 		{Value: "short", Func: "testFunc2"},
 		{Value: "cGFzc3dvcmQxMjM=", Func: "testFunc3"},
 	}
-	sigRefs := convertToSigRefs(refs)
-	findings := DetectObfuscatedStrings(sigRefs)
+	findings := DetectObfuscatedStrings(refs)
 	if len(findings) < 2 {
 		t.Errorf("expected at least 2 deobfuscation findings, got %d", len(findings))
 	}
@@ -300,7 +296,7 @@ func TestDetectObfuscatedStrings(t *testing.T) {
 }
 
 func TestDetectObfuscatedStringsRejectsUndecodableBase64Shape(t *testing.T) {
-	refs := []StringRefRecord{
+	refs := []disasm.StringRefRecord{
 		{Value: "abcdefghijklmnop", Func: "identifier"},
 		{Value: "MissingPluginException", Func: "identifier2"},
 	}
@@ -402,21 +398,6 @@ func TestSourceSinkHTTPSDoesNotDuplicateHTTPFamilySink(t *testing.T) {
 	if len(networkSinks) != 1 || networkSinks[0] != "network_http" {
 		t.Fatalf("HTTPS lexical evidence produced duplicate HTTP-family sinks: %v", networkSinks)
 	}
-}
-
-// convertToSigRefs converts disasm.StringRefRecord to signal.StringRefRecord.
-func convertToSigRefs(refs []disasm.StringRefRecord) []StringRefRecord {
-	out := make([]StringRefRecord, len(refs))
-	for i, r := range refs {
-		out[i] = StringRefRecord{
-			Func:    r.Func,
-			PC:      r.PC,
-			Kind:    r.Kind,
-			PoolIdx: r.PoolIdx,
-			Value:   r.Value,
-		}
-	}
-	return out
 }
 
 // --- Helper functions ---
@@ -567,7 +548,7 @@ func TestObfuscationRatio(t *testing.T) {
 // Every real domain must survive the file-extension filter: the earlier
 // Contains(".c") test threw away every .com host.
 func TestExtractNetworkEndpointsKeepsRealDomains(t *testing.T) {
-	refs := []StringRefRecord{
+	refs := []disasm.StringRefRecord{
 		{Value: "google.com", Func: "f"},
 		{Value: "api.example.co.id", Func: "f"},
 		{Value: "cdn.social", Func: "f"},
@@ -584,5 +565,58 @@ func TestExtractNetworkEndpointsKeepsRealDomains(t *testing.T) {
 	}
 	if got["framework.dart"] || got["src.widgets"] {
 		t.Errorf("a .dart path was reported as a domain: %v", got)
+	}
+}
+
+func TestDetectObfuscatedStringsDoesNotFlagValidUTF8(t *testing.T) {
+	refs := []disasm.StringRefRecord{
+		{Value: "Welcome to café — €100 total!", Func: "ui"},
+		{Value: "日本語のエラーメッセージです", Func: "i18n"},
+		{Value: "Don’t close the window…", Func: "dialog"},
+	}
+	if findings := DetectObfuscatedStrings(refs); len(findings) != 0 {
+		t.Fatalf("valid UTF-8 strings were misclassified as obfuscated: %+v", findings)
+	}
+}
+
+func TestIdentifyCryptoARM64SixtyFourBitAndSmiConstants(t *testing.T) {
+	// Dart ARM64 LoadImmediate always writes 64-bit Xd:
+	// 1. Unsigned 32-bit SHA-256 K[0] = 0x428a2f98 via MOVZ X0, #0x2f98; MOVK X0, #0x428a, LSL #16
+	// 2. Sign-extended 32-bit SHA-256 K[2] = 0xb5c0fbcf via MOVN X1, #0x0430; MOVK X1, #0xb5c0, LSL #16
+	// 3. Smi-tagged SHA-256 K[1] = 0x71374491 << 1 = 0xe26e8922 via MOVZ X2, #0x8922; MOVK X2, #0xe26e, LSL #16
+	movz64 := func(rd uint32, imm16 uint32, hw uint32) uint32 {
+		return 0xD2800000 | (hw << 21) | (imm16 << 5) | rd
+	}
+	movn64 := func(rd uint32, imm16 uint32, hw uint32) uint32 {
+		return 0x92800000 | (hw << 21) | (imm16 << 5) | rd
+	}
+	movk64 := func(rd uint32, imm16 uint32, hw uint32) uint32 {
+		return 0xF2800000 | (hw << 21) | (imm16 << 5) | rd
+	}
+	insns := []uint32{
+		movz64(0, 0x2f98, 0),
+		movk64(0, 0x428a, 1),
+		movn64(1, ^uint32(0xfbcf)&0xFFFF, 0),
+		movk64(1, 0xb5c0, 1),
+		movz64(2, 0x8922, 0),
+		movk64(2, 0xe26e, 1),
+	}
+	code := make([]byte, 4*len(insns))
+	for i, w := range insns {
+		code[4*i] = byte(w)
+		code[4*i+1] = byte(w >> 8)
+		code[4*i+2] = byte(w >> 16)
+		code[4*i+3] = byte(w >> 24)
+	}
+	acc := newCryptoAccumulator()
+	identifyCryptoFromARM64Code(code, 0x1000, cryptoPatterns(), acc)
+	got := map[string]bool{}
+	for _, f := range acc.finish() {
+		got[f.Constant] = true
+	}
+	for _, want := range []string{"0x428a2f98", "0xb5c0fbcf", "0x71374491"} {
+		if !got[want] {
+			t.Errorf("ARM64 64-bit LoadImmediate constant %s was missed; got %v", want, got)
+		}
 	}
 }

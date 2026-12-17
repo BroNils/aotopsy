@@ -68,6 +68,7 @@ type FuncInfo struct {
 	RefID     int
 	CodeSize  int64  // instruction bytes, from cluster.CodeRange.Size
 	InstrHash string // SHA-256 of those bytes; "" when the code is unavailable
+	NormHash  string // relocation/pool-index/THR-offset normalized SHA-256; "" if unavailable
 }
 
 // FuncSet preserves every Function object. A descriptor can map to multiple
@@ -117,6 +118,14 @@ func stableDescriptorName(s string) string {
 // identity added/removed accounting still works.
 func Build(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.VersionProfile,
 	table *cluster.InstructionsTable, ranges []cluster.CodeRange, code []byte, codeOff uint64) BuildResult {
+	return BuildWithNormalizer(result, pl, profile, table, ranges, code, codeOff, nil)
+}
+
+// BuildWithNormalizer behaves like Build and, when norm is non-nil, also
+// computes each function's relocation/pool/THR-normalized instruction hash.
+func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.VersionProfile,
+	table *cluster.InstructionsTable, ranges []cluster.CodeRange, code []byte, codeOff uint64,
+	norm *SemanticNormalizer) BuildResult {
 	out := make(FuncSet)
 	var stats IdentityStats
 	if result == nil || pl == nil || profile == nil || profile.CIDs == nil {
@@ -126,15 +135,20 @@ func Build(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.Ver
 
 	// Function RefID -> the code range that implements it.
 	type codeInfo struct {
-		size int64
-		hash string
+		size     int64
+		hash     string
+		normHash string
 	}
 	classByRef := make(map[int]*cluster.ClassInfo, len(result.Classes))
 	for i := range result.Classes {
 		classByRef[result.Classes[i].RefID] = &result.Classes[i]
 	}
 	closureParents, closureNeedsParent := buildClosureParentIdentities(result, pl, ct)
-	im := cluster.CodeImage{Code: code, CodeOff: codeOff}
+	var codeVA uint64
+	if norm != nil {
+		codeVA = norm.CodeVA
+	}
+	im := cluster.CodeImage{Code: code, CodeVA: codeVA, CodeOff: codeOff}
 	rangeByRef, rangeRefAmbiguous := indexRangesByRef(ranges)
 	rangeByCluster, rangeClusterAmbiguous := indexRangesByCluster(ranges)
 	codeEvidence := func(no *cluster.NamedObject) codeInfo {
@@ -171,6 +185,7 @@ func Build(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.Ver
 		if fnCode, _, exact := im.SliceExact(r); exact {
 			sum := sha256.Sum256(fnCode)
 			ci.hash = hex.EncodeToString(sum[:])
+			ci.normHash = computeFuncNormHash(norm, im, r, fnCode)
 		}
 		return ci
 	}
@@ -220,6 +235,7 @@ func Build(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.Ver
 			RefID:     no.RefID,
 			CodeSize:  ci.size,
 			InstrHash: ci.hash,
+			NormHash:  ci.normHash,
 		})
 		stats.ResolvedFunctions++
 		if ci.hash != "" {
@@ -458,7 +474,8 @@ func Load(libPath string) (*LoadedSet, error) {
 		return nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
 	}
 
-	built := Build(sc.Result, sc.Pool, sc.Info.Version, sc.Table, sc.Ranges, sc.Code, sc.CodeOff)
+	norm := buildSemanticNormalizer(sc)
+	built := BuildWithNormalizer(sc.Result, sc.Pool, sc.Info.Version, sc.Table, sc.Ranges, sc.Code, sc.CodeOff, norm)
 	return &LoadedSet{
 		Descriptors: built.Functions,
 		Identity:    built.Stats,
@@ -509,10 +526,12 @@ type Report struct {
 	IdentityAddedTotal                 int           `json:"identity_added_total"`
 	IdentityRemovedTotal               int           `json:"identity_removed_total"`
 	InstructionBytesEqualTotal         int           `json:"instruction_bytes_equal_total"`
+	SemanticBytesEqualTotal            int           `json:"semantic_bytes_equal_total,omitempty"`
 	InstructionBytesDifferentTotal     int           `json:"instruction_bytes_different_total"`
 	InstructionBytesIndeterminateTotal int           `json:"instruction_bytes_indeterminate_total"`
 	IdentityAdded                      []DiffEntry   `json:"identity_added"`
 	IdentityRemoved                    []DiffEntry   `json:"identity_removed"`
+	SemanticBytesEqual                 []DiffEntry   `json:"semantic_bytes_equal,omitempty"`
 	InstructionBytesDifferent          []DiffEntry   `json:"instruction_bytes_different,omitempty"`
 	InstructionBytesIndeterminate      []DiffEntry   `json:"instruction_bytes_indeterminate,omitempty"`
 	Truncated                          bool          `json:"truncated"`
@@ -563,8 +582,8 @@ func DiffDescriptors(oldDescs, newDescs FuncSet, topN int) *Report {
 }
 
 func diffDescriptors(oldDescs, newDescs FuncSet, topN int, compareInstructionBytes bool) *Report {
-	var added, removed, different, indeterminate []DiffEntry
-	matched, addedTotal, removedTotal, equalTotal, differentTotal, indeterminateTotal := 0, 0, 0, 0, 0, 0
+	var added, removed, semanticEqual, different, indeterminate []DiffEntry
+	matched, addedTotal, removedTotal, equalTotal, semanticEqualTotal, differentTotal, indeterminateTotal := 0, 0, 0, 0, 0, 0, 0
 	keys := make(map[FuncDescriptor]struct{}, len(oldDescs)+len(newDescs))
 	for d := range oldDescs {
 		keys[d] = struct{}{}
@@ -602,8 +621,8 @@ func diffDescriptors(oldDescs, newDescs FuncSet, topN int, compareInstructionByt
 			continue
 		}
 
-		// First consume equal, PRESENT hashes globally. Missing hashes are not
-		// evidence of equality and must never steal a known exact match.
+		// Pass 1: consume exact raw-byte-equal pairs globally. Missing hashes
+		// are not evidence of equality and must never steal a known exact match.
 		oldUsed := make([]bool, len(oldList))
 		newUsed := make([]bool, len(newList))
 		for oi := range oldList {
@@ -623,6 +642,29 @@ func diffDescriptors(oldDescs, newDescs FuncSet, topN int, compareInstructionByt
 			}
 		}
 
+		// Pass 2: consume relocation/pool-index/THR-offset normalized matches
+		// among remaining entries whose raw bytes differed.
+		semPairs := 0
+		for oi := range oldList {
+			if oldUsed[oi] || oldList[oi].NormHash == "" {
+				continue
+			}
+			for ni := range newList {
+				if newUsed[ni] || newList[ni].NormHash == "" ||
+					oldList[oi].NormHash != newList[ni].NormHash {
+					continue
+				}
+				oldUsed[oi], newUsed[ni] = true, true
+				matched++
+				semanticEqualTotal++
+				semPairs++
+				break
+			}
+		}
+		if semPairs > 0 {
+			semanticEqual = append(semanticEqual, DiffEntry{Descriptor: d, Count: semPairs})
+		}
+
 		var oldRemain, newRemain []FuncInfo
 		for i := range oldList {
 			if !oldUsed[i] {
@@ -640,8 +682,8 @@ func diffDescriptors(oldDescs, newDescs FuncSet, topN int, compareInstructionByt
 			matched += pairs
 			if descriptorCollision {
 				// A descriptor bucket with multiplicity >1 has no per-object
-				// per-object identity. Exact equal hashes above can safely consume
-				// byte-equal occurrences, but two remaining unequal hashes do NOT
+				// identity. Exact/normalized equal hashes above can safely consume
+				// equal occurrences, but two remaining unequal hashes do NOT
 				// prove one Function corresponds to the other: an old anonymous
 				// closure may have been removed while a new sibling was added.
 				// Pairing them as a byte difference would manufacture correspondence
@@ -674,6 +716,7 @@ func diffDescriptors(oldDescs, newDescs FuncSet, topN int, compareInstructionByt
 		IdentityAddedTotal:                 addedTotal,
 		IdentityRemovedTotal:               removedTotal,
 		InstructionBytesEqualTotal:         equalTotal,
+		SemanticBytesEqualTotal:            semanticEqualTotal,
 		InstructionBytesDifferentTotal:     differentTotal,
 		InstructionBytesIndeterminateTotal: indeterminateTotal,
 		InstructionBytesComparable:         compareInstructionBytes,
@@ -689,6 +732,12 @@ func diffDescriptors(oldDescs, newDescs FuncSet, topN int, compareInstructionByt
 		rep.Truncated = true
 	} else {
 		rep.IdentityRemoved = removed
+	}
+	if topN > 0 && len(semanticEqual) > topN {
+		rep.SemanticBytesEqual = semanticEqual[:topN]
+		rep.Truncated = true
+	} else {
+		rep.SemanticBytesEqual = semanticEqual
 	}
 	if topN > 0 && len(different) > topN {
 		rep.InstructionBytesDifferent = different[:topN]
@@ -758,6 +807,9 @@ func sortFuncInfos(v []FuncInfo) {
 		}
 		if v[i].InstrHash != v[j].InstrHash {
 			return v[i].InstrHash < v[j].InstrHash
+		}
+		if v[i].NormHash != v[j].NormHash {
+			return v[i].NormHash < v[j].NormHash
 		}
 		if v[i].CodeSize != v[j].CodeSize {
 			return v[i].CodeSize < v[j].CodeSize

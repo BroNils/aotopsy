@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 
 	"aotopsy/internal/analysis"
 	"aotopsy/internal/cli"
@@ -82,6 +84,11 @@ func cmdRun(args []string) error {
 		*outDir = defaultOutDir(libPath)
 	}
 
+	if *decompile {
+		restoreLimits := applyBatchDecompileRuntimeLimits()
+		defer restoreLimits()
+	}
+
 	result, err := analysis.Run(analysis.Opts{
 		LibPath:   libPath,
 		OutDir:    *outDir,
@@ -102,6 +109,18 @@ func cmdRun(args []string) error {
 
 	printSummary(result)
 	return nil
+}
+
+// applyBatchDecompileRuntimeLimits applies process-level GOMAXPROCS and
+// soft heap memory limits for CLI batch-decompile commands so library functions
+// under internal/analysis never mutate global runtime settings.
+func applyBatchDecompileRuntimeLimits() func() {
+	oldProcs := runtime.GOMAXPROCS(2)
+	oldLimit := debug.SetMemoryLimit(1536 << 20)
+	return func() {
+		runtime.GOMAXPROCS(oldProcs)
+		debug.SetMemoryLimit(oldLimit)
+	}
 }
 
 func printSummary(result *analysis.Result) {

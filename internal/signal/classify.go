@@ -822,6 +822,13 @@ func isObfuscatedName(value string) bool {
 	if len(value) == 1 && (value[0] >= 'A' && value[0] <= 'Z' || value[0] >= 'a' && value[0] <= 'z') {
 		return false // single chars are common in normal code
 	}
+	// Dart --obfuscate generates compact base-52 identifiers like "aB", "eF",
+	// "_aB" that frequently start with a lowercase letter followed by an
+	// uppercase letter even when containing a vowel.
+	trimmed := strings.TrimPrefix(value, "_")
+	if len(trimmed) == 2 && trimmed[0] >= 'a' && trimmed[0] <= 'z' && trimmed[1] >= 'A' && trimmed[1] <= 'Z' {
+		return true
+	}
 	// Check for vowel-less short names (typical of obfuscation)
 	hasVowel := false
 	for _, c := range value {

@@ -170,7 +170,7 @@ func FindPoolReferences(ctx *analysis.AnalysisContext, poolIndices []int, opts O
 		if name == "" {
 			name = fs.Name
 		}
-		if opts.Filter != "" && !strings.Contains(name, opts.Filter) {
+		if opts.Filter != "" && !strings.Contains(name, opts.Filter) && !anyAliasContains(ctx.SymbolAliases[fs.VA], opts.Filter) {
 			continue
 		}
 		if !opts.AllowUnbounded && maxScan > 0 && result.Attempted >= maxScan {
@@ -282,4 +282,13 @@ func scanARM64(code []byte, baseVA uint64, emit func(pc uint64, idx int) bool) (
 		}
 	}
 	return true, nil
+}
+
+func anyAliasContains(aliases []string, substr string) bool {
+	for _, a := range aliases {
+		if strings.Contains(a, substr) {
+			return true
+		}
+	}
+	return false
 }

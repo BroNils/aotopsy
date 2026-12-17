@@ -113,9 +113,9 @@ func cmdFuncDiff(args []string) error {
 	cli.Errf("old: resolved=%d/%d descriptors=%d collisions=%d (%s, %s)\nnew: resolved=%d/%d descriptors=%d collisions=%d (%s, %s)\n",
 		rep.OldIdentity.ResolvedFunctions, rep.OldIdentity.FunctionObjects, rep.OldIdentity.DescriptorBuckets, rep.OldIdentity.CollisionBuckets, rep.OldVersion, rep.OldMachine,
 		rep.NewIdentity.ResolvedFunctions, rep.NewIdentity.FunctionObjects, rep.NewIdentity.DescriptorBuckets, rep.NewIdentity.CollisionBuckets, rep.NewVersion, rep.NewMachine)
-	cli.Errf("identity: matched=%d added=%d removed=%d\ninstruction bytes: equal=%d different=%d indeterminate=%d\n",
+	cli.Errf("identity: matched=%d added=%d removed=%d\ninstruction bytes: equal=%d semantic_equal=%d different=%d indeterminate=%d\n",
 		rep.MatchedIdentityTotal, rep.IdentityAddedTotal, rep.IdentityRemovedTotal,
-		rep.InstructionBytesEqualTotal, rep.InstructionBytesDifferentTotal, rep.InstructionBytesIndeterminateTotal)
+		rep.InstructionBytesEqualTotal, rep.SemanticBytesEqualTotal, rep.InstructionBytesDifferentTotal, rep.InstructionBytesIndeterminateTotal)
 	if !rep.InstructionBytesComparable {
 		cli.Errf("instruction-byte comparison disabled: %s\n", rep.InstructionBytesIncomparableReason)
 	}

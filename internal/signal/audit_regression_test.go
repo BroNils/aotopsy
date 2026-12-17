@@ -49,7 +49,7 @@ func TestIdentifyCryptoFromPoolImmediatesRejectsMalformedJSONL(t *testing.T) {
 
 func TestExpansionAggregatesProvenanceAndReplacesStaleArtifact(t *testing.T) {
 	dir := t.TempDir()
-	refs := []StringRefRecord{
+	refs := []disasm.StringRefRecord{
 		{Value: "https://api.example.com/v1", Func: "zFunc"},
 		{Value: "https://api.example.com/v1", Func: "aFunc"},
 	}

@@ -99,13 +99,41 @@ type Options struct {
 // backstop, and periodic GC.
 //
 // Returns findings plus explicit scan-completeness state.
+type ffiIndex struct {
+	byCodeIndex map[int]*cluster.NamedObject
+	ffiData     map[int]cluster.FfiTrampolineInfo
+	rangeByVA   map[uint64]cluster.CodeRange
+	libResolver *analysis.LibraryResolver
+}
+
+func buildFfiIndex(ctx *analysis.AnalysisContext) *ffiIndex {
+	idx := &ffiIndex{
+		byCodeIndex: ffiOwnerIndex(ctx),
+		ffiData:     ffiTrampolineIndex(ctx),
+	}
+	if ctx != nil {
+		im := ctx.Image()
+		idx.rangeByVA = make(map[uint64]cluster.CodeRange, len(ctx.Ranges))
+		for _, r := range ctx.Ranges {
+			if va, ok := im.FuncVA(r); ok {
+				if prev, exists := idx.rangeByVA[va]; !exists || (prev.RefID < 0 && r.RefID >= 0) {
+					idx.rangeByVA[va] = r
+				}
+			}
+		}
+		if ctx.Result != nil && ctx.Pool != nil {
+			idx.libResolver = analysis.NewLibraryResolver(ctx.Result, ctx.Pool)
+		}
+	}
+	return idx
+}
+
 func Trace(ctx *analysis.AnalysisContext, opts Options) (Result, error) {
 	var result Result
 	if ctx == nil {
 		return result, fmt.Errorf("ffi trace: nil analysis context")
 	}
-	byCodeIndex := ffiOwnerIndex(ctx)
-	ffiData := ffiTrampolineIndex(ctx)
+	idx := buildFfiIndex(ctx)
 	scanOpts := analysis.ScanOptions{
 		MaxScan:        opts.MaxScan,
 		AllowUnbounded: opts.AllowUnbounded,
@@ -114,9 +142,9 @@ func Trace(ctx *analysis.AnalysisContext, opts Options) (Result, error) {
 	}
 
 	scanResult, err := ctx.ScanFuncs(scanOpts, func(r cluster.CodeRange, fir *decompiler.FuncIR, funcVA uint64) {
-		result.Findings = append(result.Findings, findDynamicLibraryCalls(ctx, fir, funcVA)...)
+		result.Findings = append(result.Findings, findDynamicLibraryCalls(ctx, idx, fir, funcVA)...)
 
-		if classifyFfiRange(ctx, r, fir.Name, byCodeIndex, ffiData) == cluster.FfiDirectionOutbound {
+		if classifyFfiRange(ctx, r, fir, idx.byCodeIndex, idx.ffiData) == cluster.FfiDirectionOutbound {
 			result.Findings = append(result.Findings, Finding{
 				CallerFunc: fir.Name,
 				CallerVA:   funcVA,
@@ -157,9 +185,8 @@ func ffiTrampolineIndex(ctx *analysis.AnalysisContext) map[int]cluster.FfiTrampo
 
 // classifyFfiRange classifies function-level FFI wrappers without conflating
 // outbound Dart->native calls with native->Dart callbacks. A direction is
-// returned only from Function/FfiTrampolineData metadata whose semantics are
-// verified for the exact supported SDK range; ambiguous structural transition
-// markers are never promoted to an outbound claim.
+// returned only from Function/FfiTrampolineData metadata or SDK-verified
+// outbound FfiCallInstr machine sequences:
 //
 // The SDK changed representation at Dart 3.3:
 //   - older SDKs use kFfiTrampoline for both directions; FfiTrampolineData's
@@ -167,17 +194,22 @@ func ffiTrampolineIndex(ctx *analysis.AnalysisContext) map[int]cluster.FfiTrampo
 //   - 3.3+ uses kFfiTrampoline only for callbacks. @Native functions are marked
 //     by Function::is_ffi_native() == is_native() && is_external(), while the
 //     Pointer.asFunction use-site transform synthesizes an ordinary closure
-//     named #ffiClosureN and tags it vm:ffi:call-closure.
-//
-// Full AOT snapshots serialize Function.kind_tag_, so HasKindTag plus the
-// native/external flags is direct metadata for @Native on 3.3+. We do not have
-// the vm:ffi:call-closure pragma object itself, so the compiler-generated
-// closure name remains the serialized discriminator for Pointer.asFunction.
-// Unknown/missing metadata is an honest false negative rather than a callback
-// false positive.
-func classifyFfiRange(ctx *analysis.AnalysisContext, r cluster.CodeRange, funcName string, byCodeIndex map[int]*cluster.NamedObject, ffiData map[int]cluster.FfiTrampolineInfo) cluster.FfiDirection {
+//     named #ffiClosureN (whose name is obfuscated under --obfuscate).
+//   - Under --obfuscate on 3.3+, non-leaf FfiCallInstr emits either a call to
+//     THR.call_native_through_safepoint_entry_point (SDK @3.9.2
+//     runtime/vm/compiler/backend/il_arm64.cc:1465-1472, il_x64.cc:1357-1360) or
+//     an inline store of Thread::kExitThroughFfi (1) to THR.exit_through_ffi
+//     (SDK @3.9.2 runtime/vm/thread.h:504, il_x64.cc:1338-1342). Neither occurs
+//     in NativeReturnInstr callbacks (which restore a popped exit_through_ffi
+//     register and never call call_native_through_safepoint_entry_point,
+//     SDK @3.9.2 il_arm64.cc:1555-1557).
+func classifyFfiRange(ctx *analysis.AnalysisContext, r cluster.CodeRange, fir *decompiler.FuncIR, byCodeIndex map[int]*cluster.NamedObject, ffiData map[int]cluster.FfiTrampolineInfo) cluster.FfiDirection {
 	if ctx == nil || ctx.Pool == nil {
 		return cluster.FfiDirectionUnknown
+	}
+	funcName := ""
+	if fir != nil {
+		funcName = fir.Name
 	}
 	owner, ok := naming.ResolveCodeOwner(
 		cluster.CodeEntry{RefID: r.RefID, OwnerRef: r.OwnerRef, ClusterIndex: r.Index},
@@ -201,10 +233,178 @@ func classifyFfiRange(ctx *analysis.AnalysisContext, r cluster.CodeRange, funcNa
 	if usesModernFfiLowering(ctx.DartVersion) && owner.HasKindTag && owner.IsNative && owner.IsExternal {
 		return cluster.FfiDirectionOutbound
 	}
-	if usesModernFfiLowering(ctx.DartVersion) && owner.FuncKind == cluster.FunctionKindClosure && looksLikeGeneratedFfiCallClosure(funcName) {
-		return cluster.FfiDirectionOutbound
+	if usesModernFfiLowering(ctx.DartVersion) && owner.FuncKind == cluster.FunctionKindClosure {
+		if looksLikeGeneratedFfiCallClosure(funcName) || hasOutboundFfiCallInstr(fir) {
+			return cluster.FfiDirectionOutbound
+		}
 	}
 	return cluster.FfiDirectionUnknown
+}
+
+// hasOutboundFfiCallInstr detects SDK-verified outbound FfiCallInstr machine
+// transitions inside a Dart 3.3+ closure even when --obfuscate strips
+// `#ffiClosureN` names:
+//   - THR.call_native_through_safepoint_entry_point load/call
+//     (SDK @3.9.2 runtime/vm/compiler/backend/il_arm64.cc:1465-1472, il_x64.cc:1357-1360)
+//   - Direct store of immediate 1 (Thread::kExitThroughFfi) to
+//     THR.exit_through_ffi (SDK @3.9.2 runtime/vm/thread.h:504, il_x64.cc:1338-1342).
+func hasOutboundFfiCallInstr(fir *decompiler.FuncIR) bool {
+	if fir == nil || (len(fir.ThreadStubOffsets) == 0 && len(fir.ThreadFieldNames) == 0) {
+		return false
+	}
+	thrReg := strings.ToLower(fir.ThreadReg)
+	if thrReg == "" {
+		return false
+	}
+	safepointOffs := make(map[int64]bool, 2)
+	exitFfiOffs := make(map[int64]bool, 2)
+	for off, name := range fir.ThreadStubOffsets {
+		if name == "call_native_through_safepoint" || name == "call_native_through_safepoint_entry_point" || name == "CallNativeThroughSafepoint" {
+			safepointOffs[off] = true
+		}
+	}
+	for off, name := range fir.ThreadFieldNames {
+		if name == "call_native_through_safepoint_entry_point" {
+			safepointOffs[off] = true
+		}
+		if name == "exit_through_ffi" {
+			exitFfiOffs[off] = true
+		}
+	}
+	if len(safepointOffs) == 0 && len(exitFfiOffs) == 0 {
+		return false
+	}
+	for _, blk := range fir.Blocks {
+		regHoldsOne := make(map[string]bool)
+		for _, ins := range blk.Instrs {
+			s := strings.ToLower(strings.TrimSpace(ins.Src))
+			if s == "" {
+				continue
+			}
+			// Track `mov/movz reg, #1` / `mov reg, 0x1` for x64 inline FfiCallInstr.
+			// Dart's x64 Assembler::movq emits 32-bit `mov eax, 0x1` / `mov r10l, 0x1`
+			// followed by 64-bit `mov [r14+off], rax` (SDK @3.9.2 assembler_x64.cc:417-424,
+			// 189-191), so register names must be canonicalized across widths.
+			if len(exitFfiOffs) > 0 {
+				if dst, isOne := movImmOneReg(s); isOne {
+					regHoldsOne[dst] = true
+					continue
+				}
+			}
+			if off, ok := parseThrMemOffset(s, thrReg); ok {
+				if safepointOffs[off] {
+					return true
+				}
+				if exitFfiOffs[off] && isStoreOfOneToThr(s, regHoldsOne) {
+					return true
+				}
+			}
+			for _, d := range ins.DefRegs {
+				delete(regHoldsOne, canonFfiReg(d))
+			}
+		}
+	}
+	return false
+}
+
+func canonFfiReg(reg string) string {
+	r := strings.ToLower(strings.TrimSpace(reg))
+	switch r {
+	case "eax", "ax", "al":
+		return "rax"
+	case "ecx", "cx", "cl":
+		return "rcx"
+	case "edx", "dx", "dl":
+		return "rdx"
+	case "ebx", "bx", "bl":
+		return "rbx"
+	case "esi", "si", "sil", "sib":
+		return "rsi"
+	case "edi", "di", "dil", "dib":
+		return "rdi"
+	case "ebp", "bp", "bpl", "bpb":
+		return "rbp"
+	case "esp", "sp", "spl", "spb":
+		return "rsp"
+	}
+	// x64 r8..r15 sub-register aliases (x86asm uses r8l/r8w/r8b; Intel uses r8d).
+	if len(r) >= 3 && r[0] == 'r' && r[1] >= '8' && r[1] <= '9' ||
+		(len(r) >= 4 && r[0] == 'r' && r[1] == '1' && r[2] >= '0' && r[2] <= '5') {
+		last := r[len(r)-1]
+		if last == 'd' || last == 'l' || last == 'w' || last == 'b' {
+			return r[:len(r)-1]
+		}
+	}
+	// ARM64 32-bit wN -> xN.
+	if len(r) >= 2 && r[0] == 'w' && r[1] >= '0' && r[1] <= '9' {
+		return "x" + r[1:]
+	}
+	return r
+}
+
+func movImmOneReg(s string) (string, bool) {
+	if !(strings.HasPrefix(s, "mov ") || strings.HasPrefix(s, "movz ") || strings.HasPrefix(s, "movq ")) {
+		return "", false
+	}
+	rest := strings.TrimSpace(s[strings.IndexByte(s, ' ')+1:])
+	dst, rhs, ok := strings.Cut(rest, ",")
+	if !ok {
+		return "", false
+	}
+	dst = strings.TrimSpace(dst)
+	rhs = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rhs), "#"))
+	if !isPlainRegister(dst) {
+		return "", false
+	}
+	return canonFfiReg(dst), rhs == "1" || rhs == "0x1"
+}
+
+func parseThrMemOffset(s, thrReg string) (int64, bool) {
+	lb := strings.IndexByte(s, '[')
+	if lb < 0 {
+		return 0, false
+	}
+	rb := strings.IndexByte(s[lb:], ']')
+	if rb <= 0 {
+		return 0, false
+	}
+	inside := strings.ReplaceAll(s[lb+1:lb+rb], " ", "")
+	if !strings.HasPrefix(inside, thrReg) {
+		return 0, false
+	}
+	tail := inside[len(thrReg):]
+	if tail == "" {
+		return 0, true
+	}
+	if tail[0] == ',' || tail[0] == '+' {
+		tail = strings.TrimPrefix(tail[1:], "#")
+		v, err := strconv.ParseInt(tail, 0, 64)
+		return v, err == nil
+	}
+	return 0, false
+}
+
+func isStoreOfOneToThr(s string, regHoldsOne map[string]bool) bool {
+	// x64: `mov [r14+off], 0x1` or `mov [r14+off], reg` where reg == 1
+	if strings.HasPrefix(s, "mov ") || strings.HasPrefix(s, "movq ") {
+		rest := strings.TrimSpace(s[strings.IndexByte(s, ' ')+1:])
+		lhs, rhs, ok := strings.Cut(rest, ",")
+		if !ok || !strings.HasPrefix(strings.TrimSpace(lhs), "[") {
+			return false
+		}
+		rhs = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rhs), "#"))
+		return rhs == "1" || rhs == "0x1" || regHoldsOne[canonFfiReg(rhs)]
+	}
+	// ARM64: `str reg, [x26, #off]` where reg == 1
+	if strings.HasPrefix(s, "str ") || strings.HasPrefix(s, "stur ") {
+		rest := strings.TrimSpace(s[strings.IndexByte(s, ' ')+1:])
+		src, _, ok := strings.Cut(rest, ",")
+		if !ok {
+			return false
+		}
+		return regHoldsOne[canonFfiReg(src)]
+	}
+	return false
 }
 
 // usesModernFfiLowering is deliberately limited to repository-supported exact
@@ -224,7 +424,7 @@ func usesModernFfiLowering(version string) bool {
 // the register calling convention is considered only in versions where it
 // exists. Cached-field/cross-block values remain unresolved rather than being
 // guessed.
-func findDynamicLibraryCalls(ctx *analysis.AnalysisContext, fir *decompiler.FuncIR, funcVA uint64) []Finding {
+func findDynamicLibraryCalls(ctx *analysis.AnalysisContext, idx *ffiIndex, fir *decompiler.FuncIR, funcVA uint64) []Finding {
 	var out []Finding
 	callArgRegs := make(map[string]bool)
 	if cc, ok := sdk.DartRegisterCallingConvention(ctx.DartVersion, ctx.IsARM64); ok {
@@ -280,21 +480,25 @@ func findDynamicLibraryCalls(ctx *analysis.AnalysisContext, fir *decompiler.Func
 				clear(literalByStackSlot)
 				continue
 			}
-			name, ok := ctx.SymbolNames[va]
-			if !ok || !(looksLikeFfiOpenOrLookup(name) || isPrivateFfiOpenTarget(ctx, va, name)) {
+			canonVA := va
+			if start, aliased := ctx.EntryAliases[va]; aliased {
+				canonVA = start
+			}
+			matchedName, matched := matchFfiOpenOrLookupTarget(ctx, idx, canonVA)
+			if !matched {
 				clear(literalByReg)
 				clear(literalByStackSlot)
 				continue
 			}
-			if !haveLiteral && looksLikeDynamicLibraryOpen(name) {
-				literalArg, haveLiteral = literalPassedInsideCallee(ctx, va)
+			if !haveLiteral && looksLikeDynamicLibraryOpen(matchedName) {
+				literalArg, haveLiteral = literalPassedInsideCallee(ctx, idx, canonVA)
 			}
 			f := Finding{
 				CallerFunc: fir.Name,
 				CallerVA:   funcVA,
 				CallSitePC: ins.Addr,
 				Kind:       "dynamic_library_call",
-				CalleeName: name,
+				CalleeName: matchedName,
 			}
 			if haveLiteral {
 				f.LiteralArg = literalArg
@@ -306,6 +510,23 @@ func findDynamicLibraryCalls(ctx *analysis.AnalysisContext, fir *decompiler.Func
 		}
 	}
 	return out
+}
+
+func matchFfiOpenOrLookupTarget(ctx *analysis.AnalysisContext, idx *ffiIndex, va uint64) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	if name, ok := ctx.SymbolLookup(va); ok && name != "" {
+		if looksLikeFfiOpenOrLookup(name) || isPrivateFfiOpenTarget(ctx, idx, va, name) {
+			return name, true
+		}
+	}
+	for _, alias := range ctx.SymbolAliases[va] {
+		if looksLikeFfiOpenOrLookup(alias) || isPrivateFfiOpenTarget(ctx, idx, va, alias) {
+			return alias, true
+		}
+	}
+	return "", false
 }
 
 func looksLikeFfiOpenOrLookup(name string) bool {
@@ -332,32 +553,47 @@ func looksLikeDynamicLibraryOpen(name string) bool {
 // sdk/lib/_internal/vm/lib/ffi_dynamic_library_patch.dart: both factory bodies
 // call `_open`). `_open` is too generic to trust by name alone, so require the
 // resolved function owner to belong to the dart:ffi library as well.
-func isPrivateFfiOpenTarget(ctx *analysis.AnalysisContext, va uint64, name string) bool {
+func isPrivateFfiOpenTarget(ctx *analysis.AnalysisContext, idx *ffiIndex, va uint64, name string) bool {
 	if !looksLikePrivateFfiOpenName(name) || ctx == nil || ctx.Result == nil || ctx.Pool == nil || ctx.Info == nil || ctx.Info.Version == nil {
 		return false
 	}
 	var target cluster.CodeRange
 	found := false
-	for _, r := range ctx.Ranges {
-		fs, ok := ctx.Slice(r)
-		if ok && fs.VA == va {
-			target, found = r, true
-			break
+	if idx != nil && idx.rangeByVA != nil {
+		target, found = idx.rangeByVA[va]
+	} else {
+		for _, r := range ctx.Ranges {
+			fs, ok := ctx.Slice(r)
+			if ok && fs.VA == va {
+				target, found = r, true
+				break
+			}
 		}
 	}
 	if !found {
 		return false
 	}
+	byCode := map[int]*cluster.NamedObject(nil)
+	if idx != nil {
+		byCode = idx.byCodeIndex
+	} else {
+		byCode = ffiOwnerIndex(ctx)
+	}
 	owner, ok := naming.ResolveCodeOwner(
 		cluster.CodeEntry{RefID: target.RefID, OwnerRef: target.OwnerRef, ClusterIndex: target.Index},
 		ctx.Pool.RefToNamed,
-		ffiOwnerIndex(ctx),
+		byCode,
 		ctx.Pool.CT,
 	)
 	if !ok || owner == nil {
 		return false
 	}
-	resolver := analysis.NewLibraryResolver(ctx.Result, ctx.Pool)
+	resolver := (*analysis.LibraryResolver)(nil)
+	if idx != nil && idx.libResolver != nil {
+		resolver = idx.libResolver
+	} else {
+		resolver = analysis.NewLibraryResolver(ctx.Result, ctx.Pool)
+	}
 	classRef := resolver.EffectiveClassRef(owner.OwnerRefID)
 	return resolver.LibraryURLForClassRef(classRef) == "dart:ffi"
 }
@@ -608,17 +844,21 @@ func uniqueCallLiteral(regValues, stackValues map[string]string, callArgRegs map
 	return "", false
 }
 
-func literalPassedInsideCallee(ctx *analysis.AnalysisContext, va uint64) (string, bool) {
+func literalPassedInsideCallee(ctx *analysis.AnalysisContext, idx *ffiIndex, va uint64) (string, bool) {
 	if ctx == nil {
 		return "", false
 	}
 	var target cluster.CodeRange
 	found := false
-	for _, r := range ctx.Ranges {
-		fs, ok := ctx.Slice(r)
-		if ok && fs.VA == va {
-			target, found = r, true
-			break
+	if idx != nil && idx.rangeByVA != nil {
+		target, found = idx.rangeByVA[va]
+	} else {
+		for _, r := range ctx.Ranges {
+			fs, ok := ctx.Slice(r)
+			if ok && fs.VA == va {
+				target, found = r, true
+				break
+			}
 		}
 	}
 	if !found {
@@ -628,14 +868,14 @@ func literalPassedInsideCallee(ctx *analysis.AnalysisContext, va uint64) (string
 	if err != nil || fir == nil {
 		return "", false
 	}
-	return literalPassedToOpenHelper(ctx, fir)
+	return literalPassedToOpenHelper(ctx, idx, fir)
 }
 
 // literalPassedToOpenHelper follows only the SDK DynamicLibrary.open -> _open
 // edge. Accepting a literal passed to an arbitrary call inside the wrapper can
 // mislabel an unrelated logging/error string as the library path when the real
 // _open argument is computed at runtime.
-func literalPassedToOpenHelper(ctx *analysis.AnalysisContext, fir *decompiler.FuncIR) (string, bool) {
+func literalPassedToOpenHelper(ctx *analysis.AnalysisContext, idx *ffiIndex, fir *decompiler.FuncIR) (string, bool) {
 	callArgRegs := make(map[string]bool)
 	if cc, ok := sdk.DartRegisterCallingConvention(ctx.DartVersion, ctx.IsARM64); ok {
 		for _, reg := range cc.GPRNames {
@@ -658,7 +898,7 @@ func literalPassedToOpenHelper(ctx *analysis.AnalysisContext, fir *decompiler.Fu
 				trackLiteralFlow(fir, ins, literalByReg, literalByStackSlot, ctx.IsARM64)
 				continue
 			}
-			if isDynamicLibraryOpenHelperCall(ctx, ins.Target) {
+			if isDynamicLibraryOpenHelperCall(ctx, idx, ins.Target) {
 				if value, ok := uniqueCallLiteral(literalByReg, literalByStackSlot, callArgRegs); ok {
 					values[value] = true
 				}
@@ -676,7 +916,7 @@ func literalPassedToOpenHelper(ctx *analysis.AnalysisContext, fir *decompiler.Fu
 	return "", false
 }
 
-func isDynamicLibraryOpenHelperCall(ctx *analysis.AnalysisContext, target string) bool {
+func isDynamicLibraryOpenHelperCall(ctx *analysis.AnalysisContext, idx *ffiIndex, target string) bool {
 	if target == "" {
 		return false
 	}
@@ -687,9 +927,17 @@ func isDynamicLibraryOpenHelperCall(ctx *analysis.AnalysisContext, target string
 	if err != nil || ctx == nil {
 		return false
 	}
-	name, ok := ctx.SymbolNames[va]
-	if !ok || !looksLikePrivateFfiOpenName(name) {
-		return false
+	canonVA := va
+	if start, aliased := ctx.EntryAliases[va]; aliased {
+		canonVA = start
 	}
-	return isPrivateFfiOpenTarget(ctx, va, name)
+	if name, ok := ctx.SymbolLookup(canonVA); ok && looksLikePrivateFfiOpenName(name) && isPrivateFfiOpenTarget(ctx, idx, canonVA, name) {
+		return true
+	}
+	for _, alias := range ctx.SymbolAliases[canonVA] {
+		if looksLikePrivateFfiOpenName(alias) && isPrivateFfiOpenTarget(ctx, idx, canonVA, alias) {
+			return true
+		}
+	}
+	return false
 }

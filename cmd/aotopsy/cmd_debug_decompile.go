@@ -167,6 +167,9 @@ func cmdDecompileNative(args []string) error {
 	startTime := time.Now()
 	debugTrace := os.Getenv("AOTOPSY_DEBUG_TRACE") != ""
 
+	restoreLimits := applyBatchDecompileRuntimeLimits()
+	defer restoreLimits()
+
 	runBatch := func(w *bufio.Writer) error {
 		if *fromMain {
 			return analysis.RunFromMain(analysis.FromMainDeps{
@@ -174,6 +177,7 @@ func cmdDecompileNative(args []string) error {
 				CodeOff:                   deps.Ctx.CodeOff,
 				CodeVA:                    deps.Ctx.CodeVA,
 				SymbolNames:               deps.SymbolNames,
+				EntryAliases:              deps.Ctx.EntryAliases,
 				BuildFuncIR:               deps.BuildFuncIR,
 				CallTargetsOf:             decompiler.CallTargetsOf,
 				LibraryURLForCodeRef:      deps.LibraryURLForCodeRef,

@@ -527,6 +527,42 @@ func runTypeInference(
 			name:  funcName(fs),
 		})
 	}
+	sort.SliceStable(funcRanges, func(i, j int) bool {
+		return funcRanges[i].start < funcRanges[j].start
+	})
+	prefixMaxEnd := make([]uint64, len(funcRanges))
+	var maxEnd uint64
+	for i, fr := range funcRanges {
+		end := ^uint64(0)
+		if fr.size <= ^uint64(0)-fr.start {
+			end = fr.start + fr.size
+		}
+		if end > maxEnd {
+			maxEnd = end
+		}
+		prefixMaxEnd[i] = maxEnd
+	}
+	lookupFuncRange := func(target uint64) string {
+		idx := sort.Search(len(funcRanges), func(i int) bool {
+			return funcRanges[i].start > target
+		})
+		if idx == 0 {
+			return ""
+		}
+		// Walk backward only while an earlier range can still span target
+		// (prefixMaxEnd[j] > target). O(log N) for non-overlapping ranges and
+		// exact for nested/deduplicated overlaps, returning the earliest match.
+		best := -1
+		for j := idx - 1; j >= 0 && prefixMaxEnd[j] > target; j-- {
+			if containsFuncVA(funcRanges[j], target) {
+				best = j
+			}
+		}
+		if best >= 0 {
+			return funcRanges[best].name
+		}
+		return ""
+	}
 
 	for i := range ranges {
 		r := &ranges[i]
@@ -648,14 +684,7 @@ func runTypeInference(
 			// Collect BL edges for inter-procedural propagation.
 			for _, inst := range insts {
 				if target, ok := arm64.BL(inst.Raw, inst.Addr); ok {
-					calleeName := ""
-					for _, fr := range funcRanges {
-						if containsFuncVA(fr, target) {
-							calleeName = fr.name
-							break
-						}
-					}
-					if calleeName != "" {
+					if calleeName := lookupFuncRange(target); calleeName != "" {
 						blEdges[name] = append(blEdges[name], typetrack.BLEdge{
 							Callee:  calleeName,
 							CallPC:  inst.Addr,
@@ -699,14 +728,7 @@ func runTypeInference(
 			for _, inst := range insts {
 				if inst.Inst.Op == x86asm.CALL {
 					if target, ok := x86.RelTarget(inst.Inst, inst.VA, inst.Len); ok {
-						calleeName := ""
-						for _, fr := range funcRanges {
-							if containsFuncVA(fr, target) {
-								calleeName = fr.name
-								break
-							}
-						}
-						if calleeName != "" {
+						if calleeName := lookupFuncRange(target); calleeName != "" {
 							blEdges[name] = append(blEdges[name], typetrack.BLEdge{
 								Callee:  calleeName,
 								CallPC:  inst.VA,
@@ -755,7 +777,7 @@ func runTypeInference(
 	// 6. field_accessor_xref.jsonl — (class, field) → the functions that read
 	// and write it, from the per-function field accesses the type analysis
 	// recorded.
-	if err := writeFieldAccessorXref(outDir, ctx, interResult, clResult, pl, info.Version.CompressedPointers); err != nil {
+	if err := writeFieldAccessorXref(outDir, ctx, interResult, clResult, pl, info.Version); err != nil {
 		return bd, ctx, interResult, fmt.Errorf("write field_accessor_xref.jsonl: %w", err)
 	}
 
@@ -786,12 +808,13 @@ func writeFieldAccessorXref(
 	interResult *typetrack.InterResult,
 	clResult *cluster.Result,
 	pl *naming.PoolLookups,
-	compressedPtrs bool,
+	profile *snapshot.VersionProfile,
 ) error {
 	if interResult == nil || ctx == nil {
 		return nil
 	}
 
+	compressedPtrs := profile != nil && profile.CompressedPointers
 	// class ID → (layout byte offset → field name)
 	fieldNames := map[int]map[int32]string{}
 	for _, layout := range BuildClassLayouts(clResult, pl, compressedPtrs) {
@@ -800,6 +823,24 @@ func writeFieldAccessorXref(
 			m[f.ByteOffset] = f.Name
 		}
 		fieldNames[int(layout.ClassID)] = m
+	}
+	if profile != nil && profile.CIDs != nil {
+		for cid, fm := range sdk.CoreVMFieldTable(profile.DartVersion, profile.CompressedPointers, profile.CIDs) {
+			m := fieldNames[cid]
+			if m == nil {
+				m = make(map[int32]string, len(fm))
+				fieldNames[cid] = m
+			}
+			for off, cf := range fm {
+				if cf.Name == "" {
+					continue
+				}
+				existing, exists := m[int32(off)]
+				if !exists || existing == "" || strings.HasPrefix(existing, "f_0x") || strings.HasPrefix(existing, "field_0x") {
+					m[int32(off)] = cf.Name
+				}
+			}
+		}
 	}
 
 	type key struct {

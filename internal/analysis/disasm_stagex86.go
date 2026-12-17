@@ -1,12 +1,14 @@
 package analysis
 
 import (
-	"aotopsy/internal/arch/x86"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 
+	"aotopsy/internal/arch/x86"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
@@ -22,12 +24,9 @@ import (
 
 // RunDisasmStageX86 is RunDisasmStage's x86_64 counterpart: same output
 // contract (functions.jsonl, call_edges.jsonl, string_refs.jsonl,
-// index.jsonl, an empty unresolved_thr.jsonl, asm/*.txt, and, with
-// --graph, cfg/*.dot + callgraph.dot), built on internal/disasm's
-// x86.go/dataflowx86.go (ScanX86FunctionCFG) and internal/callgraph's
-// cfgx86.go (BuildX86FuncCFG, itself built on internal/decompiler's x86
-// CFG lifter) instead of the ARM64-only Disassemble/ExtractCallEdgesCFG/
-// BuildCFG chain.
+// index.jsonl, unresolved_thr.jsonl, asm/*.txt, asm/*.bin, and with --graph,
+// cfg/*.dot + callgraph.dot), decoding each function once in bounded parallel
+// chunks and draining shared JSONL streams in deterministic input order.
 func RunDisasmStageX86(
 	opts *Opts,
 	pl *naming.PoolLookups,
@@ -40,7 +39,7 @@ func RunDisasmStageX86(
 	info *snapshot.Info,
 	table *cluster.InstructionsTable,
 	fmtOpts dartfmt.Options,
-	thrFields map[int]string, // H-3 fix: pass THR fields for annotation
+	thrFields map[int]string,
 	elfFuncSyms map[uint64]string,
 ) (*DisasmResult, error) {
 	// See RunDisasmStage: one shared builder for all three call sites. (F-036)
@@ -52,17 +51,18 @@ func RunDisasmStageX86(
 	}
 	symbols := symbolSet.Names
 	lookup := disasm.PlaceholderLookup(symbols)
+	closureEntry := disasm.ClosureEntryFor(info.Version.DartVersion, info.Version.CompressedPointers)
 
 	opts.stagef("disasm", "%s%d%s functions (x86_64), pool %s%d%s entries (%d resolved)",
 		cli.Gold, len(ranges), cli.Reset, cli.Gold, len(clResult.Pool), cli.Reset, len(poolDisplay))
 
 	asmDir := filepath.Join(opts.OutDir, "asm")
-	if err := os.MkdirAll(asmDir, 0755); err != nil {
+	if err := os.MkdirAll(asmDir, 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir asm: %w", err)
 	}
 	cfgDir := filepath.Join(opts.OutDir, "cfg")
 	if opts.Graph {
-		if err := os.MkdirAll(cfgDir, 0755); err != nil {
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 			return nil, fmt.Errorf("mkdir cfg: %w", err)
 		}
 	}
@@ -72,38 +72,108 @@ func RunDisasmStageX86(
 		n = opts.Limit
 	}
 
-	dr := &DisasmResult{FuncNames: make(map[funcKey]string, n)}
-	indexRecs := make([]strutil.DisasmIndexEntry, 0, n)
-	funcRecs := make([]disasm.FuncRecord, 0, n)
-	edgeRecs := make([]disasm.CallEdgeRecord, 0)
-	unresTHRRecs := make([]disasm.UnresolvedTHRRecord, 0)
-	stringRefRecs := make([]disasm.StringRefRecord, 0)
+	indexWriter, err := jsonutil.NewJSONLWriterUnder[strutil.DisasmIndexEntry](opts.OutDir, "index.jsonl")
+	if err != nil {
+		return nil, fmt.Errorf("create index.jsonl: %w", err)
+	}
+	defer func() { _ = indexWriter.Abort() }()
 
-	for i := 0; i < n; i++ {
-		r := &ranges[i]
+	funcsWriter, err := jsonutil.NewJSONLWriterUnder[disasm.FuncRecord](opts.OutDir, "functions.jsonl")
+	if err != nil {
+		return nil, fmt.Errorf("create functions.jsonl: %w", err)
+	}
+	defer func() { _ = funcsWriter.Abort() }()
+
+	edgesWriter, err := jsonutil.NewJSONLWriterUnder[disasm.CallEdgeRecord](opts.OutDir, "call_edges.jsonl")
+	if err != nil {
+		return nil, fmt.Errorf("create call_edges.jsonl: %w", err)
+	}
+	defer func() { _ = edgesWriter.Abort() }()
+
+	unresTHRWriter, err := jsonutil.NewJSONLWriterUnder[disasm.UnresolvedTHRRecord](opts.OutDir, "unresolved_thr.jsonl")
+	if err != nil {
+		return nil, fmt.Errorf("create unresolved_thr.jsonl: %w", err)
+	}
+	defer func() { _ = unresTHRWriter.Abort() }()
+
+	stringRefsWriter, err := jsonutil.NewJSONLWriterUnder[disasm.StringRefRecord](opts.OutDir, "string_refs.jsonl")
+	if err != nil {
+		return nil, fmt.Errorf("create string_refs.jsonl: %w", err)
+	}
+	defer func() { _ = stringRefsWriter.Abort() }()
+
+	dr := &DisasmResult{FuncNames: make(map[funcKey]string, n)}
+	var funcRecs []disasm.FuncRecord
+	var edgeRecs []disasm.CallEdgeRecord
+
+	var artifactMu sync.Mutex
+	writtenArtifacts := make(map[string]struct{})
+	claimArtifact := func(name string) bool {
+		artifactMu.Lock()
+		defer artifactMu.Unlock()
+		if _, exists := writtenArtifacts[name]; exists {
+			return false
+		}
+		writtenArtifacts[name] = struct{}{}
+		return true
+	}
+
+	workers := runtime.NumCPU()
+	if workers > 4 {
+		workers = 4
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	const chunkPerWorker = 8
+	chunkSize := workers * chunkPerWorker
+
+	type funcOutput struct {
+		skip       bool
+		key        funcKey
+		filename   string
+		entry      strutil.DisasmIndexEntry
+		funcRec    disasm.FuncRecord
+		name       string
+		edgeRecs   []disasm.CallEdgeRecord
+		stringRefs []disasm.StringRefRecord
+		thrRecs    []disasm.UnresolvedTHRRecord
+		cfgDot     string
+		cfgPath    string
+		err        error
+	}
+
+	compute := func(r *cluster.CodeRange, out *funcOutput) {
 		fs, ok := codeImage.Slice(*r)
 		if !ok {
-			continue
+			out.skip = true
+			return
 		}
 		funcCode := fs.Code
 		funcVA := fs.VA
 
 		name, funcName, ownerName := disasmFuncNames(pl, symbols, elfFuncSyms, r, funcVA)
-		dr.FuncNames[funcKeyOf(*r)] = name
+		out.name = name
+		out.key = funcKeyOf(*r)
+
+		// Decode x86_64 instructions ONCE and reuse across ASM output, CFG
+		// call/string provenance, THR audit, and optional CFG DOT generation.
+		decoded := x86.Decode(funcCode, funcVA)
 
 		relName := naming.FuncRelPath(ownerName, funcName, r.PCOffset)
-		if err := writeX86ASM(opts.OutDir, relName, funcCode, funcVA, lookup); err != nil {
-			return nil, fmt.Errorf("write asm %s: %w", name, err)
-		}
-		// The raw bytes are what BuildSignalContent re-decodes for its
-		// per-function snippets, and what `_debug graph` rebuilds CFGs
-		// from. Only the ARM64 stage used to write them, so on x86_64
-		// every consumer silently found nothing and skipped.
-		if err := output.WriteBin(opts.OutDir, relName, funcCode); err != nil {
-			return nil, fmt.Errorf("write bin %s: %w", name, err)
+		out.filename = relName
+		if claimArtifact(relName) {
+			if err := writeX86ASMDecoded(opts.OutDir, relName, decoded, lookup); err != nil {
+				out.err = fmt.Errorf("write asm %s: %w", name, err)
+				return
+			}
+			if err := output.WriteBin(opts.OutDir, relName, funcCode); err != nil {
+				out.err = fmt.Errorf("write bin %s: %w", name, err)
+				return
+			}
 		}
 
-		entry := strutil.DisasmIndexEntry{
+		out.entry = strutil.DisasmIndexEntry{
 			Name:      funcName,
 			OwnerName: ownerName,
 			RefID:     r.RefID,
@@ -112,20 +182,17 @@ func RunDisasmStageX86(
 			Size:      r.Size,
 			File:      filepath.ToSlash(filepath.Join("asm", relName+".txt")),
 		}
-		indexRecs = append(indexRecs, entry)
 
 		var paramCount int
 		if r.RefID >= 0 {
 			paramCount = pl.CodeNames[r.RefID].ParamCount
 		}
-		fRec := disasm.FuncRecord{
+		out.funcRec = disasm.FuncRecord{
 			PC: fmt.Sprintf("0x%x", funcVA), PCOffset: r.PCOffset, RefID: r.RefID, Size: int(r.Size),
 			Name: name, Owner: ownerName, ParamCount: paramCount,
 		}
-		funcRecs = append(funcRecs, fRec)
 
-		var fnEdgeRecs []disasm.CallEdgeRecord
-		scan := disasm.ScanX86FunctionCFG(info.Version.DartVersion, disasm.ClosureEntryFor(info.Version.DartVersion, info.Version.CompressedPointers), funcCode, funcVA, lookup, poolDisplay, name, thrFields)
+		scan := disasm.ScanX86DecodedCFG(info.Version.DartVersion, closureEntry, decoded, lookup, poolDisplay, name, thrFields)
 		for _, e := range scan.Edges {
 			rec := disasm.CallEdgeRecord{
 				FromFunc: name, FromPC: fmt.Sprintf("0x%x", e.FromPC),
@@ -137,83 +204,127 @@ func RunDisasmStageX86(
 					rec.Target = e.TargetName
 				}
 			}
-			edgeRecs = append(edgeRecs, rec)
-			dr.TotalEdges++
-			if opts.Graph {
-				fnEdgeRecs = append(fnEdgeRecs, rec)
-			}
-			if e.Kind == "call_indirect" {
-				dr.TotalBLR++
-				if e.Via != "" {
-					dr.BLRAnnotated++
-				} else {
-					dr.BLRUnannotated++
-				}
-			}
+			out.edgeRecs = append(out.edgeRecs, rec)
 		}
-		for _, sr := range scan.StringRefs {
-			stringRefRecs = append(stringRefRecs, sr)
-			dr.TotalStringRefs++
-		}
+		out.stringRefs = scan.StringRefs
 
-		thrAccs := disasm.ExtractX86THRAccesses(funcCode, funcVA, thrFields)
-		x86Insts := disasm.DecodeX86Simple(funcCode, funcVA)
-		thrAuditRecords := disasm.BuildX86AuditRecords(thrAccs, x86Insts, thraudit.Provenance{Arch: thraudit.ArchX64}, name)
-		for _, acc := range thrAuditRecords {
-			if acc.Resolved {
-				continue
+		thrAccs := disasm.ExtractX86THRAccessesFromDecoded(decoded, thrFields)
+		if len(thrAccs) > 0 {
+			x86Insts := disasm.SimpleX86Insts(decoded)
+			thrAuditRecords := disasm.BuildX86AuditRecords(thrAccs, x86Insts, thraudit.Provenance{Arch: thraudit.ArchX64}, name)
+			for _, acc := range thrAuditRecords {
+				if acc.Resolved {
+					continue
+				}
+				out.thrRecs = append(out.thrRecs, disasm.UnresolvedRecordFromAudit(acc))
 			}
-			unresTHRRecs = append(unresTHRRecs, disasm.UnresolvedRecordFromAudit(acc))
 		}
 
 		if opts.Graph {
-			dcfg := disasm.BuildX86CFG(name, funcCode, funcVA)
+			dcfg := disasm.BuildX86CFGFromDecoded(name, decoded)
 			if len(dcfg.Blocks) > 1 {
-				dot := render.CFGDOT(dcfg, fnEdgeRecs, render.NASA)
-				if err := output.WriteArtifactFile(opts.OutDir, "cfg/"+relName+".dot", []byte(dot), 0o600); err != nil {
-					return nil, fmt.Errorf("write cfg dot %s: %w", name, err)
-				}
-				dr.CFGCount++
+				out.cfgDot = render.CFGDOT(dcfg, out.edgeRecs, render.NASA)
+				out.cfgPath = "cfg/" + relName + ".dot"
 			}
 		}
-
-		dr.Written++
 	}
 
-	for _, item := range []struct {
-		name  string
-		write func() error
-	}{
-		{"index.jsonl", func() error {
-			_, err := jsonutil.WriteJSONLFile(filepath.Join(opts.OutDir, "index.jsonl"), indexRecs)
-			return err
-		}},
-		{"functions.jsonl", func() error {
-			_, err := jsonutil.WriteJSONLFile(filepath.Join(opts.OutDir, "functions.jsonl"), funcRecs)
-			return err
-		}},
-		{"call_edges.jsonl", func() error {
-			_, err := jsonutil.WriteJSONLFile(filepath.Join(opts.OutDir, "call_edges.jsonl"), edgeRecs)
-			return err
-		}},
-		{"unresolved_thr.jsonl", func() error {
-			_, err := jsonutil.WriteJSONLFile(filepath.Join(opts.OutDir, "unresolved_thr.jsonl"), unresTHRRecs)
-			return err
-		}},
-		{"string_refs.jsonl", func() error {
-			_, err := jsonutil.WriteJSONLFile(filepath.Join(opts.OutDir, "string_refs.jsonl"), stringRefRecs)
-			return err
-		}},
-	} {
-		if err := item.write(); err != nil {
-			return nil, fmt.Errorf("write %s: %w", item.name, err)
+	outputs := make([]funcOutput, chunkSize)
+	for base := 0; base < n; base += chunkSize {
+		end := base + chunkSize
+		if end > n {
+			end = n
 		}
+		for i := range outputs[:end-base] {
+			outputs[i] = funcOutput{}
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := base + w; i < end; i += workers {
+					compute(&ranges[i], &outputs[i-base])
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		for i := base; i < end; i++ {
+			o := &outputs[i-base]
+			if o.err != nil {
+				return nil, o.err
+			}
+			if o.skip {
+				continue
+			}
+			dr.FuncNames[o.key] = o.name
+			if err := indexWriter.Write(&o.entry); err != nil {
+				return nil, fmt.Errorf("write index.jsonl: %w", err)
+			}
+			if err := funcsWriter.Write(&o.funcRec); err != nil {
+				return nil, fmt.Errorf("write functions.jsonl: %w", err)
+			}
+			for _, rec := range o.edgeRecs {
+				if err := edgesWriter.Write(&rec); err != nil {
+					return nil, fmt.Errorf("write call_edges.jsonl: %w", err)
+				}
+				dr.TotalEdges++
+				if rec.Kind == "call_indirect" {
+					dr.TotalBLR++
+					if rec.Via != "" {
+						dr.BLRAnnotated++
+					} else {
+						dr.BLRUnannotated++
+					}
+				}
+			}
+			if opts.Graph {
+				if o.cfgPath != "" {
+					if err := output.WriteArtifactFile(opts.OutDir, o.cfgPath, []byte(o.cfgDot), 0o644); err != nil {
+						return nil, fmt.Errorf("write cfg dot %s: %w", o.filename, err)
+					}
+					dr.CFGCount++
+				}
+				funcRecs = append(funcRecs, o.funcRec)
+				edgeRecs = append(edgeRecs, o.edgeRecs...)
+			}
+			for _, sr := range o.stringRefs {
+				if err := stringRefsWriter.Write(&sr); err != nil {
+					return nil, fmt.Errorf("write string_refs.jsonl: %w", err)
+				}
+				dr.TotalStringRefs++
+			}
+			for _, rec := range o.thrRecs {
+				if err := unresTHRWriter.Write(&rec); err != nil {
+					return nil, fmt.Errorf("write unresolved_thr.jsonl: %w", err)
+				}
+				dr.TotalUnresTHR++
+			}
+			dr.Written++
+		}
+	}
+
+	if err := indexWriter.Close(); err != nil {
+		return nil, fmt.Errorf("commit index.jsonl: %w", err)
+	}
+	if err := funcsWriter.Close(); err != nil {
+		return nil, fmt.Errorf("commit functions.jsonl: %w", err)
+	}
+	if err := edgesWriter.Close(); err != nil {
+		return nil, fmt.Errorf("commit call_edges.jsonl: %w", err)
+	}
+	if err := unresTHRWriter.Close(); err != nil {
+		return nil, fmt.Errorf("commit unresolved_thr.jsonl: %w", err)
+	}
+	if err := stringRefsWriter.Close(); err != nil {
+		return nil, fmt.Errorf("commit string_refs.jsonl: %w", err)
 	}
 
 	if opts.Graph && len(funcRecs) > 0 {
 		cgDOT := render.CallgraphDOT(funcRecs, edgeRecs, "callgraph", render.NASA, 0)
 		cgPath := filepath.Join(opts.OutDir, "callgraph.dot")
-		if err := output.WriteFileAtomic(cgPath, []byte(cgDOT), 0o600); err != nil {
+		if err := output.WriteFileAtomic(cgPath, []byte(cgDOT), 0o644); err != nil {
 			return nil, fmt.Errorf("write callgraph.dot: %w", err)
 		}
 		opts.logf("  %scallgraph:%s %d funcs, %d edges -> %s%s%s\n",
@@ -224,17 +335,16 @@ func RunDisasmStageX86(
 	return dr, nil
 }
 
-// writeX86ASM writes a simple annotated disassembly listing -- a lighter
-// equivalent of output.WriteASM (which is built around the ARM64 Inst
-// type). Kept minimal: it is the human-readable listing only. Consumers
-// that need to re-decode instructions read the .bin written alongside it.
-func writeX86ASM(outDir, relName string, funcCode []byte, funcVA uint64, symbols disasm.SymbolLookup) error {
+// writeX86ASMDecoded writes a simple annotated disassembly listing from a
+// pre-decoded x86 instruction slice.
+func writeX86ASMDecoded(outDir, relName string, decoded []x86.Decoded, symbols disasm.SymbolLookup) error {
 	return output.WriteStagedArtifact(outDir, "asm/"+relName+".txt", 0o644, func(w io.Writer) error {
-		var writeErr error
-		x86.Walk(funcCode, funcVA, func(d x86.Decoded) bool {
+		for _, d := range decoded {
 			if d.Bad {
-				_, writeErr = fmt.Fprintf(w, "0x%x: <bad>\n", d.VA)
-				return writeErr == nil
+				if _, err := fmt.Fprintf(w, "0x%x: <bad>\n", d.VA); err != nil {
+					return err
+				}
+				continue
 			}
 			line := x86.InstText(d.Inst)
 			if target, ok := x86.RelTarget(d.Inst, d.VA, d.Len); ok {
@@ -244,9 +354,10 @@ func writeX86ASM(outDir, relName string, funcCode []byte, funcVA uint64, symbols
 					line += fmt.Sprintf("  ; -> 0x%x", target)
 				}
 			}
-			_, writeErr = fmt.Fprintf(w, "0x%x: %s\n", d.VA, line)
-			return writeErr == nil
-		})
-		return writeErr
+			if _, err := fmt.Fprintf(w, "0x%x: %s\n", d.VA, line); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }

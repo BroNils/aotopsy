@@ -338,3 +338,56 @@ func TestRecordsAreDeterministicAndDeduplicateExactClaims(t *testing.T) {
 		t.Fatalf("Records is nondeterministic:\nfirst=%+v\nsecond=%+v", first, second)
 	}
 }
+
+func TestFromCallEdgesNormalizesSingleTargetAndSkipsUnsupportedKinds(t *testing.T) {
+	c := NewCollector(evidenceTestDartVersion)
+	c.FromCallEdges([]disasm.CallEdgeRecord{
+		{FromFunc: "F", FromPC: "0x100", Kind: "blr", Targets: []string{"OnlyTarget"}, Candidates: 1, Via: "dispatch_table"},
+		{FromFunc: "F", FromPC: "0x200", Kind: "unexpected_kind", Target: "Ignored"},
+	})
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Validate failed on normalized single-target indirect edge: %v", err)
+	}
+	recs := c.Records()
+	if len(recs) != 1 {
+		t.Fatalf("records = %d, want 1: %+v", len(recs), recs)
+	}
+	if recs[0].Confidence != ConfStaticInferred || recs[0].Rule != RuleIndirectStaticInferred || recs[0].Result["target"] != "OnlyTarget" {
+		t.Fatalf("single-target indirect edge = %+v, want static_inferred OnlyTarget", recs[0])
+	}
+}
+
+func TestMergeRuntimeAndCoverageIndexedByPCMatchExactFunction(t *testing.T) {
+	evA := Evidence{
+		PC: "0x500", Function: "FnA", Kind: "dispatch", Source: SourceTypeTrack,
+		Result: map[string]any{"target": "CalleeA"}, Confidence: ConfStaticInferred, Rule: RuleTypeTrackDispatch,
+	}
+	evB := Evidence{
+		PC: "0x500", Function: "FnB", Kind: "dispatch", Source: SourceTypeTrack,
+		Result: map[string]any{"target": "CalleeB"}, Confidence: ConfStaticInferred, Rule: RuleTypeTrackDispatch,
+	}
+	obs := []RuntimeObservation{{
+		PC:       "0x500",
+		Function: "FnB",
+		Runtime:  testRuntimeEvidence(disasm.RuntimeTargetObservation{Target: "CalleeB", Count: 4}),
+	}}
+
+	c := NewCollectorFromRecords(evidenceTestDartVersion, []Evidence{evA, evB})
+	cov := c.Coverage(obs)
+	if cov.TotalRuntime != 1 || cov.BothMatch != 1 || cov.BothConflict != 0 || cov.StaticOnly != 1 {
+		t.Fatalf("Coverage = %+v, want runtime=1 both_match=1 both_conflict=0 static_only=1", cov)
+	}
+	if err := c.MergeRuntime(obs); err != nil {
+		t.Fatalf("MergeRuntime: %v", err)
+	}
+	recs := c.Records()
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want 2", len(recs))
+	}
+	if recs[0].Function != "FnA" || recs[0].Runtime != nil {
+		t.Fatalf("FnA unexpectedly received FnB runtime: %+v", recs[0])
+	}
+	if recs[1].Function != "FnB" || recs[1].Runtime == nil || recs[1].Runtime.Agreement != disasm.RuntimeAgrees {
+		t.Fatalf("FnB did not receive matching runtime agreement: %+v", recs[1])
+	}
+}

@@ -725,3 +725,125 @@ func TestRequireCompleteVMLegacyAndUnifiedSnapshots(t *testing.T) {
 		}
 	})
 }
+
+func arm64Bytes(words ...uint32) []byte {
+	out := make([]byte, 4*len(words))
+	for i, w := range words {
+		out[i*4] = byte(w)
+		out[i*4+1] = byte(w >> 8)
+		out[i*4+2] = byte(w >> 16)
+		out[i*4+3] = byte(w >> 24)
+	}
+	return out
+}
+
+func encodeARM64LDR64UOff(rt, rn, byteOff int) uint32 {
+	return 0xF9400000 | (uint32(byteOff/8) << 10) | (uint32(rn&0x1F) << 5) | uint32(rt&0x1F)
+}
+
+func encodeARM64ADD64ImmShift12(rd, rn, imm12 int) uint32 {
+	// ADD Xd, Xn, #(imm12 << 12): sf=1, op=0, S=0, 100010, sh=1 (bit 22)
+	return 0x91400000 | (uint32(imm12&0xFFF) << 10) | (uint32(rn&0x1F) << 5) | uint32(rd&0x1F)
+}
+
+func encodeARM64BL(pc, target uint64) uint32 {
+	imm26 := int32((int64(target) - int64(pc)) / 4)
+	return 0x94000000 | (uint32(imm26) & 0x03FFFFFF)
+}
+
+func TestSemanticNormalizerMatchesPoolShiftRelocationAndTHRShift(t *testing.T) {
+	// Build A: direct 1-insn pool load (pool idx 10 -> offset 16+8*10 = 96),
+	// THR load at offset 0x100, BL to 0x2000 (helper), RET.
+	const retWord = uint32(0xD65F03C0)
+	codeA := arm64Bytes(
+		encodeARM64LDR64UOff(0, 27, 16+8*10),
+		encodeARM64LDR64UOff(1, 26, 0x100),
+		encodeARM64BL(0x1008, 0x2000),
+		retWord,
+	)
+	normA := &SemanticNormalizer{
+		IsARM64:     true,
+		CodeVA:      0x1000,
+		Symbols:     map[uint64]string{0x2000: "MyClass.helper"},
+		PoolDisplay: map[int]string{10: `"api_key@123456"`},
+		THRFields:   map[int]string{0x100: "top"},
+	}
+
+	// Build B: function relocated to 0x5000, pool idx shifted past 4 KiB boundary
+	// (pool idx 600 -> offset 16+8*600 = 4816 = 4096 + 720, encoded as ADD X16, PP, #1<<12; LDR X0, [X16, #720]),
+	// THR.top shifted to 0x118, callee relocated to 0x9000, private key changed.
+	codeB := arm64Bytes(
+		encodeARM64ADD64ImmShift12(16, 27, 1),
+		encodeARM64LDR64UOff(0, 16, 720),
+		encodeARM64LDR64UOff(1, 26, 0x118),
+		encodeARM64BL(0x500c, 0x9000),
+		retWord,
+	)
+	normB := &SemanticNormalizer{
+		IsARM64:     true,
+		CodeVA:      0x5000,
+		Symbols:     map[uint64]string{0x9000: "MyClass.helper"},
+		PoolDisplay: map[int]string{600: `"api_key@999999"`},
+		THRFields:   map[int]string{0x118: "top"},
+	}
+
+	ct := &snapshot.CIDTable{Function: 10, Class: 20}
+	profile := &snapshot.VersionProfile{CIDs: ct}
+	mkBuild := func(code []byte, norm *SemanticNormalizer) BuildResult {
+		res := &cluster.Result{Named: []cluster.NamedObject{
+			{RefID: 1, CID: 20, NameRefID: 100},
+			{RefID: 2, CID: 10, NameRefID: 101, OwnerRefID: 1, CodeIndex: 50, FuncKind: cluster.FunctionKindRegular},
+		}}
+		pl := &naming.PoolLookups{CT: ct, RefToStr: map[int]string{100: "MyClass", 101: "run"}}
+		attachTestLibrary(res, pl, ct, 1)
+		ranges := []cluster.CodeRange{{RefID: 50, OwnerRef: 2, Index: 0, PCOffset: 0, Size: uint32(len(code))}}
+		return BuildWithNormalizer(res, pl, profile, nil, ranges, code, 0, norm)
+	}
+
+	builtA := mkBuild(codeA, normA)
+	builtB := mkBuild(codeB, normB)
+	rep := DiffDescriptors(builtA.Functions, builtB.Functions, 0)
+	if rep.InstructionBytesEqualTotal != 0 || rep.SemanticBytesEqualTotal != 1 || rep.InstructionBytesDifferentTotal != 0 {
+		t.Fatalf("expected 1 semantic_bytes_equal and 0 different, got: %+v", rep)
+	}
+
+	// Verify opaque snapshot-local pool entries (<ref:...>) NEVER falsely match.
+	normOpaqueA := &SemanticNormalizer{IsARM64: true, PoolDisplay: map[int]string{10: "<ref:101>"}}
+	normOpaqueB := &SemanticNormalizer{IsARM64: true, PoolDisplay: map[int]string{11: "<ref:202>"}}
+	h1 := normOpaqueA.ComputeNormHash(arm64Bytes(encodeARM64LDR64UOff(0, 27, 16+8*10), retWord), 0x1000)
+	h2 := normOpaqueB.ComputeNormHash(arm64Bytes(encodeARM64LDR64UOff(0, 27, 16+8*11), retWord), 0x1000)
+	if h1 == h2 {
+		t.Fatalf("opaque <ref:...> pool loads falsely produced identical NormHash %s", h1)
+	}
+}
+
+func TestBuildSemanticNormalizerMapsMonomorphicAndUncheckedEntrypoints(t *testing.T) {
+	prof := snapshot.ProfileForVersion("3.9.2")
+	// PayloadInfo = (unchecked_offset << 1) | has_monomorphic_entrypoint.
+	// On Dart 3.9.2 ARM64, PolymorphicEntryOffsetAOT is 24 (0x18), so checked
+	// entry = va + 0x18 and unchecked entry = va + 0x18 + 0x10 = va + 0x28.
+	sc := &analysis.SnapshotContext{
+		IsARM64: true,
+		CodeVA:  0x1000,
+		CodeOff: 0,
+		Info:    &snapshot.Info{Version: prof},
+		Result: &cluster.Result{
+			Codes: []cluster.CodeEntry{{RefID: 50, PayloadInfo: (0x10 << 1) | 1}},
+		},
+		Ranges: []cluster.CodeRange{{RefID: 50, PCOffset: 0, Size: 0x40}},
+		Pool: &naming.PoolLookups{
+			CodeNames: map[int]naming.CodeNameInfo{
+				50: {OwnerName: "MyClass", FuncName: "work"},
+			},
+		},
+	}
+	norm := buildSemanticNormalizer(sc)
+	if norm == nil {
+		t.Fatal("buildSemanticNormalizer returned nil")
+	}
+	for _, wantVA := range []uint64{0x1000, 0x1018, 0x1028} {
+		if got := norm.Symbols[wantVA]; got != "MyClass.work" {
+			t.Errorf("Symbols[0x%x] = %q, want %q (all=%v)", wantVA, got, "MyClass.work", norm.Symbols)
+		}
+	}
+}

@@ -172,6 +172,16 @@ func (c *Collector) FromCallEdges(edges []disasm.CallEdgeRecord) {
 			c.fromDirectCallEdge(e)
 			continue
 		}
+		if e.Kind != "blr" && e.Kind != "call_indirect" {
+			continue
+		}
+		// Normalize single-target indirect edges where a producer placed the sole
+		// callee in Targets instead of Target so validation never rejects a
+		// 1-element "polymorphic" set.
+		if e.Target == "" && len(e.Targets) == 1 && e.Candidates <= 1 {
+			e.Target = e.Targets[0]
+			e.Targets = nil
+		}
 		ev := Evidence{
 			PC:         e.FromPC,
 			Function:   e.FromFunc,
@@ -488,47 +498,63 @@ func runtimeComparableRecord(rec Evidence) bool {
 
 // Records returns all collected evidence, sorted numerically by PC.
 func (c *Collector) Records() []Evidence {
-	out := make([]Evidence, len(c.records))
-	copy(out, c.records)
+	n := len(c.records)
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		return []Evidence{c.records[0]}
+	}
+	type indexedRecord struct {
+		rec  Evidence
+		pc   uint64
+		pcOK bool
+		key  string
+	}
+	items := make([]indexedRecord, n)
+	for i := range c.records {
+		pc, ok := parsePCUint(c.records[i].PC)
+		items[i] = indexedRecord{
+			rec:  c.records[i],
+			pc:   pc,
+			pcOK: ok,
+			key:  evidenceCanonicalKey(c.records[i]),
+		}
+	}
 	// Fully ordered, not just by PC. Records now arrive from several
 	// collectors, and two of them iterate a map of function names, so
 	// ties broken by insertion order would make the file differ between
 	// runs of the same binary.
-	sort.Slice(out, func(i, j int) bool {
-		pi, iok := parsePCUint(out[i].PC)
-		pj, jok := parsePCUint(out[j].PC)
-		if iok != jok {
-			return iok // valid addresses sort before malformed ones
+	sort.Slice(items, func(i, j int) bool {
+		a, b := &items[i], &items[j]
+		if a.pcOK != b.pcOK {
+			return a.pcOK // valid addresses sort before malformed ones
 		}
-		if !iok && out[i].PC != out[j].PC {
-			return out[i].PC < out[j].PC
+		if !a.pcOK && a.rec.PC != b.rec.PC {
+			return a.rec.PC < b.rec.PC
 		}
-		if pi != pj {
-			return pi < pj
+		if a.pc != b.pc {
+			return a.pc < b.pc
 		}
-		if out[i].Kind != out[j].Kind {
-			return out[i].Kind < out[j].Kind
+		if a.rec.Kind != b.rec.Kind {
+			return a.rec.Kind < b.rec.Kind
 		}
-		if out[i].Function != out[j].Function {
-			return out[i].Function < out[j].Function
+		if a.rec.Function != b.rec.Function {
+			return a.rec.Function < b.rec.Function
 		}
-		if out[i].Rule != out[j].Rule {
-			return out[i].Rule < out[j].Rule
+		if a.rec.Rule != b.rec.Rule {
+			return a.rec.Rule < b.rec.Rule
 		}
-		return evidenceCanonicalKey(out[i]) < evidenceCanonicalKey(out[j])
+		return a.key < b.key
 	})
-	if len(out) < 2 {
-		return out
-	}
-	deduped := out[:0]
+	deduped := make([]Evidence, 0, n)
 	lastKey := ""
-	for i := range out {
-		key := evidenceCanonicalKey(out[i])
-		if len(deduped) > 0 && key == lastKey {
+	for i := range items {
+		if len(deduped) > 0 && items[i].key == lastKey {
 			continue
 		}
-		deduped = append(deduped, out[i])
-		lastKey = key
+		deduped = append(deduped, items[i].rec)
+		lastKey = items[i].key
 	}
 	return deduped
 }
@@ -886,29 +912,12 @@ func runtimeAgreementForRecord(rec Evidence, rt disasm.RuntimeEvidence) disasm.R
 	return disasm.RuntimeObservedOnly
 }
 
-func runtimeObservationForRecord(rec Evidence, observations []RuntimeObservation) (int, *RuntimeObservation) {
-	pc, ok := parsePCUint(rec.PC)
-	if !ok {
-		return -1, nil
-	}
-	for i := range observations {
-		opc, ofn, valid := runtimeObservationKey(observations[i])
-		if !valid || opc != pc {
-			continue
-		}
-		if ofn != "" && rec.Function != "" && ofn != rec.Function {
-			continue
-		}
-		return i, &observations[i]
-	}
-	return -1, nil
-}
-
 // MergeRuntime attaches runtime evidence without changing the static confidence
 // or Target/Targets fields. Runtime-only sites become their own evidence rows so
 // an observation is never confused with absence of static evidence.
 func (c *Collector) MergeRuntime(observations []RuntimeObservation) error {
 	seenSites := make(map[string]struct{}, len(observations))
+	obsByPC := make(map[uint64][]int, len(observations))
 	identity := ""
 	for i := range observations {
 		if err := validateRuntimeEvidence(&observations[i].Runtime); err != nil {
@@ -938,6 +947,7 @@ func (c *Collector) MergeRuntime(observations []RuntimeObservation) error {
 			return fmt.Errorf("runtime observation %d: duplicate site %s/%s", i, observations[i].PC, fn)
 		}
 		seenSites[key] = struct{}{}
+		obsByPC[pc] = append(obsByPC[pc], i)
 	}
 
 	matched := make([]bool, len(observations))
@@ -946,12 +956,28 @@ func (c *Collector) MergeRuntime(observations []RuntimeObservation) error {
 		if !runtimeComparableRecord(*rec) {
 			continue
 		}
-		idx, obs := runtimeObservationForRecord(*rec, observations)
-		if obs == nil {
+		pc, ok := parsePCUint(rec.PC)
+		if !ok {
 			continue
 		}
-		matched[idx] = true
-		rt := cloneRuntimeEvidence(obs.Runtime)
+		candidates := obsByPC[pc]
+		if len(candidates) == 0 {
+			continue
+		}
+		matchIdx := -1
+		for _, idx := range candidates {
+			ofn := observations[idx].Function
+			if ofn != "" && rec.Function != "" && ofn != rec.Function {
+				continue
+			}
+			matchIdx = idx
+			break
+		}
+		if matchIdx < 0 {
+			continue
+		}
+		matched[matchIdx] = true
+		rt := cloneRuntimeEvidence(observations[matchIdx].Runtime)
 		rt.Agreement = runtimeAgreementForRecord(*rec, rt)
 		rec.Runtime = &rt
 	}
@@ -997,6 +1023,7 @@ func (c *Collector) Coverage(observations []RuntimeObservation) CoverageReport {
 	}
 	rep := CoverageReport{}
 	runtimeSites := make(map[siteKey]RuntimeObservation)
+	runtimeByPC := make(map[uint64][]siteKey)
 	identity := ""
 	for _, obs := range observations {
 		pc, ok := parsePCUint(obs.PC)
@@ -1019,6 +1046,13 @@ func (c *Collector) Coverage(observations []RuntimeObservation) CoverageReport {
 			continue
 		}
 		runtimeSites[key] = obs
+		runtimeByPC[pc] = append(runtimeByPC[pc], key)
+	}
+	for pc := range runtimeByPC {
+		list := runtimeByPC[pc]
+		if len(list) > 1 {
+			sort.Slice(list, func(i, j int) bool { return list[i].function < list[j].function })
+		}
 	}
 	rep.TotalRuntime = len(runtimeSites)
 
@@ -1043,14 +1077,11 @@ func (c *Collector) Coverage(observations []RuntimeObservation) CoverageReport {
 		var obs RuntimeObservation
 		var rtKey siteKey
 		found := false
-		for candidateKey, candidate := range runtimeSites {
-			if candidateKey.pc != key.pc {
-				continue
-			}
+		for _, candidateKey := range runtimeByPC[key.pc] {
 			if key.function != "" && candidateKey.function != "" && candidateKey.function != key.function {
 				continue
 			}
-			obs, rtKey, found = candidate, candidateKey, true
+			obs, rtKey, found = runtimeSites[candidateKey], candidateKey, true
 			break
 		}
 		if !found {

@@ -261,7 +261,11 @@ type X86Inst struct {
 // pairs only -- everything ExtractX86THRAccesses/BuildAuditRecords need,
 // without the register-provenance bookkeeping ScanX86Function carries.
 func DecodeX86Simple(funcCode []byte, funcVA uint64) []X86Inst {
-	decoded := x86.Decode(funcCode, funcVA)
+	return SimpleX86Insts(x86.Decode(funcCode, funcVA))
+}
+
+// SimpleX86Insts converts a pre-decoded x86 instruction slice to address+text pairs.
+func SimpleX86Insts(decoded []x86.Decoded) []X86Inst {
 	out := make([]X86Inst, 0, len(decoded))
 	for _, d := range decoded {
 		if d.Bad {
@@ -279,16 +283,22 @@ func DecodeX86Simple(funcCode []byte, funcVA uint64) []X86Inst {
 // roles are recorded only when the instruction semantics actually transfer the
 // memory value to/from that register. fields is optional (marks exact matches).
 func ExtractX86THRAccesses(funcCode []byte, funcVA uint64, fields map[int]string) []THRAccess {
+	return ExtractX86THRAccessesFromDecoded(x86.Decode(funcCode, funcVA), fields)
+}
+
+// ExtractX86THRAccessesFromDecoded extracts THR-relative accesses from a
+// pre-decoded x86 instruction slice.
+func ExtractX86THRAccessesFromDecoded(decoded []x86.Decoded, fields map[int]string) []THRAccess {
 	var out []THRAccess
-	x86.Walk(funcCode, funcVA, func(d x86.Decoded) bool {
+	for _, d := range decoded {
 		if d.Bad {
-			return true
+			continue
 		}
 		addr := d.VA
 		inst := d.Inst
 		if inst.Op == x86asm.LEA {
 			// LEA's memory syntax is an address expression, not a Thread read.
-			return true
+			continue
 		}
 
 		for argIdx, arg := range inst.Args {
@@ -351,8 +361,7 @@ func ExtractX86THRAccesses(funcCode []byte, funcVA uint64, fields map[int]string
 			out = append(out, acc)
 			break
 		}
-		return true
-	})
+	}
 	return out
 }
 
