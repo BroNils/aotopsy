@@ -115,16 +115,13 @@ func (h *ClassHierarchy) IsSubclassOrImplementor(sub, super int) bool {
 	return false
 }
 
-// CommonTypeForCIDRange returns the unique most-specific class id T whose
-// exact set of concrete (non-abstract) subclasses/implementors in the snapshot
-// equals the set of concrete classes in [lo, hi], or (0, false) if none exists
-// or the match is ambiguous.
-//
-// Used to recover typed `on T` catch clauses (e.g. `IndexError..RangeError` ->
-// `RangeError`) on Dart 2.13+ where the precompiler strips handled_types_data.
-func (h *ClassHierarchy) CommonTypeForCIDRange(lo, hi int) (int, bool) {
+// CommonTypesForCIDRange returns all class ids T whose exact set of concrete
+// (non-abstract) subclasses/implementors in the snapshot equals the set of
+// concrete classes in [lo, hi], ordered most-specific first (when T1 is a
+// subtype of T2, T1 precedes T2; ties broken by CID).
+func (h *ClassHierarchy) CommonTypesForCIDRange(lo, hi int) []int {
 	if h == nil || lo > hi || hi-lo > 4096 {
-		return 0, false
+		return nil
 	}
 	var concrete []int
 	for cid := lo; cid <= hi; cid++ {
@@ -133,7 +130,7 @@ func (h *ClassHierarchy) CommonTypeForCIDRange(lo, hi int) (int, bool) {
 		}
 	}
 	if len(concrete) == 0 {
-		return 0, false
+		return nil
 	}
 	// Candidate types are those that are an ancestor (or self) of every concrete
 	// class in [lo, hi].
@@ -153,7 +150,7 @@ func (h *ClassHierarchy) CommonTypeForCIDRange(lo, hi int) (int, bool) {
 		}
 		cand = next
 		if len(cand) == 0 {
-			return 0, false
+			return nil
 		}
 	}
 	// Keep only candidates whose concrete subtypes in the entire snapshot all
@@ -178,6 +175,33 @@ func (h *ClassHierarchy) CommonTypeForCIDRange(lo, hi int) (int, bool) {
 			matches = append(matches, t)
 		}
 	}
+	ancCount := make(map[int]int, len(matches))
+	for _, t := range matches {
+		ancCount[t] = len(h.Ancestors(t))
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		a, b := matches[i], matches[j]
+		sa, sb := len(h.concreteSubtypes[a]), len(h.concreteSubtypes[b])
+		if sa != sb {
+			return sa < sb
+		}
+		if ancCount[a] != ancCount[b] {
+			return ancCount[a] > ancCount[b]
+		}
+		return a < b
+	})
+	return matches
+}
+
+// CommonTypeForCIDRange returns the unique most-specific class id T whose
+// exact set of concrete (non-abstract) subclasses/implementors in the snapshot
+// equals the set of concrete classes in [lo, hi], or (0, false) if none exists
+// or the match is ambiguous.
+//
+// Used to recover typed `on T` catch clauses (e.g. `IndexError..RangeError` ->
+// `RangeError`) on Dart 2.13+ where the precompiler strips handled_types_data.
+func (h *ClassHierarchy) CommonTypeForCIDRange(lo, hi int) (int, bool) {
+	matches := h.CommonTypesForCIDRange(lo, hi)
 	if len(matches) == 0 {
 		return 0, false
 	}

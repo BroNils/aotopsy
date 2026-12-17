@@ -169,8 +169,81 @@ func rewriteBrackets(s string, fn func(Expr) Expr) string {
 	return out.String()
 }
 
-// splitArgList splits an argument list on commas that are not inside a nested bracket
-// or a string literal. An empty input yields no parts, so `f()` stays `f()`.
+// matchGenericAngles matches a Dart generic type-argument list `<...>` attached
+// directly to a Dart type identifier (e.g. `List<int>`, `Map<String, dynamic>`,
+// `_GrowableList<int>`). Returns (closeIndex, true) when balanced and
+// containing only valid type syntax, never matching comparisons like `a<b, c>d`
+// or shift expressions like `x<1>>2`.
+func matchGenericAngles(s string, start int) (int, bool) {
+	if start <= 0 || start >= len(s) || s[start] != '<' || !IsIdentChar(s[start-1]) {
+		return -1, false
+	}
+	// Walk back to the start of the identifier immediately preceding `<`.
+	idStart := start - 1
+	for idStart > 0 && IsIdentChar(s[idStart-1]) {
+		idStart--
+	}
+	// Dart generic type names begin with an uppercase letter (or `_` + uppercase).
+	// Lowercase variables (`a<b`) and numeric literals (`0<1`) are comparisons.
+	first := s[idStart]
+	if first == '_' {
+		if idStart+1 >= start || s[idStart+1] < 'A' || s[idStart+1] > 'Z' {
+			return -1, false
+		}
+	} else if first < 'A' || first > 'Z' {
+		return -1, false
+	}
+	if start+1 < len(s) && (s[start+1] == '<' || s[start+1] == '=' || s[start+1] == '>') {
+		return -1, false
+	}
+	depth, parenDepth, braceDepth := 0, 0, 0
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '<':
+			if i+1 < len(s) && (s[i+1] == '<' || s[i+1] == '=' || s[i+1] == '>') {
+				return -1, false
+			}
+			depth++
+		case c == '>':
+			if i+1 < len(s) && s[i+1] == '=' {
+				return -1, false
+			}
+			depth--
+			if depth == 0 {
+				if parenDepth != 0 || braceDepth != 0 {
+					return -1, false
+				}
+				if i+1 < len(s) && (IsIdentChar(s[i+1]) || s[i+1] == '>') {
+					return -1, false
+				}
+				return i, true
+			}
+		case c == '(':
+			parenDepth++
+		case c == ')':
+			parenDepth--
+			if parenDepth < 0 {
+				return -1, false
+			}
+		case c == '{':
+			braceDepth++
+		case c == '}':
+			braceDepth--
+			if braceDepth < 0 {
+				return -1, false
+			}
+		case IsIdentChar(c) || c == ',' || c == ' ' || c == '?' || c == '.':
+			// valid inside Dart generic / record / function type arguments
+		default:
+			return -1, false
+		}
+	}
+	return -1, false
+}
+
+// splitArgList splits an argument list on commas that are not inside a nested bracket,
+// generic type-argument list, or string literal. An empty input yields no parts.
 func splitArgList(s string) []string {
 	if strings.TrimSpace(s) == "" {
 		return nil
@@ -185,6 +258,12 @@ func splitArgList(s string) []string {
 			depth++
 		case ')', ']', '}':
 			depth--
+		case '<':
+			if depth == 0 {
+				if end, ok := matchGenericAngles(s, i); ok {
+					i = end
+				}
+			}
 		case ',':
 			if depth == 0 {
 				parts = append(parts, s[start:i])

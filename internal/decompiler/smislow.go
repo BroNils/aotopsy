@@ -74,8 +74,25 @@ func (e *emitter) smiTriangle(a int) (idiomPath, bool) {
 		if next, ok := onlySucc(sb); !ok || next != j || !onlyPred(sb, a) {
 			continue
 		}
-		if e.isMintBoxSlowPath(sb) || isMintUnboxSlowPath(e.fir, blk, sb) {
-			return idiomPath{fast: j, skip: []int{s}}, true
+		if dstReg, srcReg, ok := e.isMintBoxSlowPath(blk, sb, j); ok {
+			p := idiomPath{fast: j, skip: []int{s}}
+			if dstReg != "" && srcReg != "" && dstReg != srcReg {
+				p.reg = dstReg
+				p.copyFrom = srcReg
+			}
+			return p, true
+		}
+		if dstReg, objReg, inPlace, ok := isMintUnboxSlowPath(e.fir, blk, sb, j); ok {
+			p := idiomPath{fast: j, skip: []int{s}}
+			if dstReg != "" {
+				p.reg = dstReg
+				if !inPlace && objReg != "" && objReg != dstReg {
+					p.copyFrom = objReg
+				} else {
+					p.unwrapSmiUntag = true
+				}
+			}
+			return p, true
 		}
 		if reg, ok := classIDSlowPath(e.fir, blk, sb, j); ok {
 			return idiomPath{fast: j, skip: []int{s}, reg: reg}, true
@@ -149,16 +166,20 @@ func classIDSlowPath(fir *FuncIR, a, sb *Block, j int) (string, bool) {
 	return reg, name == "_Smi"
 }
 
+func takenEdgeGoesTo(a *Block, target int) bool {
+	for _, s := range a.Succs {
+		if s.Cond == "T" {
+			return s.BlockID == target
+		}
+	}
+	return false
+}
+
 // smiTestBranchesTo reports whether A ends in BranchIfSmi(object) whose Smi
 // edge goes to j: arm64 TBZ/TBNZ of bit 0, x64 `test object, 1` + JE/JNE.
 func smiTestBranchesTo(a *Block, object string, j int) bool {
 	br := a.Instrs[len(a.Instrs)-1]
-	takenIsJ := false
-	for _, s := range a.Succs {
-		if s.Cond == "T" {
-			takenIsJ = s.BlockID == j
-		}
-	}
+	takenIsJ := takenEdgeGoesTo(a, j)
 	if br.CondKind == "bittest0" || br.CondKind == "bittest1" {
 		// bittest0 (TBZ) is taken for a Smi; bittest1 (TBNZ) for a heap object.
 		return br.CondBit == 0 && canonReg(br.CondReg) == object && takenIsJ == (br.CondKind == "bittest0")
@@ -213,80 +234,303 @@ func lastImmediateWrite(a *Block, reg string) (int64, bool) {
 	return 0, false
 }
 
-// isMintBoxSlowPath: a call to an AllocateMint stub, then the value stored at
-// +7 of the stub's result.
-func (e *emitter) isMintBoxSlowPath(sb *Block) bool {
+// smiFitBranchToJoin verifies that predecessor block a ends with a Smi-fit
+// branch from BoxInt64Instr / BoxInteger32Instr whose fast-path edge goes to j
+// (SDK il_arm64.cc / il_x64.cc: b.eq/b.vc/jno/jb/je -> done, or inverted -> slow).
+func smiFitBranchToJoin(a *Block, j int) bool {
+	if len(a.Instrs) == 0 {
+		return false
+	}
+	br := a.Instrs[len(a.Instrs)-1]
+	takenIsJ := takenEdgeGoesTo(a, j)
+	if br.CondKind == "cmp" && br.CondCode != "" {
+		switch strings.ToLower(br.CondCode) {
+		case "eq", "vc", "lo", "cc":
+			return takenIsJ
+		case "ne", "vs", "hs", "cs":
+			return !takenIsJ
+		default:
+			return false
+		}
+	}
+	jmn, _ := splitOperands(strings.ToLower(br.Src))
+	switch jmn {
+	case "je", "jz", "jno", "jb", "jc", "jnae", "b.eq", "b.vc", "b.lo", "b.cc":
+		return takenIsJ
+	case "jne", "jnz", "jo", "jae", "jnb", "jnc", "b.ne", "b.vs", "b.hs", "b.cs":
+		return !takenIsJ
+	default:
+		return false
+	}
+}
+
+// blockSmiTagsInto verifies that the last write to dstReg in block a is a
+// SmiTag of srcReg (SDK BoxInt64Instr / BoxInteger32Instr).
+func blockSmiTagsInto(a *Block, dstReg, srcReg string) bool {
+	for k := len(a.Instrs) - 2; k >= 0; k-- {
+		ins := a.Instrs[k]
+		_, writes := inspectInstrRegUsage(ins, "")
+		wrote := false
+		for _, w := range writes {
+			if canonReg(w) == dstReg {
+				wrote = true
+				break
+			}
+		}
+		if !wrote {
+			continue
+		}
+		mn, ops := splitOperands(strings.ToLower(ins.Src))
+		// x64 BoxInteger32 emits `movsxd out, out` after `addl out, out`.
+		if (mn == "movsxd" || mn == "sxtw") && len(ops) == 2 &&
+			canonReg(strings.TrimSpace(ops[0])) == dstReg && canonReg(strings.TrimSpace(ops[1])) == dstReg {
+			continue
+		}
+		switch mn {
+		case "sbfiz", "ubfiz":
+			// sbfiz out, in, #1, #31 (or #32)
+			if len(ops) == 4 && canonReg(strings.TrimSpace(ops[0])) == dstReg &&
+				canonReg(strings.TrimSpace(ops[1])) == srcReg {
+				shift, okS := parseImm(strings.TrimSpace(ops[2]))
+				return okS && shift == 1
+			}
+			return false
+		case "lsl":
+			// lsl out, in, #1
+			if len(ops) == 3 && canonReg(strings.TrimSpace(ops[0])) == dstReg &&
+				canonReg(strings.TrimSpace(ops[1])) == srcReg {
+				shift, okS := parseImm(strings.TrimSpace(ops[2]))
+				return okS && shift == 1
+			}
+			return false
+		case "adds", "add", "addl", "addq":
+			// arm64 `adds out, in, in` or x64 `add out, out` (preceded by `mov out, in` or out==in)
+			if len(ops) == 3 {
+				return canonReg(strings.TrimSpace(ops[0])) == dstReg &&
+					canonReg(strings.TrimSpace(ops[1])) == srcReg &&
+					canonReg(strings.TrimSpace(ops[2])) == srcReg
+			}
+			if len(ops) == 2 && canonReg(strings.TrimSpace(ops[0])) == dstReg &&
+				canonReg(strings.TrimSpace(ops[1])) == dstReg {
+				if dstReg == srcReg {
+					return true
+				}
+				return prevWriteCopiesReg(a, k-1, dstReg, srcReg)
+			}
+			return false
+		case "shl", "shll", "shlq":
+			if len(ops) == 2 && canonReg(strings.TrimSpace(ops[0])) == dstReg {
+				shift, okS := parseImm(strings.TrimSpace(ops[1]))
+				if !okS || shift != 1 {
+					return false
+				}
+				if dstReg == srcReg {
+					return true
+				}
+				return prevWriteCopiesReg(a, k-1, dstReg, srcReg)
+			}
+			return false
+		case "lea", "leaq":
+			// x64 `lea out, [value+value]` or `lea out, [value*2]`
+			if len(ops) == 2 && canonReg(strings.TrimSpace(ops[0])) == dstReg {
+				m := strings.ReplaceAll(strings.TrimSpace(ops[1]), " ", "")
+				m = strings.TrimPrefix(strings.TrimSuffix(m, "]"), "[")
+				if strings.Contains(m, "+") {
+					parts := strings.Split(m, "+")
+					return len(parts) == 2 && canonReg(parts[0]) == srcReg && canonReg(parts[1]) == srcReg
+				}
+				if strings.Contains(m, "*") {
+					parts := strings.Split(m, "*")
+					return len(parts) == 2 &&
+						((canonReg(parts[0]) == srcReg && parts[1] == "2") ||
+							(parts[0] == "2" && canonReg(parts[1]) == srcReg))
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func prevWriteCopiesReg(a *Block, fromIdx int, dstReg, srcReg string) bool {
+	for k := fromIdx; k >= 0; k-- {
+		ins := a.Instrs[k]
+		_, writes := inspectInstrRegUsage(ins, "")
+		wrote := false
+		for _, w := range writes {
+			if canonReg(w) == dstReg {
+				wrote = true
+				break
+			}
+		}
+		if !wrote {
+			continue
+		}
+		mn, ops := splitOperands(strings.ToLower(ins.Src))
+		if (mn == "mov" || mn == "movq" || mn == "movl" || mn == "movsxd") && len(ops) == 2 {
+			return canonReg(strings.TrimSpace(ops[0])) == dstReg && canonReg(strings.TrimSpace(ops[1])) == srcReg
+		}
+		return false
+	}
+	return false
+}
+
+// blockSmiUntagsInto verifies that the last write to dstReg in block a before
+// the branch is an ARM64 SmiUntag (`sbfx dst, obj, #1, #31`, `asr dst, obj, #1`,
+// or `sbfm dst, obj, #1, ...`).
+func blockSmiUntagsIntoA64(a *Block, dstReg, objReg string) bool {
+	for k := len(a.Instrs) - 2; k >= 0; k-- {
+		ins := a.Instrs[k]
+		_, writes := inspectInstrRegUsage(ins, "")
+		wrote := false
+		for _, w := range writes {
+			if canonReg(w) == dstReg {
+				wrote = true
+				break
+			}
+		}
+		if !wrote {
+			continue
+		}
+		mn, ops := splitOperands(strings.ToLower(ins.Src))
+		switch mn {
+		case "sbfx", "sbfm":
+			if len(ops) == 4 && canonReg(strings.TrimSpace(ops[0])) == dstReg &&
+				canonReg(strings.TrimSpace(ops[1])) == objReg {
+				lsb, okL := parseImm(strings.TrimSpace(ops[2]))
+				return okL && lsb == 1
+			}
+			return false
+		case "asr":
+			if len(ops) == 3 && canonReg(strings.TrimSpace(ops[0])) == dstReg &&
+				canonReg(strings.TrimSpace(ops[1])) == objReg {
+				shift, okS := parseImm(strings.TrimSpace(ops[2]))
+				return okS && shift == 1
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// isMintBoxSlowPath: a call to an AllocateMint stub, then the unboxed int64
+// value stored at +7 of the stub's result, behind a Smi-fit branch in a whose
+// fast-path edge goes to j and whose SmiTag writes dstReg from srcReg.
+// Returns (boxDstReg, unboxedValReg, ok).
+func (e *emitter) isMintBoxSlowPath(a, sb *Block, j int) (dstReg, srcReg string, ok bool) {
 	code := slowPathCode(e.fir, sb)
 	if len(code) != 2 || code[0].Op != OpCall || code[1].Op != OpOther {
-		return false
+		return "", "", false
 	}
 	name := e.slowPathCalleeName(code[0], nil)
 	if !strings.Contains(strings.ToLower(strings.ReplaceAll(name, "_", "")), "allocatemint") {
-		return false
+		return "", "", false
 	}
 	mn, ops := splitOperands(strings.ToLower(code[1].Src))
 	if len(ops) != 2 {
-		return false
+		return "", "", false
 	}
 	memTok, valTok := ops[1], ops[0] // arm64 str/stur value, [mem]
 	if mn == "mov" {
 		memTok, valTok = ops[0], ops[1] // x64 mov [mem], value
 	} else if mn != "str" && mn != "stur" {
-		return false
+		return "", "", false
 	}
 	mem, val := parseOperand(memTok), parseOperand(valTok)
-	return mem.isMem && !val.isMem && mem.hasDisp && mem.memDisp == mintValueFieldDisp &&
-		canonReg(mem.memBase) == canonReg(e.fir.ReturnReg)
+	if !mem.isMem || val.isMem || !mem.hasDisp || mem.memDisp != mintValueFieldDisp ||
+		canonReg(mem.memBase) != canonReg(e.fir.ReturnReg) {
+		return "", "", false
+	}
+	if !isRegisterToken(val.raw) {
+		return "", "", false
+	}
+	dst, src := canonReg(mem.memBase), canonReg(val.raw)
+	if !smiFitBranchToJoin(a, j) || !blockSmiTagsInto(a, dst, src) {
+		return "", "", false
+	}
+	return dst, src, true
 }
 
 // isMintUnboxSlowPath: one load of a register from +7 of a Mint, behind the
 // Smi test of LoadInt64FromBoxOrSmi: on arm64 a TBZ/TBNZ of bit 0 of the very
-// object loaded from; on x64 the carry of the `sar r, 1` that untagged into the
-// register the load rewrites (non-compressed SmiUntag(result, value), and the
-// compressed SmiUntagAndSignExtend).
-func isMintUnboxSlowPath(fir *FuncIR, a, sb *Block) bool {
+// object loaded from (with fast-path SmiUntag into dst); on x64 the carry of
+// the `sar r, 1` that untagged into the register the load rewrites (with
+// NOT_CARRY jumping to j). Returns (dstReg, objReg, inPlace, ok).
+func isMintUnboxSlowPath(fir *FuncIR, a, sb *Block, j int) (dstReg, objReg string, inPlace, ok bool) {
 	code := slowPathCode(fir, sb)
 	if len(code) != 1 || code[0].Op != OpOther {
-		return false
+		return "", "", false, false
 	}
 	mn, ops := splitOperands(strings.ToLower(code[0].Src))
 	switch mn {
 	case "ldr", "ldur", "mov", "movsxd", "movsxw":
 	default:
-		return false
+		return "", "", false, false
 	}
 	if len(ops) != 2 {
-		return false
+		return "", "", false, false
 	}
 	dst, mem := parseOperand(ops[0]), parseOperand(ops[1])
 	if dst.isMem || !isRegisterToken(dst.raw) || !mem.isMem || !mem.hasDisp {
-		return false
+		return "", "", false, false
 	}
 	// Tagged pointer + 7, or -- non-compressed x64, where SmiUntag(value) has
-	// already halved the register -- Address(value, TIMES_2,
-	// Mint::value_offset()) (il_x64.cc @2.12.0), printed `[2*r+0x8]`.
+	// already halved the register -- Address(value, TIMES_2, Mint::value_offset())
+	// or Address(value, value, TIMES_1, Mint::value_offset()), printed `[2*r+0x8]`
+	// or `[r+r+0x8]`.
 	base := strings.ReplaceAll(mem.memBase, " ", "")
-	untaggedForm := mem.memDisp == mintValueFieldDisp+1 && (base == "2*"+dst.raw || base == dst.raw+"*2")
+	untaggedForm := mem.memDisp == mintValueFieldDisp+1 &&
+		(base == "2*"+dst.raw || base == dst.raw+"*2" || base == dst.raw+"+"+dst.raw)
 	if mem.memDisp != mintValueFieldDisp && !untaggedForm {
-		return false
+		return "", "", false, false
 	}
 	br := a.Instrs[len(a.Instrs)-1]
+	takenIsJ := takenEdgeGoesTo(a, j)
 	if br.CondKind == "bittest0" || br.CondKind == "bittest1" {
-		return br.CondBit == 0 && canonReg(br.CondReg) == canonReg(mem.memBase)
+		if br.CondBit == 0 && canonReg(br.CondReg) == canonReg(mem.memBase) &&
+			takenIsJ == (br.CondKind == "bittest0") {
+			d, o := canonReg(dst.raw), canonReg(mem.memBase)
+			if !blockSmiUntagsIntoA64(a, d, o) {
+				return "", "", false, false
+			}
+			return d, o, d == o, true
+		}
+		return "", "", false, false
 	}
 	if len(a.Instrs) < 2 {
-		return false
+		return "", "", false, false
 	}
 	jmn, _ := splitOperands(strings.ToLower(br.Src))
+	var takenIsSmi bool
 	switch jmn {
-	case "jae", "jnb", "jnc", "jb", "jc", "jnae":
+	case "jae", "jnb", "jnc":
+		takenIsSmi = true
+	case "jb", "jc", "jnae":
 	default:
-		return false
+		return "", "", false, false
+	}
+	if takenIsJ != takenIsSmi {
+		return "", "", false, false
 	}
 	smn, sops := splitOperands(strings.ToLower(a.Instrs[len(a.Instrs)-2].Src))
 	if smn != "sar" || len(sops) != 2 {
-		return false
+		return "", "", false, false
 	}
-	amount, ok := parseImm(strings.TrimSpace(sops[1]))
-	return ok && amount == 1 && canonReg(strings.TrimSpace(sops[0])) == canonReg(dst.raw)
+	amount, okImm := parseImm(strings.TrimSpace(sops[1]))
+	if !okImm || amount != 1 || canonReg(strings.TrimSpace(sops[0])) != canonReg(dst.raw) {
+		return "", "", false, false
+	}
+	d := canonReg(dst.raw)
+	if untaggedForm {
+		return d, "", true, true
+	}
+	o := canonReg(mem.memBase)
+	if d != o && !prevWriteCopiesReg(a, len(a.Instrs)-3, d, o) {
+		return "", "", false, false
+	}
+	return d, o, d == o, true
 }

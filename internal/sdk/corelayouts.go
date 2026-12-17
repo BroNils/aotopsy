@@ -43,7 +43,9 @@ type CoreVMLayout struct {
 	MintValueOff   int64
 	DoubleValueOff int64
 
-	RecordShapeOff int64
+	RecordShapeOff         int64
+	RecordElementsStartOff int64
+	RecordFieldSize        int64
 
 	SuspendStatePCOff            int64
 	SuspendStateFuncDataOff      int64
@@ -94,6 +96,8 @@ func CoreVMObjectLayout(dartVersion string, compressed bool) (CoreVMLayout, bool
 		MintValueOff:                 8,
 		DoubleValueOff:               8,
 		RecordShapeOff:               -1,
+		RecordElementsStartOff:       -1,
+		RecordFieldSize:              -1,
 		SuspendStatePCOff:            -1,
 		SuspendStateFuncDataOff:      -1,
 		SuspendStateThenCallbackOff:  -1,
@@ -167,17 +171,25 @@ func CoreVMObjectLayout(dartVersion string, compressed bool) (CoreVMLayout, bool
 
 	if snapshot.VersionAtLeast(dartVersion, "2.19.0") {
 		l.AbstractTypeFlagsOff = 16
-		if !compFields {
+		if compFields {
+			l.RecordElementsStartOff = 16
+			l.RecordFieldSize = 4
+		} else {
 			l.TypeArgumentsFieldOff = 32
+			l.RecordElementsStartOff = 24
+			l.RecordFieldSize = 8
 		}
 	}
 
 	if snapshot.VersionAtLeast(dartVersion, "3.0.5") {
+		l.RecordElementsStartOff = 16
 		if compFields {
 			l.RecordShapeOff = 12
+			l.RecordFieldSize = 4
 			l.TypeArgsHashOff = 16
 		} else {
 			l.RecordShapeOff = 8
+			l.RecordFieldSize = 8
 			l.TypeArgsHashOff = 24
 		}
 	}

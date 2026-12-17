@@ -44,7 +44,7 @@ func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, symbols SymbolLook
 			}
 			isSTC := isSubtypeTestCacheCall(fir, s, ins)
 			isNamedSTC := isSubtypeTestCacheStubName(calleeName) && fir.SubtypeTestCacheResultReg != ""
-			returnsBool := isBoolReturningCall(fir, ins)
+			returnsBool := isBoolReturningCall(fir, ins) || isInstanceOfStubName(calleeName)
 			s.clearVolatileBoolRegs()
 			s.clearVolatileVMObjs()
 			if !isNamedSTC {
@@ -407,6 +407,10 @@ func mergeValType(primary, fallback ir.ValType) ir.ValType {
 	}
 	if !out.IsClosureEntry {
 		out.IsClosureEntry = fallback.IsClosureEntry
+	}
+	if !out.HasRecordShape && fallback.HasRecordShape {
+		out.RecordShape = fallback.RecordShape
+		out.HasRecordShape = true
 	}
 	return out
 }

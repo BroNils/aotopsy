@@ -36,7 +36,7 @@ func TestFlagSettingArithmeticIsLifted(t *testing.T) {
 }
 
 // BoxInt64 on uncompressed arm64 (2.10-2.14): `adds out, in, in` is the
-// SmiTag; with the Mint slow path elided the result is the tagged value.
+// SmiTag; with the Mint slow path elided the Dart int value (`x2`) is recovered.
 func TestBoxInt64UncompressedA64(t *testing.T) {
 	got := emitA64Sym(t, "2.12.0", 0x1000, map[uint64]string{0x1108: "AllocateMintSharedWithoutFPURegs"},
 		0xAB020040, // adds x0, x2, x2
@@ -45,7 +45,7 @@ func TestBoxInt64UncompressedA64(t *testing.T) {
 		0xF8007002, // stur x2, [x0, #7]
 		0xD65F03C0, // done: ret
 	)
-	wantIn(t, "box 2.12", got, "return x2 + x2;")
+	wantIn(t, "box 2.12", got, "return x2;")
 	if strings.Contains(got, "Allocate") || strings.Contains(got, "return;") {
 		t.Errorf("box result lost:\n%s", got)
 	}

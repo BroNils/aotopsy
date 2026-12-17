@@ -20,6 +20,10 @@ func (s *LiftState) setVMObj(reg string, kind ir.VMObjKind) {
 	}
 	vt := cur.Type()
 	vt.VMKind = kind
+	if kind != ir.VMObjRecord {
+		vt.RecordShape = 0
+		vt.HasRecordShape = false
+	}
 	if vt.Repr == ir.ReprUnknown {
 		vt.Repr = ir.ReprTaggedPtr
 	}
@@ -102,14 +106,34 @@ func vmObjAccessExpr(fir *FuncIR, kind ir.VMObjKind, baseExpr ir.Expr, disp int6
 	return nil, false
 }
 
+func (s *LiftState) setRecordShape(reg string, shape int64) {
+	if s == nil || reg == "" || shape <= 0 {
+		return
+	}
+	key := canonReg(reg)
+	cur := s.Regs[key]
+	if cur == nil {
+		s.Regs[key] = ir.RawRegVar(key, ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjRecord, NonNull: true, RecordShape: shape, HasRecordShape: true})
+		return
+	}
+	vt := cur.Type()
+	vt.VMKind = ir.VMObjRecord
+	vt.RecordShape = shape
+	vt.HasRecordShape = true
+	if vt.Repr == ir.ReprUnknown {
+		vt.Repr = ir.ReprTaggedPtr
+	}
+	s.Regs[key] = cur.WithType(vt)
+}
+
 // vmObjFieldName resolves an untagged byte offset (raw disp + 1) on a proven
 // VM-native Untagged* object to its semantic Dart field name, along with the
 // VM-object kind (if any) or receiver-class hint carried by the loaded value.
-func vmObjFieldName(fir *FuncIR, kind ir.VMObjKind, byteOff int64) (name string, loadedKind ir.VMObjKind, loadReceiverClass bool) {
+func vmObjFieldName(fir *FuncIR, baseVT ir.ValType, byteOff int64) (name string, loadedKind ir.VMObjKind, loadReceiverClass bool) {
 	if fir == nil || byteOff < 0 {
 		return "", ir.VMObjNone, false
 	}
-	switch kind {
+	switch baseVT.VMKind {
 	case ir.VMObjArray:
 		core, ok := sdk.CoreVMObjectLayout(fir.DartVersion, fir.CompressedPointers)
 		if !ok {
@@ -190,6 +214,18 @@ func vmObjFieldName(fir *FuncIR, kind ir.VMObjKind, byteOff int64) (name string,
 		if core.RecordShapeOff > 0 && byteOff == core.RecordShapeOff {
 			return "shape", ir.VMObjNone, false
 		}
+		if baseVT.HasRecordShape && fir.RecordFieldNames != nil &&
+			core.RecordElementsStartOff > 0 && core.RecordFieldSize > 0 &&
+			byteOff >= core.RecordElementsStartOff && (byteOff-core.RecordElementsStartOff)%core.RecordFieldSize == 0 {
+			idx := int((byteOff - core.RecordElementsStartOff) / core.RecordFieldSize)
+			if numFields, named, okR := fir.RecordFieldNames(baseVT.RecordShape); okR && idx >= 0 && idx < numFields {
+				numPos := numFields - len(named)
+				if idx < numPos {
+					return fmt.Sprintf("$%d", idx+1), ir.VMObjNone, false
+				}
+				return named[idx-numPos], ir.VMObjNone, false
+			}
+		}
 		return "", ir.VMObjNone, false
 
 	case ir.VMObjSuspendState:
@@ -260,12 +296,12 @@ func vmObjFieldName(fir *FuncIR, kind ir.VMObjKind, byteOff int64) (name string,
 			return "", ir.VMObjNone, false
 		}
 		ctxOff := clo.ContextOff
-		if ctxOff < 0 && fir.ClosureContextOffset > 0 && (kind == ir.VMObjSelfClosure || kind == ir.VMObjTearOff) {
+		if ctxOff < 0 && fir.ClosureContextOffset > 0 && (baseVT.VMKind == ir.VMObjSelfClosure || baseVT.VMKind == ir.VMObjTearOff) {
 			ctxOff = fir.ClosureContextOffset
 		}
 		switch {
 		case ctxOff > 0 && byteOff == ctxOff:
-			if kind == ir.VMObjTearOff && clo.TearOffContextIsReceiver {
+			if baseVT.VMKind == ir.VMObjTearOff && clo.TearOffContextIsReceiver {
 				return "receiver", ir.VMObjNone, true
 			}
 			return "context", ir.VMObjContext, false

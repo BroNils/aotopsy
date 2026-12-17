@@ -34,10 +34,11 @@ import (
 // LoadContext instead of duplicating the sequence; new callers should do
 // the same.
 type AnalysisContext struct {
-	EF     *elfx.File
-	Info   *snapshot.Info
-	Result *cluster.Result
-	Ranges []cluster.CodeRange
+	EF       *elfx.File
+	Info     *snapshot.Info
+	Result   *cluster.Result
+	VMResult *cluster.Result
+	Ranges   []cluster.CodeRange
 
 	// InstrTable is the parsed InstructionsTable, needed to convert a
 	// dispatch-table entry's code_index into a ClusterIndex (see
@@ -203,6 +204,7 @@ type DecompileEnrichment struct {
 	ClassNameForCID            func(cid int) string
 	ClassRangeTypeForCID       func(lo, hi int) string
 	CallSiteAt                 func(poolIndex int) (decompiler.CallSite, bool)
+	RecordFieldNames           func(shape int64) (numFields int, namedFields []string, ok bool)
 	FieldTypeByClassOffset     map[int]map[int64]int
 	BoolFieldOffsets           map[int]map[int64]bool
 	ParamFuncTypeByRef         map[int]*cluster.FuncTypeInfo
@@ -290,6 +292,7 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 		EF:                sc.EF,
 		Info:              sc.Info,
 		Result:            sc.Result,
+		VMResult:          sc.VMResult,
 		Ranges:            sc.Ranges,
 		InstrTable:        sc.Table,
 		Pool:              sc.Pool,
@@ -549,6 +552,20 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	// typed-data and string classes), which are exactly the ones cid-range
 	// tests name.
 	cidNames := make(map[int]string, len(result.Classes))
+	if c.VMResult != nil {
+		for _, ci := range c.VMResult.Classes {
+			if ci.ClassID <= 0 || ci.NameRefID < 0 {
+				continue
+			}
+			s, ok := pl.StringForRef(ci.NameRefID)
+			if !ok {
+				s, ok = pl.VmRefToStr[ci.NameRefID]
+			}
+			if ok && s != "" {
+				cidNames[int(ci.ClassID)] = s
+			}
+		}
+	}
 	for _, ci := range result.Classes {
 		if ci.ClassID <= 0 || ci.NameRefID < 0 {
 			continue
@@ -823,18 +840,99 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	}
 
 	// Class hierarchy for exact CID-range type recovery (e.g. IndexError..RangeError
-	// -> RangeError in typed `on T` catch clauses on Dart 2.13+ where the
-	// precompiler strips handled_types_data).
-	hierarchy := cluster.NewClassHierarchy(result, nil)
+	// -> RangeError in typed `on T` catch clauses, _Smi.._Mint -> int,
+	// _OneByteString.._TwoByteString -> String, BwRect..BwCircle -> BwShape).
+	hierarchy := cluster.NewClassHierarchy(result, c.VMResult)
 	classNameForCID := c.Enrichment.ClassNameForCID
 	c.Enrichment.ClassRangeTypeForCID = func(lo, hi int) string {
-		if classNameForCID == nil {
+		if classNameForCID == nil || hierarchy == nil || hierarchy.Unresolved != 0 {
 			return ""
+		}
+		matches := hierarchy.CommonTypesForCIDRange(lo, hi)
+		if len(matches) == 0 {
+			return ""
+		}
+		var publicMatches []int
+		for _, cid := range matches {
+			name := classNameForCID(cid)
+			if name != "" && !strings.HasPrefix(name, "_") && !strings.ContainsAny(name, "@& \t\r\n") {
+				publicMatches = append(publicMatches, cid)
+			}
+		}
+		if len(publicMatches) == 1 {
+			return classNameForCID(publicMatches[0])
+		}
+		if len(publicMatches) > 1 {
+			subOfAll := true
+			for _, other := range publicMatches[1:] {
+				if !hierarchy.IsSubclassOrImplementor(publicMatches[0], other) {
+					subOfAll = false
+					break
+				}
+			}
+			if subOfAll {
+				return classNameForCID(publicMatches[0])
+			}
 		}
 		if cid, ok := hierarchy.CommonTypeForCIDRange(lo, hi); ok {
 			return classNameForCID(cid)
 		}
 		return ""
+	}
+
+	// Dart 2.19+ RecordShape field-name lookup (positional `$1`/`$2`/`$3` always
+	// work when fieldNamesIdx == 0; named fields come from 3.0.5+ ObjectStore.record_field_names).
+	if c.DartVersion != "" && snapshot.VersionAtLeast(c.DartVersion, "2.19.0") {
+		var recordNameSets [][]string
+		if recIdx, ok := vmtables.ObjectStoreRecordFieldNamesIndex(c.DartVersion); ok && recIdx >= 0 && recIdx < len(result.ObjectStoreRefs) {
+			rootRef := result.ObjectStoreRefs[recIdx]
+			if table, okT := arrayByRef[rootRef]; okT && table != nil && len(table.ElementRefIDs) > 0 {
+				recordNameSets = make([][]string, len(table.ElementRefIDs))
+				for idx, arrRef := range table.ElementRefIDs {
+					if idx == 0 || arrRef <= cluster.RefNull {
+						continue
+					}
+					nameArr, okA := arrayByRef[arrRef]
+					if !okA || nameArr == nil {
+						continue
+					}
+					names := make([]string, 0, len(nameArr.ElementRefIDs))
+					valid := true
+					for _, sRef := range nameArr.ElementRefIDs {
+						s, okS := pl.StringForRef(sRef)
+						if !okS || s == "" {
+							valid = false
+							break
+						}
+						names = append(names, s)
+					}
+					if valid {
+						recordNameSets[idx] = names
+					}
+				}
+			}
+		}
+		c.Enrichment.RecordFieldNames = func(shape int64) (int, []string, bool) {
+			if shape < 0 {
+				return 0, nil, false
+			}
+			numFields := int(uint64(shape) & 0xffff)
+			fieldNamesIdx := int(uint64(shape) >> 16)
+			if numFields <= 0 || numFields > 4096 {
+				return 0, nil, false
+			}
+			if fieldNamesIdx == 0 {
+				return numFields, nil, true
+			}
+			if fieldNamesIdx >= len(recordNameSets) || recordNameSets[fieldNamesIdx] == nil {
+				return 0, nil, false
+			}
+			names := recordNameSets[fieldNamesIdx]
+			if len(names) > numFields {
+				return 0, nil, false
+			}
+			return numFields, names, true
+		}
 	}
 
 	// Inline frames: build Code.RefID → inlined function name list from
@@ -1169,6 +1267,7 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 	fir.ExceptionReg = sdk.ExceptionObjectReg(c.IsARM64)
 	fir.StackTraceReg = sdk.StackTraceObjectReg(c.IsARM64)
 	fir.CallSiteAt = c.Enrichment.CallSiteAt
+	fir.RecordFieldNames = c.Enrichment.RecordFieldNames
 	if poolCodes := c.Enrichment.PoolCodeByIndex; len(poolCodes) > 0 {
 		fir.PoolCodeAt = func(poolIdx int) (string, bool) {
 			name, ok := poolCodes[poolIdx]

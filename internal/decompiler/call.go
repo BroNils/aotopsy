@@ -222,6 +222,28 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 		}
 		return
 	}
+	// Resolve THR stub name when calleeName isn't already known from direct/pool Code.
+	if calleeName == "" && !isDirect {
+		if stubName, ok := e.thrStubTarget(ins.Target); ok {
+			calleeName = cleanCalleeName(stubName)
+		}
+	}
+	// AllocateRecord2/3[Named] -> Dart record literal `(v0, v1)` / `(x: v0, y: v1)`.
+	if handled, bound, recShape, hasShape := e.tryEmitAllocateRecord(tmpName, calleeName, indent); handled {
+		e.state.clearVolatileBoolRegs()
+		e.state.clearVolatileVMObjs()
+		e.state.clearRegClass(e.fir.ReturnReg)
+		if bound {
+			e.bindReturnReg(tmpName)
+			e.state.setVMObj(e.fir.ReturnReg, ir.VMObjRecord)
+			if hasShape {
+				e.state.setRecordShape(e.fir.ReturnReg, recShape)
+			}
+		} else {
+			e.clobberReturnReg()
+		}
+		return
+	}
 	// A stub is not a Dart call; its registers are the stub's own ABI.
 	stub := e.isStubCall(ins)
 	stackArgs := e.takeOutgoingStackArgs(calleeName)
@@ -232,13 +254,26 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 		args = pushed
 		boundArgs = pushed
 	}
-	selectorHint := sniffSelectorHint(args)
-	argsText := strings.Join(args, ", ")
 
 	// Check bool-returning and SubtypeTestCache calls before clobbering state.
 	isSTC := isSubtypeTestCacheCall(e.fir, e.state, ins)
 	isNamedSTC := isSubtypeTestCacheStubName(calleeName) && e.fir.SubtypeTestCacheResultReg != ""
-	returnsBool := isBoolReturningCall(e.fir, ins)
+	isInstOf := isInstanceOfStubName(calleeName)
+	returnsBool := isBoolReturningCall(e.fir, ins) || isInstOf
+	if isNamedSTC || isInstOf {
+		if ttArgs, ok := e.typeTestCallArgs(isInstOf); ok {
+			args = ttArgs
+		}
+	}
+	selectorHint := sniffSelectorHint(args)
+	argsText := strings.Join(args, ", ")
+
+	// Capture AllocateRecord shape before clobbering state so VMObjRecord keeps it.
+	var allocRecShape int64
+	hasAllocRecShape := false
+	if calleeName == "AllocateRecord" {
+		allocRecShape, hasAllocRecShape = e.allocateRecordShape(false)
+	}
 
 	// A call overwrites the return register with a result of unknown class;
 	// drop any stale tracked type. emitDirectCall re-establishes it only when the
@@ -312,7 +347,10 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	if allocKind := callAllocVMObj(ins, e.symbols); allocKind != ir.VMObjNone && !e.callReturnsPair && !isNamedSTC {
 		e.state.setVMObj(e.fir.ReturnReg, allocKind)
 	}
-	if isSTC {
+	if hasAllocRecShape && bound && !e.callReturnsPair && !isNamedSTC {
+		e.state.setRecordShape(e.fir.ReturnReg, allocRecShape)
+	}
+	if isSTC || isNamedSTC {
 		delete(e.state.Regs, canonReg(e.fir.SubtypeTestCacheReg))
 		if !isNamedSTC && e.fir.SubtypeTestCacheResultReg != "" {
 			e.state.clobberReg(e.fir.SubtypeTestCacheResultReg)
@@ -914,4 +952,136 @@ func isSubtypeTestCacheStubName(name string) bool {
 		return false
 	}
 	return strings.HasPrefix(name, "Subtype") && strings.HasSuffix(name, "TestCache")
+}
+
+// typeTestCallArgs reads TypeTestABI registers for Subtype*TestCache and
+// InstanceOf stub calls. Subtype*TestCache does not load DstTypeReg until the
+// cache-miss path before InstanceOf (flow_graph_compiler.cc GenerateInstanceOf),
+// so includeDstType is false for Subtype*TestCache and true for InstanceOf.
+func (e *emitter) typeTestCallArgs(includeDstType bool) ([]string, bool) {
+	isARM64 := e.fir.LinkReg != ""
+	ttABI, ok := sdk.TypeTestRegs(e.fir.DartVersion, isARM64)
+	if !ok {
+		return nil, false
+	}
+	instReg := regNameForABI(isARM64, ttABI.InstanceReg)
+	if instReg == "" {
+		return nil, false
+	}
+	instance := e.state.lookupReg(instReg)
+	if instance == "" {
+		instance = instReg
+	}
+	if !includeDstType {
+		return []string{instance}, true
+	}
+	dstTypeReg := regNameForABI(isARM64, ttABI.DstTypeReg)
+	if dstTypeReg == "" {
+		return nil, false
+	}
+	dstType := ""
+	if dt := e.state.Regs[canonReg(dstTypeReg)]; dt != nil {
+		if dt.Type().TTSTypeName != "" {
+			dstType = dt.Type().TTSTypeName
+		} else {
+			dstType = ir.Render(dt)
+		}
+	}
+	if dstType == "" {
+		dstType = e.state.lookupReg(dstTypeReg)
+	}
+	if dstType == "" {
+		return nil, false
+	}
+	return []string{instance, dstType}, true
+}
+
+func (e *emitter) allocateRecordShape(small bool) (int64, bool) {
+	isARM64 := e.fir.LinkReg != ""
+	shapeRegNum := sdk.AbsentRegister
+	if small {
+		abi, ok := sdk.AllocateSmallRecordRegs(e.fir.DartVersion, isARM64)
+		if !ok {
+			return 0, false
+		}
+		shapeRegNum = abi.ShapeReg
+	} else {
+		abi, ok := sdk.AllocateRecordRegs(e.fir.DartVersion, isARM64)
+		if !ok {
+			return 0, false
+		}
+		shapeRegNum = abi.ShapeReg
+	}
+	if shapeRegNum == sdk.AbsentRegister {
+		return 0, false
+	}
+	shapeReg := regNameForABI(isARM64, shapeRegNum)
+	if shapeReg == "" {
+		return 0, false
+	}
+	// AllocateRecordInstr / AllocateSmallRecordInstr load Smi::RawValue(shape.AsInt())
+	// into kShapeReg (SDK @3.0.5..3.13.0 runtime/vm/compiler/backend/il.cc).
+	raw, okI := ir.IntValOf(e.state.lookupRegExpr(shapeReg))
+	if !okI || raw < 0 || raw%2 != 0 {
+		return 0, false
+	}
+	return raw >> 1, true
+}
+
+func (e *emitter) tryEmitAllocateRecord(tmpName, calleeName string, indent int) (handled, bound bool, shape int64, hasShape bool) {
+	var arity int
+	var isNamed bool
+	switch calleeName {
+	case "AllocateRecord2":
+		arity = 2
+	case "AllocateRecord2Named":
+		arity, isNamed = 2, true
+	case "AllocateRecord3":
+		arity = 3
+	case "AllocateRecord3Named":
+		arity, isNamed = 3, true
+	default:
+		return false, false, 0, false
+	}
+	isARM64 := e.fir.LinkReg != ""
+	abi, ok := sdk.AllocateSmallRecordRegs(e.fir.DartVersion, isARM64)
+	if !ok {
+		return false, false, 0, false
+	}
+	regNums := []int{abi.Value0Reg, abi.Value1Reg}
+	if arity == 3 {
+		regNums = append(regNums, abi.Value2Reg)
+	}
+	vals := make([]string, arity)
+	for i, rn := range regNums {
+		rName := regNameForABI(isARM64, rn)
+		v := e.state.lookupReg(rName)
+		if v == "" {
+			v = rName
+		}
+		vals[i] = v
+	}
+	e.stats.SemanticDirectCalls++
+	if !isNamed {
+		e.emit(indent, "final %s = (%s);", tmpName, strings.Join(vals, ", "))
+		return true, true, int64(arity), true
+	}
+	shape, hasShape = e.allocateRecordShape(true)
+	if hasShape && e.fir.RecordFieldNames != nil {
+		if numFields, named, okR := e.fir.RecordFieldNames(shape); okR && numFields == arity && len(named) <= arity {
+			numPos := arity - len(named)
+			parts := make([]string, arity)
+			for i := 0; i < arity; i++ {
+				if i < numPos {
+					parts[i] = vals[i]
+				} else {
+					parts[i] = named[i-numPos] + ": " + vals[i]
+				}
+			}
+			e.emit(indent, "final %s = (%s);", tmpName, strings.Join(parts, ", "))
+			return true, true, shape, true
+		}
+	}
+	e.emit(indent, "final %s = (%s); // named record", tmpName, strings.Join(vals, ", "))
+	return true, true, shape, hasShape
 }

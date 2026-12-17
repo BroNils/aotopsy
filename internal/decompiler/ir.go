@@ -558,6 +558,13 @@ type FuncIR struct {
 	// than by how the pool entry happens to print. Nil disables switchable-call
 	// recovery.
 	CallSiteAt func(poolIndex int) (CallSite, bool) `json:"-"`
+
+	// RecordFieldNames decodes an untagged Dart 3.0.5+ RecordShape integer
+	// (lower 16 bits = numFields, upper bits = index into
+	// ObjectStore.record_field_names) into total field count and ordered named
+	// field labels (trailing fields after positional fields). Nil disables
+	// named-record decoding.
+	RecordFieldNames func(shape int64) (numFields int, namedFields []string, ok bool) `json:"-"`
 }
 
 // CallSite is the resolved content of a CallSiteData pool object: the selector

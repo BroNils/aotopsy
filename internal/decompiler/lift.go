@@ -235,6 +235,8 @@ func (s *LiftState) clearRegClass(reg string) {
 	vt.IsClassID = false
 	vt.IsBool = false
 	vt.VMKind = ir.VMObjNone
+	vt.RecordShape = 0
+	vt.HasRecordShape = false
 	if vt.Repr == ir.ReprBool || vt.Repr == ir.ReprClassID {
 		vt.Repr = ir.ReprUnknown
 	}
@@ -520,7 +522,7 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string, ba
 	}
 
 	if baseVT.VMKind != ir.VMObjNone {
-		_, loadedKind, loadRecv := vmObjFieldName(fir, baseVT.VMKind, fieldOff)
+		_, loadedKind, loadRecv := vmObjFieldName(fir, baseVT, fieldOff)
 		if loadedKind != ir.VMObjNone {
 			s.setVMObj(dst, loadedKind)
 		}
@@ -1087,12 +1089,13 @@ func dartFieldResolver(fir *FuncIR, s *LiftState, baseReg string) func(int64, in
 		if _, _, isFT := parseFieldTableBaseExpr(s.lookupRegExpr(baseReg)); isFT {
 			return nil
 		}
-		if kind := s.vmObjAt(baseReg); kind != ir.VMObjNone {
+		if cur := s.Regs[canonReg(baseReg)]; cur != nil && cur.Type().VMKind != ir.VMObjNone {
+			baseVT := cur.Type()
 			return func(_ int64, off int64) string {
 				if off < 0 {
 					return ""
 				}
-				name, _, _ := vmObjFieldName(fir, kind, off+1)
+				name, _, _ := vmObjFieldName(fir, baseVT, off+1)
 				return name
 			}
 		}

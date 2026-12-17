@@ -26,7 +26,7 @@ func init() {
 	}
 }
 
-var reABIField = regexp.MustCompile(`static const(?:expr)? Register (k\w+)\s*=\s*(\w+);`)
+var reABIField = regexp.MustCompile(`static const(?:expr)? Register (k\w+)\s*=\s*([\w:]+);`)
 
 func sdkABI(src, structName string) (map[string]int, error) {
 	i := strings.Index(src, "struct "+structName+" {")
@@ -48,6 +48,14 @@ func sdkABI(src, structName string) (map[string]int, error) {
 		if n, ok := out[reg]; ok {
 			out[field] = n
 			continue
+		}
+		if otherStruct, otherField, ok := strings.Cut(reg, "::"); ok && otherStruct != structName {
+			if other, err := sdkABI(src, otherStruct); err == nil {
+				if n, found := other[otherField]; found {
+					out[field] = n
+					continue
+				}
+			}
 		}
 		return nil, fmt.Errorf("struct %s: cannot resolve %s = %s", structName, field, reg)
 	}
@@ -181,6 +189,32 @@ func TestRegisterABIMatchSDK(t *testing.T) {
 						}
 					}
 
+					allocRec, allocRecOK := AllocateRecordRegs(version, arch.isARM64)
+					allocRecWant := map[string]int{}
+					if allocRecOK {
+						allocRecWant = map[string]int{
+							"kResultReg":     allocRec.ResultReg,
+							"kShapeReg":      allocRec.ShapeReg,
+							"kNumFieldsReg":  allocRec.NumFieldsReg,
+							"kFieldNamesReg": allocRec.FieldNamesReg,
+						}
+					}
+					checkSDKABI(t, src, "AllocateRecordABI", allocRecOK, allocRecWant)
+
+					allocSmallRec, allocSmallRecOK := AllocateSmallRecordRegs(version, arch.isARM64)
+					allocSmallRecWant := map[string]int{}
+					if allocSmallRecOK {
+						allocSmallRecWant = map[string]int{
+							"kResultReg":     allocSmallRec.ResultReg,
+							"kShapeReg":      allocSmallRec.ShapeReg,
+							"kFieldNamesReg": allocSmallRec.FieldNamesReg,
+							"kValue0Reg":     allocSmallRec.Value0Reg,
+							"kValue1Reg":     allocSmallRec.Value1Reg,
+							"kValue2Reg":     allocSmallRec.Value2Reg,
+						}
+					}
+					checkSDKABI(t, src, "AllocateSmallRecordABI", allocSmallRecOK, allocSmallRecWant)
+
 					suspend, suspendOK := SuspendStubRegs(version, arch.isARM64)
 					suspendWant := map[string]int{}
 					if suspendOK {
@@ -248,6 +282,12 @@ func TestABIFactsRejectUnknownVersion(t *testing.T) {
 		}
 		if _, ok := AllocateObjectRegs("3.99.0", arm); ok {
 			t.Error("AllocateObjectRegs accepted unknown version")
+		}
+		if _, ok := AllocateRecordRegs("3.99.0", arm); ok {
+			t.Error("AllocateRecordRegs accepted unknown version")
+		}
+		if _, ok := AllocateSmallRecordRegs("3.99.0", arm); ok {
+			t.Error("AllocateSmallRecordRegs accepted unknown version")
 		}
 		if _, ok := SuspendStubRegs("3.99.0", arm); ok {
 			t.Error("SuspendStubRegs accepted unknown version")

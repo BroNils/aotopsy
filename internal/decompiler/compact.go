@@ -37,10 +37,12 @@ func compactLines(source, pre218Kind string, compressed bool) string {
 	for pass := 0; pass < 16; pass++ {
 		var changed bool
 		tree, changed = stmt.CompactTree(tree)
-		var c0, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13 bool
+		var c0, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15 bool
 		// Before the cascade/inline passes, while the array element stores are
 		// still separate lines.
 		tree, c12 = stmt.FoldInterpolationArrayStmt(tree)
+		tree, c14 = stmt.FoldInstanceOfStmt(tree)
+		tree, c15 = stmt.FoldCoreOperatorIdiomsStmt(tree)
 		tree, c9 = stmt.LinearizeAsyncStmt(tree)
 		if pre218Kind != "" {
 			tree, c13 = stmt.LinearizePre218AsyncStmt(tree, pre218Kind, compressed)
@@ -56,7 +58,7 @@ func compactLines(source, pre218Kind string, compressed bool) string {
 		tree, c8 = stmt.CascadeIdiomStmt(tree)
 		tree, c11 = stmt.TypedDeclarationsStmt(tree)
 		c3 := stmt.CleanExprs(tree)
-		if !changed && !c0 && !c1 && !c2 && !c3 && !c4 && !c5 && !c6 && !c7 && !c8 && !c9 && !c10 && !c11 && !c12 && !c13 {
+		if !changed && !c0 && !c1 && !c2 && !c3 && !c4 && !c5 && !c6 && !c7 && !c8 && !c9 && !c10 && !c11 && !c12 && !c13 && !c14 && !c15 {
 			break
 		}
 	}

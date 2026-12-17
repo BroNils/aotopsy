@@ -119,6 +119,7 @@ func TestCoreVMLayoutsMatchSDK(t *testing.T) {
 					checkField("Mint_value_offset", l.MintValueOff)
 					checkField("Double_value_offset", l.DoubleValueOff)
 					checkField("Record_shape_offset", l.RecordShapeOff)
+					checkField("Record_elements_start_offset", l.RecordElementsStartOff)
 
 					checkField("SuspendState_pc_offset", l.SuspendStatePCOff)
 					checkField("SuspendState_function_data_offset", l.SuspendStateFuncDataOff)

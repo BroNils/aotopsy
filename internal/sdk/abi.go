@@ -38,6 +38,22 @@ type AllocateObjectABI struct {
 	TagsReg          int
 }
 
+type AllocateRecordABI struct {
+	ResultReg     int
+	ShapeReg      int
+	NumFieldsReg  int
+	FieldNamesReg int
+}
+
+type AllocateSmallRecordABI struct {
+	ResultReg     int
+	ShapeReg      int
+	FieldNamesReg int
+	Value0Reg     int
+	Value1Reg     int
+	Value2Reg     int
+}
+
 type SuspendStubABI struct {
 	ArgumentReg int
 	TypeArgsReg int
@@ -122,6 +138,38 @@ func AllocateObjectRegs(dartVersion string, isARM64 bool) (AllocateObjectABI, bo
 		abi.TagsReg = 8
 	}
 	return abi, true
+}
+
+func AllocateRecordRegs(dartVersion string, isARM64 bool) (AllocateRecordABI, bool) {
+	if !isSupportedDartVersion(dartVersion) || !snapshot.VersionAtLeast(dartVersion, "2.19.0") {
+		return AllocateRecordABI{}, false
+	}
+	if !snapshot.VersionAtLeast(dartVersion, "3.0.5") {
+		if isARM64 {
+			return AllocateRecordABI{ResultReg: 0, ShapeReg: AbsentRegister, NumFieldsReg: 2, FieldNamesReg: 1}, true
+		}
+		return AllocateRecordABI{ResultReg: 0, ShapeReg: AbsentRegister, NumFieldsReg: 10, FieldNamesReg: 3}, true
+	}
+	if isARM64 {
+		return AllocateRecordABI{ResultReg: 0, ShapeReg: 1, NumFieldsReg: AbsentRegister, FieldNamesReg: AbsentRegister}, true
+	}
+	return AllocateRecordABI{ResultReg: 0, ShapeReg: 3, NumFieldsReg: AbsentRegister, FieldNamesReg: AbsentRegister}, true
+}
+
+func AllocateSmallRecordRegs(dartVersion string, isARM64 bool) (AllocateSmallRecordABI, bool) {
+	if !isSupportedDartVersion(dartVersion) || !snapshot.VersionAtLeast(dartVersion, "2.19.0") {
+		return AllocateSmallRecordABI{}, false
+	}
+	if !snapshot.VersionAtLeast(dartVersion, "3.0.5") {
+		if isARM64 {
+			return AllocateSmallRecordABI{ResultReg: 0, ShapeReg: AbsentRegister, FieldNamesReg: 1, Value0Reg: 2, Value1Reg: 3, Value2Reg: 4}, true
+		}
+		return AllocateSmallRecordABI{ResultReg: 0, ShapeReg: AbsentRegister, FieldNamesReg: 10, Value0Reg: 3, Value1Reg: 2, Value2Reg: 1}, true
+	}
+	if isARM64 {
+		return AllocateSmallRecordABI{ResultReg: 0, ShapeReg: 1, FieldNamesReg: AbsentRegister, Value0Reg: 2, Value1Reg: 3, Value2Reg: 4}, true
+	}
+	return AllocateSmallRecordABI{ResultReg: 0, ShapeReg: 10, FieldNamesReg: AbsentRegister, Value0Reg: 3, Value1Reg: 2, Value2Reg: 1}, true
 }
 
 func SuspendStubRegs(dartVersion string, isARM64 bool) (SuspendStubABI, bool) {

@@ -9,7 +9,8 @@ import (
 // (smislow.go). Before, the Mint arm printed as a second definition of the
 // value: a join variable assigned `AllocateMint...()..f7 = v` on one path.
 
-// BoxInt64, compressed pointers (3.9.2 arm64): the walk takes the Smi path.
+// BoxInt64, compressed pointers (3.9.2 arm64): the Mint slow path is elided and
+// the Dart int value (`x5`) is recovered without its Smi-tag shift.
 func TestBoxInt64SlowPathIsElided(t *testing.T) {
 	got := emitA64Sym(t, "3.9.2", 0x1000, map[uint64]string{0x110C: "AllocateMintSharedWithoutFPURegs"},
 		0x937F78A0, // sbfiz x0, x5, #1, #31
@@ -19,8 +20,8 @@ func TestBoxInt64SlowPathIsElided(t *testing.T) {
 		0xF8007005, // stur x5, [x0, #7]
 		0xD65F03C0, // done: ret
 	)
-	wantIn(t, "box", got, "return x5.toSigned(31) << 1;")
-	for _, bad := range []string{"Allocate", "phi_", "orphan", "if ("} {
+	wantIn(t, "box", got, "return x5;")
+	for _, bad := range []string{"Allocate", "phi_", "orphan", "if (", "toSigned(31) << 1"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("box slow path still shown (%q):\n%s", bad, got)
 		}
@@ -28,6 +29,7 @@ func TestBoxInt64SlowPathIsElided(t *testing.T) {
 }
 
 // LoadInt64FromBoxOrSmi on arm64: SmiUntag, TBZ bit 0, Mint value load.
+// Recovers the Dart int value (`x2`) without its Smi-untag shift.
 func TestUnboxInt64SlowPathIsElidedA64(t *testing.T) {
 	got := emitA64(t, "3.9.2", 0x1000,
 		0x93417C41, // sbfx x1, x2, #1, #31
@@ -36,8 +38,8 @@ func TestUnboxInt64SlowPathIsElidedA64(t *testing.T) {
 		0xAA0103E0, // done: mov x0, x1
 		0xD65F03C0, // ret
 	)
-	wantIn(t, "unbox a64", got, "return x2.toSigned(32) >> 1;")
-	if strings.Contains(got, ".f7") || strings.Contains(got, "phi_") {
+	wantIn(t, "unbox a64", got, "return x2;")
+	if strings.Contains(got, ".f7") || strings.Contains(got, "phi_") || strings.Contains(got, "toSigned(32) >> 1") {
 		t.Errorf("unbox slow path still shown:\n%s", got)
 	}
 }
@@ -155,4 +157,38 @@ func TestPlusSevenLoadBehindOtherTestIsABranch(t *testing.T) {
 		0xD65F03C0, // ret
 	)
 	wantIn(t, "not unbox", got, "= x2.f7;", "= 0;", "return phi_b")
+}
+
+// Inverted polarity (TBNZ skipping Mint load) or a missing fast-path SmiUntag
+// must NOT be treated as LoadInt64FromBoxOrSmi.
+func TestInvertedSmiPolarityOrNonUntagNotElided(t *testing.T) {
+	// TBNZ skips the slow path (wrong polarity: heap objects skip +7 load!).
+	gotInv := emitA64(t, "3.9.2", 0x1000,
+		0x93417C41, // sbfx x1, x2, #1, #31
+		0x37000042, // tbnz w2, #0, done
+		0xF8407041, // ldur x1, [x2, #7]
+		0xAA0103E0, // done: mov x0, x1
+		0xD65F03C0, // ret
+	)
+	wantIn(t, "inverted tbnz", gotInv, ".f7")
+
+	// TBZ has right polarity, but predecessor computes x1 = #42 instead of SmiUntag(x2).
+	gotNoUntag := emitA64(t, "3.9.2", 0x1000,
+		0xD2800541, // mov x1, #42
+		0x36000042, // tbz w2, #0, done
+		0xF8407041, // ldur x1, [x2, #7]
+		0xAA0103E0, // done: mov x0, x1
+		0xD65F03C0, // ret
+	)
+	wantIn(t, "no smi untag", gotNoUntag, "= 42;", ".f7")
+
+	// AllocateMint behind an unrelated branch (cbz x3, done) without SmiTag must NOT be elided.
+	gotNotBox := emitA64Sym(t, "3.9.2", 0x1000, map[uint64]string{0x1108: "AllocateMintSharedWithoutFPURegs"},
+		0xD2800540, // mov x0, #42
+		0xB4000063, // cbz x3, done
+		0x94000040, // bl AllocateMint
+		0xF8007005, // stur x5, [x0, #7]
+		0xD65F03C0, // done: ret
+	)
+	wantIn(t, "not box", gotNotBox, "AllocateMint")
 }

@@ -27,6 +27,13 @@ type idiomPath struct {
 	fast int
 	skip []int
 	reg  string
+	// copyFrom binds reg to the live value of another register at the end of A
+	// (used by BoxInt64Instr and LoadInt64FromBoxOrSmi so the Dart int value
+	// replaces its Smi-tagged / Smi-untagged machine representation).
+	copyFrom string
+	// unwrapSmiUntag unwraps a leading `>> 1` / `.toSigned(32) >> 1` from reg's
+	// value at the end of A (in-place LoadInt64FromBoxOrSmi where src == dst).
+	unwrapSmiUntag bool
 	// mod is the Euclidean fix-up (euclidPath): reg holds the truncating
 	// remainder at the end of A and `x % d` after the path.
 	mod *euclidFixup
@@ -93,12 +100,34 @@ func idiomValue(fir *FuncIR, s *LiftState, p idiomPath) ir.Expr {
 	if p.mod != nil {
 		return p.mod.value(fir, s, p.reg)
 	}
+	if p.copyFrom != "" {
+		return s.lookupRegExpr(p.copyFrom)
+	}
+	if p.unwrapSmiUntag {
+		return unwrapSmiUntagExpr(s.lookupRegExpr(p.reg))
+	}
 	c := s.Clone()
 	c.spillSeq = nil
 	for _, ins := range slowPathCode(fir, &fir.Blocks[p.skip[0]]) {
 		ApplyOther(fir, c, ins)
 	}
 	return c.lookupRegExpr(p.reg)
+}
+
+func unwrapSmiUntagExpr(e ir.Expr) ir.Expr {
+	b, ok := e.(*ir.Binary)
+	if !ok || b.Op != ir.BinShr {
+		return e
+	}
+	amt, okA := ir.IntValOf(b.R)
+	if !okA || amt != 1 {
+		return e
+	}
+	inner := b.L
+	if u, okU := inner.(*ir.Unary); okU && u.Op == ir.UnToSigned && u.Bits == 32 {
+		return u.X
+	}
+	return inner
 }
 
 // branchTargets returns A's taken and fall-through successors.

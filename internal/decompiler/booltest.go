@@ -142,6 +142,13 @@ func isBoolReturningCall(fir *FuncIR, ins Instr) bool {
 	return false
 }
 
+// isInstanceOfStubName reports whether calleeName is the VM's InstanceOf stub
+// (`StubCode::InstanceOf()`), which takes TypeTestABI inputs and always returns
+// Bool::True() or Bool::False() in CallingConventions::kReturnReg.
+func isInstanceOfStubName(name string) bool {
+	return name == "InstanceOf"
+}
+
 // isSubtypeTestCacheCall reports whether an indirect call invokes a
 // SubtypeTestCache stub (whose result in SubtypeTestCacheResultReg is
 // Bool::True(), Bool::False(), or Object::null()).

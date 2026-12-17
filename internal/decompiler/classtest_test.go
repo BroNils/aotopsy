@@ -86,6 +86,82 @@ func TestAnnotateClassIDCondition(t *testing.T) {
 	}
 }
 
+func TestAnnotateClassIDConditionIsTypeFolding(t *testing.T) {
+	names := map[int]string{
+		60: "_Smi@0150898", 61: "_Mint@0150898",
+		184: "BwRCircle", 192: "BwRect", 193: "BwSquare", 194: "BwCircle",
+	}
+	ranges := map[[2]int]string{
+		{60, 61}:   "int",
+		{60, 60}:   "_Smi@0150898",
+		{184, 184}: "BwRCircle",
+		{192, 193}: "BwRect",
+		{192, 194}: "BwShape",
+	}
+	f := &FuncIR{
+		ClassNameForCID:      func(cid int) string { return names[cid] },
+		ClassRangeTypeForCID: func(lo, hi int) string { return ranges[[2]int{lo, hi}] },
+	}
+	arg0 := ir.ParamVar("arg0", ir.ValType{})
+	localM8 := ir.LocalVar("local_m8", -8, ir.ValType{})
+	mask64 := ir.HexConst(0xffffffffffffffff)
+	rangeExpr := func(subj ir.Expr, lo, span int64, op ir.BinOp) ir.Expr {
+		sub := &ir.Binary{Op: ir.BinSub, L: subj, R: ir.IntConst(lo)}
+		return &ir.Binary{
+			Op: op,
+			L:  &ir.Binary{Op: ir.BinBitAnd, L: sub, R: mask64},
+			R:  &ir.Binary{Op: ir.BinBitAnd, L: ir.IntConst(span), R: mask64},
+		}
+	}
+	for _, tc := range []struct {
+		cmpCID bool
+		expr   ir.Expr
+		in     string
+		want   string
+	}{
+		{false, rangeExpr(ir.NewClassID(arg0), 60, 1, ir.BinLe), "classId(arg0) - 60 <= 1", "arg0 is int"},
+		{false, rangeExpr(ir.NewClassID(arg0), 60, 1, ir.BinGt), "classId(arg0) - 60 > 1", "arg0 is! int"},
+		{false, rangeExpr(ir.NewClassID(arg0), 192, 1, ir.BinLe), "classId(arg0) - 192 <= 1", "arg0 is BwRect"},
+		{false, rangeExpr(ir.NewClassID(arg0), 192, 2, ir.BinGt), "classId(arg0) - 192 > 2", "arg0 is! BwShape"},
+		{false, &ir.Binary{Op: ir.BinEq, L: ir.NewClassID(arg0), R: ir.IntConst(184)}, "classId(arg0) == 184", "arg0 is BwRCircle"},
+		{false, &ir.Binary{Op: ir.BinNe, L: ir.NewClassID(arg0), R: ir.IntConst(184)}, "classId(arg0) != 184", "arg0 is! BwRCircle"},
+		// Private VM class `_Smi@0150898` must NOT fold to `arg0 is _Smi@0150898`.
+		{false, &ir.Binary{Op: ir.BinEq, L: ir.NewClassID(arg0), R: ir.IntConst(60)}, "classId(arg0) == 60", "classId(arg0) == 60 /* cid 60 = _Smi@0150898 */"},
+		// Spilled integer classId in local_m8 must NOT fold to `local_m8 is BwRect`.
+		{true, rangeExpr(localM8, 192, 1, ir.BinLe), "local_m8 - 192 <= 1", "local_m8 - 192 <= 1 /* local_m8 in cid 192..193: BwRect..BwSquare */"},
+		// Signed subtraction comparison (no unsigned flag or 32/64-bit word mask) must NOT fold.
+		{false, &ir.Binary{Op: ir.BinLe, L: &ir.Binary{Op: ir.BinSub, L: ir.NewClassID(arg0), R: ir.IntConst(60)}, R: ir.IntConst(1)}, "classId(arg0) - 60 <= 1", "classId(arg0) - 60 <= 1"},
+		// Narrow bitmask `& 0xff` is NOT a 32/64-bit unsigned range test.
+		{false, &ir.Binary{Op: ir.BinLe,
+			L: &ir.Binary{Op: ir.BinBitAnd, L: &ir.Binary{Op: ir.BinSub, L: ir.NewClassID(arg0), R: ir.IntConst(60)}, R: ir.HexConst(0xff)},
+			R: &ir.Binary{Op: ir.BinBitAnd, L: ir.IntConst(1), R: ir.HexConst(0xff)}},
+			"(classId(arg0) - 60 & 0xff) <= (1 & 0xff)", "(classId(arg0) - 60 & 0xff) <= (1 & 0xff)"},
+	} {
+		if got := annotateClassIDCondition(f, tc.cmpCID, tc.expr, tc.in); got != tc.want {
+			t.Errorf("annotate(%v, %q)\n got %q\nwant %q", tc.cmpCID, tc.in, got, tc.want)
+		}
+	}
+	// Mixin application names (`A&B`) must not fold as public Dart types.
+	fMixin := &FuncIR{ClassRangeTypeForCID: func(lo, hi int) string { return "ListMixin&Object" }}
+	if got := annotateClassIDCondition(fMixin, false, &ir.Binary{Op: ir.BinEq, L: ir.NewClassID(arg0), R: ir.IntConst(184)}, "classId(arg0) == 184"); got != "classId(arg0) == 184" {
+		t.Errorf("mixin name folded: %q", got)
+	}
+	// Compound subject `(a) + (b)` starts with `(` and ends with `)` but is NOT parenthesised as a whole.
+	if got := formatIsTypeExpr("(a) + (b)", false, "int"); got != "((a) + (b)) is int" {
+		t.Errorf("formatIsTypeExpr((a) + (b)) = %q, want %q", got, "((a) + (b)) is int")
+	}
+	// Overflow span (`lo=10, span=MaxInt64`) must not wrap negative and call resolvers.
+	overflowCalled := false
+	fOver := &FuncIR{
+		ClassRangeTypeForCID: func(lo, hi int) string { overflowCalled = true; return "Bad" },
+		ClassNameForCID:      func(cid int) string { overflowCalled = true; return "Bad" },
+	}
+	gotOver := annotateClassIDCondition(fOver, false, rangeExpr(ir.NewClassID(arg0), 10, 1<<63-1, ir.BinLe), "overflow")
+	if overflowCalled || gotOver != "overflow" {
+		t.Errorf("int64 overflow CID span was not rejected: called=%v got=%q", overflowCalled, gotOver)
+	}
+}
+
 func TestUntagClassIDExpr(t *testing.T) {
 	arg0 := ir.ParamVar("arg0", ir.ValType{})
 	cidArg0 := ir.NewClassID(arg0)

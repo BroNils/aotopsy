@@ -880,24 +880,27 @@ func parseCatchCIDTest(expr ir.Expr, excNames map[string]bool) (kind string, lo,
 	if !okB {
 		return "", 0, 0, false, false
 	}
-	// Case 1: CID range check `((classId(e) - base) [& mask]) (>|<=) (span [& mask])`.
+	// Case 1: Unsigned 32/64-bit CID range check `((classId(e) - base) [& mask]) (>|<=) (span [& mask])`.
 	if b.Op == ir.BinGt || b.Op == ir.BinLe {
-		lhs := unwrapLowBitMask(b.L)
-		rhs := unwrapLowBitMask(b.R)
-		if sub, okSub := lhs.(*ir.Binary); okSub && sub.Op == ir.BinSub {
-			if matched, smiTagged := matchCatchClassID(sub.L, excNames); matched {
-				base, ok1 := ir.IntValOf(sub.R)
-				span, ok2 := ir.IntValOf(rhs)
-				if ok1 && ok2 {
-					if smiTagged {
-						if base%2 != 0 || span%2 != 0 {
-							return "", 0, 0, false, false
+		lhs, lMask, lMasked := unwrapUnsignedWordMask(b.L)
+		rhs, rMask, rMasked := unwrapUnsignedWordMask(b.R)
+		unsignedWordCmp := (b.Unsigned && (b.Width == 32 || b.Width == 64)) || (lMasked && rMasked && lMask == rMask)
+		if unsignedWordCmp {
+			if sub, okSub := lhs.(*ir.Binary); okSub && sub.Op == ir.BinSub {
+				if matched, smiTagged := matchCatchClassID(sub.L, excNames); matched {
+					base, ok1 := ir.IntValOf(sub.R)
+					span, ok2 := ir.IntValOf(rhs)
+					if ok1 && ok2 {
+						if smiTagged {
+							if base%2 != 0 || span%2 != 0 {
+								return "", 0, 0, false, false
+							}
+							base /= 2
+							span /= 2
 						}
-						base /= 2
-						span /= 2
-					}
-					if base >= 0 && span >= 0 && base+span <= 1<<24 {
-						return "range", int(base), int(base + span), b.Op == ir.BinLe, true
+						if base >= 0 && span >= 0 && base <= 1<<24 && span <= 1<<24 && base+span <= 1<<24 {
+							return "range", int(base), int(base + span), b.Op == ir.BinLe, true
+						}
 					}
 				}
 			}

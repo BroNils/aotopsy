@@ -81,6 +81,8 @@ type ValType struct {
 	IsCodeEntry      bool   // loaded Code::entry_point_offset() ready for indirect call
 	IsTTSEntry       bool   // loaded AbstractType::type_test_stub_entry_point_offset()
 	IsClosureEntry   bool   // loaded Closure::entry_point_offset() ready for ClosureCallInstr
+	RecordShape      int64  // untagged RecordShape when VMKind == VMObjRecord (Dart 3.0.5+)
+	HasRecordShape   bool
 }
 
 // IsObjectRef reports whether this type proves a Dart heap object / tagged
@@ -134,6 +136,10 @@ func (t ValType) Join(other ValType) ValType {
 	out.IsCodeEntry = t.IsCodeEntry && other.IsCodeEntry
 	out.IsTTSEntry = t.IsTTSEntry && other.IsTTSEntry
 	out.IsClosureEntry = t.IsClosureEntry && other.IsClosureEntry
+	if t.HasRecordShape && other.HasRecordShape && t.RecordShape == other.RecordShape {
+		out.HasRecordShape = true
+		out.RecordShape = t.RecordShape
+	}
 	return out
 }
 
@@ -147,13 +153,15 @@ func (t ValType) Narrow(width uint) ValType {
 	}
 	if width == 32 {
 		out := ValType{
-			ClassID:      t.ClassID,
-			VMKind:       t.VMKind,
-			PoolIndex:    t.PoolIndex,
-			HasPoolIndex: t.HasPoolIndex,
-			NonNull:      t.NonNull,
-			IsBool:       t.IsBool,
-			IsClassID:    t.IsClassID,
+			ClassID:        t.ClassID,
+			VMKind:         t.VMKind,
+			PoolIndex:      t.PoolIndex,
+			HasPoolIndex:   t.HasPoolIndex,
+			NonNull:        t.NonNull,
+			IsBool:         t.IsBool,
+			IsClassID:      t.IsClassID,
+			RecordShape:    t.RecordShape,
+			HasRecordShape: t.HasRecordShape,
 		}
 		switch t.Repr {
 		case ReprCompressedPtr, ReprTaggedPtr, ReprBool, ReprNull, ReprClassID, ReprSmi, ReprInt32, ReprUint32:
@@ -177,6 +185,8 @@ func (t ValType) ClearVolatileProofs() ValType {
 	t.IsCodeEntry = false
 	t.IsTTSEntry = false
 	t.IsClosureEntry = false
+	t.RecordShape = 0
+	t.HasRecordShape = false
 	return t
 }
 
@@ -185,5 +195,6 @@ func (t ValType) ClearVolatileProofs() ValType {
 func (t ValType) HasSemanticProof() bool {
 	return t.ClassID != 0 || t.VMKind != VMObjNone || t.IsBool || t.IsClassID ||
 		t.THRStub != "" || t.NativeTransition || t.TTSTypeName != "" ||
-		t.CodeTarget != "" || t.IsCodeEntry || t.IsTTSEntry || t.IsClosureEntry
+		t.CodeTarget != "" || t.IsCodeEntry || t.IsTTSEntry || t.IsClosureEntry ||
+		t.HasRecordShape
 }
