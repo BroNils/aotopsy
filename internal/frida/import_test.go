@@ -645,3 +645,50 @@ func TestReadCallEdgesStrictRejectsSchemaDrift(t *testing.T) {
 		t.Fatal("unknown static call-edge field was accepted")
 	}
 }
+
+func TestRunImportHonorsModuleNameOverride(t *testing.T) {
+	staticDir := t.TempDir()
+	outDir := filepath.Join(t.TempDir(), "merged")
+	edges := []disasm.CallEdgeRecord{{
+		FromFunc: "Caller.run", FromPC: "0x1008", Kind: "call_indirect",
+		Target: "Target.impl", Reg: "[RAX+RCX*8+0x10]", Via: "dispatch_table",
+	}}
+	funcs := []disasm.FuncRecord{
+		{PC: "0x1000", Size: 32, Name: "Caller.run", Owner: "Caller"},
+		{PC: "0x2000", Size: 32, Name: "Target.impl", Owner: "Target"},
+	}
+	binding := writeStaticImportFixture(t, staticDir, edges, funcs)
+	// Override binding.ModuleName (simulating `frida-export --module-name libapp_custom.so`
+	// when the static binary filename in provenance.json was "libapp.so").
+	binding.ModuleName = "libapp_custom.so"
+	binding.GenerationID = ""
+	genID, err := ComputeGenerationID(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding.GenerationID = genID
+	if err := output.WriteJSONFile(filepath.Join(staticDir, BindingFileName), binding); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := writeRuntimeLog(t, binding, []runtimeEvent{{
+		Type:         "dispatch",
+		CallAddr:     "0x1008",
+		FromFunc:     "Caller.run",
+		TargetModule: "libapp_custom.so",
+		TargetVA:     "0x2000",
+		TargetName:   "Target.impl",
+		ClassID:      42,
+	}})
+
+	if err := Import(ImportOptions{InPath: logPath, StaticDir: staticDir, OutDir: outDir}); err != nil {
+		t.Fatalf("Import rejected --module-name override: %v", err)
+	}
+	merged, err := readCallEdgesStrict(filepath.Join(outDir, "call_edges.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(merged) != 1 || merged[0].Runtime == nil || merged[0].Runtime.ModuleName != "libapp_custom.so" || merged[0].Runtime.Agreement != disasm.RuntimeAgrees {
+		t.Fatalf("unexpected merged runtime evidence: %+v", merged)
+	}
+}

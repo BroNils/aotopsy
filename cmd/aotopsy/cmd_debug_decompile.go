@@ -29,6 +29,7 @@ func cmdDecompileNative(args []string) error {
 	genFridaOut := fs.String("gen-frida-out", "", "output path for the generated Frida script")
 	genFridaStalker := fs.Bool("gen-frida-stalker", false, "add Stalker call tracing to the --gen-frida script")
 	genFridaStalkerMin := fs.Int("gen-frida-stalker-min", 10, "with --gen-frida-stalker, suppress call targets seen fewer than this many times")
+	moduleName := fs.String("module-name", "", "with --gen-frida, override runtime module name (default: libapp filename)")
 	findSubstr := fs.String("find", "", "list VA + resolved name for every function whose name contains this substring")
 	outDir := fs.String("out", "", "output directory for --all mode")
 	maxFuncs := fs.Int("max", 500, "max functions to emit in --all mode (0 = unlimited)")
@@ -86,8 +87,8 @@ func cmdDecompileNative(args []string) error {
 	if *findSubstr != "" && *genFrida {
 		return fmt.Errorf("--gen-frida cannot be used with --find because --find only lists matches")
 	}
-	if !*genFrida && (*genFridaOut != "" || *genFridaStalker || flagWasSet(fs, "gen-frida-stalker-min")) {
-		return fmt.Errorf("--gen-frida-out/--gen-frida-stalker options require --gen-frida")
+	if !*genFrida && (*genFridaOut != "" || *genFridaStalker || flagWasSet(fs, "gen-frida-stalker-min") || *moduleName != "") {
+		return fmt.Errorf("--gen-frida-out/--gen-frida-stalker/--module-name options require --gen-frida")
 	}
 	deps, err := analysis.BuildDecompileNativeDeps(*libapp)
 	if err != nil {
@@ -100,6 +101,12 @@ func cmdDecompileNative(args []string) error {
 		hits := analysis.FindFunctionsByName(deps.SymbolNames, deps.SymbolAliases, deps.SymbolSizes, *findSubstr)
 		cli.Errf("%d match(es) for %q among %d functions\n", hits, *findSubstr, len(deps.SymbolNames))
 		return nil
+	}
+
+	fridaOpts := frida.FridaOptions{
+		Stalker:         *genFridaStalker,
+		StalkerMinCalls: *genFridaStalkerMin,
+		ModuleName:      *moduleName,
 	}
 
 	if !*all && !*fromMain {
@@ -119,8 +126,7 @@ func cmdDecompileNative(args []string) error {
 		statsData, _ := json.MarshalIndent(art.Stats, "", "  ")
 		cli.Errf("stats: %s\n", statsData)
 		if *genFrida {
-			if err := analysis.EmitSingleFuncFrida(*libapp, deps.IsARM64, fir, art, targetVA, *genFridaOut,
-				frida.FridaOptions{Stalker: *genFridaStalker, StalkerMinCalls: *genFridaStalkerMin}); err != nil {
+			if err := analysis.EmitSingleFuncFrida(*libapp, deps.IsARM64, fir, art, targetVA, *genFridaOut, fridaOpts); err != nil {
 				return err
 			}
 		}
@@ -196,7 +202,7 @@ func cmdDecompileNative(args []string) error {
 				IsARM64:                   deps.IsARM64,
 				GenFrida:                  *genFrida,
 				GenFridaOut:               stagedFridaOut,
-				FridaOpts:                 frida.FridaOptions{Stalker: *genFridaStalker, StalkerMinCalls: *genFridaStalkerMin},
+				FridaOpts:                 fridaOpts,
 				LibPath:                   *libapp,
 				OutDir:                    stageDir,
 				Strict:                    *strict,
@@ -224,8 +230,7 @@ func cmdDecompileNative(args []string) error {
 			OutDir:               stageDir,
 			Libapp:               *libapp,
 			IsARM64:              deps.IsARM64,
-			GenFridaStalker:      *genFridaStalker,
-			GenFridaStalkerMin:   *genFridaStalkerMin,
+			FridaOpts:            fridaOpts,
 			Strict:               *strict,
 		})
 	}

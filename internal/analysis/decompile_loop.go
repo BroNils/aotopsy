@@ -54,8 +54,7 @@ type DecompLoopDeps struct {
 	OutDir               string
 	Libapp               string
 	IsARM64              bool
-	GenFridaStalker      bool
-	GenFridaStalkerMin   int
+	FridaOpts            frida.FridaOptions
 	// Strict aborts on the first function that cannot be decompiled instead of
 	// recording it in DecompileFailuresFile and continuing.
 	Strict bool
@@ -258,8 +257,7 @@ func RunDecompileLoop(d DecompLoopDeps) error {
 		return err
 	}
 	if d.GenFrida {
-		if err := FinalizeFridaOutput(d.GenFridaOut, d.OutDir, d.Libapp, d.IsARM64, fridaHooks, fridaProbes, fridaProbesDropped,
-			frida.FridaOptions{Stalker: d.GenFridaStalker, StalkerMinCalls: d.GenFridaStalkerMin}); err != nil {
+		if err := FinalizeFridaOutput(d.GenFridaOut, d.OutDir, d.Libapp, d.IsARM64, fridaHooks, fridaProbes, fridaProbesDropped, d.FridaOpts); err != nil {
 			return err
 		}
 	}

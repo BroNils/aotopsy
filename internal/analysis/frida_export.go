@@ -35,7 +35,10 @@ type fridaDispatchRecord struct {
 // BuildFridaMetadata builds validated Frida metadata from the exact artifacts
 // produced by the pipeline. Malformed/missing mandatory artifacts are fatal:
 // --from is a trust boundary, not a best-effort report reader.
-func BuildFridaMetadata(ctx *AnalysisContext, dir string) (frida.FridaMetadata, error) {
+//
+// moduleName optionally overrides the runtime module name (defaulting to
+// provenance's SourceName when empty).
+func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) (frida.FridaMetadata, error) {
 	if ctx == nil || ctx.Info == nil || ctx.Info.Version == nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: missing analysis context/version")
 	}
@@ -49,6 +52,10 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string) (frida.FridaMetadata, 
 	}
 	if len(prov.SHA256) != 64 || prov.Size <= 0 || prov.SourceName == "" || prov.DartVersion == "" {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: incomplete provenance identity")
+	}
+	resolvedModule := prov.SourceName
+	if len(moduleName) > 0 && strings.TrimSpace(moduleName[0]) != "" {
+		resolvedModule = strings.TrimSpace(moduleName[0])
 	}
 	isARM64 := ctx.IsARM64
 	arch := "x64"
@@ -109,7 +116,7 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string) (frida.FridaMetadata, 
 		AnalyzerCommit:     cli.Commit,
 		SourceSHA256:       strings.ToLower(prov.SHA256),
 		SourceSize:         prov.Size,
-		ModuleName:         prov.SourceName,
+		ModuleName:         resolvedModule,
 		DartVersion:        ctx.DartVersion,
 		Architecture:       arch,
 		CompressedPointers: ctx.Info.Version.CompressedPointers,
@@ -137,11 +144,17 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string) (frida.FridaMetadata, 
 	if err != nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: functions: %w", err)
 	}
+	seenFuncVA := make(map[string]bool, len(funcs))
 	for i, f := range funcs {
 		if f.Name == "" || !fridaHexOffsetRE.MatchString(f.PC) || f.Size < 0 {
 			return frida.FridaMetadata{}, fmt.Errorf("frida metadata: functions line %d has invalid pc/name/size", i+1)
 		}
-		meta.Functions = append(meta.Functions, frida.FridaFunction{VA: f.PC, Name: f.Name, Owner: f.Owner, Size: f.Size})
+		canonPC := strings.ToLower(f.PC)
+		if seenFuncVA[canonPC] {
+			continue
+		}
+		seenFuncVA[canonPC] = true
+		meta.Functions = append(meta.Functions, frida.FridaFunction{VA: canonPC, Name: f.Name, Owner: f.Owner, Size: f.Size})
 	}
 
 	edgeBytes, edgeDigest, err := readFridaGenerationArtifact(filepath.Join(dir, "call_edges.jsonl"), "call_edges.jsonl", jsonutil.StandardLimits.MaxBytes, true)
@@ -155,6 +168,7 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string) (frida.FridaMetadata, 
 	if err := frida.ValidateStaticCallEdges(edges); err != nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: call edges: %w", err)
 	}
+	seenProbeVA := make(map[string]bool)
 	for i, e := range edges {
 		if !fridaHexOffsetRE.MatchString(e.FromPC) {
 			if e.Kind == "blr" || e.Kind == "call_indirect" {
@@ -166,6 +180,12 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string) (frida.FridaMetadata, 
 		if !ok {
 			continue // unsupported target recipe: fail closed, not wrong probe.
 		}
+		canonPC := strings.ToLower(p.VA)
+		if seenProbeVA[canonPC] {
+			continue
+		}
+		seenProbeVA[canonPC] = true
+		p.VA = canonPC
 		if p.Via == "dispatch_table" {
 			p.ClassIDReg = frida.DispatchClassIDRegister(arch, ctx.DartVersion, p.IndexReg)
 		}

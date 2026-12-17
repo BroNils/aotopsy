@@ -31,5 +31,6 @@ func cmdReflutterImport(args []string) error {
 	cli.Errf("  Libraries: %d\n", result.Libraries)
 	cli.Errf("  Functions: %d\n", result.Functions)
 	cli.Errf("  Classes with fields: %d\n", result.ClassesFields)
+	cli.Errf("  Enriched functions: %d\n", result.EnrichedCount)
 	return nil
 }

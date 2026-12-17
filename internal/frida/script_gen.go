@@ -172,36 +172,9 @@ function getVerifiedModule() {
   }
 }
 
-function ptrToOffset(p, base) {
-  return p.sub(base);
-}
-
-function offsetToName(offset) {
-  var key = '0x' + offset.toString(16);
-  return FUNC_MAP[key] || ('sub_' + offset.toString(16));
-}
-
-// extractClassId used to live here, reading a heap header out of what the
-// dispatch probe called the "receiver register". Its only caller now takes
-// the class id straight from the dispatch CID register, which already holds it
-// as an integer, so the header read is gone rather than left behind unused.
-// That register is the fixed DispatchTableNullErrorABI register from 2.13+;
-// on x64 2.10/2.12 it is the actual index register encoded by the call site.
-// META.headerBitOffset / headerBitWidth stay in the
-// emitted metadata block -- they describe the object header layout and are
-// part of the exported JSON that external scripts read -- but nothing in
-// this generated script uses them any more.
-
 function safeReadPtr(p) {
   try { return p.readPointer(); } catch(e) { return null; }
 }
-
-	function safeReadString(p, maxLen) {
-  try {
-    var s = p.readUtf8String(maxLen || 128);
-    return s;
-  } catch(e) { return null; }
-	}
 
 // Machine-readable runtime contract. Redirect Frida's stdout to a file and
 // feed it directly to aotopsy frida-import --in <file>; ordinary console
@@ -224,17 +197,17 @@ function resolveProbeTarget(site, ctx) {
     var basePtr = ctx[site.baseReg];
     if (!basePtr) return null;
     var ea = basePtr;
-	    if (site.indexReg) {
-	      var indexVal = ctx[site.indexReg];
-	      if (!indexVal) return null;
-	      var scaledIndex = indexVal;
-	      if (site.scale === 2) scaledIndex = indexVal.shl(1);
-	      else if (site.scale === 4) scaledIndex = indexVal.shl(2);
-	      else if (site.scale === 8) scaledIndex = indexVal.shl(3);
-	      ea = ea.add(scaledIndex);
-	    }
-	    if (site.disp > 0) ea = ea.add(site.disp);
-	    else if (site.disp < 0) ea = ea.sub(-site.disp);
+    if (site.indexReg) {
+      var indexVal = ctx[site.indexReg];
+      if (!indexVal) return null;
+      var scaledIndex = indexVal;
+      if (site.scale === 2) scaledIndex = indexVal.shl(1);
+      else if (site.scale === 4) scaledIndex = indexVal.shl(2);
+      else if (site.scale === 8) scaledIndex = indexVal.shl(3);
+      ea = ea.add(scaledIndex);
+    }
+    if (site.disp > 0) ea = ea.add(site.disp);
+    else if (site.disp < 0) ea = ea.sub(-site.disp);
     return safeReadPtr(ea);
   }
   return null;
@@ -261,16 +234,22 @@ function resolveProbeTarget(site, ctx) {
 // Solution: Exclude GC threads + Houdini/libflutter modules from interception.
 
 var THREAD_NAMES = {};
-var threadObserver = Process.attachThreadObserver({
-  onAdded: function(thread) { THREAD_NAMES[thread.id] = thread.name || ''; },
-  onRenamed: function(thread) { THREAD_NAMES[thread.id] = thread.name || ''; },
-  onRemoved: function(thread) { delete THREAD_NAMES[thread.id]; }
-});
+if (typeof Process.attachThreadObserver === 'function') {
+  Process.attachThreadObserver({
+    onAdded: function(thread) { THREAD_NAMES[thread.id] = thread.name || ''; },
+    onRenamed: function(thread) { THREAD_NAMES[thread.id] = thread.name || ''; },
+    onRemoved: function(thread) { delete THREAD_NAMES[thread.id]; }
+  });
+} else {
+  Process.enumerateThreads().forEach(function(thread) {
+    THREAD_NAMES[thread.id] = thread.name || '';
+  });
+}
 
 function isGCThread() {
   var name = THREAD_NAMES[Process.getCurrentThreadId()] || '';
   return name.indexOf('HeapTask') >= 0 || name.indexOf('GC') >= 0 ||
-         name.indexOf('Finalizer') >= 0 || name.indexOf('Worker') >= 0;
+         name.indexOf('Finalizer') >= 0;
 }
 
 // Exclude Houdini and libflutter from Stalker to prevent crash
@@ -288,7 +267,6 @@ if (flutterMod) {
 // --- Main hooking logic ---
 var base = null;
 var hookCount = 0;
-var probeCount = 0;
 
 function installHooks() {
 	  var verifiedModule = getVerifiedModule();
@@ -310,14 +288,10 @@ function installHooks() {
 	      var addr = base.add(parseInt(hook.addr, 16));
 	      (function(h, a) {
 	        Interceptor.attach(a, {
-	          onEnter: function(args) {
+	          onEnter: function() {
             // Skip GC threads to prevent Frida agent crash
             if (isGCThread()) return;
 	            this.fnName = h.name;
-            this.args = [];
-            for (var i = 0; i < 4; i++) {
-              try { this.args.push(args[i].toString()); } catch(e) { this.args.push('?'); }
-            }
 		            emitEvent({type: 'function_enter', name: h.name, function_va: h.addr});
           },
           onLeave: function(retval) {

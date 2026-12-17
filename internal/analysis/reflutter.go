@@ -8,8 +8,10 @@ import (
 	"strings"
 
 	"aotopsy/internal/disasm"
+	"aotopsy/internal/frida"
 	"aotopsy/internal/jsonutil"
 	"aotopsy/internal/output"
+	"aotopsy/internal/strutil"
 )
 
 // ReFlutterDumpEntry represents one entry from reFlutter's dump.dart.
@@ -154,6 +156,14 @@ func RunReFlutterImport(opts ReFlutterImportOptions) (*ReFlutterImportResult, er
 	if err := tx.CloneFrom(staticAbs); err != nil {
 		return nil, fmt.Errorf("clone static generation: %w", err)
 	}
+	// Rewriting functions.jsonl invalidates any pre-existing Frida binding/script
+	// bound to the prior functions.jsonl SHA-256. Clear them so downstream tools
+	// re-export against the merged function table instead of hitting stale hashes.
+	for _, stale := range []string{frida.BindingFileName, "frida_metadata.json", "frida_hooks.js"} {
+		if err := tx.RemoveStageFile(stale); err != nil {
+			return nil, fmt.Errorf("clear stale Frida artifact %s: %w", stale, err)
+		}
+	}
 	if err := output.WriteJSONFile(filepath.Join(stage, "reflutter_data.json"), reflutterData); err != nil {
 		return nil, fmt.Errorf("write reFlutter data: %w", err)
 	}
@@ -190,10 +200,11 @@ func RunReFlutterImport(opts ReFlutterImportOptions) (*ReFlutterImportResult, er
 	}, nil
 }
 
-// reFlutterOffsetEntry is one function from the dump with its owning class.
+// reFlutterOffsetEntry is one function from the dump with its owning class and library.
 type reFlutterOffsetEntry struct {
-	Name  string `json:"name"`
-	Class string `json:"class"`
+	Name    string `json:"name"`
+	Class   string `json:"class"`
+	Library string `json:"library,omitempty"`
 }
 
 // reFlutterMerge is the result of joining a parsed dump with the static
@@ -202,8 +213,15 @@ type reFlutterMerge struct {
 	funcs     []disasm.FuncRecord
 	offsets   map[string]reFlutterOffsetEntry
 	fields    map[string][]ReFlutterField
-	libraries map[string]string // class -> library URL
+	libraries map[string]string // library::class (or class) -> library URL
 	enriched  int
+}
+
+func reFlutterClassKey(libURL, className string) string {
+	if libURL != "" {
+		return libURL + "::" + className
+	}
+	return className
 }
 
 // mergeReFlutterFunctions attaches reFlutter names to static functions.
@@ -219,29 +237,39 @@ func mergeReFlutterFunctions(funcs []disasm.FuncRecord, codeVA uint64, entries [
 		libraries: make(map[string]string),
 	}
 	for _, e := range entries {
+		key := reFlutterClassKey(e.LibraryURL, e.ClassName)
 		if e.LibraryURL != "" && e.ClassName != "" {
-			m.libraries[e.ClassName] = e.LibraryURL
+			m.libraries[key] = e.LibraryURL
 		}
 		for _, fn := range e.Functions {
-			if fn.Offset != "" {
-				m.offsets[fn.Offset] = reFlutterOffsetEntry{Name: fn.Name, Class: e.ClassName}
+			if fn.Offset == "" {
+				continue
+			}
+			normOff, err := strutil.NormalizeHexAddr(fn.Offset)
+			if err != nil {
+				continue
+			}
+			m.offsets[normOff] = reFlutterOffsetEntry{
+				Name:    fn.Name,
+				Class:   e.ClassName,
+				Library: e.LibraryURL,
 			}
 		}
 		if e.ClassName != "" && len(e.Fields) > 0 {
-			m.fields[e.ClassName] = e.Fields
+			m.fields[key] = e.Fields
 		}
 	}
 
 	for _, f := range funcs {
-		if va, err := strconv.ParseUint(strings.TrimPrefix(f.PC, "0x"), 16, 64); err == nil && va >= codeVA {
+		if va, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(f.PC), "0x"), 16, 64); err == nil && va >= codeVA {
 			key := fmt.Sprintf("0x%x", va-codeVA)
 			if entry, found := m.offsets[key]; found {
 				f.ReflutterName = entry.Name
 				if entry.Class != "" {
 					f.ReflutterClass = entry.Class
-					if lib, ok := m.libraries[entry.Class]; ok {
-						f.ReflutterLibrary = lib
-					}
+				}
+				if entry.Library != "" {
+					f.ReflutterLibrary = entry.Library
 				}
 				m.enriched++
 			}
@@ -258,7 +286,7 @@ func ParseReFlutterDump(content string) []ReFlutterDumpEntry {
 	// Regex for Library + Class header
 	libClassRe := regexp.MustCompile(`Library:'([^']*)'\s+Class:\s+(\S+)\s+extends\s+(\S+)\s+\{`)
 	// Regex for function entries
-	funcRe := regexp.MustCompile(`function\s+(\S+)\s+offset:\s*(0x[0-9a-fA-F]+);`)
+	funcRe := regexp.MustCompile(`function\s+(\S+)\s+offset:\s*(0[xX][0-9a-fA-F]+);`)
 	// Regex for field entries
 	fieldRe := regexp.MustCompile(`(\S+)\*\s+(\S+)\s+=\s+(.*?);`)
 
@@ -294,9 +322,13 @@ func ParseReFlutterDump(content string) []ReFlutterDumpEntry {
 
 		// Check for function entry
 		if m := funcRe.FindStringSubmatch(line); m != nil {
+			offset := m[2]
+			if norm, err := strutil.NormalizeHexAddr(offset); err == nil {
+				offset = norm
+			}
 			current.Functions = append(current.Functions, ReFlutterFunction{
 				Name:   m[1],
-				Offset: m[2],
+				Offset: offset,
 			})
 			continue
 		}

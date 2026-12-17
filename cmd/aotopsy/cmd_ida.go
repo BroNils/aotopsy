@@ -25,6 +25,7 @@ func cmdIDA(args []string) error {
 	var quiet bool
 	fs.BoolVar(&quiet, "quiet", false, "suppress verbose output")
 	fs.BoolVar(&quiet, "q", false, "suppress verbose output")
+	scriptsPath := fs.String("scripts", "", "explicit ida_scripts directory or aotopsy_apply.py path (overrides ~/.aotopsy discovery)")
 	from := fs.String("from", "", "reuse existing disasm output directory")
 
 	if err := parseInterspersed(fs, args); err != nil {
@@ -111,7 +112,7 @@ func cmdIDA(args []string) error {
 	// Step 2: Copy the script into the artifact directory and execute that
 	// copy, so the artifact is self-contained. A copy failure means the script
 	// is missing or unreadable, which is fatal.
-	scriptPath, err := analysis.CopyIDAArtifacts(pipeResult.OutDir)
+	scriptPath, err := analysis.CopyIDAArtifacts(pipeResult.OutDir, *scriptsPath)
 	if err != nil {
 		return fmt.Errorf("ida script: %w", err)
 	}

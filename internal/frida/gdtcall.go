@@ -114,9 +114,10 @@ type IndirectCall struct {
 // every CALL whose operand is a Reg or Mem (never a Rel), classifying GDT
 // calls per the exact pattern above and annotating pool/THR-sourced
 // register calls where the provenance is still in the tracking window.
-func ScanIndirectCalls(dartVersion string, ranges []cluster.CodeRange, code []byte, codeOff, codeVA uint64, pl *naming.PoolLookups, poolDisplay map[int]string, maxHits int) ([]IndirectCall, error) {
+func ScanIndirectCalls(dartVersion string, thrFields map[int]string, ranges []cluster.CodeRange, code []byte, codeOff, codeVA uint64, pl *naming.PoolLookups, poolDisplay map[int]string, maxHits int) ([]IndirectCall, error) {
 	var out []IndirectCall
 	hits := 0
+	clobbered, _ := sdk.DartCallClobberedGPRs(dartVersion, false)
 
 	im := cluster.CodeImage{Code: code, CodeVA: codeVA, CodeOff: codeOff}
 	for _, r := range ranges {
@@ -188,6 +189,9 @@ func ScanIndirectCalls(dartVersion string, ranges []cluster.CodeRange, code []by
 				for _, dst := range x86.DstRegsOfInst(inst) {
 					rt.kill(dst)
 				}
+				for _, reg := range clobbered {
+					rt.kill(reg)
+				}
 				rt.kill(sdk.X86ReturnReg)
 				rt.tick()
 				if maxHits > 0 && hits >= maxHits {
@@ -220,20 +224,28 @@ func ScanIndirectCalls(dartVersion string, ranges []cluster.CodeRange, code []by
 				if mem, ok := inst.Args[1].(x86asm.Mem); ok && dstOK {
 					dstIdx := x86.CanonReg(dstReg)
 					if x86.CanonReg(mem.Base) == sdk.X86THR && mem.Index == 0 {
-						// Any THR-relative field load. We cannot know the exact
-						// dispatch_table_array_offset without the live Thread
-						// layout for this build, so treat every THR-sourced
-						// register as a dispatch-table candidate; the CALL-site
-						// classifier above confirms it via the RCX*8 index
-						// shape, which only the real dispatch table load
-						// produces on the call side.
-						rt.define(dstIdx, "dispatch_table")
-					} else if x86.CanonReg(mem.Base) == sdk.X86PP {
-						poolIdx, _ := disasm.X64PoolIndex(mem.Disp)
-						if disp, ok := poolDisplay[poolIdx]; ok {
-							rt.define(dstIdx, fmt.Sprintf("pp[%d] %s", poolIdx, disp))
+						if len(thrFields) > 0 {
+							if field, ok := thrFields[int(mem.Disp)]; ok {
+								if field == "dispatch_table_array" {
+									rt.define(dstIdx, "dispatch_table")
+								} else {
+									rt.define(dstIdx, "THR."+field)
+								}
+							} else {
+								rt.kill(dstIdx)
+							}
 						} else {
-							rt.define(dstIdx, fmt.Sprintf("pp[%d]", poolIdx))
+							rt.kill(dstIdx)
+						}
+					} else if x86.CanonReg(mem.Base) == sdk.X86PP && mem.Index == 0 {
+						if poolIdx, ok := disasm.X64PoolIndex(mem.Disp); ok {
+							if disp, found := poolDisplay[poolIdx]; found {
+								rt.define(dstIdx, fmt.Sprintf("pp[%d] %s", poolIdx, disp))
+							} else {
+								rt.define(dstIdx, fmt.Sprintf("pp[%d]", poolIdx))
+							}
+						} else {
+							rt.kill(dstIdx)
 						}
 					} else {
 						rt.kill(dstIdx)

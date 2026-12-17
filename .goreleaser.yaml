@@ -38,7 +38,6 @@ archives:
       # from a release download (issue #17).
       - ghidra_scripts/aotopsy_prescript.py
       - ghidra_scripts/aotopsy_apply.py
-      - ghidra_scripts/AARCH64_dart.cspec
       - ida_scripts/aotopsy_apply.py
 
 checksum:

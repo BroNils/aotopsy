@@ -699,3 +699,40 @@ func TestGraphNodeLimitsAreExplicitlyMarked(t *testing.T) {
 		t.Fatalf("classgraph maxNodes truncation is silent:\n%s", dot)
 	}
 }
+
+func TestSignalDOTNewlinesAndNilGraphGuards(t *testing.T) {
+	if dot := SignalDOT(nil, "empty", NASA); !strings.Contains(dot, "digraph signal") {
+		t.Fatalf("SignalDOT(nil) failed: %s", dot)
+	}
+	if dot := SignalCFGDOT(nil, nil, "empty", NASA); !strings.Contains(dot, "digraph signal_cfg") {
+		t.Fatalf("SignalCFGDOT(nil) failed: %s", dot)
+	}
+	g := &signal.SignalGraph{Funcs: []signal.SignalFunc{{
+		Name: "Auth.login", Role: "signal", Severity: "high", Confidence: "high",
+		IsRootCandidate: true, Categories: []string{"auth"},
+	}}}
+	dot := SignalDOT(g, "", NASA)
+	if strings.Contains(dot, `\\nimpact:`) {
+		t.Fatalf("SignalDOT double-escaped label newlines:\n%s", dot)
+	}
+	if !strings.Contains(dot, `\nimpact: high\nconfidence: high`) {
+		t.Fatalf("SignalDOT missing Graphviz single-escaped label newlines:\n%s", dot)
+	}
+}
+
+func TestSignalHTMLHandlesUnsupportedResolutionAndSafeColorizer(t *testing.T) {
+	var out bytes.Buffer
+	if err := WriteSignalHTML(&out, &signal.SignalGraph{}, "title", "file", "digest", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	html := out.String()
+	if !strings.Contains(html, `e.resolution === "unsupported"`) {
+		t.Fatal("signal.html JS does not handle unsupported call-kind resolution")
+	}
+	if !strings.Contains(html, `data-pc="`) || !strings.Contains(html, `lines[i].dataset.pc === targetPc`) {
+		t.Fatal("signal.html JS missing data-pc asm line navigation")
+	}
+	if strings.Contains(html, `colorizeLine(esc(`) {
+		t.Fatal("signal.html JS still escapes ASM lines before splitting on ';'")
+	}
+}

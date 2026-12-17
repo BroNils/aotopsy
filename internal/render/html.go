@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"strings"
 
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/thraudit"
@@ -285,12 +284,4 @@ a { color: #0B3D91; }
 
 	_, _ = fmt.Fprintln(w, "</body></html>")
 	return ew.err
-}
-
-func htmlEscape(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	s = strings.ReplaceAll(s, "\"", "&quot;")
-	return s
 }

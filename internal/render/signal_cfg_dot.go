@@ -26,6 +26,9 @@ type SignalFuncContent struct {
 // showing its interesting calls and string refs, and edges show how signal functions
 // call each other (both directly and through intermediate context functions).
 func SignalCFGDOT(g *signal.SignalGraph, content map[string]*SignalFuncContent, title string, t Theme) string {
+	if g == nil {
+		g = &signal.SignalGraph{}
+	}
 	// Index functions.
 	type funcInfo struct {
 		severity   string

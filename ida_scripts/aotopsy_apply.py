@@ -273,7 +273,24 @@ def resolve_meta_path(argv):
     return None
 
 
-def apply_metadata(meta, idc, ida_funcs, ida_typeinf, ida_auto=None, binary_path=None):
+def _get_image_base(ida_nalt_mod=None):
+    """Return IDA's loaded image base (0 when un-rebased or unavailable)."""
+    mod = ida_nalt_mod
+    if mod is None:
+        try:
+            import ida_nalt as mod
+        except ImportError:
+            return 0
+    try:
+        base = mod.get_imagebase()
+        if isinstance(base, _INTEGER_TYPES) and base > 0:
+            return base
+    except Exception as e:
+        log("  WARN: get_imagebase failed: %s" % str(e)[:120])
+    return 0
+
+
+def apply_metadata(meta, idc, ida_funcs, ida_typeinf, ida_auto=None, binary_path=None, ida_nalt=None):
     """Apply aotopsy metadata to an open IDA database (phases 1-4).
 
     Importable by ida-headless-mcp's worker without opening a database.
@@ -284,6 +301,8 @@ def apply_metadata(meta, idc, ida_funcs, ida_typeinf, ida_auto=None, binary_path
         ida_funcs: IDA ida_funcs module
         ida_typeinf: IDA ida_typeinf module
         ida_auto: IDA ida_auto module (optional, for re-analysis after func creation)
+        binary_path: path to libapp.so for provenance verification
+        ida_nalt: IDA ida_nalt module (optional, for imagebase rebase detection)
 
     Returns:
         dict with stats: functions_created, functions_named, structs_created,
@@ -323,6 +342,13 @@ def apply_metadata(meta, idc, ida_funcs, ida_typeinf, ida_auto=None, binary_path
             digest.update(chunk)
     if digest.hexdigest() != binary_sha256:
         raise ValueError("binary SHA-256 does not match flutter_meta.json provenance")
+
+    elf_base = _positive_int(meta.get("elf_base", 0), "elf_base", allow_zero=True)
+    image_base = _get_image_base(ida_nalt)
+    rebase_delta = image_base - elf_base
+    if image_base or elf_base:
+        log("  image base: 0x%x (elf_base: 0x%x, delta: %s0x%x)" % (
+            image_base, elf_base, "-" if rebase_delta < 0 else "", abs(rebase_delta)))
 
     pointer_size = meta["pointer_size"]
     log("  pointer_size: %d" % pointer_size)
@@ -392,13 +418,14 @@ def apply_metadata(meta, idc, ida_funcs, ida_typeinf, ida_auto=None, binary_path
     # at wrong addresses.
     known_starts = set()
     for entry in functions:
-        known_starts.add(int(entry["addr"], 16))
+        known_starts.add(int(entry["addr"], 16) + rebase_delta)
 
     split_count = 0
     split_skipped = 0
     for entry in functions:
-        addr = int(entry["addr"], 16)
-        name = function_identifier(entry["name"], addr)
+        raw_addr = int(entry["addr"], 16)
+        addr = raw_addr + rebase_delta
+        name = function_identifier(entry["name"], raw_addr)
         size = entry.get("size", 0)
 
         # Split mid-function addresses (Dart checked/unchecked entries).
@@ -453,10 +480,11 @@ def apply_metadata(meta, idc, ida_funcs, ida_typeinf, ida_auto=None, binary_path
     log("Phase 3: applying function signatures...")
     sig_failed = 0
     for entry in functions:
-        addr = int(entry["addr"], 16)
+        raw_addr = int(entry["addr"], 16)
+        addr = raw_addr + rebase_delta
         owner = entry.get("owner", "")
         pc = entry.get("param_count", 0)
-        name = function_identifier(entry["name"], addr)
+        name = function_identifier(entry["name"], raw_addr)
 
         proto = build_function_prototype(name, owner, pc, struct_names)
         if not proto:
@@ -479,7 +507,7 @@ def apply_metadata(meta, idc, ida_funcs, ida_typeinf, ida_auto=None, binary_path
     comments = meta.get("comments", [])
     log("Phase 4: setting %d comments..." % len(comments))
     for entry in comments:
-        addr = int(entry["addr"], 16)
+        addr = int(entry["addr"], 16) + rebase_delta
         text = entry["text"]
         try:
             idc.set_cmt(addr, text, 1)
@@ -547,6 +575,10 @@ def main():
     functions = meta.get("functions", [])
     thr_fields = meta.get("thr_fields", [])
     focus = meta.get("focus_functions", [])
+    dart_version = meta.get("dart_version", "")
+    pointer_size = meta.get("pointer_size", 8)
+    elf_base = _positive_int(meta.get("elf_base", 0), "elf_base", allow_zero=True)
+    rebase_delta = _get_image_base() - elf_base
     decompiled = 0
     decompile_failed = 0
 
@@ -562,7 +594,7 @@ def main():
 
         index = []
         for addr_str in focus:
-            addr = int(addr_str, 16)
+            addr = int(addr_str, 16) + rebase_delta
             fn = ida_funcs.get_func(addr)
             if fn is None:
                 index.append({
@@ -582,12 +614,14 @@ def main():
                     raise Exception("decompile returned None")
 
                 if _retype_ida_registers(
-                        cfunc, fn.start_ea, ida_hexrays, thr_fields):
+                        cfunc, fn.start_ea, ida_hexrays, thr_fields,
+                        dart_version=dart_version, pointer_size=pointer_size):
                     cfunc = ida_hexrays.decompile(fn.start_ea)
                     if cfunc is None:
                         raise Exception("re-decompile returned None")
                     _retype_ida_registers(
-                        cfunc, fn.start_ea, ida_hexrays, thr_fields)
+                        cfunc, fn.start_ea, ida_hexrays, thr_fields,
+                        dart_version=dart_version, pointer_size=pointer_size)
 
                 c_code = str(cfunc)
 
@@ -721,9 +755,40 @@ def build_class_struct(sname, size, fields, pointer_size):
     return "\n".join(lines)
 
 
+def _is_valid_c_ident(name):
+    if not name or name in _C_KEYWORDS:
+        return False
+    first = name[0]
+    if not (("a" <= first <= "z") or ("A" <= first <= "Z") or first == "_"):
+        return False
+    for ch in name[1:]:
+        if not (("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch == "_"):
+            return False
+    return True
+
+
+def _parse_version_tuple(version_str):
+    if not version_str:
+        return None
+    parts = []
+    for tok in str(version_str).split(".")[:3]:
+        digits = ""
+        for ch in tok:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            return None
+        parts.append(int(digits))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
 def build_function_prototype(name, owner, param_count, struct_names):
     """Build C function prototype. Returns None if no params to apply."""
-    cname = sanitize(name)
+    cname = name if _is_valid_c_ident(name) else sanitize(name)
     params = []
 
     if owner:
@@ -741,18 +806,19 @@ def build_function_prototype(name, owner, param_count, struct_names):
     return "void* __fastcall %s(%s);" % (cname, ", ".join(params))
 
 
-def _retype_ida_registers(cfunc, ea, ida_hexrays, has_thr_fields):
+def _retype_ida_registers(cfunc, ea, ida_hexrays, has_thr_fields, dart_version="", pointer_size=8):
     """Rename and type Dart register variables in Hex-Rays decompilation.
 
-    64-bit registers:
-      x15 → SHADOW_SP (long*)   — indexed stack access: SHADOW_SP[-2]
-      x21 → DT        (long)    — dispatch table
-      x22 → DART_NULL (long)    — null sentinel
-      x26 → THR       (DartThread*) — struct field resolution
-      x27 → PP        (long*)   — indexed pool access: PP[8]
-      x28 → HEAP_BASE (long)    — compressed pointer base
-      x29 → FP        (long)    — frame pointer
-      x30 → LR        (long)    — return address
+    64-bit registers (SDK runtime/vm/constants_arm64.h):
+      x15 → SHADOW_SP    (long*)       — indexed stack access: SHADOW_SP[-2]
+      x21 → DT           (long)        — dispatch table
+      x22 → DART_NULL    (long)        — null sentinel
+      x23 → HEAP_BASE    (long)        — Dart 2.13 compressed pointers only
+      x26 → THR          (DartThread*) — struct field resolution
+      x27 → PP           (long*)       — indexed pool access: PP[8]
+      x28 → HEAP_BITS    (long)        — Dart 2.14+; BARRIER_MASK on <=2.13
+      x29 → FP           (long)        — frame pointer
+      x30 → LR           (long)        — return address
 
     Also handles 32-bit subregister variants (w15, w22, etc.).
 
@@ -777,6 +843,10 @@ def _retype_ida_registers(cfunc, ea, ida_hexrays, has_thr_fields):
             thr_ptr_tinfo = ida_typeinf.tinfo_t()
             thr_ptr_tinfo.create_ptr(thr_tinfo)
 
+    vt = _parse_version_tuple(dart_version)
+    x28_name = "HEAP_BITS" if (vt is None or vt >= (2, 14, 0)) else "BARRIER_MASK"
+    pin_x23 = (vt is not None and vt == (2, 13, 0) and pointer_size == 4)
+
     # Map register name → (display_name, tinfo or None).
     RENAMES = {
         # 64-bit
@@ -785,7 +855,7 @@ def _retype_ida_registers(cfunc, ea, ida_hexrays, has_thr_fields):
         "x22": ("DART_NULL",  long_tinfo),
         "x26": ("THR",        thr_ptr_tinfo),
         "x27": ("PP",         long_ptr_tinfo),
-        "x28": ("HEAP_BASE",  long_tinfo),
+        "x28": (x28_name,     long_tinfo),
         "x29": ("FP",         long_tinfo),
         "x30": ("LR",         long_tinfo),
         # 32-bit subregisters — suffixed _lo to avoid duplicate variable
@@ -795,10 +865,13 @@ def _retype_ida_registers(cfunc, ea, ida_hexrays, has_thr_fields):
         "w22": ("DART_NULL_lo", int_tinfo),
         "w26": ("THR_lo",       int_tinfo),
         "w27": ("PP_lo",        int_tinfo),
-        "w28": ("HEAP_BASE_lo", int_tinfo),
+        "w28": (x28_name + "_lo", int_tinfo),
         "w29": ("FP_lo",        int_tinfo),
         "w30": ("LR_lo",        int_tinfo),
     }
+    if pin_x23:
+        RENAMES["x23"] = ("HEAP_BASE", long_tinfo)
+        RENAMES["w23"] = ("HEAP_BASE_lo", int_tinfo)
 
     renamed = False
     try:

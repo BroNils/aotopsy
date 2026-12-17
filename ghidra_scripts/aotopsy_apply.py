@@ -75,7 +75,7 @@ from ghidra.program.model.symbol import SourceType
 from ghidra.program.model.data import (
     Pointer64DataType, Pointer32DataType, PointerDataType,
     StructureDataType, CategoryPath, VoidDataType, LongDataType,
-    IntegerDataType,
+    IntegerDataType, UnsignedIntegerDataType,
 )
 from ghidra.program.model.listing import ParameterImpl
 from ghidra.program.model.listing import Function as GhidraFunction
@@ -307,9 +307,14 @@ def main(args):
     symtab = currentProgram.getSymbolTable()
 
     # Detect image base: Ghidra rebases shared objects (typically +0x100000).
+    # When an ELF has a non-zero lowest PT_LOAD p_vaddr (elf_base), meta addrs
+    # already include elf_base, so offset by image_base - elf_base.
     mem = currentProgram.getMemory()
+    elf_base = _positive_int(meta.get("elf_base", 0), "elf_base", allow_zero=True)
     image_base = currentProgram.getImageBase().getOffset()
-    println("  image base: 0x%x" % image_base)
+    rebase_delta = image_base - elf_base
+    println("  image base: 0x%x (elf_base: 0x%x, delta: %s0x%x)" % (
+        image_base, elf_base, "-" if rebase_delta < 0 else "", abs(rebase_delta)))
 
     # Determine pointer size from metadata (compressed pointers = 4 bytes).
     pointer_size = meta["pointer_size"]
@@ -324,7 +329,7 @@ def main(args):
     # Without compression (8 bytes), fields are 64-bit pointers.
     if pointer_size == 4:
         field_type = Pointer32DataType()
-        raw_field_type = IntegerDataType()
+        raw_field_type = UnsignedIntegerDataType()
     else:
         field_type = PointerDataType(VoidDataType())
         raw_field_type = LongDataType()
@@ -335,7 +340,7 @@ def main(args):
     disasm_ok = 0
     disasm_fail = 0
     for entry in meta.get("functions", []):
-        addr_int = int(entry["addr"], 16) + image_base
+        addr_int = int(entry["addr"], 16) + rebase_delta
         addr = toAddr(addr_int)
         if listing.getInstructionAt(addr) is not None:
             disasm_ok += 1
@@ -354,7 +359,7 @@ def main(args):
     # Phase 1b: Create/rename functions.
     println("Phase 1b: creating/renaming %d functions..." % stats["functions"])
     for entry in meta.get("functions", []):
-        addr_int = int(entry["addr"], 16) + image_base
+        addr_int = int(entry["addr"], 16) + rebase_delta
         addr = toAddr(addr_int)
         name = function_identifier(entry["name"], int(entry["addr"], 16))
 
@@ -399,7 +404,7 @@ def main(args):
     # Verify: count how many functions exist now at our addresses.
     verify_count = 0
     for entry in meta.get("functions", []):
-        addr = toAddr(int(entry["addr"], 16) + image_base)
+        addr = toAddr(int(entry["addr"], 16) + rebase_delta)
         if fm.getFunctionAt(addr) is not None:
             verify_count += 1
     println("  verified: %d/%d addresses have functions" % (verify_count, stats["functions"]))
@@ -502,7 +507,7 @@ def main(args):
     ret_applied = 0
     this_typed = 0
     for entry in meta.get("functions", []):
-        addr = toAddr(int(entry["addr"], 16) + image_base)
+        addr = toAddr(int(entry["addr"], 16) + rebase_delta)
         fn = fm.getFunctionAt(addr)
         if fn is None:
             continue
@@ -571,7 +576,7 @@ def main(args):
     println("Phase 2: setting %d comments..." % len(comment_entries))
     comments_preserved = 0
     for entry in comment_entries:
-        addr_int = int(entry["addr"], 16) + image_base
+        addr_int = int(entry["addr"], 16) + rebase_delta
         addr = toAddr(addr_int)
         text = entry["text"]
         # Check if there's an existing comment.
@@ -618,7 +623,7 @@ def main(args):
         index = []
         not_found = 0
         for addr_str in focus:
-            addr_int = int(addr_str, 16) + image_base
+            addr_int = int(addr_str, 16) + rebase_delta
             addr = toAddr(addr_int)
 
             # Try exact match first, then containing.
@@ -657,13 +662,16 @@ def main(args):
             # Retype Dart registers for readable decompiler output:
             #   x26 → THR (DartThread*)  — resolves field accesses
             #   x27 → PP               — object pool pointer
-            #   x28 → HEAP_BASE        — compressed pointer base
+            #   x28 → HEAP_BITS (2.14+) / BARRIER_MASK (<=2.13)
+            #   x23 → HEAP_BASE (2.13 compressed only)
             #   x15 → SHADOW_SP        — Dart shadow call stack
             if result and result.decompileCompleted() and HAS_HFDB_UTIL:
                 hfunc = result.getHighFunction()
                 if hfunc:
                     retyped = _retype_dart_registers(
-                        hfunc, dart_thread_ptr_dt, ptr_type)
+                        hfunc, dart_thread_ptr_dt, ptr_type,
+                        dart_version=meta.get("dart_version", ""),
+                        pointer_size=pointer_size)
                     if retyped:
                         try:
                             result = ifc.decompileFunction(fn, 60, monitor)
@@ -751,18 +759,38 @@ def main(args):
     _write_apply_ok(out_dir, stats, len(focus), binary_sha256)
 
 
-def _retype_dart_registers(hfunc, dart_thread_ptr_dt, ptr_type):
+def _parse_version_tuple(version_str):
+    if not version_str:
+        return None
+    parts = []
+    for tok in str(version_str).split(".")[:3]:
+        digits = ""
+        for ch in tok:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            return None
+        parts.append(int(digits))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _retype_dart_registers(hfunc, dart_thread_ptr_dt, ptr_type, dart_version="", pointer_size=8):
     """Retype Dart-specific unaffected registers for readable decompiler output.
 
-    Renames and types:
-      x15 → SHADOW_SP   (long*)  Dart shadow call stack
-      x21 → DT          (long)  dispatch table pointer
-      x22 → DART_NULL   (long)  Dart null object
-      x26 → THR         (DartThread*)  resolves struct field accesses
-      x27 → PP          (long*)  object pool pointer (indexed)
-      x28 → HEAP_BASE   (long)  compressed pointer base
-      x29 → FP          (long)  frame pointer
-      x30 → LR          (long)  link register / return address
+    Renames and types (SDK runtime/vm/constants_arm64.h):
+      x15 → SHADOW_SP    (long*)       Dart shadow call stack
+      x21 → DT           (long)        dispatch table pointer
+      x22 → DART_NULL    (long)        Dart null object
+      x23 → HEAP_BASE    (long)        Dart 2.13 compressed pointers only
+      x26 → THR          (DartThread*) resolves struct field accesses
+      x27 → PP           (long*)       object pool pointer (indexed)
+      x28 → HEAP_BITS    (long)        Dart 2.14+; BARRIER_MASK on <=2.13
+      x29 → FP           (long)        frame pointer
+      x30 → LR           (long)        link register / return address
 
     Also handles 32-bit subregister variants (w22, etc.) and Ghidra's
     internal register-space names (unaff_000040b4 = upper half of x22).
@@ -773,6 +801,10 @@ def _retype_dart_registers(hfunc, dart_thread_ptr_dt, ptr_type):
     int_type = IntegerDataType()  # 4 bytes — for w-regs and upper halves
     long_ptr_type = PointerDataType(long_type)  # long * — for stack/pool pointers
 
+    vt = _parse_version_tuple(dart_version)
+    x28_name = "HEAP_BITS" if (vt is None or vt >= (2, 14, 0)) else "BARRIER_MASK"
+    pin_x23 = (vt is not None and vt == (2, 13, 0) and pointer_size == 4)
+
     # Map unaff_/in_ names to (readable_name, type).
     # None type = keep existing type.
     RENAMES = {
@@ -782,7 +814,7 @@ def _retype_dart_registers(hfunc, dart_thread_ptr_dt, ptr_type):
         "unaff_x22": ("DART_NULL",    long_type),
         "unaff_x26": ("THR",          dart_thread_ptr_dt),  # DartThread*
         "unaff_x27": ("PP",           long_ptr_type),  # pool pointer — indexed
-        "unaff_x28": ("HEAP_BASE",    long_type),
+        "unaff_x28": (x28_name,       long_type),
         "unaff_x29": ("FP",           long_type),
         "unaff_x30": ("LR",           long_type),
         # 32-bit subregister variants (w-regs) — suffixed _lo to avoid
@@ -792,7 +824,7 @@ def _retype_dart_registers(hfunc, dart_thread_ptr_dt, ptr_type):
         "unaff_w22": ("DART_NULL_lo", int_type),
         "unaff_w26": ("THR_lo",       int_type),
         "unaff_w27": ("PP_lo",        int_type),
-        "unaff_w28": ("HEAP_BASE_lo", int_type),
+        "unaff_w28": (x28_name + "_lo", int_type),
         "unaff_w29": ("FP_lo",        int_type),
         "unaff_w30": ("LR_lo",        int_type),
         # Upper 32-bit halves (Ghidra register-space offsets)
@@ -816,6 +848,9 @@ def _retype_dart_registers(hfunc, dart_thread_ptr_dt, ptr_type):
         "in_w6":  ("p6",    int_type),
         "in_w7":  ("p7",    int_type),
     }
+    if pin_x23:
+        RENAMES["unaff_x23"] = ("HEAP_BASE", long_type)
+        RENAMES["unaff_w23"] = ("HEAP_BASE_lo", int_type)
 
     did_retype = False
     lsm = hfunc.getLocalSymbolMap()
@@ -943,6 +978,7 @@ def _run_main():
     except Exception as e:
         println("ERROR: %s" % str(e))
         _write_apply_failed(out_dir, str(e))
+        raise
 
 
 _run_main()

@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"aotopsy/internal/cluster"
 )
 
 const testSourceSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -355,5 +357,142 @@ func TestWriteFridaScriptRejectsDestructiveAliases(t *testing.T) {
 	}
 	if b, err := os.ReadFile(combined); err != nil || string(b) != "previous decompile" {
 		t.Fatalf("combined.dart changed after rejected alias: %q, %v", b, err)
+	}
+}
+
+func TestGeneratorUsesValidJSStringsModuleNameAndDedups(t *testing.T) {
+	hooks := []FridaHook{
+		{VA: 0x1000, Name: "A\x07\x0b\"'<>"},
+		{VA: 0x1000, Name: "DuplicateVA"},
+		{VA: 0x2000, Name: "B", ArgRegs: []string{"x1", "x2"}},
+	}
+	probes := []FridaProbe{
+		{VA: 0x1020, FuncName: "A", Reg: "x0"},
+		{VA: 0x1020, FuncName: "Dup", Reg: "x1"},
+	}
+	s := GenerateFridaScriptWithOptions("/tmp/other.so", true, hooks, probes, FridaOptions{
+		ModuleName: "custom_libapp.so",
+	})
+	if !strings.Contains(s, `const MODULE_NAME = "custom_libapp.so";`) {
+		t.Fatalf("FridaOptions.ModuleName was not respected:\n%s", s)
+	}
+	if strings.Contains(s, `\a`) || strings.Contains(s, `\v`) {
+		t.Fatalf("Go-only escape sequence leaked into JavaScript string:\n%s", s)
+	}
+	if strings.Contains(s, "DuplicateVA") {
+		t.Fatalf("duplicate hook VA was not deduplicated:\n%s", s)
+	}
+	if strings.Count(s, "0x1020") != 1 {
+		t.Fatalf("duplicate probe VA was not deduplicated:\n%s", s)
+	}
+}
+
+func TestScriptGenGuardsThreadObserverAndKeepsDartWorkers(t *testing.T) {
+	meta := FridaMetadata{
+		SchemaVersion:   MetadataSchemaVersion,
+		SourceSHA256:    testSourceSHA256,
+		SourceSize:      1234,
+		ModuleName:      "libapp.so",
+		DartVersion:     "3.9.2",
+		Architecture:    "arm64",
+		PointerSize:     8,
+		THRReg:          "x26",
+		PPReg:           "x27",
+		DTReg:           "x21",
+		HeapBaseMode:    "heap_bits",
+		HeapBaseReg:     "x28",
+		HeaderBitOffset: 12,
+		HeaderBitWidth:  20,
+		Functions:       []FridaFunction{{VA: "0x1000", Name: "F", Size: 4}},
+	}
+	meta = finalizeTestMetadata(t, meta)
+	s, err := GenerateFridaScript(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(s, "typeof Process.attachThreadObserver === 'function'") || !strings.Contains(s, "Process.enumerateThreads()") {
+		t.Fatal("script lacks Frida <16.5 attachThreadObserver fallback")
+	}
+	if strings.Contains(s, "'Worker'") {
+		t.Fatal("isGCThread still filters out Flutter DartWorker threads via 'Worker'")
+	}
+	for _, dead := range []string{"function ptrToOffset(", "function offsetToName(", "function safeReadString(", "let probeCount"} {
+		if strings.Contains(s, dead) {
+			t.Errorf("dead JS helper/var survived cleanup: %s", dead)
+		}
+	}
+}
+
+func TestValidateBindingRejectsDuplicateVAs(t *testing.T) {
+	meta := FridaMetadata{
+		SchemaVersion:   MetadataSchemaVersion,
+		SourceSHA256:    testSourceSHA256,
+		SourceSize:      1234,
+		ModuleName:      "libapp.so",
+		DartVersion:     "3.9.2",
+		Architecture:    "arm64",
+		PointerSize:     8,
+		THRReg:          "x26",
+		PPReg:           "x27",
+		DTReg:           "x21",
+		HeapBaseMode:    "heap_bits",
+		HeapBaseReg:     "x28",
+		HeaderBitOffset: 12,
+		HeaderBitWidth:  20,
+	}
+	meta = finalizeTestMetadata(t, meta)
+	b := BindingFromMetadata(meta)
+	b.InstalledFunctions = []FridaFunction{
+		{VA: "0x1000", Name: "A", Size: 4},
+		{VA: "0x1000", Name: "B", Size: 4},
+	}
+	if err := ValidateBinding(b); err == nil {
+		t.Fatal("ValidateBinding accepted duplicate installed function VA")
+	}
+	b = BindingFromMetadata(meta)
+	b.InstalledCallProbes = []FridaCallProbe{
+		{VA: "0x2000", FromFunc: "A", TargetKind: "register", Reg: "x0"},
+		{VA: "0x2000", FromFunc: "B", TargetKind: "register", Reg: "x1"},
+	}
+	if err := ValidateBinding(b); err == nil {
+		t.Fatal("ValidateBinding accepted duplicate installed call probe VA")
+	}
+}
+
+func TestScanIndirectCallsHandlesTHRTablePoolIndexAndClobber(t *testing.T) {
+	// x86_64 sequence:
+	//   mov rax, [r14+0x48]  ; THR.dispatch_table_array
+	//   call rcx             ; indirect call (clobbers rax per DartCallClobberedGPRs)
+	//   call [rax+rcx*8]     ; rax was clobbered by prior call -> NOT gdt
+	code := []byte{
+		0x49, 0x8b, 0x46, 0x48,
+		0xff, 0xd1,
+		0xff, 0x14, 0xc8,
+	}
+	thr := map[int]string{0x48: "dispatch_table_array"}
+	ranges := []cluster.CodeRange{{RefID: -1, PCOffset: 0, Size: uint32(len(code))}}
+	sites, err := ScanIndirectCalls("3.9.2", thr, ranges, code, 0, 0x1000, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("ScanIndirectCalls: %v", err)
+	}
+	if len(sites) != 2 {
+		t.Fatalf("ScanIndirectCalls found %d sites, want 2: %+v", len(sites), sites)
+	}
+	if sites[1].Kind == "gdt" {
+		t.Fatalf("second indirect call falsely kept GDT provenance after CALL clobbered RAX: %+v", sites[1])
+	}
+
+	// Without intervening call: RAX loaded from THR.dispatch_table_array IS recognized as GDT.
+	codeGDT := []byte{
+		0x49, 0x8b, 0x46, 0x48,
+		0xff, 0x14, 0xc8,
+	}
+	rangesGDT := []cluster.CodeRange{{RefID: -1, PCOffset: 0, Size: uint32(len(codeGDT))}}
+	sitesGDT, err := ScanIndirectCalls("3.9.2", thr, rangesGDT, codeGDT, 0, 0x2000, nil, nil, 0)
+	if err != nil {
+		t.Fatalf("ScanIndirectCalls(GDT): %v", err)
+	}
+	if len(sitesGDT) != 1 || sitesGDT[0].Kind != "gdt" {
+		t.Fatalf("expected GDT call site, got %+v", sitesGDT)
 	}
 }

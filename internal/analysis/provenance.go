@@ -32,6 +32,7 @@ type Provenance struct {
 	SourceName         string    `json:"source_name"`
 	SHA256             string    `json:"sha256"`
 	Size               int64     `json:"size"`
+	ELFBase            uint64    `json:"elf_base,omitempty"`
 	Arch               string    `json:"arch"`
 	DartVersion        string    `json:"dart_version"`
 	CompressedPointers bool      `json:"compressed_pointers"`
@@ -93,9 +94,19 @@ func WriteProvenance(outDir, libPath string, source *elfx.File, dartVersion stri
 	if err != nil {
 		return Provenance{}, fmt.Errorf("resolve provenance source: %w", err)
 	}
+	var elfBase uint64
+	if segs := source.LoadSegments(); len(segs) > 0 {
+		elfBase = segs[0].Vaddr
+		for _, seg := range segs[1:] {
+			if seg.Vaddr < elfBase {
+				elfBase = seg.Vaddr
+			}
+		}
+	}
 	p := Provenance{
 		Source:             absSource,
 		SourceName:         filepath.Base(libPath),
+		ELFBase:            elfBase,
 		Arch:               "x64",
 		DartVersion:        dartVersion,
 		CompressedPointers: compressedPtrs,

@@ -21,7 +21,6 @@ import (
 var integrationAssets = []string{
 	"ghidra_scripts/aotopsy_prescript.py",
 	"ghidra_scripts/aotopsy_apply.py",
-	"ghidra_scripts/AARCH64_dart.cspec",
 	"ida_scripts/aotopsy_apply.py",
 }
 

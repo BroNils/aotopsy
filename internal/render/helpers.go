@@ -3,6 +3,7 @@ package render
 
 import (
 	"encoding/hex"
+	"html"
 	"io"
 	"net/url"
 	"path"
@@ -34,11 +35,12 @@ func (w *errorWriter) Write(p []byte) (int, error) {
 
 // dotEscape escapes a string for use in DOT HTML labels.
 func dotEscape(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	s = strings.ReplaceAll(s, "\"", "&quot;")
-	return s
+	return html.EscapeString(s)
+}
+
+// htmlEscape escapes a string for use in HTML text and attribute contexts.
+func htmlEscape(s string) string {
+	return html.EscapeString(s)
 }
 
 // dotID creates an injective DOT identifier from a semantic node name.

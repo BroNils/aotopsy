@@ -19,6 +19,7 @@ func cmdFridaExport(args []string) error {
 	libPath := fs.String("lib", "", "path to libapp.so")
 	fromDir := fs.String("from", "", "reuse existing aotopsy output directory")
 	genScript := fs.Bool("gen-script", false, "also generate a ready-to-run Frida JS script")
+	moduleName := fs.String("module-name", "", "override runtime module name in exported metadata/script (default: libapp filename)")
 	maxSteps := fs.Int("max-steps", 0, "global loop cap for a fresh --lib analysis (0 = default)")
 	if err := parseNoPositionals(fs, args); err != nil {
 		return err
@@ -99,7 +100,7 @@ func cmdFridaExport(args []string) error {
 		}
 	}
 
-	meta, err := analysis.BuildFridaMetadata(ctx, dir)
+	meta, err := analysis.BuildFridaMetadata(ctx, dir, *moduleName)
 	if err != nil {
 		return err
 	}

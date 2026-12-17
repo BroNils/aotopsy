@@ -54,6 +54,7 @@ type staticProvenance struct {
 	SourceName         string          `json:"source_name"`
 	SHA256             string          `json:"sha256"`
 	Size               int64           `json:"size"`
+	ELFBase            uint64          `json:"elf_base,omitempty"`
 	Arch               string          `json:"arch"`
 	DartVersion        string          `json:"dart_version"`
 	CompressedPointers bool            `json:"compressed_pointers"`
@@ -130,7 +131,6 @@ func Import(opts ImportOptions) error {
 	if err != nil {
 		return err
 	}
-	prov := generation.provenance
 	edges := generation.edges
 	funcs := generation.functions
 	events, err := readRuntimeEventLog(inAbs, generation.binding)
@@ -213,7 +213,7 @@ func Import(opts ImportOptions) error {
 			if ev.ClassID > 0 && (site.via != "dispatch_table" || site.classIDReg == "") {
 				return fmt.Errorf("frida-import: site %s supplied class id %d without a generation-approved CID register", pc, ev.ClassID)
 			}
-			target, err := validateRuntimeTarget(ev, prov, knownFunctions, knownFunctionPCs)
+			target, err := validateRuntimeTarget(ev, generation.binding.ModuleName, knownFunctions, knownFunctionPCs)
 			if err != nil {
 				return fmt.Errorf("frida-import: dispatch site %s target: %w", ev.CallAddr, err)
 			}
@@ -542,7 +542,7 @@ func readStaticGeneration(dir string) (staticGeneration, error) {
 	if err := validateStaticProvenance(&prov); err != nil {
 		return out, err
 	}
-	if !strings.EqualFold(prov.SHA256, binding.SourceSHA256) || prov.Size != binding.SourceSize || prov.SourceName != binding.ModuleName || prov.Arch != binding.Architecture || prov.DartVersion != binding.DartVersion {
+	if !strings.EqualFold(prov.SHA256, binding.SourceSHA256) || prov.Size != binding.SourceSize || prov.Arch != binding.Architecture || prov.DartVersion != binding.DartVersion {
 		return out, fmt.Errorf("frida-import: provenance identity does not match Frida generation binding")
 	}
 
@@ -677,11 +677,11 @@ func validateStaticProvenance(p *staticProvenance) error {
 	return nil
 }
 
-func validateRuntimeTarget(ev runtimeEvent, prov staticProvenance, knownFunctions map[string]struct{}, knownFunctionPCs map[string]string) (string, error) {
+func validateRuntimeTarget(ev runtimeEvent, moduleName string, knownFunctions map[string]struct{}, knownFunctionPCs map[string]string) (string, error) {
 	if ev.TargetVA == "" {
 		return "", fmt.Errorf("missing target_va")
 	}
-	if ev.TargetModule == prov.SourceName {
+	if ev.TargetModule == moduleName {
 		pc, err := canonicalRuntimeHex(ev.TargetVA)
 		if err != nil {
 			return "", fmt.Errorf("own-module target_va %q: %w", ev.TargetVA, err)

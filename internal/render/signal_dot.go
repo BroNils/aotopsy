@@ -13,6 +13,9 @@ import (
 // includes all intermediate nodes. Signal functions show their referenced strings as leaf nodes.
 // Runtime/external/unresolved evidence is rendered separately and never traversed as a static edge.
 func SignalDOT(g *signal.SignalGraph, title string, t Theme) string {
+	if g == nil {
+		g = &signal.SignalGraph{}
+	}
 	// Index functions and collect string refs.
 	type funcInfo struct {
 		role       string
@@ -118,12 +121,10 @@ func SignalDOT(g *signal.SignalGraph, title string, t Theme) string {
 
 	// For each reachable signal function, trace back to the structural root.
 	pathNodes := make(map[string]bool)
-	reachableSignals := 0
 	for name := range signalSet {
 		if _, ok := dist[name]; !ok {
 			continue // unreachable from any structural root
 		}
-		reachableSignals++
 		cur := name
 		for cur != "" {
 			pathNodes[cur] = true
@@ -142,8 +143,6 @@ func SignalDOT(g *signal.SignalGraph, title string, t Theme) string {
 			pathNodes[e.To] = true
 		}
 	}
-
-	_ = reachableSignals
 
 	// Render the exact induced edge set among selected nodes. Do not collapse
 	// context chains: doing so changes graph semantics and can turn an indirect
@@ -277,13 +276,13 @@ func SignalDOT(g *signal.SignalGraph, title string, t Theme) string {
 			}
 			if len(fi.categories) > 0 {
 				cats := truncLabel(strings.Join(fi.categories, ","), 30)
-				label += "\\n" + cats
+				label += "\n" + cats
 			}
 			if fi.severity != "" {
-				label += "\\nimpact: " + fi.severity
+				label += "\nimpact: " + fi.severity
 			}
 			if fi.confidence != "" {
-				label += "\\nconfidence: " + fi.confidence
+				label += "\nconfidence: " + fi.confidence
 			}
 		} else if fi != nil && fi.isRoot {
 			attrs = fmt.Sprintf(`, fillcolor="#E8F5E9", color="%s", penwidth=1.2`, t.EdgeTHR)

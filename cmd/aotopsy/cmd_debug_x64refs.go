@@ -9,6 +9,7 @@ import (
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/frida"
+	"aotopsy/internal/vmtables"
 )
 
 // cmdX64Refs implements "aotopsy _debug x64refs": x86_64 disasm/callers-of/hash-scan.
@@ -173,7 +174,11 @@ func cmdX64Refs(args []string) error {
 				return fmt.Errorf("no range contains VA 0x%x", targetVA)
 			}
 		}
-		calls, err := frida.ScanIndirectCalls(info.Version.DartVersion, scanRanges, code, codeOff, codeVA, pl, poolDisplay, *maxHits)
+		var thrFields map[int]string
+		if target, ok := vmtables.TargetProfileFromVersion(info.Version, false); ok {
+			thrFields = vmtables.THRFields(target)
+		}
+		calls, err := frida.ScanIndirectCalls(info.Version.DartVersion, thrFields, scanRanges, code, codeOff, codeVA, pl, poolDisplay, *maxHits)
 		if err != nil {
 			return err
 		}

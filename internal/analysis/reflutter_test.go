@@ -89,3 +89,36 @@ func TestMergedEmptyFunctionsStayReadable(t *testing.T) {
 		t.Fatalf("empty merged file = %v, %v; want 0 records, nil", out, err)
 	}
 }
+
+func TestMergeReFlutterNormalizesHexAndSeparatesSameClassAcrossLibraries(t *testing.T) {
+	const codeVA = 0x10000
+	funcs := []disasm.FuncRecord{
+		{PC: "0x10040", PCOffset: 0x40, RefID: 1, Size: 16, Name: "f1"},
+		{PC: "0x10080", PCOffset: 0x80, RefID: 2, Size: 16, Name: "f2"},
+	}
+	dump := strings.Join([]string{
+		"Library:'package:app/a.dart' Class: State extends Object {",
+		"  String* token = \"a\";",
+		"  function init offset: 0x000040;",
+		"}",
+		"Library:'package:app/b.dart' Class: State extends Object {",
+		"  String* token = \"b\";",
+		"  function init offset: 0X0080;",
+		"}",
+	}, "\n")
+	entries := ParseReFlutterDump(dump)
+	got := mergeReFlutterFunctions(funcs, codeVA, entries)
+
+	if got.enriched != 2 {
+		t.Fatalf("enriched = %d, want 2 (hex normalization failed)", got.enriched)
+	}
+	if got.funcs[0].ReflutterLibrary != "package:app/a.dart" {
+		t.Fatalf("func[0] library = %q, want package:app/a.dart", got.funcs[0].ReflutterLibrary)
+	}
+	if got.funcs[1].ReflutterLibrary != "package:app/b.dart" {
+		t.Fatalf("func[1] library = %q, want package:app/b.dart", got.funcs[1].ReflutterLibrary)
+	}
+	if len(got.fields) != 2 || len(got.libraries) != 2 {
+		t.Fatalf("same-named classes across libraries collided: fields=%d libraries=%d", len(got.fields), len(got.libraries))
+	}
+}

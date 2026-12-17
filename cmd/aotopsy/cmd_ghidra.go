@@ -25,7 +25,8 @@ func cmdGhidra(args []string) error {
 	var quiet bool
 	fs.BoolVar(&quiet, "quiet", false, "suppress verbose output")
 	fs.BoolVar(&quiet, "q", false, "suppress verbose output")
-	projectDir := fs.String("projects", "scratch/ghidra-projects", "Ghidra project directory")
+	projectDir := fs.String("projects", defaultGhidraProjectsDir(), "Ghidra project directory")
+	scriptsDir := fs.String("scripts", "", "explicit ghidra_scripts directory (overrides ~/.aotopsy discovery)")
 	from := fs.String("from", "", "reuse existing disasm output directory")
 
 	if err := parseInterspersed(fs, args); err != nil {
@@ -116,7 +117,7 @@ func cmdGhidra(args []string) error {
 	// the artifact is self-contained. A failure here means the scripts are
 	// missing or unreadable, which is fatal — there is no fallback that would
 	// keep the artifact portable.
-	scriptPath, err := analysis.CopyGhidraArtifacts(pipeResult.OutDir)
+	scriptPath, err := analysis.CopyGhidraArtifacts(pipeResult.OutDir, *scriptsDir)
 	if err != nil {
 		return fmt.Errorf("ghidra scripts: %w", err)
 	}
@@ -145,15 +146,24 @@ func cmdGhidra(args []string) error {
 			decompTx.Abort()
 		}
 	}()
-	absMetaPath, _ := filepath.Abs(metaPath)
-	absDecompStage, _ := filepath.Abs(decompTx.StageDir())
+	absMetaPath, err := filepath.Abs(metaPath)
+	if err != nil {
+		return fmt.Errorf("resolve flutter_meta.json path: %w", err)
+	}
+	absDecompStage, err := filepath.Abs(decompTx.StageDir())
+	if err != nil {
+		return fmt.Errorf("resolve Ghidra stage dir: %w", err)
+	}
 
 	projectName, err := analysis.GhidraProjectName(prov.SourceName, prov.SHA256)
 	if err != nil {
 		return fmt.Errorf("derive Ghidra project identity: %w", err)
 	}
 
-	absProjDir := analysis.SanitizeGhidraPath(*projectDir)
+	absProjDir, err := analysis.SanitizeGhidraPath(*projectDir)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(absProjDir, 0o755); err != nil {
 		return fmt.Errorf("create project dir: %w", err)
 	}
@@ -174,7 +184,7 @@ func cmdGhidra(args []string) error {
 		"-overwrite",
 		"-processor", "AARCH64:LE:64:v8A",
 		"-scriptPath", scriptPath,
-		"-preScript", "aotopsy_prescript.py",
+		"-preScript", "aotopsy_prescript.py", absMetaPath,
 		"-postScript", "aotopsy_apply.py", absMetaPath, absDecompStage,
 	}
 
@@ -186,7 +196,11 @@ func cmdGhidra(args []string) error {
 		}
 	}
 
-	cmd := exec.Command(ghLauncher.Cmd, append(ghLauncher.Prefix, ghidraArgs...)...)
+	fullArgs := append(append([]string(nil), ghLauncher.Prefix...), ghidraArgs...)
+	if err := analysis.ValidateGhidraLauncherArgs(ghLauncher.Cmd, fullArgs); err != nil {
+		return err
+	}
+	cmd := exec.Command(ghLauncher.Cmd, fullArgs...)
 	cmd.Env = env
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
@@ -246,4 +260,11 @@ func launchGhidraGUI(ghidraHome, libPath, outDir, scriptPath string) error {
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	return cmd.Start()
+}
+
+func defaultGhidraProjectsDir() string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".aotopsy", "ghidra-projects")
+	}
+	return ".aotopsy-ghidra-projects"
 }

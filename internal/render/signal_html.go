@@ -218,6 +218,8 @@ h1 { font-size: var(--fs); font-weight: 600; color: var(--bright); margin-bottom
 .a-thr { color: var(--pink); }
 .a-name { color: var(--gold); }
 .a-arrows { user-select: none; }
+.asm-line { white-space: pre-wrap; }
+.asm-line.asm-hl { background: rgba(255,200,0,0.18); }
 .hidden { display: none; }
 
 /* --- Signals table (inside cards) --- */
@@ -391,9 +393,15 @@ G.edges.forEach(e => {
   const pc = e.from_pc || "unknown pc";
   const siteKey = [e.from, e.from_pc || "", e.kind || "", e.via || ""].join("\u0000");
   if (!staticResolution(e.resolution) && e.resolution !== "runtime_observed" &&
-      e.resolution !== "unresolved" && e.resolution !== "address_only") {
+      e.resolution !== "unresolved" && e.resolution !== "address_only" &&
+      e.resolution !== "unsupported") {
     addEvidence(e.from, "schema\u0000" + siteKey + "\u0000" + (e.to || ""),
       "invalid/missing resolution @ " + pc);
+    return;
+  }
+  if (e.resolution === "unsupported") {
+    addEvidence(e.from, "unsupported\u0000" + siteKey,
+      "unsupported call kind " + (e.kind || "unknown") + " @ " + pc);
     return;
   }
   if (e.resolution === "runtime_observed") {
@@ -821,6 +829,15 @@ function toggle(i) {
   document.getElementById("card-" + i).classList.toggle("open");
 }
 
+function normalizePc(pc) {
+  const s = String(pc || "").trim().toLowerCase();
+  if (/^0x[0-9a-f]+$/.test(s)) {
+    const n = parseInt(s, 16);
+    if (Number.isFinite(n)) return "0x" + n.toString(16);
+  }
+  return s;
+}
+
 function scrollAsm(cardIdx, pc) {
   const card = document.getElementById("card-" + cardIdx);
   if (!card) return;
@@ -828,16 +845,15 @@ function scrollAsm(cardIdx, pc) {
   const asm = card.querySelector(".cbox.asm");
   if (!asm) return;
   asm.classList.add("expanded");
-  const text = asm.textContent;
-  const lines = text.split("\n");
-  const lineHeight = 15;
-  for (let li = 0; li < lines.length; li++) {
-    if (lines[li].includes(pc)) {
-      asm.scrollTop = Math.max(0, li * lineHeight - 60);
-      const pre = asm.innerHTML;
-      const escaped = esc(lines[li]);
-      asm.innerHTML = pre.replace(escaped, '<span style="background:rgba(255,200,0,0.15)">' + escaped + '</span>');
-      setTimeout(() => { asm.innerHTML = pre; }, 2000);
+  const targetPc = normalizePc(pc);
+  if (!targetPc) return;
+  const lines = asm.querySelectorAll(".asm-line");
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].dataset.pc === targetPc) {
+      lines[i].scrollIntoView({behavior: "smooth", block: "center"});
+      lines[i].classList.add("asm-hl");
+      const el = lines[i];
+      setTimeout(() => el.classList.remove("asm-hl"), 2000);
       return;
     }
   }
@@ -943,31 +959,56 @@ document.addEventListener("click", ev => {
   }
 });
 
-function colorizeLine(s) {
-  const m = s.match(/^(0x[0-9a-fA-F]+)(  )([0-9a-f]{2} [0-9a-f]{2} [0-9a-f]{2} [0-9a-f]{2})(  )(.*)$/);
-  if (!m) return s;
-  const addr = '<span class="a-addr">' + m[1].substring(2).replace(/^0+/, "").toUpperCase() + '</span>';
-  const bytes = '<span class="a-bytes">' + m[3].replace(/ /g, "").toUpperCase() + '</span>';
-  let rest = m[5];
-  // Split instruction from comment at first ";"
-  let instr = rest, comment = "";
-  const ci = rest.indexOf(";");
-  if (ci >= 0) { instr = rest.substring(0, ci); comment = rest.substring(ci); }
-  // Pad instruction to fixed column so annotations align.
-  const instrPlain = instr.replace(/&amp;/g,"&").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"');
-  const padLen = 32;
-  const pad = instrPlain.length < padLen ? " ".repeat(padLen - instrPlain.length) : " ";
-  instr = instr.replace(/\b(X[0-9]{1,2}|W[0-9]{1,2}|SP|X30|XZR|WZR|X29|X28|X27|X26|X15)\b/g, '<span class="a-reg">$1</span>');
-  instr = instr.replace(/(#-?0x[0-9a-fA-F]+|#-?[0-9]+)\b/g, '<span class="a-imm">$1</span>');
-  instr = '<span class="a-instr">' + instr + '</span>';
-  if (comment) {
-    comment = comment.replace(/(&quot;[^&]*?&quot;)/g, '<span class="a-str">$1</span>');
-    comment = comment.replace(/(PP\[\d+\])/g, '<span class="a-pp">$1</span>');
-    comment = comment.replace(/(THR\.[a-zA-Z_]+)/g, '<span class="a-thr">$1</span>');
-    comment = comment.replace(/(&lt;[^&]+?&gt;)/g, '<span class="a-name">$1</span>');
-    comment = '<span class="a-comment">' + comment + '</span>';
+function renderTokens(raw, re, classFn) {
+  let out = "";
+  let last = 0;
+  let m;
+  re.lastIndex = 0;
+  while ((m = re.exec(raw)) !== null) {
+    if (m.index > last) out += esc(raw.slice(last, m.index));
+    const cls = classFn(m);
+    out += cls ? '<span class="' + cls + '">' + esc(m[0]) + '</span>' : esc(m[0]);
+    last = m.index + m[0].length;
   }
-  return addr + m[2] + bytes + m[4] + instr + (comment ? pad + comment : "");
+  if (last < raw.length) out += esc(raw.slice(last));
+  return out;
+}
+
+const _instrTokenRe = /\b(?:X[0-9]{1,2}|W[0-9]{1,2}|SP|X30|XZR|WZR|X29|X28|X27|X26|X15)\b|#-?0x[0-9a-fA-F]+\b|#-?[0-9]+\b/g;
+const _commentTokenRe = /"(?:\\.|[^"\\])*"|PP\[\d+\]|THR\.[a-zA-Z0-9_]+|<[^<>\n]+>/g;
+
+function colorizeLine(rawLine) {
+  const m = rawLine.match(/^(0x[0-9a-fA-F]+)(  )([0-9a-f]{2} [0-9a-f]{2} [0-9a-f]{2} [0-9a-f]{2})(  )(.*)$/);
+  if (!m) return esc(rawLine);
+  const addrHex = m[1].substring(2).replace(/^0+/, "").toUpperCase() || "0";
+  const addr = '<span class="a-addr">' + esc(addrHex) + '</span>';
+  const bytes = '<span class="a-bytes">' + esc(m[3].replace(/ /g, "").toUpperCase()) + '</span>';
+  const rest = m[5];
+  // Split raw instruction from raw comment at first ";" BEFORE HTML-escaping so
+  // HTML entities like &quot; or &lt; never split the line.
+  let instrRaw = rest, commentRaw = "";
+  const ci = rest.indexOf(";");
+  if (ci >= 0) { instrRaw = rest.substring(0, ci); commentRaw = rest.substring(ci); }
+  const padLen = 32;
+  const pad = instrRaw.length < padLen ? " ".repeat(padLen - instrRaw.length) : " ";
+  const instrHtml = '<span class="a-instr">' + renderTokens(instrRaw, _instrTokenRe, tok => tok[0].startsWith("#") ? "a-imm" : "a-reg") + '</span>';
+  let commentHtml = "";
+  if (commentRaw) {
+    commentHtml = '<span class="a-comment">' + renderTokens(commentRaw, _commentTokenRe, tok => {
+      const s = tok[0];
+      if (s.startsWith('"')) return "a-str";
+      if (s.startsWith("PP[")) return "a-pp";
+      if (s.startsWith("THR.")) return "a-thr";
+      if (s.startsWith("<")) return "a-name";
+      return "";
+    }) + '</span>';
+  }
+  return addr + m[2] + bytes + m[4] + instrHtml + (commentHtml ? pad + commentHtml : "");
+}
+
+function wrapAsmLine(addr, content) {
+  const pcAttr = addr !== null ? ' data-pc="' + esc("0x" + addr.toString(16)) + '"' : "";
+  return '<div class="asm-line"' + pcAttr + '>' + content + '</div>';
 }
 
 const arrowColors = ["#444", "#555", "#666", "#777"];
@@ -1005,7 +1046,7 @@ function colorizeAsm(raw) {
     }
   });
   if (branches.length === 0) {
-    return lines.map(l => colorizeLine(esc(l))).join("\n");
+    return lines.map((l, i) => wrapAsmLine(addrs[i], colorizeLine(l))).join("");
   }
   // Assign columns (greedy non-overlapping, shorter spans first).
   branches.sort((a, b) => Math.abs(a.to - a.from) - Math.abs(b.to - b.from));
@@ -1042,8 +1083,8 @@ function colorizeAsm(raw) {
       if (ch !== " ") margin += '<span style="color:' + color + '">' + ch + '</span>';
       else margin += " ";
     }
-    return '<span class="a-arrows">' + margin + '</span>' + colorizeLine(esc(line));
-  }).join("\n");
+    return wrapAsmLine(addrs[i], '<span class="a-arrows">' + margin + '</span>' + colorizeLine(line));
+  }).join("");
 }
 
 // Expose handlers for inline onclick attributes.

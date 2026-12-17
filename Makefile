@@ -17,8 +17,7 @@ fuzz:
 # (issue #17), and no stray script gets installed without a decision.
 GHIDRA_ASSETS := \
 	ghidra_scripts/aotopsy_prescript.py \
-	ghidra_scripts/aotopsy_apply.py \
-	ghidra_scripts/AARCH64_dart.cspec
+	ghidra_scripts/aotopsy_apply.py
 IDA_ASSETS := \
 	ida_scripts/aotopsy_apply.py
 

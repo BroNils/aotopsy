@@ -40,8 +40,8 @@ func augmentOutputGeneration(outDir string, mutate func(stage string) error) err
 // the absolute path of that directory. Callers run Ghidra against the returned
 // path, never against the install location the scripts came from: the artifact
 // directory is what stays valid when the output is moved or reused via --from.
-func CopyGhidraArtifacts(outDir string) (string, error) {
-	scriptDir, err := FindScriptPath()
+func CopyGhidraArtifacts(outDir string, explicitScripts ...string) (string, error) {
+	scriptDir, err := FindScriptPath(explicitScripts...)
 	if err != nil {
 		return "", err
 	}
@@ -77,8 +77,8 @@ func CopyGhidraArtifacts(outDir string) (string, error) {
 
 // CopyIDAArtifacts copies the IDA script into outDir/ida/ and returns the
 // absolute path of the copy, which is the one callers execute.
-func CopyIDAArtifacts(outDir string) (string, error) {
-	scriptPath, err := FindIDAScript()
+func CopyIDAArtifacts(outDir string, explicitScripts ...string) (string, error) {
+	scriptPath, err := FindIDAScript(explicitScripts...)
 	if err != nil {
 		return "", err
 	}

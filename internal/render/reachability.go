@@ -40,18 +40,25 @@ func FindRootCandidates(funcs []disasm.FuncRecord, edges []disasm.CallEdgeRecord
 	}
 
 	adj := make(map[string][]string, len(funcs))
+	adjSeen := make(map[string]map[string]bool, len(funcs))
 	for _, e := range edges {
 		if !funcSet[e.FromFunc] || !isSupportedCallKind(e.Kind) {
 			continue
 		}
-		seen := make(map[string]bool)
+		seen := adjSeen[e.FromFunc]
+		if seen == nil {
+			seen = make(map[string]bool)
+			adjSeen[e.FromFunc] = seen
+		}
 		for _, target := range concreteCallTargets(e) {
 			if funcSet[target] && !seen[target] {
 				seen[target] = true
 				adj[e.FromFunc] = append(adj[e.FromFunc], target)
 			}
 		}
-		sort.Strings(adj[e.FromFunc])
+	}
+	for from := range adj {
+		sort.Strings(adj[from])
 	}
 
 	// Tarjan SCC. Function names are visited in lexical order so the result is

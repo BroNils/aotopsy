@@ -51,6 +51,7 @@ type FlutterMetaJSON struct {
 	DartVersion        string                 `json:"dart_version"`
 	BinarySHA256       string                 `json:"binary_sha256"`
 	BinarySize         int64                  `json:"binary_size"`
+	ELFBase            uint64                 `json:"elf_base,omitempty"`
 	CompressedPointers bool                   `json:"compressed_pointers"`
 	PointerSize        int                    `json:"pointer_size"`
 	Functions          []FlutterMetaFunc      `json:"functions,omitempty"`

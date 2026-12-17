@@ -196,6 +196,7 @@ func ValidateBinding(binding FridaBinding) error {
 	if err := validateArtifactDigests(binding.Artifacts); err != nil {
 		return err
 	}
+	seenFnVA := make(map[string]bool, len(binding.InstalledFunctions))
 	for i, f := range binding.InstalledFunctions {
 		if strings.TrimSpace(f.Name) == "" || f.Size < 0 {
 			return fmt.Errorf("frida binding: installed function %d invalid", i)
@@ -203,11 +204,28 @@ func ValidateBinding(binding FridaBinding) error {
 		if err := validateJSOffset(f.VA); err != nil {
 			return fmt.Errorf("frida binding: installed function %d: %w", i, err)
 		}
+		canonVA, err := canonicalRuntimeHex(f.VA)
+		if err != nil {
+			return fmt.Errorf("frida binding: installed function %d: %w", i, err)
+		}
+		if seenFnVA[canonVA] {
+			return fmt.Errorf("frida binding: duplicate installed function offset %s", canonVA)
+		}
+		seenFnVA[canonVA] = true
 	}
+	seenProbeVA := make(map[string]bool, len(binding.InstalledCallProbes))
 	for i, p := range binding.InstalledCallProbes {
 		if err := validateJSOffset(p.VA); err != nil {
 			return fmt.Errorf("frida binding: installed probe %d: %w", i, err)
 		}
+		canonVA, err := canonicalRuntimeHex(p.VA)
+		if err != nil {
+			return fmt.Errorf("frida binding: installed probe %d: %w", i, err)
+		}
+		if seenProbeVA[canonVA] {
+			return fmt.Errorf("frida binding: duplicate installed probe offset %s", canonVA)
+		}
+		seenProbeVA[canonVA] = true
 		if p.ClassIDReg != "" && (p.Via != "dispatch_table" || !isContextRegisterForArch(binding.Architecture, p.ClassIDReg)) {
 			return fmt.Errorf("frida binding: installed probe %d has invalid class-id register %q", i, p.ClassIDReg)
 		}
@@ -252,20 +270,27 @@ func validateArtifactDigests(digests []ArtifactDigest) error {
 }
 
 func scriptFunctionMap(functions []FridaFunction) []FridaFunction {
-	if len(functions) <= maxFunctionMapEntries {
-		return append([]FridaFunction(nil), functions...)
-	}
-	out := make([]FridaFunction, 0, maxFunctionMapEntries)
+	dedup := make([]FridaFunction, 0, min(len(functions), maxFunctionMapEntries))
+	seen := make(map[string]bool, len(functions))
+	skipPlaceholders := len(functions) > maxFunctionMapEntries
 	for _, f := range functions {
-		if strings.HasPrefix(f.Name, "sub_") || strings.HasPrefix(f.Name, "stub_") {
+		if skipPlaceholders && (strings.HasPrefix(f.Name, "sub_") || strings.HasPrefix(f.Name, "stub_")) {
 			continue
 		}
-		out = append(out, f)
-		if len(out) == maxFunctionMapEntries {
+		key := strings.ToLower(f.VA)
+		if canon, err := canonicalRuntimeHex(f.VA); err == nil {
+			key = canon
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		dedup = append(dedup, f)
+		if len(dedup) == maxFunctionMapEntries {
 			break
 		}
 	}
-	return out
+	return dedup
 }
 
 func installedFunctions(functions []FridaFunction) []FridaFunction {
@@ -277,10 +302,23 @@ func installedFunctions(functions []FridaFunction) []FridaFunction {
 }
 
 func installedCallProbes(probes []FridaCallProbe) []FridaCallProbe {
-	if len(probes) > maxInstalledCallProbes {
-		probes = probes[:maxInstalledCallProbes]
+	out := make([]FridaCallProbe, 0, min(len(probes), maxInstalledCallProbes))
+	seen := make(map[string]bool, len(probes))
+	for _, p := range probes {
+		key := strings.ToLower(p.VA)
+		if canon, err := canonicalRuntimeHex(p.VA); err == nil {
+			key = canon
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, p)
+		if len(out) == maxInstalledCallProbes {
+			break
+		}
 	}
-	return append([]FridaCallProbe(nil), probes...)
+	return out
 }
 
 func sameInstalledFunctions(a, b []FridaFunction) bool {
