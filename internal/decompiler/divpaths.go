@@ -74,13 +74,35 @@ func zeroCompared(a *Block) (string, bool) {
 	return "", false
 }
 
-// mayBeCaught reports a block with an instruction inside a try region: a throw
-// there is control flow into a catch (`try { a ~/ b } catch (e) { ... }`),
-// and the region is that block (PcDescriptors mark only call sites).
+// mayBeCaught reports a block with an instruction or call return-address
+// PcDescriptor inside a try region: a throw there is control flow into a catch
+// (`try { a ~/ b } catch (e) { ... }`). Checking PcTryPoints alongside
+// TryRegions catches out-of-line shared slow-path calls whose return-address
+// descriptor lands immediately after the trailing `bl`/`call` (at or past
+// TryRegion.StartVA or endPC).
 func mayBeCaught(fir *FuncIR, b *Block) bool {
+	if len(b.Instrs) == 0 {
+		return false
+	}
 	for _, ins := range b.Instrs {
 		for _, r := range fir.TryRegions {
 			if ins.Addr >= r.StartVA && ins.Addr < r.EndVA {
+				return true
+			}
+		}
+		if ins.Op == OpCall {
+			for _, pt := range fir.PcTryPoints {
+				if pt.TryIndex >= 0 && pt.ReturnVA > ins.Addr && pt.ReturnVA <= ins.Addr+16 {
+					return true
+				}
+			}
+		}
+	}
+	start := b.Instrs[0].Addr
+	end := b.Instrs[len(b.Instrs)-1].Addr
+	if end > start {
+		for _, pt := range fir.PcTryPoints {
+			if pt.TryIndex >= 0 && pt.ReturnVA > start && pt.ReturnVA < end {
 				return true
 			}
 		}

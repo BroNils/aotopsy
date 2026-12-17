@@ -224,6 +224,9 @@ func (e *emitter) extractLoopCondition(id int) string {
 	if lastInst.Op != OpBranch {
 		return ""
 	}
+	if _, isIdiom := e.idioms[id]; isIdiom {
+		return ""
+	}
 	// Build the condition expression
 	c, ok := e.buildCondition(lastInst)
 	if !ok || c.Pos == "" {

@@ -223,6 +223,89 @@ func isUnqualifiedWriteBarrierStub(leaf string) bool {
 	return false
 }
 
+// IsExactWriteBarrierStub reports whether name is an exact Dart VM write-barrier
+// stub (unqualified VM stub name or Thread-table _stub/_entry_point slot).
+// Unlike ClassifyStubRole, this never falls through to broad substring matching
+// on user-authored method names (e.g. Cache.ensureRemembered).
+func IsExactWriteBarrierStub(name string) bool {
+	if name == "" {
+		return false
+	}
+	trimmedName := stripStubNamePrefix(name)
+	qualifier, leaf := splitQualifiedStubName(trimmedName)
+	if qualifier == "" && isUnqualifiedWriteBarrierStub(strings.TrimSuffix(leaf, "Stub")) {
+		return true
+	}
+	if LooksLikeVMStubName(name) && classifyMundanePattern(name) == StubRoleWriteBarrier {
+		return true
+	}
+	return false
+}
+
+func stripStubNamePrefix(name string) string {
+	for _, prefix := range []string{"stub ", "_iso_stub_", "Stub_"} {
+		if rest, ok := strings.CutPrefix(name, prefix); ok {
+			return rest
+		}
+	}
+	return name
+}
+
+// ImplicitCheckErrorKind identifies the Dart VM compiler-implicit error thrown
+// by ThrowErrorSlowPathCode subclasses (flow_graph_compiler.cc, 2.10.0..3.13.0).
+type ImplicitCheckErrorKind int
+
+const (
+	ImplicitErrorNone  ImplicitCheckErrorKind = iota
+	ImplicitErrorRange                        // GenericCheckBoundInstr -> RangeErrorShared* / kRangeErrorRuntimeEntry
+	ImplicitErrorNull                         // CheckNullInstr -> Null{,Arg,Cast}ErrorShared* / k{,Argument}Null{,Cast}ErrorRuntimeEntry
+)
+
+// ClassifyImplicitErrorStub reports whether name is one of the exact Dart VM
+// shared slow-path stubs (VM_STUB_CODE_LIST in stub_code_list.h) or Thread-table
+// stub slots emitted exclusively by GenericCheckBoundInstr or CheckNullInstr.
+// User-authored `RangeError()` / `Throw()` calls return ImplicitErrorNone.
+func ClassifyImplicitErrorStub(name string) ImplicitCheckErrorKind {
+	if name == "" {
+		return ImplicitErrorNone
+	}
+	qualifier, leaf := splitQualifiedStubName(stripStubNamePrefix(name))
+	if qualifier != "" {
+		return ImplicitErrorNone
+	}
+	trimmed := strings.TrimSuffix(leaf, "Stub")
+	switch trimmed {
+	case "RangeErrorSharedWithFPURegs", "RangeErrorSharedWithoutFPURegs",
+		"range_error_shared_with_fpu_regs_stub", "range_error_shared_without_fpu_regs_stub",
+		"range_error_stub_with_fpu_regs_stub", "range_error_stub_without_fpu_regs_stub":
+		return ImplicitErrorRange
+	case "NullErrorSharedWithFPURegs", "NullErrorSharedWithoutFPURegs",
+		"NullArgErrorSharedWithFPURegs", "NullArgErrorSharedWithoutFPURegs",
+		"NullCastErrorSharedWithFPURegs", "NullCastErrorSharedWithoutFPURegs",
+		"null_error_shared_with_fpu_regs_stub", "null_error_shared_without_fpu_regs_stub",
+		"null_arg_error_shared_with_fpu_regs_stub", "null_arg_error_shared_without_fpu_regs_stub",
+		"null_cast_error_shared_with_fpu_regs_stub", "null_cast_error_shared_without_fpu_regs_stub",
+		"null_error_stub_with_fpu_regs_stub", "null_error_stub_without_fpu_regs_stub",
+		"null_arg_error_stub_with_fpu_regs_stub", "null_arg_error_stub_without_fpu_regs_stub",
+		"null_cast_error_stub_with_fpu_regs_stub", "null_cast_error_stub_without_fpu_regs_stub":
+		return ImplicitErrorNull
+	}
+	return ImplicitErrorNone
+}
+
+// ClassifyImplicitErrorRuntimeEntry maps a Dart runtime entry name (called via
+// ThrowErrorSlowPathCode when !UseSharedSlowPathStub) to its implicit check
+// error kind.
+func ClassifyImplicitErrorRuntimeEntry(entry string) ImplicitCheckErrorKind {
+	switch entry {
+	case "RangeError":
+		return ImplicitErrorRange
+	case "NullError", "ArgumentNullError", "NullCastError":
+		return ImplicitErrorNull
+	}
+	return ImplicitErrorNone
+}
+
 // classifyMundanePattern classifies names by the same patterns signal's
 // IsMundaneTHR used, but returns a structured role instead of a boolean.
 func classifyMundanePattern(name string) StubRole {

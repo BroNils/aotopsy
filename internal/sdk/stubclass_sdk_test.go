@@ -71,3 +71,48 @@ func TestStubClassifierRejectsUnsupportedVersion(t *testing.T) {
 		}
 	}
 }
+
+// TestImplicitErrorStubsMatchSDK verifies that all 8 shared ThrowErrorSlowPathCode
+// stubs (GenericCheckBoundInstr / CheckNullInstr) exist in VM_STUB_CODE_LIST
+// across every supported Dart SDK version (2.10.0..3.13.0) and match
+// ClassifyImplicitErrorStub.
+func TestImplicitErrorStubsMatchSDK(t *testing.T) {
+	sdktest.SkipIfNoSDKTools(t)
+
+	want := map[string]ImplicitCheckErrorKind{
+		"RangeErrorSharedWithFPURegs":       ImplicitErrorRange,
+		"RangeErrorSharedWithoutFPURegs":    ImplicitErrorRange,
+		"NullErrorSharedWithFPURegs":        ImplicitErrorNull,
+		"NullErrorSharedWithoutFPURegs":     ImplicitErrorNull,
+		"NullArgErrorSharedWithFPURegs":     ImplicitErrorNull,
+		"NullArgErrorSharedWithoutFPURegs":  ImplicitErrorNull,
+		"NullCastErrorSharedWithFPURegs":    ImplicitErrorNull,
+		"NullCastErrorSharedWithoutFPURegs": ImplicitErrorNull,
+	}
+
+	for _, version := range snapshot.SupportedVersions() {
+		version := version
+		t.Run(version, func(t *testing.T) {
+			src, err := sdktest.SDKFileAtTag("runtime/vm/stub_code_list.h", version)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, kind := range want {
+				if !strings.Contains(src, "V("+name+")") {
+					t.Errorf("SDK %s stub_code_list.h missing V(%s)", version, name)
+				}
+				if got := ClassifyImplicitErrorStub(name); got != kind {
+					t.Errorf("ClassifyImplicitErrorStub(%q) = %v, want %v", name, got, kind)
+				}
+				if got := ClassifyImplicitErrorStub(name + "Stub"); got != kind {
+					t.Errorf("ClassifyImplicitErrorStub(%q) = %v, want %v", name+"Stub", got, kind)
+				}
+			}
+			for _, nonStub := range []string{"RangeError", "RangeError.checkValueInInterval", "MyClass.NullErrorSharedWithoutFPURegs", "Throw"} {
+				if got := ClassifyImplicitErrorStub(nonStub); got != ImplicitErrorNone {
+					t.Errorf("ClassifyImplicitErrorStub(%q) = %v, want ImplicitErrorNone", nonStub, got)
+				}
+			}
+		})
+	}
+}

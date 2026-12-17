@@ -50,11 +50,16 @@ func (e *emitter) idiomPaths() map[int]idiomPath {
 			}
 		}
 	}
+	e.matchImplicitErrorChecks(out, skipped)
 	for a := range e.fir.Blocks {
 		if _, done := out[a]; done || !endsInTwoWayBranch(&e.fir.Blocks[a]) {
 			continue
 		}
 		if p, ok := e.smiTriangle(a); ok {
+			add(a, p)
+		} else if p, ok := e.inlineAllocDiamond(a); ok {
+			add(a, p)
+		} else if p, ok := e.writeBarrierTriangle(a); ok {
 			add(a, p)
 		} else if p, ok := euclidPath(e.fir, e.pool, a, skipped); ok {
 			add(a, p)

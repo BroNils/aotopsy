@@ -38,12 +38,15 @@ import (
 // saved holds the registers stored into a reservation by x64 PushRegisters
 // (`movups [rsp+off], xmm`), by offset.
 type stackEntry struct {
-	val    string // the pushed value's expression
-	reg    string // canonical register it was pushed from, "" for a non-register
-	bytes  int64
-	line   string // the statement rendered for the push, "" when none
-	opaque bool
-	saved  map[int64]stackEntry
+	val      string // the pushed value's expression
+	reg      string // canonical register it was pushed from, "" for a non-register
+	bytes    int64
+	line     string // the statement rendered for the push, "" when none
+	opaque   bool
+	regClass int
+	vmObj    vmObjKind
+	isBool   bool
+	saved    map[int64]stackEntry
 }
 
 type stackOpKind int
@@ -197,6 +200,9 @@ func applyStackOp(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine, h
 				e.val = operandExpr(fir, s, r)
 				if isRegisterToken(r) {
 					e.reg = canonReg(r)
+					e.regClass = s.RegClass[e.reg]
+					e.vmObj = s.VMObj[e.reg]
+					e.isBool = s.BoolRegs[e.reg]
 				}
 				e.line = fmt.Sprintf("push(%s);", e.val)
 				lines = append(lines, e.line)
@@ -213,6 +219,18 @@ func applyStackOp(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine, h
 			case isFrameLinkReg(fir, r):
 			case ok && !e.opaque:
 				s.setReg(r, e.val)
+				cr := canonReg(r)
+				if _, bound := s.Regs[cr]; bound {
+					if e.regClass > 0 {
+						s.RegClass[cr] = e.regClass
+					}
+					if e.vmObj != vmObjNone {
+						s.setVMObj(cr, e.vmObj)
+					}
+					if e.isBool {
+						s.setBoolReg(cr)
+					}
+				}
 				if e.line != "" {
 					s.Restored = append(s.Restored, e.line)
 				}
