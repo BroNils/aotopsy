@@ -1,8 +1,7 @@
 package decompiler
 
 import (
-	"fmt"
-	"strings"
+	"aotopsy/internal/decompiler/ir"
 )
 
 // Integer division's compiler-generated paths (F-013, F-021).
@@ -258,35 +257,36 @@ type euclidFixup struct {
 
 // value is `x % d`, read off the truncating remainder reg holds at the end of
 // A; when that is no longer spelled out (e.g. spilled), the fix-up itself.
-func (f *euclidFixup) value(fir *FuncIR, s *LiftState, reg string) string {
-	r := s.lookupReg(reg)
+func (f *euclidFixup) value(fir *FuncIR, s *LiftState, reg string) ir.Expr {
+	intVT := ir.ValType{Repr: ir.ReprInt64, NonNull: true}
+	boolVT := ir.ValType{Repr: ir.ReprBool, IsBool: true, NonNull: true}
+	r := s.lookupRegExpr(reg)
 	d := operandExpr(fir, s, f.divisor)
-	if x, rd, ok := remainderParts(r); ok && rd == d {
-		return fmt.Sprintf("(%s %% %s)", x, d)
+	if x, rd, ok := remainderParts(r); ok && ir.EqualValue(rd, d) {
+		return &ir.Binary{Op: ir.BinMod, L: x, R: d, ValType: intVT}
 	}
-	var fixed string
+	var fixed ir.Expr
 	switch f.sign {
 	case 1:
-		fixed = fmt.Sprintf("%s + %s", r, d)
+		fixed = &ir.Binary{Op: ir.BinAdd, L: r, R: d, ValType: intVT}
 	case -1:
-		fixed = fmt.Sprintf("%s - %s", r, d)
+		fixed = &ir.Binary{Op: ir.BinSub, L: r, R: d, ValType: intVT}
 	default:
-		fixed = fmt.Sprintf("(%s < 0 ? %s - %s : %s + %s)", d, r, d, r, d)
+		fixed = &ir.Ternary{
+			Cond:    &ir.Binary{Op: ir.BinLt, L: d, R: ir.IntConst(0), ValType: boolVT},
+			Then:    &ir.Binary{Op: ir.BinSub, L: r, R: d, ValType: intVT},
+			Else:    &ir.Binary{Op: ir.BinAdd, L: r, R: d, ValType: intVT},
+			ValType: intVT,
+		}
 	}
-	return fmt.Sprintf("(%s < 0 ? %s : %s)", r, fixed, r)
+	return &ir.Ternary{
+		Cond:    &ir.Binary{Op: ir.BinLt, L: r, R: ir.IntConst(0), ValType: boolVT},
+		Then:    fixed,
+		Else:    r,
+		ValType: intVT,
+	}
 }
 
-// euclidPath matches the fix-up after a remainder:
-//
-//	arm64 Int64:  cmp r, xzr; b.lt fix  ...  fix: add|sub r, r, d  (sign known)
-//	              or cmp d, xzr; sub t, r, d; add r, r, d; csel r, t, r, lt
-//	              ; b done
-//	x64 Int64:    test rdx, rdx; jl fix  ...  fix: add|sub rdx, d (sign known)
-//	              or test d, d; jl s; add rdx, d; jmp done; s: sub rdx, d; jmp done
-//	x64 constant: sub rax, rdx; jge pos; add|sub rax, TMP(=d); pos:
-//
-// A skips the fix-up exactly when the register is >= 0, and the register
-// holds a truncating remainder by d along the straight-line run into A.
 func euclidPath(fir *FuncIR, pool PoolLookup, a int, skipped map[int]bool) (idiomPath, bool) {
 	blk := &fir.Blocks[a]
 	reg, ok := testsSignOf(blk)
@@ -311,11 +311,11 @@ func euclidPath(fir *FuncIR, pool PoolLookup, a int, skipped map[int]bool) (idio
 		return idiomPath{}, false
 	}
 	st := chainState(fir, pool, a, skipped)
-	_, d, ok := remainderParts(st.lookupReg(reg))
-	if !ok || operandExpr(fir, st, fix.divisor) != d {
+	_, d, ok := remainderParts(st.lookupRegExpr(reg))
+	if !ok || !ir.EqualValue(operandExpr(fir, st, fix.divisor), d) {
 		return idiomPath{}, false
 	}
-	if v, isConst := parseImm(d); isConst && (v == 0 || (fix.sign == 1 && v < 0) || (fix.sign == -1 && v > 0)) {
+	if v, isConst := ir.IntValOf(d); isConst && (v == 0 || (fix.sign == 1 && v < 0) || (fix.sign == -1 && v > 0)) {
 		return idiomPath{}, false
 	}
 	return idiomPath{fast: j, skip: skip, reg: reg, mod: &fix}, true
@@ -475,55 +475,28 @@ func chainState(fir *FuncIR, pool PoolLookup, a int, skipped map[int]bool) *Lift
 	return s
 }
 
-// remainderParts splits a truncating remainder as the lifters spell it: arm64
-// MSUB of an SDIV and x64 idiv (`x.remainder(d)`), x64 a constant divisor's
-// quotient multiplied back (`(x - ((x ~/ d) * d))`, magicdiv.go).
-func remainderParts(v string) (x, d string, ok bool) {
-	if open, ok := lastParenGroup(v); ok {
-		if x, isRem := strings.CutSuffix(v[:open], ".remainder"); isRem && x != "" {
-			return x, v[open+1 : len(v)-1], true
+// remainderParts splits a truncating remainder AST: arm64 MSUB/SDIV or x64 IDIV
+// (`BinRem(x, d)`), or x64 constant-divisor `x - ((x ~/ d) * d)`.
+func remainderParts(v ir.Expr) (x, d ir.Expr, ok bool) {
+	b, okB := v.(*ir.Binary)
+	if !okB {
+		return nil, nil, false
+	}
+	if b.Op == ir.BinRem {
+		return b.L, b.R, true
+	}
+	if b.Op == ir.BinSub {
+		mul, okM := b.R.(*ir.Binary)
+		if !okM || mul.Op != ir.BinMul {
+			return nil, nil, false
+		}
+		div, okD := mul.L.(*ir.Binary)
+		if !okD || div.Op != ir.BinTruncDiv {
+			return nil, nil, false
+		}
+		if ir.EqualValue(div.L, b.L) && ir.EqualValue(div.R, mul.R) {
+			return b.L, mul.R, true
 		}
 	}
-	inner, ok := strings.CutPrefix(v, "(")
-	if !ok {
-		return "", "", false
-	}
-	if inner, ok = strings.CutSuffix(inner, ")"); !ok {
-		return "", "", false
-	}
-	for from := 0; ; {
-		i := strings.Index(inner[from:], " - ((")
-		if i < 0 {
-			return "", "", false
-		}
-		i += from
-		x := inner[:i]
-		if rest, ok := strings.CutPrefix(inner[i+5:], x+" ~/ "); ok && x != "" && len(rest) > 5 && (len(rest)-5)%2 == 0 {
-			d := rest[:(len(rest)-5)/2]
-			if rest == d+") * "+d+")" {
-				return x, d, true
-			}
-		}
-		from = i + 1
-	}
-}
-
-// lastParenGroup returns the index of the `(` matching v's final `)`.
-func lastParenGroup(v string) (int, bool) {
-	if !strings.HasSuffix(v, ")") {
-		return 0, false
-	}
-	depth := 0
-	for i := len(v) - 1; i >= 0; i-- {
-		switch v[i] {
-		case ')':
-			depth++
-		case '(':
-			depth--
-			if depth == 0 {
-				return i, true
-			}
-		}
-	}
-	return 0, false
+	return nil, nil, false
 }

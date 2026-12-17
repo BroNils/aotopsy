@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/strutil"
 )
@@ -224,14 +225,12 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		case OpLoadPool:
 			e.emitLoadPool(ins)
 		case OpReturn:
-			// P3-feasible-3: Emit bare "return;" if the return register
-			// holds a void-call result or is empty/uninitialized.
 			retVal := ""
-			if full, ok := e.state.Regs[canonReg(e.fir.ReturnReg)]; ok {
-				retVal = readRegView(e.fir.ReturnReg, full)
+			rrKey := canonReg(e.fir.ReturnReg)
+			if full, ok := e.state.Regs[rrKey]; ok && isTrackedValue(rrKey, full) && !isInternalSentinel(full) {
+				retVal = ir.Render(readRegViewExpr(e.fir.ReturnReg, full))
 			}
 			if e.fir.ReturnsPair {
-				// An unboxed record: both fields are returned (F-034).
 				e.emit(indent, "return (%s, %s);", e.state.lookupReg(e.fir.ReturnReg), e.state.lookupReg(e.fir.SecondReturnReg))
 			} else if retVal = e.returnValue(retVal); retVal == "" {
 				e.emit(indent, "return;")
@@ -561,10 +560,9 @@ func (e *emitter) emitBranch(blk *Block, ins Instr, indent, depth int) {
 			fallID = s.BlockID
 		}
 	}
-	// A compiler-generated path (idiompath.go).
 	if p, isIdiom := e.idioms[blk.ID]; isIdiom {
 		if p.reg != "" {
-			e.state.setReg(p.reg, idiomValue(e.fir, e.state, p))
+			e.state.setRegFull(p.reg, idiomValue(e.fir, e.state, p))
 		}
 		e.markElidedSlowPath(takenID, fallID, p.fast)
 		for _, s := range p.skip {
@@ -785,50 +783,54 @@ func (e *emitter) markElidedSlowPath(takenID, fallID, normalID int) {
 // buildCondition renders a branch's condition against the live state, both as
 // the exact taken condition and its exact negation.
 func (e *emitter) buildCondition(ins Instr) (Condition, bool) {
+	boolVT := ir.ValType{Repr: ir.ReprBool, IsBool: true, NonNull: true}
+	intVT := ir.ValType{Repr: ir.ReprInt64, NonNull: true}
 	switch ins.CondKind {
 	case "cmp":
 		c, ok := flagCondition(e.fir.CompressedPointers, e.state, ins.CondCode)
 		if ok {
-			c.Pos = annotateClassIDCondition(e.fir, e.state.CmpIsClassID, c.Pos)
-			c.Neg = annotateClassIDCondition(e.fir, e.state.CmpIsClassID, c.Neg)
+			c.Pos = annotateClassIDCondition(e.fir, e.state.Cmp.IsClassID, c.PosExpr, c.Pos)
+			c.Neg = annotateClassIDCondition(e.fir, e.state.Cmp.IsClassID, c.NegExpr, c.Neg)
 		}
 		return c, ok
 	case "eqz", "nez":
-		v := e.state.lookupReg(ins.CondReg)
-		c := plainCond(v+" == 0", v+" != 0")
+		v := e.state.lookupRegExpr(ins.CondReg)
+		pos := &ir.Binary{Op: ir.BinEq, L: v, R: ir.IntConst(0), ValType: boolVT}
+		neg := &ir.Binary{Op: ir.BinNe, L: v, R: ir.IntConst(0), ValType: boolVT}
+		c := condFromIR(ir.PlainCond(pos, neg))
 		if ins.CondKind == "nez" {
 			c.Pos, c.Neg = c.Neg, c.Pos
+			c.PosExpr, c.NegExpr = c.NegExpr, c.PosExpr
 		}
 		return c, true
 	case "bittest0", "bittest1":
 		if boolBit, ok := sdk.BoolValueBitPosition(e.fir.DartVersion); ok && ins.CondBit == boolBit && e.state.isBoolReg(ins.CondReg) {
-			// FlowGraphCompiler::EmitBoolTest (pointer_tagging.h):
-			// bit 4 == 0 => true, bit 4 == 1 => false.
-			v := e.state.lookupReg(canonReg(ins.CondReg))
-			c := plainCond(v, negateBoolExpr(v))
+			v := e.state.lookupRegExpr(canonReg(ins.CondReg))
+			c := condFromIR(ir.PlainCond(v, ir.NegateBool(v)))
 			if ins.CondKind == "bittest1" {
 				c.Pos, c.Neg = c.Neg, c.Pos
+				c.PosExpr, c.NegExpr = c.NegExpr, c.PosExpr
 			}
 			return c, true
 		}
-		v := e.state.lookupReg(ins.CondReg)
-		// Bit k in [0, 31] of a 32-bit view (`wN`) is identical to bit k of
-		// the full 64-bit register (`xN`), so `((x & 0xffffffff) >> k) & 1`
-		// is always redundant noise (e.g. `tbz w0, #0` Smi tag checks).
+		v := e.state.lookupRegExpr(ins.CondReg)
 		if vView, ok := gprView(ins.CondReg); ok && vView.shift == 0 && ins.CondBit >= 0 && ins.CondBit < int(vView.width) {
-			v = e.state.lookupReg(canonReg(ins.CondReg))
+			v = e.state.lookupRegExpr(canonReg(ins.CondReg))
 		}
-		var c Condition
+		var pos, neg ir.Expr
 		if ins.CondBit == 63 && cmpBitWidthFromOperand(ins.CondReg) == 64 {
-			// TBZ/TBNZ on bit 63 of an X register is the SDK's compare-with-zero
-			// for `x >= 0` / `x < 0` (CanGenerateCbzTbz in il_arm64.cc), and a
-			// Smi keeps the sign of its value in the same bit.
-			c = plainCond(v+" >= 0", v+" < 0")
+			pos = &ir.Binary{Op: ir.BinGe, L: v, R: ir.IntConst(0), ValType: boolVT}
+			neg = &ir.Binary{Op: ir.BinLt, L: v, R: ir.IntConst(0), ValType: boolVT}
 		} else {
-			c = plainCond(fmt.Sprintf("((%s >> %d) & 1) == 0", v, ins.CondBit), fmt.Sprintf("((%s >> %d) & 1) != 0", v, ins.CondBit))
+			shifted := &ir.Binary{Op: ir.BinShr, L: v, R: ir.IntConst(int64(ins.CondBit)), ValType: intVT}
+			bit := &ir.Binary{Op: ir.BinBitAnd, L: shifted, R: ir.IntConst(1), ValType: intVT}
+			pos = &ir.Binary{Op: ir.BinEq, L: bit, R: ir.IntConst(0), ValType: boolVT}
+			neg = &ir.Binary{Op: ir.BinNe, L: bit, R: ir.IntConst(0), ValType: boolVT}
 		}
+		c := condFromIR(ir.PlainCond(pos, neg))
 		if ins.CondKind == "bittest1" {
 			c.Pos, c.Neg = c.Neg, c.Pos
+			c.PosExpr, c.NegExpr = c.NegExpr, c.PosExpr
 		}
 		return c, true
 	}

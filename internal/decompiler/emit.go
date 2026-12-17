@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/decompiler/stmt"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/strutil"
@@ -354,19 +355,23 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		}
 		argList[i] = fmt.Sprintf("%s %s", typeName, paramName)
 		if ri >= 0 && ri < len(fir.ArgRegs) {
-			e.state.setReg(fir.ArgRegs[ri], paramName)
-			if paramIsNonNullBool(fir, i, effectiveParamTypes[i]) {
-				e.state.setBoolReg(fir.ArgRegs[ri])
+			var vt ir.ValType
+			if cid := e.state.regClassAt(fir.ArgRegs[ri]); cid > 0 {
+				vt.ClassID = cid
+				vt.Repr = ir.ReprTaggedPtr
 			}
+			if paramIsNonNullBool(fir, i, effectiveParamTypes[i]) {
+				vt.IsBool = true
+				vt.Repr = ir.ReprBool
+				vt.NonNull = true
+			}
+			e.state.setRegFull(fir.ArgRegs[ri], ir.ParamVar(paramName, vt))
 			if e.entryParams == nil {
 				e.entryParams = map[string]string{}
 			}
 			e.entryParams[canonReg(fir.ArgRegs[ri])] = paramName
 		}
 	}
-	// Stack-passed parameters (F-005): Dart <= 3.3.0 passes all arguments on
-	// the stack, and Dart >= 3.4.3 still uses the stack for closures, generics,
-	// dispatchers, forwarders, tear-offs, and register-CC overflow args.
 	prevStackBase, prevStackSlots := fir.stackParamBase, fir.stackParamSlots
 	prevBoolStackSlots := fir.boolStackSlots
 	prevRecvSlot, prevHasRecvSlot := fir.receiverStackSlot, fir.hasReceiverStackSlot
@@ -387,12 +392,12 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		fir.hasClosureParamSlot = false
 		if (fir.IsClosure || fir.IsTearOff) && len(argRegIdx) == 0 &&
 			fir.KnownFixedParams > 0 && len(spParams) == fir.KnownFixedParams {
-			cloKind := vmObjSelfClosure
+			cloKind := ir.VMObjSelfClosure
 			if fir.IsTearOff {
-				cloKind = vmObjTearOff
+				cloKind = ir.VMObjTearOff
 			}
 			if spBase == fir.FrameReg {
-				e.state.setVMObj(localName(spParams[0].Off), cloKind)
+				e.state.setRegFull(localName(spParams[0].Off), ir.ParamVar(spParams[0].Name, ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: cloKind, NonNull: true}))
 			} else {
 				fir.closureParamSlot = spParams[0].Off
 				fir.hasClosureParamSlot = true
@@ -405,9 +410,12 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 			}
 			if sp.IsBool {
 				if spBase == fir.FrameReg {
-					// Framed stack params live in LiftState.BoolRegs so stores
-					// overwriting the slot and multi-pred joins invalidate them.
-					e.state.setBoolReg(localName(sp.Off))
+					slotKey := localName(sp.Off)
+					if cur := e.state.Regs[slotKey]; cur != nil {
+						e.state.setBoolReg(slotKey)
+					} else {
+						e.state.setRegFull(slotKey, ir.ParamVar(sp.Name, ir.ValType{Repr: ir.ReprBool, IsBool: true, NonNull: true}))
+					}
 				} else {
 					if fir.boolStackSlots == nil {
 						fir.boolStackSlots = make(map[int64]bool)
@@ -419,24 +427,10 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 			effectiveParamTypes = append(effectiveParamTypes, sp.TypeName)
 		}
 	}
-	// FPU argument registers are deliberately not seeded. Dart's register CC
-	// chooses GPR vs FPU from per-parameter Representation; a bank index alone
-	// does not identify the corresponding source parameter, and `fpargN` would be
-	// an undeclared pseudo-parameter in otherwise-Dart output. See ssa.go.
-	// Type-testing stubs are entered with the TypeTestABI registers already
-	// holding their operands; see seedTypeTestABI.
 	seedTypeTestABI(fir, e.state)
 
-	// Join variables first: the fixpoint below binds them at their blocks, so
-	// the values it propagates downstream name the variable rather than one
-	// predecessor's definition.
-	// Idiom paths hold the fast path's value or are checks the operator
-	// implies (idiompath.go): the walk skips them and no join treats them as a
-	// second definition.
 	e.idioms = e.idiomPaths()
 	e.idiomSkip = idiomSkipSet(e.idioms)
-	// Map blocks to their innermost try index after idioms are identified so
-	// backward try propagation skips idiom slow-path successors (trycatch.go).
 	e.buildBlockTryIndex()
 	if e.blockTryRegion != nil {
 		e.tryMarked = make(map[int]bool, len(e.blockTryRegion))
@@ -446,10 +440,7 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		e.handlerBlocks = make(map[int]bool)
 	}
 	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, e.idiomSkip)
-	// Pre-emission reaching-definition fixpoint: correct value state at each
-	// block entry regardless of the recursive walk's path (ssa.go). It starts
-	// from the parameters the signature declares, as the walk does.
-	entryStates, fixpointConverged := runFixpoint(fir, e.symbols, pool, e.entryParams, e.state.BoolRegs, e.state.VMObj, e.joinPhis, e.idioms)
+	entryStates, fixpointConverged := runFixpoint(fir, e.symbols, pool, e.state.Regs, e.joinPhis, e.idioms)
 	if fixpointConverged {
 		e.blockEntryState = entryStates
 	}
@@ -530,22 +521,23 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		e.lines = append(e.lines, "  // reaching-definition fixpoint did not converge; SSA enrichment disabled")
 		e.stats.UnresolvedCF++
 	}
-	e.state.setReg(fir.ThreadReg, sdk.SymTHR)
-	e.state.setReg(fir.PoolReg, sdk.SymPP)
-	// SPREG and the versioned ARM64 heap/GC pinned registers have fixed VM
-	// meanings. Seeding them by name keeps stack addresses, pointer
-	// decompression, and write-barrier math from leaking raw register tokens.
+	if fir.ThreadReg != "" {
+		e.state.setRegFull(fir.ThreadReg, ir.PinnedVar(sdk.SymTHR, ir.ValType{VMKind: ir.VMObjThread}))
+	}
+	if fir.PoolReg != "" {
+		e.state.setRegFull(fir.PoolReg, ir.PinnedVar(sdk.SymPP, ir.ValType{}))
+	}
 	if fir.StackReg != "" {
-		e.state.setReg(fir.StackReg, sdk.SymSP)
+		e.state.setRegFull(fir.StackReg, ir.PinnedVar(sdk.SymSP, ir.ValType{}))
 	}
 	if fir.HeapBitsReg != "" {
-		e.state.setReg(fir.HeapBitsReg, sdk.SymHeapBits)
+		e.state.setRegFull(fir.HeapBitsReg, ir.PinnedVar(sdk.SymHeapBits, ir.ValType{}))
 	}
 	if fir.HeapBaseReg != "" {
-		e.state.setReg(fir.HeapBaseReg, sdk.SymHeapBase)
+		e.state.setRegFull(fir.HeapBaseReg, ir.PinnedVar(sdk.SymHeapBase, ir.ValType{}))
 	}
 	if fir.BarrierMaskReg != "" {
-		e.state.setReg(fir.BarrierMaskReg, sdk.SymBarrierMask)
+		e.state.setRegFull(fir.BarrierMaskReg, ir.PinnedVar(sdk.SymBarrierMask, ir.ValType{}))
 	}
 
 	// Async/async* is a source-level modifier recovered from suspendable runtime
@@ -691,11 +683,6 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// can appear dozens of times in one function; naming it once is a large, safe
 	// size reduction (constants have no CSE-invariance hazard).
 	source = hoistStringLiterals(source)
-	// Expression simplification (algebraic identities)
-	source = simplifyExpressions(source)
-	// A1: Local variable type inference — consolidated pass that combines
-	// IR-level hints (from typetrack KnownClass) with heuristic text-based
-	// inference from ParamTypeNames. One split + one join instead of two.
 	source = localTypeInference(source, effectiveParamTypes, fir.LocalTypeHints)
 	// For-loop recovery, guard merging and null-check annotation now run
 	// inside compactLines, on the statement tree -- see stmt_loops.go, which
@@ -810,14 +797,12 @@ func (e *emitter) returnValue(intVal string) string {
 		return intVal
 	}
 	if e.fir.FpuReturnReg != "" {
-		full, tracked := e.state.Regs[canonReg(e.fir.FpuReturnReg)]
-		if !tracked {
+		fpuKey := canonReg(e.fir.FpuReturnReg)
+		full, tracked := e.state.Regs[fpuKey]
+		if !tracked || !isTrackedValue(fpuKey, full) || isInternalSentinel(full) {
 			return ""
 		}
-		fp := readRegView(e.fir.FpuReturnReg, full)
-		// Entry no longer seeds FPU registers (nothing produces "fparg0"), so an
-		// untracked register is already handled above and any tracked value is a
-		// computed one.
+		fp := ir.Render(readRegViewExpr(e.fir.FpuReturnReg, full))
 		if usableReturnValue(fp) && fp != e.fir.FpuReturnReg {
 			return fp
 		}

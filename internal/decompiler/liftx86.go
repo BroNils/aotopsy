@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/arch/x86/x86asm"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/sdk"
 )
@@ -552,17 +553,17 @@ func x86CondRegBitFromTest(prev *x86.Decoded, jccOp x86asm.Op) (string, int) {
 // Returns (line, hasLine, handled=true) if the mnemonic was consumed,
 // (handled=false) if it should fall through to the shared/ARM64 cases.
 func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line string, hasLine, handled bool) {
+	intVT := ir.ValType{Repr: ir.ReprInt64, NonNull: true}
 	switch mnemonic {
 	case "movzxb", "movzxw":
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
-			// The zero-extended 8/16-bit value fits any 32/64-bit destination.
 			if v, ok := gprView(dst); ok && v.zeroExtendWrite {
 				dst = canonReg(dst)
 			}
 			if mnemonic == "movzxw" {
 				if obj, ok := halfwordClassIDLoad(fir, s, ops[1]); ok {
-					s.setReg(dst, fmt.Sprintf("classId(%s)", obj))
+					s.setRegFull(dst, ir.NewClassID(obj))
 					return "", false, true
 				}
 			}
@@ -570,9 +571,6 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 		}
 		return "", false, true
 	case "movsxd", "movsxb", "movsxw":
-		// Sign extension of a 32/8/16-bit source: int.toSigned. A memory source
-		// already has its declared width (as for ARM64 LDRSW), so only a
-		// register source is converted.
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
 			src := operandExpr(fir, s, ops[1])
@@ -586,65 +584,50 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 		return "", false, true
 	case "imul", "mul":
 		if len(ops) != 1 {
-			return "", false, false // two/three-operand IMUL: an ordinary product
+			return "", false, false
 		}
-		// One-operand form: RDX:RAX = RAX * src. With RAX a constant this is
-		// the magic multiplication of a division by a constant (magicdiv.go);
-		// the low half is the wrapping product Dart's `*` computes.
 		x := operandExpr(fir, s, ops[0])
-		if m, ok := parseImm(s.lookupReg("rax")); ok && mnemonic == "imul" && regBits(ops[0]) == 64 {
-			s.setReg("rdx", mulHighExpr(x, m))
-			s.setReg("rax", fmt.Sprintf("(%s * %d)", x, m))
+		if m, ok := ir.IntValOf(s.lookupRegExpr("rax")); ok && mnemonic == "imul" && regBits(ops[0]) == 64 {
+			s.setReg("rdx", &ir.Binary{Op: ir.BinMulHigh64, L: x, R: ir.IntConst(m), ValType: intVT})
+			s.setReg("rax", ir.Simplify(&ir.Binary{Op: ir.BinMul, L: x, R: ir.IntConst(m), ValType: intVT}))
 			return "", false, true
 		}
 		s.clobberReg("rax")
 		s.clobberReg("rdx")
 		return "", false, true
 	case "cqo", "cdq":
-		// RDX:RAX (EDX:EAX) = sign extension of RAX (EAX): the dividend set-up
-		// the SDK emits before every IDIV (EmitInt64ModTruncDiv,
-		// BinarySmiOp `~/`/`%`, il_x64.cc).
 		ax, dx, bits := "rax", "rdx", int64(64)
 		if mnemonic == "cdq" {
 			ax, dx, bits = "eax", "edx", 32
 		}
-		v := s.lookupReg(ax)
-		sign := fmt.Sprintf("(%s >> %d)", signExtendExpr(v, bits), bits-1)
+		v := s.lookupRegExpr(ax)
+		sign := ir.Simplify(&ir.Binary{Op: ir.BinShr, L: signExtendExpr(v, bits), R: ir.IntConst(bits - 1), ValType: intVT})
 		s.setReg(dx, sign)
-		s.DivDividend = [2]string{v, s.lookupReg(dx)}
+		s.DivDividend = [2]ir.Expr{v, s.lookupRegExpr(dx)}
 		return "", false, true
 	case "idiv":
-		// Signed RDX:RAX / src -> RAX quotient, RDX remainder. Only lifted when
-		// RDX still holds the sign extension of RAX from CQO/CDQ, which makes the
-		// dividend just RAX: then it is Dart `~/` and int.remainder (truncating,
-		// like IDIV). Anything else is not a Dart operation and is dropped.
 		if len(ops) == 1 {
 			src := operandExpr(fir, s, ops[0])
 			ax, dx, bits := "rax", "rdx", int64(64)
 			if regBits(ops[0]) == 32 {
 				ax, dx, bits = "eax", "edx", 32
 			}
-			v := s.lookupReg(ax)
-			if s.DivDividend != [2]string{v, s.lookupReg(dx)} {
+			v := s.lookupRegExpr(ax)
+			if !ir.EqualValue(s.DivDividend[0], v) || !ir.EqualValue(s.DivDividend[1], s.lookupRegExpr(dx)) {
 				s.clobberReg(ax)
 				s.clobberReg(dx)
 				return "", false, true
 			}
 			a, d := signExtendExpr(v, bits), signExtendExpr(src, bits)
-			s.setReg(ax, fmt.Sprintf("(%s ~/ %s)", a, d))
-			s.setReg(dx, fmt.Sprintf("%s.remainder(%s)", receiver(a), d))
-			s.DivDividend = [2]string{}
+			s.setReg(ax, &ir.Binary{Op: ir.BinTruncDiv, L: a, R: d, ValType: intVT})
+			s.setReg(dx, &ir.Binary{Op: ir.BinRem, L: a, R: d, ValType: intVT})
+			s.DivDividend = [2]ir.Expr{}
 		}
 		return "", false, true
 	case "xchg":
-		// The register-register swap the SDK's parallel move emits to break a
-		// cycle (ParallelMoveEmitter::EmitSwap, flow_graph_compiler_x64.cc:
-		// `xchgq(destination.reg(), source.reg())`). Stack-slot swaps are
-		// emitted as moves through TMP (Exchange), so a memory operand is not
-		// a parallel move and is dropped.
 		if len(ops) == 2 && !parseOperand(ops[0]).isMem && !parseOperand(ops[1]).isMem {
 			a, b := strings.ToLower(ops[0]), strings.ToLower(ops[1])
-			va, vb := s.lookupReg(a), s.lookupReg(b)
+			va, vb := s.lookupRegExpr(a), s.lookupRegExpr(b)
 			s.setReg(a, vb)
 			s.setReg(b, va)
 			return "", false, true
@@ -655,28 +638,15 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 			}
 		}
 		return "", false, true
-		// push/pop are the stack model's (stackmodel.go).
-		//
-		// SIMD&FP mnemonics are handled by applyFloat, shared with ARM64.
-		//
-		// The `movsd`/`movss` case that used to live here never fired:
-		// x86asm spells the SSE form MOVSD_XMM (bare MOVSD is the string
-		// instruction), so 11,875 of them on the 3.12.2 x64 sample fell
-		// through to raw text with a handler sitting right there.
 	}
 
 	if strings.HasPrefix(mnemonic, "cmov") {
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
 			src := operandExpr(fir, s, ops[1])
-			dstVal := s.lookupReg(dst)
-			bothBool := ((isRegisterToken(ops[1]) && s.isBoolReg(ops[1])) || isBoolLiteral(src)) &&
-				(s.isBoolReg(dst) || isBoolLiteral(dstVal))
+			dstVal := s.lookupRegExpr(dst)
 			suf := strings.TrimPrefix(mnemonic, "cmov")
 			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, x86CondCodeFromSuffix(suf), suf, src, dstVal))
-			if bothBool {
-				s.setBoolReg(dst)
-			}
 		}
 		return "", false, true
 	}
@@ -685,7 +655,7 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 		if len(ops) >= 1 {
 			dst := strings.ToLower(ops[0])
 			suf := strings.TrimPrefix(mnemonic, "set")
-			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, x86CondCodeFromSuffix(suf), suf, "1", "0"))
+			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, x86CondCodeFromSuffix(suf), suf, ir.IntConst(1), ir.IntConst(0)))
 		}
 		return "", false, true
 	}

@@ -5,13 +5,14 @@ import (
 	"strings"
 	"testing"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 )
 
 func newLiftStateWith(regs map[string]string) *LiftState {
-	s := &LiftState{Regs: map[string]string{}, Locals: map[int64]string{}, RegClass: map[string]int{}}
+	s := newLiftState("")
 	for k, v := range regs {
-		s.Regs[k] = v
+		s.Regs[k] = ir.RawExpr(v, ir.PrecSelector, ir.ValType{})
 	}
 	return s
 }
@@ -23,14 +24,14 @@ func TestJoinStatesAgreement(t *testing.T) {
 		newLiftStateWith(map[string]string{"x8": "0", "x9": "arg1.f3", "x10": "pathA"}),
 		newLiftStateWith(map[string]string{"x8": "0", "x9": "arg1.f3", "x10": "pathB"}),
 	})
-	if got.Regs["x8"] != "0" {
-		t.Errorf("x8 = %q, want 0 (agreed)", got.Regs["x8"])
+	if ir.Render(got.Regs["x8"]) != "0" {
+		t.Errorf("x8 = %q, want 0 (agreed)", ir.Render(got.Regs["x8"]))
 	}
-	if got.Regs["x9"] != "arg1.f3" {
-		t.Errorf("x9 = %q, want arg1.f3 (agreed)", got.Regs["x9"])
+	if ir.Render(got.Regs["x9"]) != "arg1.f3" {
+		t.Errorf("x9 = %q, want arg1.f3 (agreed)", ir.Render(got.Regs["x9"]))
 	}
-	if v, ok := got.Regs["x10"]; ok {
-		t.Errorf("x10 survived join despite disagreement: %q", v)
+	if v, ok := got.Regs["x10"]; ok && isTrackedValue("x10", v) {
+		t.Errorf("x10 survived join despite disagreement: %q", ir.Render(v))
 	}
 }
 
@@ -40,26 +41,25 @@ func TestJoinStatesMissingInOnePred(t *testing.T) {
 		newLiftStateWith(map[string]string{"x8": "0"}),
 		newLiftStateWith(map[string]string{}),
 	})
-	if v, ok := got.Regs["x8"]; ok {
-		t.Errorf("x8 survived join despite being unknown in one pred: %q", v)
+	if v, ok := got.Regs["x8"]; ok && isTrackedValue("x8", v) {
+		t.Errorf("x8 survived join despite being unknown in one pred: %q", ir.Render(v))
 	}
 }
 
 func TestJoinStatesRequiresComparisonWidthAgreement(t *testing.T) {
 	a := newLiftStateWith(nil)
 	b := newLiftStateWith(nil)
-	a.HasCmp, b.HasCmp = true, true
-	a.LastCmp, b.LastCmp = [2]string{"a", "b"}, [2]string{"a", "b"}
-	a.CmpBits, b.CmpBits = 32, 64
+	a.Cmp = ir.CmpState{Valid: true, LHS: ir.TempVar("a", ir.ValType{}), RHS: ir.TempVar("b", ir.ValType{}), Bits: 32, Kind: ir.CmpInt}
+	b.Cmp = ir.CmpState{Valid: true, LHS: ir.TempVar("a", ir.ValType{}), RHS: ir.TempVar("b", ir.ValType{}), Bits: 64, Kind: ir.CmpInt}
 	got := joinStates([]*LiftState{a, b})
-	if got.HasCmp || got.CmpBits != 0 {
-		t.Fatalf("comparison with disagreeing operand widths survived join: %+v", got)
+	if got.Cmp.Valid || got.Cmp.Bits != 0 {
+		t.Fatalf("comparison with disagreeing operand widths survived join: %+v", got.Cmp)
 	}
 
-	b.CmpBits = 32
+	b.Cmp.Bits = 32
 	got = joinStates([]*LiftState{a, b})
-	if !got.HasCmp || got.CmpBits != 32 {
-		t.Fatalf("matching comparison width was not preserved: has=%v bits=%d", got.HasCmp, got.CmpBits)
+	if !got.Cmp.Valid || got.Cmp.Bits != 32 {
+		t.Fatalf("matching comparison width was not preserved: has=%v bits=%d", got.Cmp.Valid, got.Cmp.Bits)
 	}
 }
 
@@ -72,14 +72,15 @@ func TestFixpointDoesNotSeedEntryArgsIntoPredecessorlessOrphan(t *testing.T) {
 	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{{Op: OpOther, Src: "mov x9, x1"}}})
 	fir.addBlock(Block{ID: 1, StartVA: 0x1010, Instrs: []Instr{{Op: OpReturn, Src: "ret"}}})
 	fir.ComputePreds()
-	entry, ok := runFixpoint(fir, nil, nil, map[string]string{"x1": "arg0"}, nil, nil, nil, nil)
+	entryRegs := map[string]ir.Expr{"x1": ir.ParamVar("arg0", ir.ValType{})}
+	entry, ok := runFixpoint(fir, nil, nil, entryRegs, nil, nil)
 	if !ok {
 		t.Fatal("fixpoint unexpectedly failed to converge")
 	}
 	if got := entry[1].lookupReg("x1"); got != "arg0" {
 		t.Fatalf("real entry arg = %q, want arg0", got)
 	}
-	if _, exists := entry[0].Regs[canonReg("x1")]; exists {
+	if v, exists := entry[0].Regs[canonReg("x1")]; exists && isTrackedValue(canonReg("x1"), v) {
 		t.Fatalf("predecessorless orphan inherited entry argument: %+v", entry[0].Regs)
 	}
 	if got := entry[0].lookupReg("x26"); got != sdk.SymTHR {
@@ -119,20 +120,20 @@ func TestMergeJoinNeverFabricatesDivergentBranchValue(t *testing.T) {
 	pre := newLiftStateWith(map[string]string{"x0": "before"})
 	taken := pre.Clone()
 	fall := pre.Clone()
-	taken.setReg("x0", "taken")
+	taken.setReg("x0", ir.TempVar("taken", ir.ValType{}))
 	got := pre.MergeJoin(taken, fall)
-	if v, ok := got.Regs["x0"]; ok {
-		t.Fatalf("divergent branch resurrected/fabricated x0=%q", v)
+	if v, ok := got.Regs["x0"]; ok && isTrackedValue("x0", v) {
+		t.Fatalf("divergent branch resurrected/fabricated x0=%q", ir.Render(v))
 	}
 
 	pre = newLiftStateWith(nil)
 	taken = pre.Clone()
 	fall = pre.Clone()
-	taken.setReg("x1", "A")
-	fall.setReg("x1", "B")
+	taken.setReg("x1", ir.TempVar("A", ir.ValType{}))
+	fall.setReg("x1", ir.TempVar("B", ir.ValType{}))
 	got = pre.MergeJoin(taken, fall)
-	if v, ok := got.Regs["x1"]; ok {
-		t.Fatalf("divergent new values chose one path arbitrarily: %q", v)
+	if v, ok := got.Regs["x1"]; ok && isTrackedValue("x1", v) {
+		t.Fatalf("divergent new values chose one path arbitrarily: %q", ir.Render(v))
 	}
 }
 
@@ -142,13 +143,12 @@ func TestLiftStateEqualityIncludesClassAndComparisonState(t *testing.T) {
 	if !liftStatesEqual(a, b) {
 		t.Fatal("identical states are not equal")
 	}
-	b.RegClass["x0"] = 42
+	b.setRegClass("x0", 42)
 	if liftStatesEqual(a, b) {
 		t.Fatal("RegClass difference was ignored")
 	}
 	b = a.Clone()
-	b.HasCmp = true
-	b.LastCmp = [2]string{"a", "b"}
+	b.Cmp = ir.CmpState{Valid: true, LHS: ir.TempVar("a", ir.ValType{}), RHS: ir.TempVar("b", ir.ValType{}), Kind: ir.CmpInt}
 	if liftStatesEqual(a, b) {
 		t.Fatal("comparison-state difference was ignored")
 	}
@@ -160,12 +160,11 @@ func TestSeedFromFixpointNeverOverridesKnown(t *testing.T) {
 		state:           newLiftStateWith(map[string]string{"x8": "currentPathValue"}),
 		blockEntryState: []*LiftState{nil, nil, newLiftStateWith(map[string]string{"x8": "0", "x9": "seeded"})},
 	}
-	e.state.RegClass = map[string]int{}
 	e.seedFromFixpoint(2)
-	if got := e.state.Regs["x8"]; got != "currentPathValue" {
+	if got := ir.Render(e.state.Regs["x8"]); got != "currentPathValue" {
 		t.Errorf("x8 = %q, want currentPathValue (known must not be overridden)", got)
 	}
-	if got := e.state.Regs["x9"]; got != "seeded" {
+	if got := ir.Render(e.state.Regs["x9"]); got != "seeded" {
 		t.Errorf("x9 = %q, want seeded (unknown live-in filled from fixpoint)", got)
 	}
 }
@@ -177,7 +176,7 @@ func TestSeedFromFixpointNilSafe(t *testing.T) {
 	e.blockEntryState = []*LiftState{nil}
 	e.seedFromFixpoint(0) // slot nil
 	e.seedFromFixpoint(9) // out of range
-	if got := e.state.Regs["x8"]; got != "keep" {
+	if got := ir.Render(e.state.Regs["x8"]); got != "keep" {
 		t.Errorf("x8 = %q, want keep (no-op paths must not mutate state)", got)
 	}
 }
@@ -235,11 +234,11 @@ func TestRunFixpointConvergesOnReverseIndexedChain(t *testing.T) {
 		fir.addBlock(b)
 	}
 	fir.ComputePreds()
-	entry, converged := runFixpoint(fir, nil, nil, nil, nil, nil, nil, nil)
+	entry, converged := runFixpoint(fir, nil, nil, nil, nil, nil)
 	if !converged {
 		t.Fatal("acyclic reverse-indexed chain did not converge")
 	}
-	if got := entry[1].Regs["x8"]; got != "7" {
+	if got := ir.Render(entry[1].Regs["x8"]); got != "7" {
 		t.Fatalf("x8 at the end of the chain = %q, want 7", got)
 	}
 	src := EmitPseudocode(fir, nil, nil).Source

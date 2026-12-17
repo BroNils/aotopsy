@@ -1,5 +1,7 @@
 package decompiler
 
+import "aotopsy/internal/decompiler/ir"
+
 // Push model (<= 2.19.0). Arguments are pushed with PushArgumentInstr and the
 // caller drops them after the call (`Drop(argc)`), so the argument COUNT is the
 // size of the drop that follows the call:
@@ -69,7 +71,7 @@ func (e *emitter) takePushedArgs(calleeName string) []string {
 		if p.opaque || p.bytes != 8 {
 			return nil
 		}
-		args[i] = p.val
+		args[i] = ir.Render(p.val)
 	}
 	for i := len(top) - 1; i >= 0; i-- {
 		if top[i].line != "" {

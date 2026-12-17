@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/decompiler/stmt"
 	"aotopsy/internal/sdk"
 )
@@ -287,7 +288,7 @@ func TestEmitPseudocode_ParamTypeNames_QuestionMarkFallsBackPerArgument(t *testi
 func TestLiftStateClone_LocalsShared(t *testing.T) {
 	s := newLiftState("")
 	s.Locals[0x10] = "var_a"
-	s.Regs["x0"] = "expr_x0"
+	s.Regs["x0"] = ir.TempVar("expr_x0", ir.ValType{})
 
 	c := s.Clone()
 
@@ -300,13 +301,13 @@ func TestLiftStateClone_LocalsShared(t *testing.T) {
 	}
 
 	// Regs must be deep-copied (independent maps).
-	c.Regs["x1"] = "expr_x1"
-	if s.Regs["x1"] != "" {
+	c.Regs["x1"] = ir.TempVar("expr_x1", ir.ValType{})
+	if s.Regs["x1"] != nil {
 		t.Error("Regs should be deep-copied (independent maps)")
 	}
 
 	// Original Regs should still be intact.
-	if s.Regs["x0"] != "expr_x0" {
+	if ir.Render(s.Regs["x0"]) != "expr_x0" {
 		t.Error("Original Regs should be unchanged after clone modification")
 	}
 }
@@ -329,15 +330,15 @@ func TestApplyOther_NewMnemonics(t *testing.T) {
 		reg  string
 		want string
 	}{
-		{"mvn", "mvn x0, x1", "x0", "(~x1)"},
-		{"neg", "neg x0, x1", "x0", "(-x1)"},
-		{"not", "not x0, x1", "x0", "(~x1)"},
+		{"mvn", "mvn x0, x1", "x0", "~x1"},
+		{"neg", "neg x0, x1", "x0", "-x1"},
+		{"not", "not x0, x1", "x0", "~x1"},
 		{"adr", "adr x0, #0x100", "x0", "256"},
 		{"adrp", "adrp x0, #0x100000", "x0", "1048576"},
 		{"movzxb", "movzxb x0, x1", "x0", "x1"},
 		{"movsxd", "movsxd x0, x1", "x0", "x1.toSigned(32)"},
 		{"movsxb", "movsxb x0, x1", "x0", "x1.toSigned(8)"},
-		{"cmove", "cmove rax, rbx", "rax", "(/* e */ ? rbx : rax)"},
+		{"cmove", "cmove rax, rbx", "rax", "/* e */ ? rbx : rax"},
 	}
 
 	for _, tt := range tests {
@@ -356,7 +357,7 @@ func TestApplyOther_NewMnemonics(t *testing.T) {
 func TestSetccByteWritePreservesX86UpperBits(t *testing.T) {
 	fir := newFuncIR("test_setcc", 0x1000)
 	s := newLiftState("")
-	s.setReg("rax", "old64")
+	s.setReg("rax", ir.TempVar("old64", ir.ValType{}))
 	ApplyOther(fir, s, Instr{Src: "sete al"})
 
 	low := s.lookupReg("al")
@@ -421,9 +422,9 @@ func TestAwaitStubUsesSuspendABIArgumentRegister(t *testing.T) {
 					return "", false
 				},
 			}
-			e.state.setReg(tt.returnReg, "futureValue")
+			e.state.setReg(tt.returnReg, ir.TempVar("futureValue", ir.ValType{}))
 			for i, reg := range tt.argRegs {
-				e.state.setReg(reg, fmt.Sprintf("wrongArg%d", i))
+				e.state.setReg(reg, ir.TempVar(fmt.Sprintf("wrongArg%d", i), ir.ValType{}))
 			}
 
 			e.emitCall(Instr{Op: OpCall, Target: "0x2000"}, 0)
@@ -449,7 +450,7 @@ func TestReturnAsyncCallIsNotFabricatedAsSourceReturn(t *testing.T) {
 			return "", false
 		},
 	}
-	e.state.setReg(fir.ReturnReg, "resultValue")
+	e.state.setReg(fir.ReturnReg, ir.TempVar("resultValue", ir.ValType{}))
 
 	e.emitCall(Instr{Op: OpCall, Target: "0x2000"}, 0)
 	if len(e.lines) != 1 || strings.HasPrefix(strings.TrimSpace(e.lines[0]), "return ") {

@@ -1,8 +1,9 @@
 package decompiler
 
 import (
-	"regexp"
 	"strings"
+
+	"aotopsy/internal/decompiler/ir"
 )
 
 // Smi slow paths.
@@ -83,14 +84,6 @@ func (e *emitter) smiTriangle(a int) (idiomPath, bool) {
 	return idiomPath{}, false
 }
 
-// classIDValueRe matches the lifted LoadClassId (classId(o)) and its SmiTag:
-// `<< 1` (arm64 lsl / sbfiz) or, x64 SmiTag being addq(reg, reg), the value
-// added to itself.
-var classIDValueRe = regexp.MustCompile(`^\(?classId\(([^()]+)\)(?:( << 1)| \+ classId\(([^()]+)\))?\)?$`)
-
-// classIDSlowPath recognises LoadClassIdMayBeSmi's triangle: S loads the class
-// id of the object A's Smi test branches on, and A set the same register to
-// (the tagged) kSmiCid on the way to j. It returns that register.
 func classIDSlowPath(fir *FuncIR, a, sb *Block, j int) (string, bool) {
 	if fir.ClassNameForCID == nil {
 		return "", false
@@ -121,25 +114,25 @@ func classIDSlowPath(fir *FuncIR, a, sb *Block, j int) (string, bool) {
 	for _, ins := range code {
 		ApplyOther(fir, s, ins)
 	}
-	raw := s.lookupReg(reg)
+	raw := s.lookupRegExpr(reg)
 	tagged := false
-	if untagged, wasSmi := untagSmiExpr(raw); wasSmi {
-		raw, tagged = untagged, true
+	var cid *ir.ClassID
+	if u, wasTagged := ir.UntagClassID(raw); wasTagged {
+		cid, tagged = u, true
 	} else {
-		raw, _ = stripMask32(raw)
+		unmasked, _ := ir.StripUint32Mask(raw)
+		var okC bool
+		cid, okC = unmasked.(*ir.ClassID)
+		if !okC {
+			return "", false
+		}
 	}
-	m := classIDValueRe.FindStringSubmatch(raw)
-	if m == nil {
+	v, okV := cid.X.(*ir.Var)
+	if !okV || !isRegisterToken(v.Name) {
 		return "", false
 	}
-	if m[3] != "" && m[3] != m[1] {
-		return "", false
-	}
-	if m[2] != "" || m[3] != "" {
-		tagged = true
-	}
-	object := canonReg(m[1])
-	if !isRegisterToken(m[1]) || !smiTestBranchesTo(a, object, j) {
+	object := canonReg(v.Name)
+	if !smiTestBranchesTo(a, object, j) {
 		return "", false
 	}
 	imm, ok := lastImmediateWrite(a, reg)
@@ -152,7 +145,6 @@ func classIDSlowPath(fir *FuncIR, a, sb *Block, j int) (string, bool) {
 		}
 		imm /= 2
 	}
-	// Private names carry their library's key: `_Smi@0150898`.
 	name, _, _ := strings.Cut(fir.ClassNameForCID(int(imm)), "@")
 	return reg, name == "_Smi"
 }

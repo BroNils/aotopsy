@@ -58,7 +58,7 @@ var (
 	allocArrayDeclRe = regexp.MustCompile(`^(?:final\s+)?([A-Za-z_]\w*)\s*=\s*AllocateArray\(`)
 	elemIndexStoreRe = regexp.MustCompile(`^([A-Za-z_]\w*)\[(\d+)\]\s*=\s*(.+);$`)
 	elemStoreRe      = regexp.MustCompile(`^([A-Za-z_]\w*)\.f(\d+)\s*=\s*(.+);$`)
-	rawElemStoreRe   = regexp.MustCompile(`^\*\(\(([A-Za-z_]\w*) \+ (\d+)\)\) = (.+);$`)
+	rawElemStoreRe   = regexp.MustCompile(`^\*\(\(?([A-Za-z_]\w*) \+ (\d+)\)?\) = (.+);$`)
 	// `V.fN.f0 = e;` is how the emitter prints a store through the computed
 	// address V+N (the array store that needs a write barrier).
 	derefElemStoreRe = regexp.MustCompile(`^([A-Za-z_]\w*)\.f(\d+)\.f0 = (.+);$`)

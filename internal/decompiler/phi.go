@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"aotopsy/internal/decompiler/stmt"
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 )
 
@@ -573,13 +573,9 @@ func (e *emitter) enterJoinBlock(id int) {
 		}
 	}
 	if real >= 2 {
-		var joined map[string]string
-		var joinedBool map[string]bool
-		var joinedVMObj map[string]vmObjKind
+		var joined map[string]ir.Expr
 		if e.blockEntryState != nil && e.blockEntryState[id] != nil {
 			joined = e.blockEntryState[id].Regs
-			joinedBool = e.blockEntryState[id].BoolRegs
-			joinedVMObj = e.blockEntryState[id].VMObj
 		}
 		for k := range e.state.Regs {
 			if isFrameSlotName(k) {
@@ -591,71 +587,47 @@ func (e *emitter) enterJoinBlock(id int) {
 				e.state.Regs[k] = v
 			}
 		}
-		for k := range e.state.BoolRegs {
-			if isFrameSlotName(k) {
-				delete(e.state.BoolRegs, k)
-			}
-		}
-		for k := range joinedBool {
-			if isFrameSlotName(k) {
-				e.state.setBoolReg(k)
-			}
-		}
-		for k := range e.state.VMObj {
-			if isFrameSlotName(k) {
-				delete(e.state.VMObj, k)
-			}
-		}
-		for k, kind := range joinedVMObj {
-			if isFrameSlotName(k) {
-				e.state.setVMObj(k, kind)
-			}
-		}
 	}
 	for _, r := range e.joinPhis[id] {
 		name := joinPhiName(id, r)
-		e.state.Regs[r] = name
-		delete(e.state.RegClass, r)
-		delete(e.state.ClassIDRegs, r)
-		if e.blockEntryState != nil && id >= 0 && id < len(e.blockEntryState) &&
-			e.blockEntryState[id] != nil && e.blockEntryState[id].BoolRegs[r] {
-			e.state.setBoolReg(r)
-		} else {
-			delete(e.state.BoolRegs, r)
+		var phiVT ir.ValType
+		if e.blockEntryState != nil && id >= 0 && id < len(e.blockEntryState) && e.blockEntryState[id] != nil {
+			if pe := e.blockEntryState[id].Regs[r]; pe != nil {
+				et := pe.Type()
+				phiVT.IsBool = et.IsBool
+				phiVT.VMKind = et.VMKind
+				if et.IsBool {
+					phiVT.Repr = ir.ReprBool
+				}
+			}
 		}
-		if e.blockEntryState != nil && id >= 0 && id < len(e.blockEntryState) &&
-			e.blockEntryState[id] != nil && e.blockEntryState[id].VMObj[r] != vmObjNone {
-			e.state.setVMObj(r, e.blockEntryState[id].VMObj[r])
-		} else {
-			delete(e.state.VMObj, r)
-		}
+		e.state.Regs[r] = ir.PhiVar(name, phiVT)
 		e.phiUsed[name] = true
 	}
 }
 
-// emitEdgeMoves assigns the join variables of block `to` from the current state
-// before control transfers there. The assignments are simultaneous, like the
-// SDK's parallel move (ParallelMoveResolver): they are ordered so that no
-// variable is overwritten while another assignment still reads it, and a cycle
-// (a swap) is broken by saving one variable's old value in a temporary.
 func (e *emitter) emitEdgeMoves(to, indent int) {
 	regs := e.joinPhis[to]
 	if len(regs) == 0 {
 		return
 	}
-	type move struct{ name, val string }
+	type move struct {
+		name string
+		val  ir.Expr
+	}
 	var pending []move
 	for _, r := range regs {
 		name := joinPhiName(to, r)
-		val := e.state.lookupReg(r)
+		val := e.state.lookupRegExpr(r)
 		e.phiUsed[name] = true
-		if val != name {
-			pending = append(pending, move{name, val})
+		if v, ok := val.(*ir.Var); ok && v.Name == name {
+			continue
 		}
+		pending = append(pending, move{name: name, val: val})
 	}
 	readByOthers := func(i int) bool {
 		for j, m := range pending {
-			if j != i && stmt.ReferencesIdent(m.val, pending[i].name) {
+			if j != i && ir.ReferencesVar(m.val, pending[i].name) {
 				return true
 			}
 		}
@@ -670,17 +642,16 @@ func (e *emitter) emitEdgeMoves(to, indent int) {
 			}
 		}
 		if next < 0 {
-			// Every remaining target is still read by another move: keep the
-			// first one's old value for its readers, which frees it.
 			next = 0
 			*e.spillSeq++
 			tmp := fmt.Sprintf("_t%d", *e.spillSeq)
 			e.emit(indent, "final %s = %s;", tmp, pending[0].name)
+			tmpVar := ir.TempVar(tmp, pending[0].val.Type())
 			for j := 1; j < len(pending); j++ {
-				pending[j].val = stmt.ReplaceIdent(pending[j].val, pending[0].name, tmp)
+				pending[j].val = ir.SubstituteVar(pending[j].val, pending[0].name, tmpVar)
 			}
 		}
-		e.emit(indent, "%s = %s;", pending[next].name, pending[next].val)
+		e.emit(indent, "%s = %s;", pending[next].name, ir.Render(pending[next].val))
 		pending = append(pending[:next], pending[next+1:]...)
 	}
 }

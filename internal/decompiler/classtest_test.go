@@ -1,68 +1,116 @@
 package decompiler
 
-import "testing"
+import (
+	"testing"
+
+	"aotopsy/internal/decompiler/ir"
+)
 
 func TestAnnotateClassIDCondition(t *testing.T) {
 	names := map[int]string{116: "_Uint8Array", 119: "_Uint8ArrayView", 94: "_Smi", 193: "BwRect", 194: "BwSquare", 195: "BwCircle"}
 	f := &FuncIR{ClassNameForCID: func(cid int) string { return names[cid] }}
+	x1 := ir.RawRegVar("x1", ir.ValType{})
+	x2 := ir.RawRegVar("x2", ir.ValType{})
+	arg0 := ir.ParamVar("arg0", ir.ValType{})
+	localM8 := ir.LocalVar("local_m8", -8, ir.ValType{})
+	localM16 := ir.LocalVar("local_m16", -16, ir.ValType{})
+	mask64 := ir.HexConst(0xffffffffffffffff)
+	mask32 := ir.HexConst(0xffffffff)
+	rangeExpr := func(subj ir.Expr, lo, span int64, mask ir.Expr, op ir.BinOp) ir.Expr {
+		sub := &ir.Binary{Op: ir.BinSub, L: subj, R: ir.IntConst(lo)}
+		return &ir.Binary{
+			Op: op,
+			L:  &ir.Binary{Op: ir.BinBitAnd, L: sub, R: mask},
+			R:  &ir.Binary{Op: ir.BinBitAnd, L: ir.IntConst(span), R: mask},
+		}
+	}
+	arg0F75Masked := &ir.Binary{Op: ir.BinBitAnd, L: &ir.Field{Base: arg0, Name: "f75", Offset: 75}, R: mask32}
+	x1F87Masked := &ir.Binary{Op: ir.BinBitAnd, L: &ir.Field{Base: x1, Name: "f87", Offset: 87}, R: mask32}
+
 	for _, tc := range []struct {
 		cmpCID   bool
+		expr     ir.Expr
 		in, want string
 	}{
 		// printed form and raw lifter form of the same unsigned range test
-		{false, "(classId(x1) - 116 & 0xffffffffffffffff) > (3 & 0xffffffffffffffff)",
+		{false, rangeExpr(ir.NewClassID(x1), 116, 3, mask64, ir.BinGt),
+			"(classId(x1) - 116 & 0xffffffffffffffff) > (3 & 0xffffffffffffffff)",
 			"(classId(x1) - 116 & 0xffffffffffffffff) > (3 & 0xffffffffffffffff) /* x1 outside cid 116..119: _Uint8Array.._Uint8ArrayView */"},
-		{false, "(classId(x1) - 116 & 0xffffffffffffffff) <= (3 & 0xffffffffffffffff)",
+		{false, rangeExpr(ir.NewClassID(x1), 116, 3, mask64, ir.BinLe),
+			"(classId(x1) - 116 & 0xffffffffffffffff) <= (3 & 0xffffffffffffffff)",
 			"(classId(x1) - 116 & 0xffffffffffffffff) <= (3 & 0xffffffffffffffff) /* x1 in cid 116..119: _Uint8Array.._Uint8ArrayView */"},
-		{false, "((classId(x1) - 116) & 0xffffffff) > ((3) & 0xffffffff)",
+		{false, rangeExpr(ir.NewClassID(x1), 116, 3, mask32, ir.BinGt),
+			"((classId(x1) - 116) & 0xffffffff) > ((3) & 0xffffffff)",
 			"((classId(x1) - 116) & 0xffffffff) > ((3) & 0xffffffff) /* x1 outside cid 116..119: _Uint8Array.._Uint8ArrayView */"},
-		// real 3.9.2 shape: operand is a field expression, triple parens
-		{false, "(((classId((arg0.f75 & 0xffffffff)) - 116)) & 0xffffffffffffffff) > ((3) & 0xffffffffffffffff)",
-			"(((classId((arg0.f75 & 0xffffffff)) - 116)) & 0xffffffffffffffff) > ((3) & 0xffffffffffffffff) /* (arg0.f75 & 0xffffffff) outside cid 116..119: _Uint8Array.._Uint8ArrayView */"},
+		// real 3.9.2 shape: operand is a field expression
+		{false, rangeExpr(ir.NewClassID(arg0F75Masked), 116, 3, mask64, ir.BinGt),
+			"(((classId((arg0.f75 & 0xffffffff)) - 116)) & 0xffffffffffffffff) > ((3) & 0xffffffffffffffff)",
+			"(((classId((arg0.f75 & 0xffffffff)) - 116)) & 0xffffffffffffffff) > ((3) & 0xffffffffffffffff) /* arg0.f75 & 0xffffffff outside cid 116..119: _Uint8Array.._Uint8ArrayView */"},
 		// spilled classId in local_m8 when snapshotted at compare time
-		{true, "(local_m8 - 193 & 0xffffffffffffffff) > (1 & 0xffffffffffffffff)",
+		{true, rangeExpr(localM8, 193, 1, mask64, ir.BinGt),
+			"(local_m8 - 193 & 0xffffffffffffffff) > (1 & 0xffffffffffffffff)",
 			"(local_m8 - 193 & 0xffffffffffffffff) > (1 & 0xffffffffffffffff) /* local_m8 outside cid 193..194: BwRect..BwSquare */"},
-		{true, "(local_m8 - 193 & 0xffffffffffffffff) <= (2 & 0xffffffffffffffff)",
+		{true, rangeExpr(localM8, 193, 2, mask64, ir.BinLe),
+			"(local_m8 - 193 & 0xffffffffffffffff) <= (2 & 0xffffffffffffffff)",
 			"(local_m8 - 193 & 0xffffffffffffffff) <= (2 & 0xffffffffffffffff) /* local_m8 in cid 193..195: BwRect..BwCircle */"},
 		// non-classId local slot stays unannotated when cmpCID is false
-		{false, "(local_m16 - 193 & 0xffffffffffffffff) > (1 & 0xffffffffffffffff)",
+		{false, rangeExpr(localM16, 193, 1, mask64, ir.BinGt),
+			"(local_m16 - 193 & 0xffffffffffffffff) > (1 & 0xffffffffffffffff)",
 			"(local_m16 - 193 & 0xffffffffffffffff) > (1 & 0xffffffffffffffff)"},
-		{false, "classId((x1.f87 & 0xffffffff)) != 94", "classId((x1.f87 & 0xffffffff)) != 94 /* cid 94 = _Smi */"},
-		{false, "classId(x2) == 94", "classId(x2) == 94 /* cid 94 = _Smi */"},
-		{false, "classId(x2) != 94", "classId(x2) != 94 /* cid 94 = _Smi */"},
-		{false, "classId(arg0) < 94", "classId(arg0) < 94 /* cid 94 = _Smi */"},
-		{true, "local_m8 >= 193", "local_m8 >= 193 /* cid 193 = BwRect */"},
-		{false, "local_m8 >= 193", "local_m8 >= 193"},
+		{false, &ir.Binary{Op: ir.BinNe, L: ir.NewClassID(x1F87Masked), R: ir.IntConst(94)},
+			"classId((x1.f87 & 0xffffffff)) != 94", "classId((x1.f87 & 0xffffffff)) != 94 /* cid 94 = _Smi */"},
+		{false, &ir.Binary{Op: ir.BinEq, L: ir.NewClassID(x2), R: ir.IntConst(94)},
+			"classId(x2) == 94", "classId(x2) == 94 /* cid 94 = _Smi */"},
+		{false, &ir.Binary{Op: ir.BinNe, L: ir.NewClassID(x2), R: ir.IntConst(94)},
+			"classId(x2) != 94", "classId(x2) != 94 /* cid 94 = _Smi */"},
+		{false, &ir.Binary{Op: ir.BinLt, L: ir.NewClassID(arg0), R: ir.IntConst(94)},
+			"classId(arg0) < 94", "classId(arg0) < 94 /* cid 94 = _Smi */"},
+		{true, &ir.Binary{Op: ir.BinGe, L: localM8, R: ir.IntConst(193)},
+			"local_m8 >= 193", "local_m8 >= 193 /* cid 193 = BwRect */"},
+		{false, &ir.Binary{Op: ir.BinGe, L: localM8, R: ir.IntConst(193)},
+			"local_m8 >= 193", "local_m8 >= 193"},
 		// an end of the range has no known class: unchanged
-		{false, "classId(x2) == 95", "classId(x2) == 95"},
-		{false, "(classId(x1) - 116 & 0xffffffff) > (5 & 0xffffffff)", "(classId(x1) - 116 & 0xffffffff) > (5 & 0xffffffff)"},
-		{false, "x1 == null", "x1 == null"},
+		{false, &ir.Binary{Op: ir.BinEq, L: ir.NewClassID(x2), R: ir.IntConst(95)},
+			"classId(x2) == 95", "classId(x2) == 95"},
+		{false, rangeExpr(ir.NewClassID(x1), 116, 5, mask32, ir.BinGt),
+			"(classId(x1) - 116 & 0xffffffff) > (5 & 0xffffffff)", "(classId(x1) - 116 & 0xffffffff) > (5 & 0xffffffff)"},
+		{false, &ir.Binary{Op: ir.BinEq, L: x1, R: ir.NullConst()},
+			"x1 == null", "x1 == null"},
 	} {
-		if got := annotateClassIDCondition(f, tc.cmpCID, tc.in); got != tc.want {
+		if got := annotateClassIDCondition(f, tc.cmpCID, tc.expr, tc.in); got != tc.want {
 			t.Errorf("annotate(%v, %q)\n got %q\nwant %q", tc.cmpCID, tc.in, got, tc.want)
 		}
 	}
-	if got := annotateClassIDCondition(&FuncIR{}, true, "classId(x2) == 94"); got != "classId(x2) == 94" {
+	if got := annotateClassIDCondition(&FuncIR{}, true, &ir.Binary{Op: ir.BinEq, L: ir.NewClassID(x2), R: ir.IntConst(94)}, "classId(x2) == 94"); got != "classId(x2) == 94" {
 		t.Errorf("nil resolver changed the condition: %q", got)
 	}
 }
 
 func TestUntagClassIDExpr(t *testing.T) {
+	arg0 := ir.ParamVar("arg0", ir.ValType{})
+	cidArg0 := ir.NewClassID(arg0)
+	a := ir.TempVar("a", ir.ValType{})
+	b := ir.TempVar("b", ir.ValType{})
+	x := ir.TempVar("x", ir.ValType{})
 	for _, tc := range []struct {
-		in   string
+		in   ir.Expr
 		want string
 		ok   bool
 	}{
-		{"(classId(arg0) << 1)", "classId(arg0)", true},
-		{"(classId(arg0) + classId(arg0))", "classId(arg0)", true},
-		{"((classId(arg0) + classId(arg0)).toSigned(32))", "classId(arg0)", true},
-		{"((classId(arg0) << 1) & 0xffffffff)", "classId(arg0)", true},
-		{"(classId(a) + classId(b))", "", false},
-		{"(x + x)", "", false},
+		{&ir.Binary{Op: ir.BinShl, L: cidArg0, R: ir.IntConst(1)}, "classId(arg0)", true},
+		{&ir.Binary{Op: ir.BinAdd, L: cidArg0, R: cidArg0}, "classId(arg0)", true},
+		{&ir.Unary{Op: ir.UnToSigned, Bits: 32, X: &ir.Binary{Op: ir.BinAdd, L: cidArg0, R: cidArg0}}, "classId(arg0)", true},
+		{&ir.Binary{Op: ir.BinBitAnd, L: &ir.Binary{Op: ir.BinShl, L: cidArg0, R: ir.IntConst(1)}, R: ir.HexConst(0xffffffff)}, "classId(arg0)", true},
+		{&ir.Binary{Op: ir.BinAdd, L: ir.NewClassID(a), R: ir.NewClassID(b)}, "", false},
+		{&ir.Binary{Op: ir.BinAdd, L: x, R: x}, "", false},
 	} {
-		got, ok := untagClassIDExpr(tc.in)
-		if ok != tc.ok || got != tc.want {
-			t.Errorf("untagClassIDExpr(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		got, ok := ir.UntagClassID(tc.in)
+		gotStr := ""
+		if ok {
+			gotStr = ir.Render(got)
+		}
+		if ok != tc.ok || gotStr != tc.want {
+			t.Errorf("UntagClassID(%q) = (%q, %v), want (%q, %v)", ir.Render(tc.in), gotStr, ok, tc.want, tc.ok)
 		}
 	}
 }
@@ -269,23 +317,27 @@ func indexString(s, sub string) int {
 }
 
 func TestTruncateRegExprDropsMeaninglessMasks(t *testing.T) {
+	x := ir.TempVar("x", ir.ValType{})
+	a := ir.TempVar("a", ir.ValType{})
+	b := ir.TempVar("b", ir.ValType{})
+	arg0 := ir.ParamVar("arg0", ir.ValType{})
 	for _, tc := range []struct {
-		in    string
+		in    ir.Expr
 		width uint
 		want  string
 	}{
-		{`"abc"`, 32, `"abc"`},
-		{"null", 32, "null"},
-		{"true", 32, "true"},
-		{"(x & 0xffffffff)", 32, "(x & 0xffffffff)"},            // already masked: identity
-		{"(x & 0xff)", 32, "(x & 0xff)"},                        // narrower mask is within
-		{"(x & 0xffffffff)", 16, "((x & 0xffffffff) & 0xffff)"}, // wider mask is not within
-		{"(a | b & 0xffffffff)", 32, "((a | b & 0xffffffff) & 0xffffffff)"},
-		{"arg0.f7", 32, "(arg0.f7 & 0xffffffff)"},
-		{"300", 8, "44"},
+		{ir.StringConst(`"abc"`), 32, `"abc"`},
+		{ir.NullConst(), 32, "null"},
+		{ir.BoolConst(true), 32, "true"},
+		{&ir.Binary{Op: ir.BinBitAnd, L: x, R: ir.HexConst(0xffffffff)}, 32, "x & 0xffffffff"},          // already masked: identity
+		{&ir.Binary{Op: ir.BinBitAnd, L: x, R: ir.HexConst(0xff)}, 32, "x & 0xff"},                      // narrower mask is within
+		{&ir.Binary{Op: ir.BinBitAnd, L: x, R: ir.HexConst(0xffffffff)}, 16, "x & 0xffffffff & 0xffff"}, // wider mask is not within
+		{&ir.Binary{Op: ir.BinBitOr, L: a, R: &ir.Binary{Op: ir.BinBitAnd, L: b, R: ir.HexConst(0xffffffff)}}, 32, "(a | b & 0xffffffff) & 0xffffffff"},
+		{&ir.Field{Base: arg0, Name: "f7", Offset: 7}, 32, "arg0.f7 & 0xffffffff"},
+		{ir.IntConst(300), 8, "44"},
 	} {
-		if got := truncateRegExpr(tc.in, tc.width); got != tc.want {
-			t.Errorf("truncateRegExpr(%q,%d) = %q, want %q", tc.in, tc.width, got, tc.want)
+		if got := ir.Render(ir.Truncate(tc.in, tc.width)); got != tc.want {
+			t.Errorf("ir.Truncate(%q,%d) = %q, want %q", ir.Render(tc.in), tc.width, got, tc.want)
 		}
 	}
 }

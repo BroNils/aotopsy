@@ -165,4 +165,18 @@ func TestFoldInterpolationSubscriptAndMixedStores(t *testing.T) {
 			t.Fatalf("changed=%v\n got:\n%s\nwant:\n%s", changed, got, want)
 		}
 	})
+
+	t.Run("single_paren_ir_deref_byte_offset_stores", func(t *testing.T) {
+		src := "dynamic f(dynamic arg0) {\n" +
+			"  final t1 = AllocateArray();\n" +
+			"  t1[0] = \"val=\";\n" +
+			"  *(t1 + 19) = arg0 & 0xffffffff;\n" +
+			"  return _StringBase._interpolate(t1);\n" +
+			"}"
+		got, changed := foldInterp(src)
+		want := "dynamic f(dynamic arg0) {\n  return \"val=$arg0\";\n}"
+		if !changed || got != want {
+			t.Fatalf("changed=%v\n got:\n%s\nwant:\n%s", changed, got, want)
+		}
+	})
 }

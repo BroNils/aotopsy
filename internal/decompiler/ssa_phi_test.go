@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 )
 
@@ -14,11 +15,11 @@ func TestSeedEntryStateSpecialRegs(t *testing.T) {
 	fir := newFuncIR("f", 0)
 	fir.ThreadReg, fir.PoolReg, fir.StackReg = sdk.X86ThreadRegStr, sdk.X86PoolRegStr, sdk.X86StackRegStr
 	fir.CodeReg, fir.ArgsDescReg = sdk.X86CodeRegStr, sdk.X86ArgsDescStr
-	s := seedEntryState(fir, nil, nil, nil)
-	if got := s.Regs[canonReg(sdk.X86CodeRegStr)]; got != sdk.SymCode {
+	s := seedEntryState(fir, nil)
+	if got := ir.Render(s.Regs[canonReg(sdk.X86CodeRegStr)]); got != sdk.SymCode {
 		t.Errorf("CODE_REG seed = %q, want %s", got, sdk.SymCode)
 	}
-	if got := s.Regs[canonReg(sdk.X86ArgsDescStr)]; got != sdk.SymArgsDesc {
+	if got := ir.Render(s.Regs[canonReg(sdk.X86ArgsDescStr)]); got != sdk.SymArgsDesc {
 		t.Errorf("ARGS_DESC seed = %q, want %s", got, sdk.SymArgsDesc)
 	}
 }
@@ -102,31 +103,51 @@ func TestComputeJoinPhisSlowPathPreservesRegisters(t *testing.T) {
 // The moves into a join are one parallel assignment: ordered so nothing is
 // overwritten while still read, and a swap goes through one temporary.
 func TestEdgeMovesAreParallel(t *testing.T) {
+	phiX1 := ir.PhiVar("phi_b4_x1", ir.ValType{})
+	phiX2 := ir.PhiVar("phi_b4_x2", ir.ValType{})
+	phiX3 := ir.PhiVar("phi_b4_x3", ir.ValType{})
+	phiX10 := ir.PhiVar("phi_b4_x10", ir.ValType{})
 	cases := []struct {
-		regs map[string]string
+		regs map[string]ir.Expr
 		want string
 	}{
 		// a, b = b, a + b; i = i + 1
-		{map[string]string{"x1": "phi_b4_x2", "x2": "phi_b4_x1 + phi_b4_x2", "x3": "phi_b4_x3 + 1"},
+		{map[string]ir.Expr{
+			"x1": phiX2,
+			"x2": &ir.Binary{Op: ir.BinAdd, L: phiX1, R: phiX2},
+			"x3": &ir.Binary{Op: ir.BinAdd, L: phiX3, R: ir.IntConst(1)},
+		},
 			"phi_b4_x3 = phi_b4_x3 + 1;\nfinal _t1 = phi_b4_x1;\nphi_b4_x1 = phi_b4_x2;\nphi_b4_x2 = _t1 + phi_b4_x2;"},
 		// x1 reads x2's old value: x1 first, no temporary.
-		{map[string]string{"x1": "phi_b4_x2 * 2", "x2": "0", "x3": "phi_b4_x3"},
+		{map[string]ir.Expr{
+			"x1": &ir.Binary{Op: ir.BinMul, L: phiX2, R: ir.IntConst(2)},
+			"x2": ir.IntConst(0),
+			"x3": phiX3,
+		},
 			"phi_b4_x1 = phi_b4_x2 * 2;\nphi_b4_x2 = 0;"},
 		// A name that merely shares a prefix with a target is not a read of it.
-		{map[string]string{"x1": "1", "x2": "phi_b4_x10", "x3": "phi_b4_x3"},
+		{map[string]ir.Expr{
+			"x1": ir.IntConst(1),
+			"x2": phiX10,
+			"x3": phiX3,
+		},
 			"phi_b4_x1 = 1;\nphi_b4_x2 = phi_b4_x10;"},
 	}
 	for _, c := range cases {
 		seq := 0
+		st := newLiftState("")
+		for k, v := range c.regs {
+			st.Regs[k] = v
+		}
 		e := &emitter{
-			state:    newLiftStateWith(c.regs),
+			state:    st,
 			joinPhis: map[int][]string{4: {"x1", "x2", "x3"}},
 			phiUsed:  map[string]bool{},
 			spillSeq: &seq,
 		}
 		e.emitEdgeMoves(4, 0)
 		if got := strings.Join(e.lines, "\n"); got != c.want {
-			t.Errorf("edge moves for %v:\n%s\nwant:\n%s", c.regs, got, c.want)
+			t.Errorf("edge moves:\n%s\nwant:\n%s", got, c.want)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package decompiler
 import (
 	"strings"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 )
 
@@ -19,93 +20,32 @@ import (
 // `testq reg, 0x10` / `tsti reg, #0x10`, and `BooleanNegateInstr` emits
 // `eori dst, src, #0x10` / `xorq dst, 0x10`.
 //
-// `TestIntInstr` (`(flags & 8) != 0` on a Smi or `(flags & 16) != 0` on an
-// unboxed int) emits the exact same bit-4 test with the OPPOSITE polarity
-// (bit set => non-zero, not false!). Therefore we fold bit-4 tests and `^ 16`
-// ONLY for values with a sound boolean proof tracked in LiftState.BoolRegs:
-//   - `true` / `false` literals
-//   - declared `bool` parameters and `bool` instance fields (`BoolClassID`)
-//   - calls with exact serialized return type `bool` or the `InstanceOf` stub
-//   - `<SubtypeTestCache>` indirect calls (`SubtypeTestCacheResultReg`)
-//   - frame spill slots storing a proven bool
-//   - join phis whose every incoming edge is proven bool
+// We fold bit-4 tests and `^ 16` ONLY for values with a sound boolean proof
+// tracked in ir.ValType.IsBool.
 
-func isBoolLiteral(expr string) bool {
-	return expr == "true" || expr == "false"
-}
-
-// negateBoolExpr renders the logical negation of a boolean expression cleanly:
-// `!true -> false`, `!false -> true`, `!!x -> x`, simple terms -> `!x`,
-// compound expressions -> `!(expr)`.
-func negateBoolExpr(expr string) string {
-	s := strings.TrimSpace(expr)
-	switch s {
-	case "true":
-		return "false"
-	case "false":
-		return "true"
-	}
-	if strings.HasPrefix(s, "!") {
-		inner := strings.TrimSpace(s[1:])
-		if inner != "" {
-			if len(inner) >= 2 && inner[0] == '(' && matchingParen(inner) == len(inner)-1 {
-				return strings.TrimSpace(inner[1 : len(inner)-1])
-			}
-			if isSimpleBoolAtom(inner) {
-				return inner
-			}
-		}
-	}
-	if isSimpleBoolAtom(s) {
-		return "!" + s
-	}
-	return fmtParenNeg(s)
-}
-
-func fmtParenNeg(s string) string {
-	if len(s) >= 2 && s[0] == '(' && matchingParen(s) == len(s)-1 {
-		return "!" + s
-	}
-	return "!(" + s + ")"
-}
-
-// isSimpleBoolAtom reports whether s can take a unary `!` prefix without extra
-// parentheses (identifiers, dotted member chains, and call expressions).
-func isSimpleBoolAtom(s string) bool {
-	if s == "" {
-		return false
-	}
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '(' || c == '[':
-			depth++
-		case c == ')' || c == ']':
-			depth--
-			if depth < 0 {
-				return false
-			}
-		case depth == 0:
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-				(c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$') {
-				return false
-			}
-		}
-	}
-	return depth == 0
+func isBoolLiteralExpr(e ir.Expr) bool {
+	c, ok := e.(*ir.Const)
+	return ok && c.Kind == ir.ConstBool
 }
 
 // setBoolReg marks canonical physical register or frame slot key as holding a
 // proven Dart `bool`.
 func (s *LiftState) setBoolReg(reg string) {
-	if reg == "" {
+	if s == nil || reg == "" {
 		return
 	}
-	if s.BoolRegs == nil {
-		s.BoolRegs = make(map[string]bool)
+	key := canonReg(reg)
+	cur := s.Regs[key]
+	if cur == nil {
+		s.Regs[key] = ir.RawRegVar(key, ir.ValType{Repr: ir.ReprBool, IsBool: true, NonNull: true})
+		return
 	}
-	s.BoolRegs[canonReg(reg)] = true
+	vt := cur.Type()
+	vt.IsBool = true
+	if vt.Repr == ir.ReprUnknown {
+		vt.Repr = ir.ReprBool
+	}
+	s.Regs[key] = cur.WithType(vt)
 }
 
 // isBoolReg reports whether reg currently holds a proven Dart `bool` in s.
@@ -113,44 +53,45 @@ func (s *LiftState) isBoolReg(reg string) bool {
 	if s == nil || reg == "" {
 		return false
 	}
-	key := canonReg(reg)
-	if s.BoolRegs[key] {
-		return true
+	e := s.Regs[canonReg(reg)]
+	if e == nil {
+		return false
 	}
-	return isBoolLiteral(s.Regs[key])
+	return e.Type().IsBool || isBoolLiteralExpr(e)
 }
 
 // isBoolOperand reports whether opTok currently holds a proven Dart `bool` in s
-// and returns the full (untruncated) expression to render for it.
-func isBoolOperand(fir *FuncIR, s *LiftState, opTok string) (string, bool) {
+// and returns the full (untruncated) AST expression for it.
+func isBoolOperand(fir *FuncIR, s *LiftState, opTok string) (ir.Expr, bool) {
 	if s == nil {
-		return "", false
+		return nil, false
 	}
 	op := parseOperand(opTok)
 	if !op.isMem {
 		if isRegisterToken(op.raw) && s.isBoolReg(op.raw) {
-			return s.lookupReg(canonReg(op.raw)), true
+			return s.lookupRegExpr(canonReg(op.raw)), true
 		}
-		if isBoolLiteral(op.raw) {
-			return op.raw, true
+		switch op.raw {
+		case "true":
+			return ir.BoolConst(true), true
+		case "false":
+			return ir.BoolConst(false), true
 		}
-		return "", false
+		return nil, false
 	}
 	if fir != nil && strings.ToLower(op.memBase) == fir.FrameReg && op.hasDisp {
 		if _, indexed := parseMemIndex(opTok); !indexed {
 			slotKey := localName(op.memDisp)
-			if s.BoolRegs[slotKey] || isBoolLiteral(s.Regs[slotKey]) {
+			if se := s.Regs[slotKey]; se != nil && (se.Type().IsBool || isBoolLiteralExpr(se)) {
 				return operandExpr(fir, s, opTok), true
 			}
 		}
 	}
-	return "", false
+	return nil, false
 }
 
 // paramIsNonNullBool reports whether parameter index i is proven non-nullable
-// `dart:core.bool`. When fir.ParamIsBool is populated (always on real snapshots
-// via analysis.FuncIRFor), it is authoritative and rejects `bool?` and legacy
-// `bool*`. When nil (synthetic unit tests), it falls back to typeName == "bool".
+// `dart:core.bool`.
 func paramIsNonNullBool(fir *FuncIR, idx int, typeName string) bool {
 	if typeName != "bool" {
 		return false
@@ -165,12 +106,22 @@ func paramIsNonNullBool(fir *FuncIR, idx int, typeName string) bool {
 // call boundary while preserving frame spill slots (`local_*`), which reside
 // in the caller's stack frame and survive calls.
 func (s *LiftState) clearVolatileBoolRegs() {
-	if s == nil || len(s.BoolRegs) == 0 {
+	if s == nil || len(s.Regs) == 0 {
 		return
 	}
-	for k := range s.BoolRegs {
-		if !isFrameSlotName(k) {
-			delete(s.BoolRegs, k)
+	for k, e := range s.Regs {
+		if isFrameSlotName(k) || e == nil || !e.Type().IsBool {
+			continue
+		}
+		vt := e.Type()
+		vt.IsBool = false
+		if vt.Repr == ir.ReprBool {
+			vt.Repr = ir.ReprUnknown
+		}
+		if !isTrackedValue(k, e) && vt.ClassID == 0 && vt.VMKind == ir.VMObjNone && !vt.IsClassID && vt.THRStub == "" && !vt.NativeTransition && vt.TTSTypeName == "" {
+			delete(s.Regs, k)
+		} else {
+			s.Regs[k] = e.WithType(vt)
 		}
 	}
 }
@@ -193,8 +144,7 @@ func isBoolReturningCall(fir *FuncIR, ins Instr) bool {
 
 // isSubtypeTestCacheCall reports whether an indirect call invokes a
 // SubtypeTestCache stub (whose result in SubtypeTestCacheResultReg is
-// Bool::True(), Bool::False(), or Object::null() — guarded by a null check in
-// FlowGraphCompiler::GenerateBoolToJump before bit-4 testing).
+// Bool::True(), Bool::False(), or Object::null()).
 func isSubtypeTestCacheCall(fir *FuncIR, s *LiftState, ins Instr) bool {
 	if fir == nil || s == nil || fir.SubtypeTestCacheReg == "" || fir.SubtypeTestCacheResultReg == "" {
 		return false
@@ -202,18 +152,19 @@ func isSubtypeTestCacheCall(fir *FuncIR, s *LiftState, ins Instr) bool {
 	if _, direct := parseHexVA(ins.Target); direct {
 		return false
 	}
-	return s.Regs[canonReg(fir.SubtypeTestCacheReg)] == "<SubtypeTestCache>"
+	e := s.Regs[canonReg(fir.SubtypeTestCacheReg)]
+	return e != nil && e.Type().VMKind == ir.VMObjSubtypeTestCache
 }
 
 // tryBoolNegate recognizes BooleanNegateInstr (`eor dst, src, #16` /
-// `xor dst, 16`) on a proven boolean operand and returns the negated bool expr.
-func tryBoolNegate(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (dst, negExpr string, ok bool) {
+// `xor dst, 16`) on a proven boolean operand and returns the negated bool AST.
+func tryBoolNegate(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (dst string, negExpr ir.Expr, ok bool) {
 	if mnemonic != "eor" && mnemonic != "xor" {
-		return "", "", false
+		return "", nil, false
 	}
 	mask, hasMask := sdk.BoolValueMask(fir.DartVersion)
 	if !hasMask {
-		return "", "", false
+		return "", nil, false
 	}
 	var srcTok, immTok string
 	switch {
@@ -222,15 +173,15 @@ func tryBoolNegate(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (ds
 	case len(ops) == 2:
 		dst, srcTok, immTok = strings.ToLower(ops[0]), ops[0], ops[1]
 	default:
-		return "", "", false
+		return "", nil, false
 	}
 	v, isImm := parseImm(immTok)
 	if !isImm || v != mask {
-		return "", "", false
+		return "", nil, false
 	}
 	expr, isBool := isBoolOperand(fir, s, srcTok)
 	if !isBool {
-		return "", "", false
+		return "", nil, false
 	}
-	return dst, negateBoolExpr(expr), true
+	return dst, ir.NegateBool(expr), true
 }

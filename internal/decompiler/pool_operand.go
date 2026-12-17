@@ -2,62 +2,116 @@ package decompiler
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+
+	"aotopsy/internal/decompiler/ir"
 )
 
-// Object-pool operands outside a plain load.
-//
-// A load through the pool register becomes OpLoadPool and the emitter
-// resolves it (emitLoadPool). Every other instruction that names a pool slot
-// used to fall through operandExpr's memory path and render as the literal
-// `pool[?]` -- an honest placeholder, but one that discards an index the
-// displacement already carries.
-//
-// This is not evenly distributed across architectures, and the reason is the
-// instruction sets rather than anything about the snapshot:
-//
-//	x86_64   cmp eax, [r15+0x3f]     reads a pool entry with no load
-//	ARM64    ldr x0, [x27, #...]     must load first -- so it is OpLoadPool
-//	         cmp x0, x1
-//
-// So the placeholder was structurally impossible on ARM64 and common on
-// x86_64. It was found by counting placeholders across a widened corpus:
-// 2059 lines on a Dart 3.10.7 x64 build against 0 on either ARM64 build. The
-// first reading of that gap was that 3.10 had a different pool format --
-// wrong. Both x64 builds have the shape; 3.10 merely uses it more often
-// (311 compare-against-pool sites versus 84 on 3.12).
-func poolOperandExpr(fir *FuncIR, s *LiftState, op operand) string {
+// poolOperandExpr resolves an object-pool memory operand into a typed ir.Expr.
+func poolOperandExpr(fir *FuncIR, s *LiftState, op operand) ir.Expr {
 	if !op.hasDisp || fir.PoolIndexOf == nil {
-		return "pool[?]"
+		return ir.PoolObjConst("pool[?]", -1, ir.ValType{})
 	}
 	return poolOperandDispExpr(fir, s, op.memDisp)
 }
 
 // poolOperandDispExpr resolves a pool slot by its byte displacement off the pool register.
-func poolOperandDispExpr(fir *FuncIR, s *LiftState, disp int64) string {
+func poolOperandDispExpr(fir *FuncIR, s *LiftState, disp int64) ir.Expr {
 	if fir.PoolIndexOf == nil {
-		return "pool[?]"
+		return ir.PoolObjConst("pool[?]", -1, ir.ValType{})
 	}
 	idx, ok := fir.PoolIndexOf(disp)
 	if !ok {
-		// A displacement that cannot name an element: not element-aligned,
-		// or below the first one. Reporting a wrong index would be worse
-		// than reporting none, since every pool-derived fact is keyed on it.
-		return "pool[?]"
+		return ir.PoolObjConst("pool[?]", -1, ir.ValType{})
 	}
 	if s != nil && s.Pool != nil {
 		if display, found := s.Pool(idx); found {
-			return dartPoolDisplay(display)
+			return poolDisplayToExpr(display, idx)
 		}
 	}
-	return fmt.Sprintf("pool[%d]", idx)
+	return ir.PoolObjConst(fmt.Sprintf("pool[%d]", idx), idx, ir.ValType{})
+}
+
+// poolDisplayToExpr converts a PoolLookup display string and pool index into a
+// typed *ir.Const node carrying exact value and VM provenance.
+func poolDisplayToExpr(display string, poolIdx int) ir.Expr {
+	d := dartPoolDisplay(display)
+	var poolVT ir.ValType
+	if poolIdx >= 0 {
+		poolVT.HasPoolIndex = true
+		poolVT.PoolIndex = poolIdx
+	}
+	switch d {
+	case "null":
+		c := ir.NullConst()
+		vt := c.ValType
+		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
+		c.ValType = vt
+		return c
+	case "true":
+		c := ir.BoolConst(true)
+		vt := c.ValType
+		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
+		c.ValType = vt
+		return c
+	case "false":
+		c := ir.BoolConst(false)
+		vt := c.ValType
+		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
+		c.ValType = vt
+		return c
+	case "<SubtypeTestCache>":
+		vt := poolVT
+		vt.Repr = ir.ReprTaggedPtr
+		vt.VMKind = ir.VMObjSubtypeTestCache
+		vt.NonNull = true
+		return ir.PoolObjConst(d, poolIdx, vt)
+	}
+	if len(d) >= 2 && ((d[0] == '"' && d[len(d)-1] == '"') || (d[0] == '\'' && d[len(d)-1] == '\'')) {
+		c := ir.StringConst(d)
+		vt := c.ValType
+		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
+		c.ValType = vt
+		return c
+	}
+	if v, ok := parseImm(d); ok {
+		c := ir.IntConst(v)
+		vt := c.ValType
+		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
+		c.ValType = vt
+		return c
+	}
+	if strings.ContainsAny(d, ".eE") {
+		if f, err := strconv.ParseFloat(d, 64); err == nil {
+			c := ir.DoubleConst(f)
+			vt := c.ValType
+			vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
+			c.ValType = vt
+			return c
+		}
+	}
+	if strings.HasPrefix(d, "<Type: ") && strings.HasSuffix(d, ">") {
+		typeName := strings.TrimSuffix(strings.TrimPrefix(d, "<Type: "), ">")
+		vt := poolVT
+		vt.Repr = ir.ReprTaggedPtr
+		vt.VMKind = ir.VMObjType
+		vt.NonNull = true
+		vt.TTSTypeName = typeName
+		if poolIdx >= 0 {
+			vt.HasTTSPool = true
+			vt.TTSPoolIndex = poolIdx
+		}
+		return &ir.Const{Kind: ir.ConstTypeRef, StrVal: d, ValType: vt}
+	}
+	vt := poolVT
+	vt.Repr = ir.ReprTaggedPtr
+	vt.NonNull = true
+	return ir.PoolObjConst(d, poolIdx, vt)
 }
 
 // dartPoolDisplay converts naming's Go-quoted string display into valid Dart
-// source spelling. Go's %q leaves '$' untouched, while Dart treats an
-// unescaped '$' inside a quoted string as interpolation syntax. Every '$' in a
-// pool String is literal runtime data, so make sure it has an odd run of
-// preceding backslashes. Non-string pool displays are left untouched.
+// source spelling (escaping bare '$' inside quoted strings).
 func dartPoolDisplay(display string) string {
 	if len(display) < 2 {
 		return display
@@ -87,31 +141,29 @@ func escapeDartLiteralDollars(s string) string {
 	return b.String()
 }
 
-// parsePPOffset extracts the byte offset from a "(PP + N)", "(x27 + N)", or "PP+N" expression.
-func parsePPOffset(fir *FuncIR, expr string) (int64, bool) {
-	expr = strings.TrimSpace(expr)
-	expr = strings.Trim(expr, "()")
-	parts := strings.Split(expr, "+")
-	if len(parts) != 2 {
+// parsePPOffsetExpr extracts the byte offset from a `PP + N` (or `x27 + N`) AST.
+func parsePPOffsetExpr(fir *FuncIR, e ir.Expr) (int64, bool) {
+	b, ok := e.(*ir.Binary)
+	if !ok || b.Op != ir.BinAdd {
 		return 0, false
 	}
-	base := strings.ToLower(strings.TrimSpace(parts[0]))
-	if base != "pp" && base != strings.ToLower(fir.PoolReg) {
+	lv, okL := b.L.(*ir.Var)
+	if !okL {
 		return 0, false
 	}
-	term := strings.TrimSpace(parts[1])
-	term = strings.Trim(term, "()")
-	// Handle shift expression: e.g. "13 << 12" or "0xd << 12"
-	if strings.Contains(term, "<<") {
-		shiftParts := strings.Split(term, "<<")
-		if len(shiftParts) == 2 {
-			lhs, ok1 := parseImm(shiftParts[0])
-			rhs, ok2 := parseImm(shiftParts[1])
-			if ok1 && ok2 && rhs >= 0 && rhs <= 63 {
-				return lhs << uint(rhs), true
-			}
+	base := strings.ToLower(lv.Name)
+	if base != "pp" && (fir == nil || base != strings.ToLower(fir.PoolReg)) {
+		return 0, false
+	}
+	if v, okV := ir.IntValOf(b.R); okV {
+		return v, true
+	}
+	if sb, okS := b.R.(*ir.Binary); okS && sb.Op == ir.BinShl {
+		l, ok1 := ir.IntValOf(sb.L)
+		r, ok2 := ir.IntValOf(sb.R)
+		if ok1 && ok2 && r >= 0 && r <= 63 {
+			return l << uint(r), true
 		}
 	}
-	v, ok := parseImm(term)
-	return v, ok
+	return 0, false
 }

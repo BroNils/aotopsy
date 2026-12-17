@@ -20,7 +20,7 @@ func TestSlowPathSaveRestoreIsIdentityA64(t *testing.T) {
 		0xFC007000, // stur d0, [x0, #7]
 		0xD65F03C0, // ret
 	)
-	wantIn(t, "save/restore", got, "t1.f7 = (x1).toDouble();")
+	wantIn(t, "save/restore", got, "t1.f7 = x1.toDouble();")
 	if strings.Contains(got, "push(") || strings.Contains(got, "SP") {
 		t.Errorf("save/restore printed as stack traffic:\n%s", got)
 	}
@@ -38,7 +38,7 @@ func TestSaveRestoreIsNotAJoinDefinition(t *testing.T) {
 		0xFC007060, // done: stur d0, [x3, #7]
 		0xD65F03C0, // ret
 	)
-	wantIn(t, "save/restore join", got, "x3.f7 = (x1).toDouble();")
+	wantIn(t, "save/restore join", got, "x3.f7 = x1.toDouble();")
 	if strings.Contains(got, "phi_") {
 		t.Errorf("save/restore taken for a definition:\n%s", got)
 	}

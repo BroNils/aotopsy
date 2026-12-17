@@ -1,5 +1,7 @@
 package decompiler
 
+import "aotopsy/internal/decompiler/ir"
+
 // Unboxed two-field record returns (F-034). From 2.19.0 a function the
 // precompiler marks has_unboxed_record_return returns its record in two
 // registers, ReturnReg and SecondReturnReg (sdk.PairReturnSecondReg). The mark
@@ -102,6 +104,7 @@ func PairReturnCallTargets(fir *FuncIR, isFunction func(va uint64) bool) []uint6
 // bindPairResult makes the two return registers read as the fields of the
 // record the call returned, bound to name.
 func (e *emitter) bindPairResult(name string) {
-	e.state.setReg(e.fir.ReturnReg, name+".$1")
-	e.state.setReg(e.fir.SecondReturnReg, name+".$2")
+	base := ir.TempVar(name, ir.ValType{VMKind: ir.VMObjRecord})
+	e.state.setRegFull(e.fir.ReturnReg, &ir.RecordField{Base: base, Index: 1})
+	e.state.setRegFull(e.fir.SecondReturnReg, &ir.RecordField{Base: base, Index: 2})
 }

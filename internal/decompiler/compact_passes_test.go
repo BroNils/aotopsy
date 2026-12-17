@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/decompiler/stmt"
 	"aotopsy/internal/sdk"
 )
@@ -36,30 +37,31 @@ func TestCountArgs(t *testing.T) {
 // --- Expression simplification tests ---
 
 func TestSimplifyExpressions(t *testing.T) {
+	a := ir.TempVar("a", ir.ValType{})
+	b := ir.TempVar("b", ir.ValType{})
 	tests := []struct {
-		input string
+		input ir.Expr
 		want  string
 	}{
-		{"a * 1", "a"},
-		{"1 * a", "a"},
-		{"a * 0", "0"},
-		{"0 * a", "0"},
-		{"a + 0", "a"},
-		{"0 + a", "a"},
-		{"a - 0", "a"},
-		{"a >> 0", "a"},
-		{"a << 0", "a"},
-		{"a | 0", "a"},
-		{"(a | 0)", "(a)"}, // regex replaces inner "a | 0" → "a", but parens remain
-		{"!!a", "a"},
+		{&ir.Binary{Op: ir.BinMul, L: a, R: ir.IntConst(1)}, "a"},
+		{&ir.Binary{Op: ir.BinMul, L: ir.IntConst(1), R: a}, "a"},
+		{&ir.Binary{Op: ir.BinMul, L: a, R: ir.IntConst(0)}, "0"},
+		{&ir.Binary{Op: ir.BinMul, L: ir.IntConst(0), R: a}, "0"},
+		{&ir.Binary{Op: ir.BinAdd, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Binary{Op: ir.BinAdd, L: ir.IntConst(0), R: a}, "a"},
+		{&ir.Binary{Op: ir.BinSub, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Binary{Op: ir.BinShr, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Binary{Op: ir.BinShl, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Binary{Op: ir.BinBitOr, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Unary{Op: ir.UnLogNot, X: &ir.Unary{Op: ir.UnLogNot, X: a}}, "a"},
 		// Non-matching patterns should be unchanged
-		{"a + b", "a + b"},
-		{"a * 2", "a * 2"},
+		{&ir.Binary{Op: ir.BinAdd, L: a, R: b}, "a + b"},
+		{&ir.Binary{Op: ir.BinMul, L: a, R: ir.IntConst(2)}, "a * 2"},
 	}
 	for _, tt := range tests {
-		got := simplifyExpressions(tt.input)
+		got := ir.Render(ir.Simplify(tt.input))
 		if got != tt.want {
-			t.Errorf("simplifyExpressions(%q) = %q, want %q", tt.input, got, tt.want)
+			t.Errorf("Simplify(%q) = %q, want %q", ir.Render(tt.input), got, tt.want)
 		}
 	}
 }
@@ -255,8 +257,8 @@ func TestRewriteNegatedComparisonsSkipsCompound(t *testing.T) {
 
 // `x & 0xFFFFFFFF` is a 32-bit truncation on 64-bit Dart ints, not identity.
 func TestSimplifyExpressionsKeepsMask(t *testing.T) {
-	in := "  final t1 = x & 0xFFFFFFFF;"
-	if got := simplifyExpressions(in); got != in {
+	in := &ir.Binary{Op: ir.BinBitAnd, L: ir.TempVar("x", ir.ValType{}), R: ir.HexConst(0xffffffff)}
+	if got := ir.Render(ir.Simplify(in)); got != "x & 0xffffffff" {
 		t.Errorf("mask must be preserved, got %q", got)
 	}
 }

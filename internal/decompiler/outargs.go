@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 )
@@ -64,14 +65,11 @@ func (e *emitter) takeOutgoingStackArgs(calleeName string) []string {
 		}
 	}
 	args := make([]string, 0, len(offs))
-	for i := len(offs) - 1; i >= 0; i-- { // deepest slot = first argument
-		args = append(args, slots[offs[i]])
+	for i := len(offs) - 1; i >= 0; i-- {
+		args = append(args, ir.Render(slots[offs[i]]))
 	}
-	// The stores were emitted as statements when they were lifted; they are the
-	// argument list now, so drop them (exact text match, newest first, only
-	// within the current block).
 	for _, off := range offs {
-		e.dropEmittedLine(fmt.Sprintf("%s = %s;", sdk.StackSlotName(off), slots[off]))
+		e.dropEmittedLine(fmt.Sprintf("%s = %s;", sdk.StackSlotName(off), ir.Render(slots[off])))
 	}
 	return args
 }

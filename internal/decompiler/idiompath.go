@@ -1,6 +1,10 @@
 package decompiler
 
-import "strings"
+import (
+	"strings"
+
+	"aotopsy/internal/decompiler/ir"
+)
 
 // Compiler-generated paths the walk does not print.
 //
@@ -85,7 +89,7 @@ func idiomSkipSet(paths map[int]idiomPath) map[int]bool {
 
 // idiomValue returns the value p.reg holds after the path, lifted on the
 // state at the end of A.
-func idiomValue(fir *FuncIR, s *LiftState, p idiomPath) string {
+func idiomValue(fir *FuncIR, s *LiftState, p idiomPath) ir.Expr {
 	if p.mod != nil {
 		return p.mod.value(fir, s, p.reg)
 	}
@@ -94,7 +98,7 @@ func idiomValue(fir *FuncIR, s *LiftState, p idiomPath) string {
 	for _, ins := range slowPathCode(fir, &fir.Blocks[p.skip[0]]) {
 		ApplyOther(fir, c, ins)
 	}
-	return c.lookupReg(p.reg)
+	return c.lookupRegExpr(p.reg)
 }
 
 // branchTargets returns A's taken and fall-through successors.

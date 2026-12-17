@@ -3,6 +3,8 @@ package decompiler
 import (
 	"strings"
 	"testing"
+
+	"aotopsy/internal/decompiler/ir"
 )
 
 func TestBoundsCheckElisionARM64(t *testing.T) {
@@ -1018,10 +1020,7 @@ func TestF021ReviewRegressions(t *testing.T) {
 		st := newLiftState("x22")
 		st.spillSeq = nil // runFixpoint mode: over-long expr deletes Regs[cr]
 		longExpr := strings.Repeat("a", maxForwardedExprLen+10)
-		st.Regs["x1"] = longExpr
-		st.RegClass["x1"] = 42
-		st.setVMObj("x1", vmObjArray)
-		st.setBoolReg("x1")
+		st.Regs["x1"] = ir.RawExpr(longExpr, ir.PrecSelector, ir.ValType{ClassID: 42, VMKind: ir.VMObjArray, IsBool: true})
 
 		applyStackOp(fir, st, Instr{Op: OpOther, Src: "str x1, [x15, #-8]!"})
 		st.clobberReg("x1")
@@ -1030,9 +1029,9 @@ func TestF021ReviewRegressions(t *testing.T) {
 		if _, ok := st.Regs["x1"]; ok {
 			t.Fatalf("expected over-long expr to be dropped in fixpoint mode")
 		}
-		if st.RegClass["x1"] != 0 || st.VMObj["x1"] != vmObjNone || st.BoolRegs["x1"] {
+		if st.regClassAt("x1") != 0 || st.vmObjAt("x1") != ir.VMObjNone || st.isBoolReg("x1") {
 			t.Fatalf("RegClass/VMObj/BoolRegs must not leak when Regs[x1] was dropped: class=%d vmObj=%v bool=%v",
-				st.RegClass["x1"], st.VMObj["x1"], st.BoolRegs["x1"])
+				st.regClassAt("x1"), st.vmObjAt("x1"), st.isBoolReg("x1"))
 		}
 	})
 }

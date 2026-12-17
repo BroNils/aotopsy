@@ -2,11 +2,10 @@ package decompiler
 
 import (
 	"fmt"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/decompiler/stmt"
 )
 
@@ -731,9 +730,9 @@ func (e *emitter) seedCatchState(ti *tryInfo) *LiftState {
 	st.Pool = e.pool
 	st.AttachSpillSink(e.spillSeq)
 	excReg, stReg := catchRegs(e.fir)
-	st.setReg(excReg, "e")
+	st.setRegFull(excReg, ir.ParamVar("e", ir.ValType{}))
 	if ti != nil && ti.Handler.NeedsStacktrace && stReg != "" {
-		st.setReg(stReg, "st")
+		st.setRegFull(stReg, ir.ParamVar("st", ir.ValType{}))
 	}
 	return st
 }
@@ -786,77 +785,85 @@ type catchOnClause struct {
 	spills   []catchSpill
 }
 
-var reCatchCIDRange = regexp.MustCompile(`^\(*classId\((.+)\) - (\d+)\)* & 0x[f]+\)+ (>|<=) \(*(\d+)\)* & 0x[f]+\)+$`)
+func isExcExprNode(e ir.Expr, excNames map[string]bool) bool {
+	if e == nil {
+		return false
+	}
+	cur, _ := ir.StripUint32Mask(e)
+	if v, ok := cur.(*ir.Var); ok {
+		return excNames[v.Name]
+	}
+	return false
+}
 
-// normalizeCatchCIDExpr simplifies Smi-tagged/untagged classId wrappers emitted
-// by Dart 2.10..2.18 (`classId(e) << 1 >> 1`, `classId(e) + classId(e) >> 1`,
-// `(classId(e) + classId(e)).toSigned(32) >> 1`, and Smi-tagged `classId(e) << 1`
-// / `classId(e) + classId(e)`). Returns (normalizedExpr, wasSmiTagged).
-func normalizeCatchCIDExpr(lhs string) (string, bool) {
-	s := stripOuterParens(lhs)
-	s, _ = stripMask32(s)
-	s = stripOuterParens(s)
+// matchCatchClassID checks whether e is a classId(exc) expression (including
+// Dart 2.10..2.18 Smi-tagged / round-tripped wrappers like
+// `(classId(e) << 1) >> 1`, `(classId(e) + classId(e)).toSigned(32) >> 1`, or
+// `classId(e) << 1`) where exc is in excNames.
+func matchCatchClassID(e ir.Expr, excNames map[string]bool) (matched bool, smiTagged bool) {
+	if e == nil {
+		return false, false
+	}
+	cur, _ := ir.StripUint32Mask(e)
 	// Strip Smi round-trip `SmiTag(classId(e)) >> 1` (with optional `.toSigned(32)`).
-	if strings.HasSuffix(s, " >> 1") {
-		base := strings.TrimSpace(s[:len(s)-len(" >> 1")])
-		if parenDepthZero(base) {
-			base = stripOuterParens(base)
-			if stripped, ok := strings.CutSuffix(base, ".toSigned(32)"); ok {
-				base = stripOuterParens(stripped)
-			}
-			if untagged, wasSmi := untagSmiExpr(base); wasSmi {
-				return untagged, false
+	if shr, ok := cur.(*ir.Binary); ok && shr.Op == ir.BinShr {
+		if amt, okA := ir.IntValOf(shr.R); okA && amt == 1 {
+			if cid, okC := ir.UntagClassID(shr.L); okC && isExcExprNode(cid.X, excNames) {
+				return true, false
 			}
 		}
 	}
-	if untagged, wasSmi := untagSmiExpr(s); wasSmi {
-		return untagged, true
+	if cid, okC := ir.UntagClassID(cur); okC && isExcExprNode(cid.X, excNames) {
+		return true, true
 	}
-	return s, false
+	if cid, okC := cur.(*ir.ClassID); okC && isExcExprNode(cid.X, excNames) {
+		return true, false
+	}
+	return false, false
 }
 
-// parseCatchCIDTest checks whether cond (before classId comment annotation) is
-// a classId test on one of excNames (the exception object `e` or a local slot
-// it was spilled into).
+// parseCatchCIDTest checks whether expr is a classId test on one of excNames
+// (the exception object `e` or a local slot it was spilled into).
 // Returns (kind, cidLo, cidHi, matchOnTrue, ok):
 //   - kind "eq": single cid (cidLo == cidHi), matchOnTrue is true for `==`, false for `!=`.
 //   - kind "range": cid range [cidLo, cidHi], matchOnTrue is true for `<=`, false for `>`.
 //   - kind "lt"/"gt": half of a two-branch range check (`classId(e) < lo` / `classId(e) > hi`).
-func parseCatchCIDTest(cond string, excNames map[string]bool) (kind string, lo, hi int, matchOnTrue bool, ok bool) {
-	// Strip any trailing `/* ... */` annotation added by annotateClassIDCondition.
-	s := cond
-	if idx := strings.Index(s, " /*"); idx >= 0 {
-		s = strings.TrimSpace(s[:idx])
+func parseCatchCIDTest(expr ir.Expr, excNames map[string]bool) (kind string, lo, hi int, matchOnTrue bool, ok bool) {
+	b, okB := expr.(*ir.Binary)
+	if !okB {
+		return "", 0, 0, false, false
 	}
-	s = stripOuterParens(s)
-
-	if m := reCatchCIDRange.FindStringSubmatch(s); m != nil {
-		if !isExcExpr(m[1], excNames) {
-			return "", 0, 0, false, false
+	// Case 1: CID range check `((classId(e) - base) [& mask]) (>|<=) (span [& mask])`.
+	if b.Op == ir.BinGt || b.Op == ir.BinLe {
+		lhs := unwrapLowBitMask(b.L)
+		rhs := unwrapLowBitMask(b.R)
+		if sub, okSub := lhs.(*ir.Binary); okSub && sub.Op == ir.BinSub {
+			if matched, smiTagged := matchCatchClassID(sub.L, excNames); matched {
+				base, ok1 := ir.IntValOf(sub.R)
+				span, ok2 := ir.IntValOf(rhs)
+				if ok1 && ok2 {
+					if smiTagged {
+						if base%2 != 0 || span%2 != 0 {
+							return "", 0, 0, false, false
+						}
+						base /= 2
+						span /= 2
+					}
+					if base >= 0 && span >= 0 && base+span <= 1<<24 {
+						return "range", int(base), int(base + span), b.Op == ir.BinLe, true
+					}
+				}
+			}
 		}
-		base, err1 := strconv.Atoi(m[2])
-		span, err2 := strconv.Atoi(m[4])
-		if err1 != nil || err2 != nil || span < 0 {
-			return "", 0, 0, false, false
-		}
-		return "range", base, base + span, m[3] == "<=", true
 	}
-	// General comparison form: normalize LHS (`classId(e) << 1 >> 1`,
-	// `classId(e) + classId(e)`, etc.) so 2.10..2.18 Smi-tagged CID checks match.
-	for _, op := range []string{" == ", " != ", " < ", " > "} {
-		lhs, rhs, found := splitTopLevelBinary(s, op)
-		if !found {
-			continue
-		}
-		normLHS, smiTagged := normalizeCatchCIDExpr(lhs)
-		if !strings.HasPrefix(normLHS, "classId(") || !strings.HasSuffix(normLHS, ")") {
-			continue
-		}
-		inner := normLHS[len("classId(") : len(normLHS)-1]
-		if !isExcExpr(inner, excNames) {
+	// Case 2: Single CID compare (`==`, `!=`, `<`, `>`).
+	switch b.Op {
+	case ir.BinEq, ir.BinNe, ir.BinLt, ir.BinGt:
+		matched, smiTagged := matchCatchClassID(b.L, excNames)
+		if !matched {
 			return "", 0, 0, false, false
 		}
-		val, okVal := parseSwitchInt(rhs)
+		val, okVal := ir.IntValOf(b.R)
 		if !okVal {
 			return "", 0, 0, false, false
 		}
@@ -870,24 +877,18 @@ func parseCatchCIDTest(cond string, excNames map[string]bool) (kind string, lo, 
 			return "", 0, 0, false, false
 		}
 		cid := int(val)
-		switch strings.TrimSpace(op) {
-		case "==":
+		switch b.Op {
+		case ir.BinEq:
 			return "eq", cid, cid, true, true
-		case "!=":
+		case ir.BinNe:
 			return "eq", cid, cid, false, true
-		case "<":
+		case ir.BinLt:
 			return "lt", cid, cid, false, true
-		case ">":
+		case ir.BinGt:
 			return "gt", cid, cid, false, true
 		}
 	}
 	return "", 0, 0, false, false
-}
-
-func isExcExpr(expr string, excNames map[string]bool) bool {
-	s, _ := stripMask32(expr)
-	s = stripOuterParens(s)
-	return excNames[s]
 }
 
 // resolveCatchTypeName names a single CID or CID range [lo, hi] for an `on T`
@@ -1303,7 +1304,7 @@ func (e *emitter) tryEmitTypedCatchClauses(ti *tryInfo, hid int, hState *LiftSta
 				break
 			}
 			if p.reg != "" {
-				nextSt.setReg(p.reg, idiomValue(e.fir, nextSt, p))
+				nextSt.setRegFull(p.reg, idiomValue(e.fir, nextSt, p))
 				if len(nextSt.TakeSpills()) > 0 {
 					break
 				}
@@ -1341,7 +1342,7 @@ func (e *emitter) tryEmitTypedCatchClauses(ti *tryInfo, hid int, hState *LiftSta
 		if !cok {
 			break
 		}
-		kind, lo, hi, matchOnTrue, pok := parseCatchCIDTest(cc.Pos, excNames)
+		kind, lo, hi, matchOnTrue, pok := parseCatchCIDTest(cc.PosExpr, excNames)
 		if !pok {
 			break
 		}
@@ -1369,7 +1370,7 @@ func (e *emitter) tryEmitTypedCatchClauses(ti *tryInfo, hid int, hState *LiftSta
 			if !cok2 {
 				break
 			}
-			kind2, hiVal, _, _, pok2 := parseCatchCIDTest(cc2.Pos, excNames)
+			kind2, hiVal, _, _, pok2 := parseCatchCIDTest(cc2.PosExpr, excNames)
 			t2, f2 := branchTargets(nextBlk)
 			if !pok2 || kind2 != "gt" || hiVal < lo {
 				break

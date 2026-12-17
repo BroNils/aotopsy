@@ -2,80 +2,84 @@ package decompiler
 
 import (
 	"fmt"
-	"regexp"
-	"strconv"
+
+	"aotopsy/internal/decompiler/ir"
 )
 
-// Class-id tests are how the VM compiles `x is T`, `x as T` and the arms of
-// an inlined polymorphic call (EmitTestAndCall / GenerateCidRangesCheck in
-// flow_graph_compiler.cc): the object's class id is extracted
-// (`classId(x)`) and compared with one cid or a cid RANGE.
+// Class-id tests are how the VM compiles `x is T`, `x as T`, and inlined
+// polymorphic calls (EmitTestAndCall / GenerateCidRangesCheck in
+// flow_graph_compiler.cc).
 //
-// annotateClassIDCondition appends the class NAMES at the ends of the tested
-// cid range as a trailing comment. It deliberately does not claim which type
-// `T` the test implements: HierarchyInfo::BuildRangesFor (il.cc) builds the
-// range from every concrete SUBTYPE of T (`extends` AND `implements`),
-// merging across abstract/top-level "don't care" classes, so a range alone
-// does not identify T. The names are facts read from the class table.
+// annotateClassIDCondition inspects the typed comparison AST directly (no
+// regexes) and appends class names from the snapshot's class table as a
+// trailing comment. It deliberately does not guess which type T a CID range
+// implements (HierarchyInfo::BuildRangesFor merges concrete subtypes).
 
-var (
-	// ((X - lo) & MASK) >|<= ((n) & MASK), with or without the redundant
-	// parentheses the pretty printer may drop. X is `classId(obj)` or, when
-	// cmpIsClassID is true, a frame slot / local identifier (`local_m8`)
-	// snapshotted as holding a classId at the compare site.
-	reCIDRange = regexp.MustCompile(`^\(*(.+?) - (\d+)\)* & 0x[f]+\)+ (>|<=) \(*(\d+)\)* & 0x[f]+\)+$`)
-	reCIDCmp   = regexp.MustCompile(`^(.+?) (==|!=|<|<=|>|>=) (\d+)$`)
-)
-
-// resolveClassIDSubject extracts the object label when expr is `classId(obj)`
-// or (when cmpIsClassID was proven at the compare instruction) a frame slot.
-func resolveClassIDSubject(cmpIsClassID bool, expr string) (subject string, ok bool) {
-	if isClassIDExpr(expr) {
-		return expr[len("classId(") : len(expr)-1], true
+func unwrapLowBitMask(e ir.Expr) ir.Expr {
+	b, ok := e.(*ir.Binary)
+	if !ok || b.Op != ir.BinBitAnd {
+		return e
 	}
-	if cmpIsClassID && isFrameSlotName(expr) {
-		return expr, true
+	if m, okM := ir.UintValOf(b.R); okM && m > 0 && m&(m+1) == 0 {
+		return b.L
+	}
+	return e
+}
+
+func resolveClassIDSubjectExpr(cmpIsClassID bool, e ir.Expr) (string, bool) {
+	if cid, ok := e.(*ir.ClassID); ok {
+		return ir.Render(cid.X), true
+	}
+	if cmpIsClassID {
+		if v, ok := e.(*ir.Var); ok && isFrameSlotName(v.Name) {
+			return v.Name, true
+		}
 	}
 	return "", false
 }
 
-func annotateClassIDCondition(f *FuncIR, cmpIsClassID bool, cond string) string {
-	if f == nil || f.ClassNameForCID == nil {
-		return cond
+func annotateClassIDCondition(f *FuncIR, cmpIsClassID bool, expr ir.Expr, rendered string) string {
+	if f == nil || f.ClassNameForCID == nil || expr == nil {
+		return rendered
 	}
-	if m := reCIDRange.FindStringSubmatch(cond); m != nil {
-		subj, ok := resolveClassIDSubject(cmpIsClassID, m[1])
-		if !ok {
-			return cond
-		}
-		lo, err1 := strconv.Atoi(m[2])
-		span, err2 := strconv.Atoi(m[4])
-		if err1 != nil || err2 != nil || span < 0 {
-			return cond
-		}
-		first, last := f.ClassNameForCID(lo), f.ClassNameForCID(lo+span)
-		if first == "" || last == "" {
-			return cond
-		}
-		rel := "outside"
-		if m[3] == "<=" {
-			rel = "in"
-		}
-		return fmt.Sprintf("%s /* %s %s cid %d..%d: %s */", cond, subj, rel, lo, lo+span, cidSpanLabel(first, last))
+	b, ok := expr.(*ir.Binary)
+	if !ok {
+		return rendered
 	}
-	if m := reCIDCmp.FindStringSubmatch(cond); m != nil {
-		if _, ok := resolveClassIDSubject(cmpIsClassID, m[1]); !ok {
-			return cond
-		}
-		cid, err := strconv.Atoi(m[3])
-		if err != nil {
-			return cond
-		}
-		if name := f.ClassNameForCID(cid); name != "" {
-			return fmt.Sprintf("%s /* cid %d = %s */", cond, cid, name)
+	// Case 1: CID range check `((X - lo) & 0xf...f) <=|> (span [& 0xf...f])`
+	if b.Op == ir.BinLe || b.Op == ir.BinGt {
+		lhs := unwrapLowBitMask(b.L)
+		rhs := unwrapLowBitMask(b.R)
+		if sub, okSub := lhs.(*ir.Binary); okSub && sub.Op == ir.BinSub {
+			if subj, okSubj := resolveClassIDSubjectExpr(cmpIsClassID, sub.L); okSubj {
+				lo, okLo := ir.IntValOf(sub.R)
+				span, okSpan := ir.IntValOf(rhs)
+				if okLo && okSpan && lo >= 0 && span >= 0 {
+					first, last := f.ClassNameForCID(int(lo)), f.ClassNameForCID(int(lo+span))
+					if first != "" && last != "" {
+						rel := "outside"
+						if b.Op == ir.BinLe {
+							rel = "in"
+						}
+						return fmt.Sprintf("%s /* %s %s cid %d..%d: %s */",
+							rendered, subj, rel, lo, lo+span, cidSpanLabel(first, last))
+					}
+				}
+			}
 		}
 	}
-	return cond
+	// Case 2: Single CID compare `X ==|!=|<|<=|>|>= cid`
+	switch b.Op {
+	case ir.BinEq, ir.BinNe, ir.BinLt, ir.BinLe, ir.BinGt, ir.BinGe:
+		if _, okSubj := resolveClassIDSubjectExpr(cmpIsClassID, b.L); okSubj {
+			if cid, okC := ir.IntValOf(b.R); okC && cid >= 0 {
+				if name := f.ClassNameForCID(int(cid)); name != "" {
+					return fmt.Sprintf("%s /* cid %d = %s */", rendered, cid, name)
+				}
+			}
+		}
+	}
+	return rendered
 }
 
 func cidSpanLabel(first, last string) string {

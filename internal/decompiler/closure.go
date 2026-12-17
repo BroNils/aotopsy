@@ -4,156 +4,156 @@ import (
 	"fmt"
 	"strings"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 )
 
-// vmObjKind tracks proven Dart VM internal heap-object kinds in registers and
-// frame spill slots so field loads and stores resolve against the SDK-verified
-// UntaggedClosure / UntaggedContext layouts instead of raw `.fNN` offsets
-// (F-023).
-type vmObjKind uint8
-
-const (
-	vmObjNone vmObjKind = iota
-	vmObjSelfClosure
-	vmObjClosure
-	vmObjTearOff
-	vmObjContext
-	vmObjArray
-)
-
-func (s *LiftState) setVMObj(reg string, kind vmObjKind) {
-	if s == nil || reg == "" || kind == vmObjNone {
+func (s *LiftState) setVMObj(reg string, kind ir.VMObjKind) {
+	if s == nil || reg == "" || kind == ir.VMObjNone {
 		return
 	}
-	if s.VMObj == nil {
-		s.VMObj = make(map[string]vmObjKind)
+	key := canonReg(reg)
+	cur := s.Regs[key]
+	if cur == nil {
+		s.Regs[key] = ir.RawRegVar(key, ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: kind, NonNull: true})
+		return
 	}
-	s.VMObj[canonReg(reg)] = kind
+	vt := cur.Type()
+	vt.VMKind = kind
+	if vt.Repr == ir.ReprUnknown {
+		vt.Repr = ir.ReprTaggedPtr
+	}
+	s.Regs[key] = cur.WithType(vt)
 }
 
-func (s *LiftState) vmObjAt(reg string) vmObjKind {
-	if s == nil || reg == "" || len(s.VMObj) == 0 {
-		return vmObjNone
+func (s *LiftState) vmObjAt(reg string) ir.VMObjKind {
+	if s == nil || reg == "" {
+		return ir.VMObjNone
 	}
-	return s.VMObj[canonReg(reg)]
+	e := s.Regs[canonReg(reg)]
+	if e == nil {
+		return ir.VMObjNone
+	}
+	return e.Type().VMKind
 }
 
 // clearVolatileVMObjs drops register VM-object proofs across a call boundary
 // while preserving frame spill slots (`local_*`), which live in the caller's
 // stack frame and survive calls.
 func (s *LiftState) clearVolatileVMObjs() {
-	if s == nil || len(s.VMObj) == 0 {
+	if s == nil || len(s.Regs) == 0 {
 		return
 	}
-	for k := range s.VMObj {
-		if !isFrameSlotName(k) {
-			delete(s.VMObj, k)
+	for k, e := range s.Regs {
+		if isFrameSlotName(k) || e == nil || e.Type().VMKind == ir.VMObjNone {
+			continue
+		}
+		vt := e.Type()
+		vt.VMKind = ir.VMObjNone
+		if !isTrackedValue(k, e) && vt.ClassID == 0 && !vt.IsBool && !vt.IsClassID && vt.THRStub == "" && !vt.NativeTransition && vt.TTSTypeName == "" {
+			delete(s.Regs, k)
+		} else {
+			s.Regs[k] = e.WithType(vt)
 		}
 	}
 }
 
-// vmObjAccessExpr renders a tagged displacement access on a proven VM object
-// when the access uses non-dot syntax (currently constant-index Array element
-// access `base[k]` via ElementAddressForIntIndex, F-025).
-func vmObjAccessExpr(fir *FuncIR, kind vmObjKind, baseExpr string, disp int64) (string, bool) {
-	if fir == nil || kind != vmObjArray || disp < 0 {
-		return "", false
+// vmObjAccessExpr builds an ir.Index node for a constant-index Array element
+// access `base[k]` via ElementAddressForIntIndex (F-025).
+func vmObjAccessExpr(fir *FuncIR, kind ir.VMObjKind, baseExpr ir.Expr, disp int64) (ir.Expr, bool) {
+	if fir == nil || kind != ir.VMObjArray || disp < 0 {
+		return nil, false
 	}
 	layout, ok := sdk.IndexedObjectLayout(fir.DartVersion, fir.CompressedPointers)
 	if !ok {
-		return "", false
+		return nil, false
 	}
 	if idx, okIdx := layout.ArrayElementIndex(disp + 1); okIdx {
-		return formatSubscriptExpr(baseExpr, fmt.Sprintf("%d", idx)), true
+		return &ir.Index{
+			Base:     baseExpr,
+			Idx:      ir.IntConst(int64(idx)),
+			Scale:    layout.ArrayElemSize,
+			DataDisp: layout.ArrayDataOff - 1,
+		}, true
 	}
-	return "", false
+	return nil, false
 }
 
 // vmObjFieldName resolves an untagged byte offset (raw disp + 1) on a proven
 // Closure, Context, or Array object to its semantic Dart field name, along with
 // the VM-object kind (if any) or receiver-class hint carried by the loaded value.
-func vmObjFieldName(fir *FuncIR, kind vmObjKind, byteOff int64) (name string, loadedKind vmObjKind, loadReceiverClass bool) {
+func vmObjFieldName(fir *FuncIR, kind ir.VMObjKind, byteOff int64) (name string, loadedKind ir.VMObjKind, loadReceiverClass bool) {
 	if fir == nil || byteOff < 0 {
-		return "", vmObjNone, false
+		return "", ir.VMObjNone, false
 	}
 	switch kind {
-	case vmObjArray:
+	case ir.VMObjArray:
 		layout, ok := sdk.IndexedObjectLayout(fir.DartVersion, fir.CompressedPointers)
 		if !ok {
-			return "", vmObjNone, false
+			return "", ir.VMObjNone, false
 		}
 		if byteOff == layout.ArrayLengthOff {
-			return "length", vmObjNone, false
+			return "length", ir.VMObjNone, false
 		}
-		return "", vmObjNone, false
+		return "", ir.VMObjNone, false
 
-	case vmObjContext:
+	case ir.VMObjContext:
 		ctx, ok := sdk.ContextObjectLayout(fir.DartVersion, fir.CompressedPointers)
 		if !ok {
-			return "", vmObjNone, false
+			return "", ir.VMObjNone, false
 		}
 		switch {
 		case byteOff == ctx.NumVarsOff:
-			return "numVariables", vmObjNone, false
+			return "numVariables", ir.VMObjNone, false
 		case byteOff == ctx.ParentOff:
-			return "parent", vmObjContext, false
+			return "parent", ir.VMObjContext, false
 		default:
 			if idx, okIdx := ctx.VariableIndex(byteOff); okIdx {
-				return fmt.Sprintf("captured_%d", idx), vmObjNone, false
+				return fmt.Sprintf("captured_%d", idx), ir.VMObjNone, false
 			}
 		}
-		return "", vmObjNone, false
+		return "", ir.VMObjNone, false
 
-	case vmObjSelfClosure, vmObjClosure, vmObjTearOff:
+	case ir.VMObjSelfClosure, ir.VMObjClosure, ir.VMObjTearOff:
 		clo, ok := sdk.ClosureObjectLayout(fir.DartVersion, fir.CompressedPointers)
 		if !ok {
-			return "", vmObjNone, false
+			return "", ir.VMObjNone, false
 		}
 		ctxOff := clo.ContextOff
-		// On Dart 3.13+ (clo.ContextOff < 0), ClosureContextOffset belongs
-		// exclusively to this function's own closure parameter (`arg0`), NOT
-		// to any inner closure newly allocated via AllocateClosure* (whose
-		// ContextIndex may differ).
-		if ctxOff < 0 && fir.ClosureContextOffset > 0 && (kind == vmObjSelfClosure || kind == vmObjTearOff) {
+		if ctxOff < 0 && fir.ClosureContextOffset > 0 && (kind == ir.VMObjSelfClosure || kind == ir.VMObjTearOff) {
 			ctxOff = fir.ClosureContextOffset
 		}
 		switch {
 		case ctxOff > 0 && byteOff == ctxOff:
-			if kind == vmObjTearOff && clo.TearOffContextIsReceiver {
-				return "receiver", vmObjNone, true
+			if kind == ir.VMObjTearOff && clo.TearOffContextIsReceiver {
+				return "receiver", ir.VMObjNone, true
 			}
-			return "context", vmObjContext, false
+			return "context", ir.VMObjContext, false
 		case clo.FunctionOff > 0 && byteOff == clo.FunctionOff:
-			return "function", vmObjNone, false
+			return "function", ir.VMObjNone, false
 		case clo.HashOff > 0 && byteOff == clo.HashOff:
-			return "hash", vmObjNone, false
+			return "hash", ir.VMObjNone, false
 		case clo.EntryPointOff > 0 && byteOff == clo.EntryPointOff:
-			return "entryPoint", vmObjNone, false
+			return "entryPoint", ir.VMObjNone, false
 		case clo.LengthAndFlagsOff > 0 && byteOff == clo.LengthAndFlagsOff:
-			return "lengthAndFlags", vmObjNone, false
+			return "lengthAndFlags", ir.VMObjNone, false
 		case clo.InstantiatorTAOff > 0 && byteOff == clo.InstantiatorTAOff:
-			return "instantiatorTypeArguments", vmObjNone, false
+			return "instantiatorTypeArguments", ir.VMObjNone, false
 		case clo.FunctionTAOff > 0 && byteOff == clo.FunctionTAOff:
-			return "functionTypeArguments", vmObjNone, false
+			return "functionTypeArguments", ir.VMObjNone, false
 		case clo.DelayedTAOff > 0 && byteOff == clo.DelayedTAOff:
-			return "delayedTypeArguments", vmObjNone, false
+			return "delayedTypeArguments", ir.VMObjNone, false
 		}
 	}
-	return "", vmObjNone, false
+	return "", ir.VMObjNone, false
 }
 
 // allocVMObjForStub identifies Dart VM allocation stubs that return a Context,
-// Closure, or Array object in ReturnReg across Dart 2.10..3.13:
-//   - Context: AllocateContext, AllocateContext1..8, CloneContext
-//   - Closure: AllocateClosure, AllocateClosure1..4, AllocateClosureGeneric,
-//     AllocateClosureTA, AllocateClosureTAGeneric, new _Closure,
-//     AllocationStub__Closure (with optional ELF `stub `, `_iso_stub_`, `Stub_` prefixes).
-//   - Array: AllocateArray (fixed-length VM Array backed by Array::data_offset).
-func allocVMObjForStub(symName string) vmObjKind {
+// Closure, or Array object in ReturnReg across Dart 2.10..3.13.
+func allocVMObjForStub(symName string) ir.VMObjKind {
 	raw := strings.TrimSpace(cleanCalleeName(symName))
 	if raw == "new _Closure" {
-		return vmObjClosure
+		return ir.VMObjClosure
 	}
 	name := strings.TrimPrefix(raw, "stub ")
 	if idx := strings.LastIndex(name, "."); idx >= 0 {
@@ -176,17 +176,17 @@ func allocVMObjForStub(symName string) vmObjKind {
 	trimmed := strings.TrimSuffix(name, "Stub")
 	switch {
 	case trimmed == "CloneContext" || isAllocStubWithOptionalDigits(trimmed, "AllocateContext"):
-		return vmObjContext
+		return ir.VMObjContext
 	case trimmed == "AllocationStub__Closure" ||
 		trimmed == "AllocateClosureGeneric" ||
 		trimmed == "AllocateClosureTA" ||
 		trimmed == "AllocateClosureTAGeneric" ||
 		isAllocStubWithOptionalDigits(trimmed, "AllocateClosure"):
-		return vmObjClosure
+		return ir.VMObjClosure
 	case trimmed == "AllocateArray":
-		return vmObjArray
+		return ir.VMObjArray
 	}
-	return vmObjNone
+	return ir.VMObjNone
 }
 
 func isAllocStubWithOptionalDigits(name, prefix string) bool {
@@ -206,18 +206,18 @@ func isAllocStubWithOptionalDigits(name, prefix string) bool {
 }
 
 // callAllocVMObj returns the VM object kind returned by direct call ins, if
-// its symbol resolves to an AllocateContext* or AllocateClosure* stub.
-func callAllocVMObj(ins Instr, symbols SymbolLookup) vmObjKind {
+// its symbol resolves to an AllocateContext*, AllocateClosure*, or AllocateArray stub.
+func callAllocVMObj(ins Instr, symbols SymbolLookup) ir.VMObjKind {
 	if symbols == nil {
-		return vmObjNone
+		return ir.VMObjNone
 	}
 	va, ok := parseHexVA(ins.Target)
 	if !ok {
-		return vmObjNone
+		return ir.VMObjNone
 	}
 	sym, ok := symbols(va)
 	if !ok || sym == "" {
-		return vmObjNone
+		return ir.VMObjNone
 	}
 	return allocVMObjForStub(sym)
 }

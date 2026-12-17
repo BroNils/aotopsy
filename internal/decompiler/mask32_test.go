@@ -3,6 +3,8 @@ package decompiler
 import (
 	"strings"
 	"testing"
+
+	"aotopsy/internal/decompiler/ir"
 )
 
 func TestCompressedPointerMask32CleanupF022(t *testing.T) {
@@ -175,38 +177,54 @@ func TestCompressedPointerMask32CleanupF022(t *testing.T) {
 	})
 
 	t.Run("alreadyMaskedWithin_and_formatAndExpr_and_int32_cmp_precedence_guards", func(t *testing.T) {
-		if got := truncateRegExpr("t5 >> 1 & 31", 32); got != "t5 >> 1 & 31" {
+		t5 := ir.TempVar("t5", ir.ValType{})
+		stackP8 := ir.LocalVar("stack_p8", 8, ir.ValType{})
+		a := ir.TempVar("a", ir.ValType{})
+		b := ir.TempVar("b", ir.ValType{})
+		x := ir.TempVar("x", ir.ValType{})
+		arg0 := ir.ParamVar("arg0", ir.ValType{})
+		arg1 := ir.ParamVar("arg1", ir.ValType{})
+		arg2 := ir.ParamVar("arg2", ir.ValType{})
+
+		shrMask := &ir.Binary{Op: ir.BinBitAnd, L: &ir.Binary{Op: ir.BinShr, L: t5, R: ir.IntConst(1)}, R: ir.IntConst(31)}
+		if got := ir.Render(ir.Truncate(shrMask, 32)); got != "t5 >> 1 & 31" {
 			t.Errorf("decimal mask 31 was re-masked: %q", got)
 		}
-		if got := truncateRegExpr("stack_p8.toSigned(32) & 0xffffffff", 32); got != "stack_p8.toSigned(32) & 0xffffffff" {
+		signedMask := &ir.Binary{Op: ir.BinBitAnd, L: &ir.Unary{Op: ir.UnToSigned, Bits: 32, X: stackP8}, R: ir.HexConst(0xffffffff)}
+		if got := ir.Render(ir.Truncate(signedMask, 32)); got != "stack_p8.toSigned(32) & 0xffffffff" {
 			t.Errorf("unparenthesized 0xffffffff mask was re-masked: %q", got)
 		}
 		// Lower-precedence OR must still be wrapped.
-		if got := truncateRegExpr("a | b & 0xffffffff", 32); got != "(a | b & 0xffffffff & 0xffffffff)" && got != "((a | b & 0xffffffff) & 0xffffffff)" {
+		orExpr := &ir.Binary{Op: ir.BinBitOr, L: a, R: &ir.Binary{Op: ir.BinBitAnd, L: b, R: ir.HexConst(0xffffffff)}}
+		if got := ir.Render(ir.Truncate(orExpr, 32)); got != "(a | b & 0xffffffff) & 0xffffffff" {
 			t.Errorf("OR-top-level expr was wrongly considered masked: %q", got)
 		}
 		// (x & 0xffffffff) & 1 == (x & 1) mathematically.
-		if got := formatAndExpr("(x & 0xffffffff)", "1"); got != "(x & 1)" {
-			t.Errorf("formatAndExpr did not simplify redundant 0xffffffff & 1: %q", got)
+		andSimple := &ir.Binary{Op: ir.BinBitAnd, L: &ir.Binary{Op: ir.BinBitAnd, L: x, R: ir.HexConst(0xffffffff)}, R: ir.IntConst(1)}
+		if got := ir.Render(ir.Simplify(andSimple)); got != "x & 1" {
+			t.Errorf("Simplify did not simplify redundant 0xffffffff & 1: %q", got)
 		}
 		// Lower-precedence OR/XOR inside ((a | b) & 0xffffffff) MUST retain parens!
-		if got := formatAndExpr("((arg0 | arg1) & 0xffffffff)", "1"); got != "((arg0 | arg1) & 1)" {
-			t.Errorf("formatAndExpr broke OR precedence: got %q, want `((arg0 | arg1) & 1)`", got)
+		orMasked := &ir.Binary{Op: ir.BinBitAnd, L: &ir.Binary{Op: ir.BinBitAnd, L: &ir.Binary{Op: ir.BinBitOr, L: arg0, R: arg1}, R: ir.HexConst(0xffffffff)}, R: ir.IntConst(1)}
+		if got := ir.Render(ir.Simplify(orMasked)); got != "(arg0 | arg1) & 1" {
+			t.Errorf("Simplify broke OR precedence: got %q, want `(arg0 | arg1) & 1`", got)
 		}
 		// Unparenthesized `a | b & 0xffffffff` MUST NOT unwrap b's mask.
-		if got := unwrapUint32Mask("a | b & 0xffffffff"); got != "a | b & 0xffffffff" {
-			t.Errorf("unwrapUint32Mask wrongly stripped mask under OR: got %q", got)
+		if got, stripped := ir.StripUint32Mask(orExpr); stripped || ir.Render(got) != "a | b & 0xffffffff" {
+			t.Errorf("StripUint32Mask wrongly stripped mask under OR: got %q stripped=%v", ir.Render(got), stripped)
 		}
 		// Genuine 32-bit int arithmetic equality MUST retain & 0xffffffff.
 		sInt := newLiftState("")
-		sInt.setCmp("((arg0 + arg1) & 0xffffffff)", "(arg2 & 0xffffffff)", true, 32, cmpInt)
+		lhsAdd := &ir.Binary{Op: ir.BinBitAnd, L: &ir.Binary{Op: ir.BinAdd, L: arg0, R: arg1}, R: ir.HexConst(0xffffffff)}
+		rhsArg := &ir.Binary{Op: ir.BinBitAnd, L: arg2, R: ir.HexConst(0xffffffff)}
+		sInt.setCmp(lhsAdd, rhsArg, true, 32, ir.CmpInt)
 		if c, ok := flagCondition(true, sInt, "eq"); !ok || !strings.Contains(c.Pos, "0xffffffff") {
 			t.Errorf("32-bit int arithmetic equality lost truncation mask: %q ok=%v", c.Pos, ok)
 		}
 		// Unsigned 32-bit comparison must not double-mask already-masked operands.
 		s := newLiftState("")
-		s.setCmp("(x & 0xffffffff)", "10", true, 32, cmpInt)
-		if u, ok := flagCondition(true, s, "hi"); !ok || strings.Contains(u.Pos, "0xffffffff) & 0xffffffff") {
+		s.setCmp(&ir.Binary{Op: ir.BinBitAnd, L: x, R: ir.HexConst(0xffffffff)}, ir.IntConst(10), true, 32, ir.CmpInt)
+		if u, ok := flagCondition(true, s, "hi"); !ok || strings.Contains(u.Pos, "0xffffffff) & 0xffffffff") || strings.Contains(u.Pos, "0xffffffff & 0xffffffff") {
 			t.Errorf("unsigned 32-bit comparison double-masked operand: %q ok=%v", u.Pos, ok)
 		}
 	})

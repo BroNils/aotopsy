@@ -3,6 +3,8 @@ package decompiler
 import (
 	"strings"
 	"testing"
+
+	"aotopsy/internal/decompiler/ir"
 )
 
 func TestClosureCapturedVarsCompressedAndUncompressed(t *testing.T) {
@@ -261,22 +263,22 @@ func TestClosureFailsClosedWhenKnownFixedParamsUnknown(t *testing.T) {
 func TestAllocVMObjStubVariants(t *testing.T) {
 	cases := []struct {
 		sym  string
-		want vmObjKind
+		want ir.VMObjKind
 	}{
-		{"AllocateContext", vmObjContext},
-		{"AllocateContext4", vmObjContext},
-		{"stub _iso_stub_AllocateContextStub", vmObjContext},
-		{"Stub_AllocateContext1", vmObjContext},
-		{"CloneContext", vmObjContext},
-		{"AllocateClosure", vmObjClosure},
-		{"AllocateClosure3", vmObjClosure},
-		{"AllocateClosureGeneric", vmObjClosure},
-		{"AllocateClosureTA", vmObjClosure},
-		{"AllocateClosureTAGeneric", vmObjClosure},
-		{"new _Closure", vmObjClosure},
-		{"stub _iso_stub_AllocationStub__Closure", vmObjClosure},
-		{"AllocateArray", vmObjArray},
-		{"AllocateObject", vmObjNone},
+		{"AllocateContext", ir.VMObjContext},
+		{"AllocateContext4", ir.VMObjContext},
+		{"stub _iso_stub_AllocateContextStub", ir.VMObjContext},
+		{"Stub_AllocateContext1", ir.VMObjContext},
+		{"CloneContext", ir.VMObjContext},
+		{"AllocateClosure", ir.VMObjClosure},
+		{"AllocateClosure3", ir.VMObjClosure},
+		{"AllocateClosureGeneric", ir.VMObjClosure},
+		{"AllocateClosureTA", ir.VMObjClosure},
+		{"AllocateClosureTAGeneric", ir.VMObjClosure},
+		{"new _Closure", ir.VMObjClosure},
+		{"stub _iso_stub_AllocationStub__Closure", ir.VMObjClosure},
+		{"AllocateArray", ir.VMObjArray},
+		{"AllocateObject", ir.VMObjNone},
 	}
 	for _, tc := range cases {
 		if got := allocVMObjForStub(tc.sym); got != tc.want {
@@ -327,21 +329,44 @@ func TestSeedFromFixpointPreservesVMObjWithRegs(t *testing.T) {
 		state: newLiftState(fir.NullReg),
 		blockEntryState: []*LiftState{
 			{
-				Regs:        map[string]string{"x2": "arg0.context", "x3": "flag", "x4": "cid"},
-				VMObj:       map[string]vmObjKind{"x2": vmObjContext},
-				BoolRegs:    map[string]bool{"x3": true},
-				ClassIDRegs: map[string]bool{"x4": true},
+				Regs: map[string]ir.Expr{
+					"x2": ir.RawExpr("arg0.context", ir.PrecSelector, ir.ValType{VMKind: ir.VMObjContext}),
+					"x3": ir.TempVar("flag", ir.ValType{IsBool: true}),
+					"x4": ir.TempVar("cid", ir.ValType{IsClassID: true}),
+				},
 			},
 		},
 	}
 	e.seedFromFixpoint(0)
-	if got := e.state.vmObjAt("x2"); got != vmObjContext {
-		t.Fatalf("seedFromFixpoint dropped VMObj for x2: got %v, want vmObjContext", got)
+	if got := e.state.vmObjAt("x2"); got != ir.VMObjContext {
+		t.Fatalf("seedFromFixpoint dropped VMObj for x2: got %v, want VMObjContext", got)
 	}
 	if !e.state.isBoolReg("x3") {
-		t.Fatal("seedFromFixpoint dropped BoolRegs for x3")
+		t.Fatal("seedFromFixpoint dropped IsBool for x3")
 	}
-	if !e.state.ClassIDRegs["x4"] {
-		t.Fatal("seedFromFixpoint dropped ClassIDRegs for x4")
+	if !e.state.isClassIDReg("x4") {
+		t.Fatal("seedFromFixpoint dropped IsClassID for x4")
+	}
+
+	// Walk-proven IsBool on a bare RawRegVar must survive when fixpoint seeds a tracked expression.
+	e.state.Regs["x5"] = ir.RawRegVar("x5", ir.ValType{Repr: ir.ReprBool, IsBool: true, NonNull: true})
+	e.blockEntryState[0].Regs["x5"] = ir.ParamVar("arg1", ir.ValType{})
+	e.seedFromFixpoint(0)
+	if !e.state.isBoolReg("x5") || ir.Render(e.state.Regs["x5"]) != "arg1" {
+		t.Fatalf("seedFromFixpoint lost walk-proven IsBool when seeding tracked expr: expr=%q bool=%v",
+			ir.Render(e.state.Regs["x5"]), e.state.isBoolReg("x5"))
+	}
+
+	// Clearing volatile bool/VMObj flags on bare RawRegVar placeholders must delete dead entries.
+	st := newLiftState("")
+	st.setBoolReg("x6")
+	st.setVMObj("x7", ir.VMObjContext)
+	st.clearVolatileBoolRegs()
+	st.clearVolatileVMObjs()
+	if _, ok := st.Regs["x6"]; ok {
+		t.Fatalf("clearVolatileBoolRegs left dead RawRegVar placeholder for x6: %#v", st.Regs["x6"])
+	}
+	if _, ok := st.Regs["x7"]; ok {
+		t.Fatalf("clearVolatileVMObjs left dead RawRegVar placeholder for x7: %#v", st.Regs["x7"])
 	}
 }

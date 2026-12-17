@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 )
 
@@ -12,22 +13,20 @@ func (e *emitter) emitLoadPool(ins Instr) {
 		return
 	}
 	dst := strings.ToLower(ins.Target)
-	// x64 loads the CallSiteData with its own pool load into RBX; arm64 uses one
-	// LDP (applyPairedPoolLoad).
 	if e.fir.ICDataReg == sdk.X86ICDataStr {
 		e.noteCallSiteLoad(dst, ins.PoolIndex)
 	}
 	if e.pool != nil && ins.PoolIndex >= 0 {
 		if disp, ok := e.pool(ins.PoolIndex); ok {
-			e.state.setReg(dst, dartPoolDisplay(disp))
+			e.state.setRegFull(dst, poolDisplayToExpr(disp, ins.PoolIndex))
 			return
 		}
 	}
 	if ins.PoolIndex >= 0 {
-		e.state.setReg(dst, fmt.Sprintf("pool[%d]", ins.PoolIndex))
+		e.state.setRegFull(dst, ir.PoolObjConst(fmt.Sprintf("pool[%d]", ins.PoolIndex), ins.PoolIndex, ir.ValType{}))
 		return
 	}
-	e.state.setReg(dst, "pool[?]")
+	e.state.setRegFull(dst, ir.PoolObjConst("pool[?]", -1, ir.ValType{}))
 }
 
 // appendHelperFunctions materializes every block recorded in e.omitted as

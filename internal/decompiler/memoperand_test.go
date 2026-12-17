@@ -60,7 +60,7 @@ func TestXmmSaveRestoreIsIdentityX64(t *testing.T) {
 		0xF2, 0x0F, 0x11, 0x40, 0x07, // movsd [rax+0x7], xmm0
 		0xC3, // ret
 	})
-	wantIn(t, "xmm save", got, ".f7 = (rdi).toDouble();")
+	wantIn(t, "xmm save", got, ".f7 = rdi.toDouble();")
 	if strings.Contains(got, "stack_sp") || strings.Contains(got, "SP") {
 		t.Errorf("save/restore printed as stack traffic:\n%s", got)
 	}
@@ -75,7 +75,7 @@ func TestIndexedWritebackAdvancesTheBase(t *testing.T) {
 		0x8B110200, // add x0, x16, x17
 		0xD65F03C0, // ret
 	)
-	wantIn(t, "post-index", got, "return (x1.f0 + *(x1 + 8));")
+	wantIn(t, "post-index", got, "return x1.f0 + *(x1 + 8);")
 	got = emitA64(t, "3.9.2", 0x1000,
 		0xF8408C30, // ldr x16, [x1, #8]!
 		0xF9400020, // ldr x0, [x1]

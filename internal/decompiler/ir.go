@@ -1,12 +1,9 @@
 // Package decompiler produces Dart-AOT-aware pseudocode directly from
 // disassembled ARM64/x86_64 machine code, without depending on Ghidra.
-// Ported from flutterdec's flutterdec-ir + flutterdec-decompiler crates
-// (Rust): the architecture is a deliberately minimal IR wrapping raw
-// per-instruction text plus a symbolic *string*-expression lifter (not an
-// expression tree) and a text-rewriting readability-pass pipeline over the
-// emitted pseudocode lines. See knowledge/SESSION_HANDOFF_2026-07-17_
-// AOTOPSY_UNIVERSAL_RE_PLATFORM.md and the flutterdec survey this port
-// is based on for the full rationale.
+// Instructions are lifted into a typed SSA expression AST (internal/decompiler/ir)
+// with explicit value-provenance metadata (ValType), simplified structurally,
+// propagated via CFG dataflow/phi placement, structured into Dart control flow,
+// and formatted by a precedence-aware Dart renderer and statement pass pipeline.
 package decompiler
 
 import (

@@ -72,6 +72,29 @@ func isSwitchMachineryInstr(ins Instr) bool {
 	return false
 }
 
+func matchingParen(expr string) int {
+	depth := 0
+	for i := 0; i < len(expr); i++ {
+		switch expr[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func stripOuterParens(expr string) string {
+	for len(expr) >= 2 && expr[0] == '(' && matchingParen(expr) == len(expr)-1 {
+		expr = expr[1 : len(expr)-1]
+	}
+	return expr
+}
+
 // stripMask32 removes a trailing top-level `& 0xffffffff` or `& 4294967295`.
 func stripMask32(s string) (string, bool) {
 	s = stripOuterParens(s)
@@ -781,7 +804,7 @@ func (e *emitter) tryEmitComparisonSwitch(blk *Block, ins Instr, indent, depth i
 				nextState := st.Clone()
 				simulatePure(ib, nextState)
 				if p.reg != "" {
-					nextState.setReg(p.reg, idiomValue(e.fir, nextState, p))
+					nextState.setRegFull(p.reg, idiomValue(e.fir, nextState, p))
 				}
 				pendingSpills = append(pendingSpills, nextState.TakeSpills()...)
 				consumed[nodeID] = true

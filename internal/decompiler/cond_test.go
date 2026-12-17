@@ -58,7 +58,7 @@ func TestComisdParityIsNaNTest(t *testing.T) {
 		0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
 		0xC3, // ret
 	})
-	if !strings.Contains(got, "(xmm0).isNaN") {
+	if !strings.Contains(got, "xmm0.isNaN") {
 		t.Fatalf("JP after COMISD x, x is not rendered as isNaN:\n%s", got)
 	}
 }

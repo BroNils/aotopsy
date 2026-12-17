@@ -73,7 +73,7 @@ func (e *emitter) applyPairedPoolLoad(ins Instr) {
 	for _, l := range ins.PoolLoads {
 		if e.pool != nil {
 			if disp, ok := e.pool(l.Index); ok {
-				e.state.setReg(l.Reg, dartPoolDisplay(disp))
+				e.state.setRegFull(l.Reg, poolDisplayToExpr(disp, l.Index))
 			}
 		}
 		switch canonReg(l.Reg) {

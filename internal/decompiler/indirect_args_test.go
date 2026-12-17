@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 )
 
@@ -30,7 +31,7 @@ func TestIndirectCallDoesNotDumpICDataRegister(t *testing.T) {
 			// Fill every argument register with a distinguishable value, so a
 			// dump of all six is visible.
 			for i := 0; i < len(tc.fir.CallArgRegs); i++ {
-				e.state.setReg(tc.fir.CallArgRegs[i], "V"+string(rune('0'+i)))
+				e.state.setReg(tc.fir.CallArgRegs[i], ir.TempVar("V"+string(rune('0'+i)), ir.ValType{}))
 			}
 
 			// calleeVA 0 == indirect.
@@ -60,7 +61,7 @@ func TestDirectCallKeepsItsArguments(t *testing.T) {
 	fir := firX64()
 	e := &emitter{fir: fir, state: newLiftState(fir.NullReg)}
 	for i := 0; i < len(fir.CallArgRegs); i++ {
-		e.state.setReg(fir.CallArgRegs[i], "V"+string(rune('0'+i)))
+		e.state.setReg(fir.CallArgRegs[i], ir.TempVar("V"+string(rune('0'+i)), ir.ValType{}))
 	}
 	got := e.callArgs(0x1000, false, nil)
 	idx, ok := sdk.ICDataArgRegIndex(fir.DartVersion, false)

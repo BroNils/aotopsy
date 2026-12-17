@@ -399,10 +399,10 @@ func isSimpleIdent(s string) bool {
 }
 
 var (
-	// ternaryNotNullRe matches `(a != null) ? thenExpr : elseExpr`
-	ternaryNotNullRe = regexp.MustCompile(`\(([A-Za-z_]\w*)\s*!=\s*null\)\s*\?\s*([^?:]+?)\s*:\s*([^;]+)`)
-	// ternaryEqualsNullRe matches `(a == null) ? thenExpr : elseExpr`
-	ternaryEqualsNullRe = regexp.MustCompile(`\(([A-Za-z_]\w*)\s*==\s*null\)\s*\?\s*([^?:]+?)\s*:\s*([^;]+)`)
+	// ternaryNotNullRe matches `(a != null) ? thenExpr : elseExpr` and `a != null ? thenExpr : elseExpr`
+	ternaryNotNullRe = regexp.MustCompile(`(?:\(([A-Za-z_]\w*)\s*!=\s*null\)|\b([A-Za-z_]\w*)\s*!=\s*null)\s*\?\s*([^?:]+?)\s*:\s*([^;]+)`)
+	// ternaryEqualsNullRe matches `(a == null) ? thenExpr : elseExpr` and `a == null ? thenExpr : elseExpr`
+	ternaryEqualsNullRe = regexp.MustCompile(`(?:\(([A-Za-z_]\w*)\s*==\s*null\)|\b([A-Za-z_]\w*)\s*==\s*null)\s*\?\s*([^?:]+?)\s*:\s*([^;]+)`)
 
 	// nullAssignRe matches `if (x == null) { x = val; }`
 	nullAssignRe = regexp.MustCompile(`^([A-Za-z_]\w*)\s*=\s*(.+);$`)
@@ -455,12 +455,15 @@ func NullAwareIdiomStmt(stmts []Stmt) ([]Stmt, bool) {
 			if strings.Contains(text, "?") && strings.Contains(text, "null") {
 				text = replaceRegexpMatchesOutsideStrings(text, ternaryNotNullRe, func(match string) string {
 					m := ternaryNotNullRe.FindStringSubmatch(match)
-					if len(m) < 4 {
+					if len(m) < 5 {
 						return match
 					}
 					varName := strings.TrimSpace(m[1])
-					thenExpr := strings.TrimSpace(m[2])
-					elseExpr := strings.TrimSpace(m[3])
+					if varName == "" {
+						varName = strings.TrimSpace(m[2])
+					}
+					thenExpr := strings.TrimSpace(m[3])
+					elseExpr := strings.TrimSpace(m[4])
 
 					// Audit B3: the `[^?:]+?`/`[^;]+` capture is not bracket-aware,
 					// so a nested call/collection can be mis-split. Only rewrite
@@ -481,12 +484,15 @@ func NullAwareIdiomStmt(stmts []Stmt) ([]Stmt, bool) {
 
 				text = replaceRegexpMatchesOutsideStrings(text, ternaryEqualsNullRe, func(match string) string {
 					m := ternaryEqualsNullRe.FindStringSubmatch(match)
-					if len(m) < 4 {
+					if len(m) < 5 {
 						return match
 					}
 					varName := strings.TrimSpace(m[1])
-					thenExpr := strings.TrimSpace(m[2])
-					elseExpr := strings.TrimSpace(m[3])
+					if varName == "" {
+						varName = strings.TrimSpace(m[2])
+					}
+					thenExpr := strings.TrimSpace(m[3])
+					elseExpr := strings.TrimSpace(m[4])
 
 					// Audit B3: see note above -- require balanced arms.
 					if !bracketsBalanced(thenExpr) || !bracketsBalanced(elseExpr) {

@@ -3,12 +3,14 @@ package decompiler
 import (
 	"strings"
 	"testing"
+
+	"aotopsy/internal/decompiler/ir"
 )
 
 // Every divisor's magic and shift lead back to it, and only to it.
 func TestDivisorForMagicRoundTrips(t *testing.T) {
 	check := func(d int64) {
-		m, s := calculateMagicAndShift(d)
+		m, s := ir.CalculateMagicAndShift(d)
 		corr := ""
 		switch {
 		case d > 0 && m < 0:
@@ -16,8 +18,8 @@ func TestDivisorForMagicRoundTrips(t *testing.T) {
 		case d < 0 && m > 0:
 			corr = "-"
 		}
-		if got, ok := divisorForMagic(m, s, corr); !ok || got != d {
-			t.Fatalf("divisorForMagic(%d, %d, %q) = %d, %v; want %d", m, s, corr, got, ok, d)
+		if got, ok := ir.DivisorForMagic(m, s, corr); !ok || got != d {
+			t.Fatalf("DivisorForMagic(%d, %d, %q) = %d, %v; want %d", m, s, corr, got, ok, d)
 		}
 	}
 	for d := int64(2); d <= 20000; d++ {
@@ -28,7 +30,7 @@ func TestDivisorForMagicRoundTrips(t *testing.T) {
 		check(d)
 	}
 	// SDK values (Hacker's Delight): 7 -> 0x4924924924924925 >> 1.
-	if m, s := calculateMagicAndShift(7); m != 0x4924924924924925 || s != 1 {
+	if m, s := ir.CalculateMagicAndShift(7); m != 0x4924924924924925 || s != 1 {
 		t.Errorf("magic(7) = %#x, %d", m, s)
 	}
 }

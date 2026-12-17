@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/strutil"
 )
@@ -244,31 +245,21 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	if returnsBool && !e.callReturnsPair {
 		e.state.setBoolReg(e.fir.ReturnReg)
 	}
-	if allocKind := callAllocVMObj(ins, e.symbols); allocKind != vmObjNone && !e.callReturnsPair {
+	if allocKind := callAllocVMObj(ins, e.symbols); allocKind != ir.VMObjNone && !e.callReturnsPair {
 		e.state.setVMObj(e.fir.ReturnReg, allocKind)
 	}
 	if isSTC {
-		// Consume the SubtypeTestCache marker so a later unrelated indirect
-		// call cannot re-trigger isSubtypeTestCacheCall, and clobber any stale
-		// expression in SubtypeTestCacheResultReg before marking it bool.
 		delete(e.state.Regs, canonReg(e.fir.SubtypeTestCacheReg))
 		if e.fir.SubtypeTestCacheResultReg != "" {
 			e.state.clobberReg(e.fir.SubtypeTestCacheResultReg)
 			e.state.setBoolReg(e.fir.SubtypeTestCacheResultReg)
 		}
 	}
-	// A Dart call leaves nothing in the second return register unless it
-	// returned a record there; the value from before the call is gone. Left in
-	// place, it read as the record's second field: `"$t3 $arg0"` for
-	// `'${p.$1} ${p.$2}'` (F-034). Only a call known to enter Dart code says
-	// so: a stub may preserve the register (pairreturn.go).
 	if knownDartCall(e.fir, ins) && e.fir.SecondReturnReg != "" && !(bound && e.callReturnsPair) {
 		e.state.clobberReg(e.fir.SecondReturnReg)
 	}
 }
 
-// takeRuntimeArgs returns the top argc pushed values, the arguments of a
-// runtime call in source order, and removes their push statements.
 func (e *emitter) takeRuntimeArgs(argc int) ([]string, bool) {
 	pushed := e.state.Pushed
 	if argc > len(pushed) {
@@ -280,7 +271,7 @@ func (e *emitter) takeRuntimeArgs(argc int) ([]string, bool) {
 		if p.opaque || p.bytes != 8 {
 			return nil, false
 		}
-		args[i] = p.val
+		args[i] = ir.Render(p.val)
 	}
 	for i := range top {
 		if top[i].line != "" {
@@ -291,12 +282,6 @@ func (e *emitter) takeRuntimeArgs(argc int) ([]string, bool) {
 	return args, true
 }
 
-// emitRuntimeCall emits a call into the runtime by its entry's name. A runtime
-// entry returns its result in the stack slot the caller pushed (as null) under
-// the arguments; that slot becomes the result. One that does not return (the
-// code after it traps) throws: the registers saved for it
-// (SaveLiveRegisters, ThrowErrorSlowPathCode) are never restored, so their
-// pushes are not statements either.
 func (e *emitter) emitRuntimeCall(tmpName, entry string, args []string, indent int) {
 	e.stats.IndirectCalls++
 	e.stats.SemanticIndirectCalls++
@@ -316,22 +301,21 @@ func (e *emitter) emitRuntimeCall(tmpName, entry string, args []string, indent i
 		return
 	}
 	e.emit(indent, "final %s = %s(%s); // runtime entry", tmpName, entry, argsText)
-	if slot := len(pushed) - len(args) - 1; slot >= 0 && !pushed[slot].opaque && pushed[slot].val == "null" {
-		if pushed[slot].line != "" {
-			e.dropEmittedLine(pushed[slot].line)
-			pushed[slot].line = ""
+	if slot := len(pushed) - len(args) - 1; slot >= 0 && !pushed[slot].opaque {
+		if c, ok := pushed[slot].val.(*ir.Const); ok && c.Kind == ir.ConstNull {
+			if pushed[slot].line != "" {
+				e.dropEmittedLine(pushed[slot].line)
+				pushed[slot].line = ""
+			}
+			pushed[slot].val = ir.TempVar(tmpName, ir.ValType{})
+			pushed[slot].reg = ""
 		}
-		pushed[slot].val = tmpName
-		pushed[slot].reg = ""
 	}
 	e.state.clearVolatileBoolRegs()
 	e.state.clearVolatileVMObjs()
 	e.clobberReturnReg()
 }
 
-// isTrapInstr reports the trap the compiler puts after a call that does not
-// return: arm64 BRK (Assembler::Breakpoint) / x64 int3; HLT, UDF and UD2 trap
-// the same way.
 func isTrapInstr(ins Instr) bool {
 	mn, ops := instrText(ins)
 	switch mn {
@@ -346,35 +330,28 @@ func isTrapInstr(ins Instr) bool {
 	return false
 }
 
-// bindReturnReg makes subsequent reads of the return register render as name
-// (a just-declared temp), with the ARM64 w/x alias kept in sync.
 func (e *emitter) bindReturnReg(name string) {
 	rr := e.fir.ReturnReg
 	if rr == "" {
 		return
 	}
-	// setReg keys by canonical physical register, so the ARM64 w/x (and
-	// x86 sub-register) views are updated by this single write.
-	e.state.setReg(rr, name)
+	// Preserve any ClassID established by emitDirectCall (`new <Class>`).
+	var vt ir.ValType
+	if cid := e.state.regClassAt(rr); cid > 0 {
+		vt.ClassID = cid
+		vt.Repr = ir.ReprTaggedPtr
+	}
+	e.state.setRegFull(rr, ir.TempVar(name, vt))
 }
 
-// clobberReturnReg drops any tracked value for the return register (a void or
-// untracked call result must not be read as a stale prior expression).
 func (e *emitter) clobberReturnReg() {
 	rr := e.fir.ReturnReg
 	if rr == "" {
 		return
 	}
-	cr := canonReg(rr)
-	delete(e.state.Regs, cr)
-	delete(e.state.ClassIDRegs, cr)
-	delete(e.state.BoolRegs, cr)
-	delete(e.state.VMObj, cr)
+	delete(e.state.Regs, canonReg(rr))
 }
 
-// isStubCall reports whether a call enters a stub rather than a Dart
-// function: by the callee table (a Code without a Function owner), by its
-// symbol's name, or through a Thread-cached stub entry point.
 func (e *emitter) isStubCall(ins Instr) bool {
 	va, direct := parseHexVA(ins.Target)
 	if !direct {
@@ -394,17 +371,15 @@ func (e *emitter) isStubCall(ins Instr) bool {
 	return false
 }
 
-// thrStubTarget names the runtime stub an indirect call enters through a
-// Thread-cached entry point: a register just loaded from a known THR stub
-// offset (ARM64 `ldr x30, [THR, #off]; blr x30`), or x64's direct
-// `call [THR+off]`.
 func (e *emitter) thrStubTarget(targetText string) (string, bool) {
 	return thrStubTargetIn(e.fir, e.state, targetText)
 }
 
 func thrStubTargetIn(fir *FuncIR, s *LiftState, targetText string) (string, bool) {
-	if v, ok := s.Regs[canonReg(targetText)]; ok && strings.HasPrefix(v, thrStubSentinelPrefix) {
-		return strings.TrimPrefix(v, thrStubSentinelPrefix), true
+	if s != nil {
+		if v := s.Regs[canonReg(targetText)]; v != nil && v.Type().THRStub != "" {
+			return v.Type().THRStub, true
+		}
 	}
 	if fir.ThreadStubOffsets == nil {
 		return "", false
@@ -416,11 +391,6 @@ func thrStubTargetIn(fir *FuncIR, s *LiftState, targetText string) (string, bool
 	return "", false
 }
 
-// runtimeEntryCall names the runtime entry a call of the CallToRuntime stub
-// enters, and its argument count: the entry's Thread-cached address is in
-// RuntimeEntryReg (`THR.<Name>_entry_point`, RUNTIME_ENTRY_LIST in
-// runtime_entry_list.h) and the count in RuntimeArgcReg (Assembler::
-// CallRuntime). The arguments are the top argc words of the Dart stack.
 func runtimeEntryCall(fir *FuncIR, s *LiftState, ins Instr) (name string, argc int, ok bool) {
 	if ins.Op != OpCall || fir.RuntimeEntryReg == "" {
 		return "", 0, false
@@ -435,7 +405,7 @@ func runtimeEntryCall(fir *FuncIR, s *LiftState, ins Instr) (name string, argc i
 	if name, ok = strings.CutSuffix(name, "_entry_point"); !ok || name == "" {
 		return "", 0, false
 	}
-	n, ok := parseImm(s.lookupReg(fir.RuntimeArgcReg))
+	n, ok := ir.IntValOf(s.lookupRegExpr(fir.RuntimeArgcReg))
 	if !ok || n < 0 {
 		return "", 0, false
 	}
@@ -453,10 +423,6 @@ func parseHexVA(target string) (uint64, bool) {
 	return v, true
 }
 
-// markSuspendableStubRole records the Dart function kind proved by a VM
-// suspendable-function stub. Async, async*, and sync* share low-level suspend
-// machinery, but only the first two are async Dart functions and only the
-// ordinary async Await stub corresponds to an `await` expression.
 func markSuspendableStubRole(fir *FuncIR, role sdk.StubRole) bool {
 	if fir.SuspendModifierKnown {
 		switch role {
@@ -487,17 +453,8 @@ func markSuspendableStubRole(fir *FuncIR, role sdk.StubRole) bool {
 	}
 }
 
-// emitAsyncStubSemantics handles only ordinary async stub calls whose source
-// meaning is established: init and await. Generator stubs still mark
-// async*/sync* above, but fall through to a normal call so we do not fabricate
-// an `await` or `yield` from runtime suspension bookkeeping. ReturnAsync also
-// falls through: normal DartReturn lowering TAIL-JUMPS to that stub rather than
-// calling it, so seeing it as a call is not proof of a source `return`.
 func (e *emitter) emitAsyncStubSemantics(role sdk.StubRole, tmpName, argsText string, indent int) (handled, bound bool) {
 	markSuspendableStubRole(e.fir, role)
-	// Exact FunctionModifierNone/sync* metadata contradicts an async source
-	// interpretation. Keep the low-level call visible rather than rewriting it
-	// into `await` on the strength of a symbol alone.
 	if e.fir.SuspendModifierKnown && !e.fir.IsAsync {
 		return false, false
 	}
@@ -506,15 +463,6 @@ func (e *emitter) emitAsyncStubSemantics(role sdk.StubRole, tmpName, argsText st
 		e.emit(indent, "// async function entry (InitAsync stub)")
 		return true, false
 	case sdk.StubRoleAsyncAwait:
-		// SuspendStubABI::kArgumentReg is R0 on ARM64 and RAX on x64 in
-		// every compact-suspendable release (2.18+), i.e. the ordinary Dart
-		// return register. It is NOT a Dart parameter register: from 3.4.0 the
-		// latter are R1... / RDI..., so using generic argsText here reads the
-		// wrong machine value. AwaitWithTypeCheck has an additional kTypeArgsReg
-		// (R1 / RDX), but the source `await` operand is still kArgumentReg. SDK
-		// constants_{arm64,x64}.h SuspendStubABI. The exact-source SDK drift
-		// gate checks every supported release: AwaitWithTypeCheckStub is absent
-		// before 3.0.5 and present from that supported release onward.
 		awaited := e.state.lookupReg(e.fir.ReturnReg)
 		if awaited == "" {
 			awaited = e.fir.ReturnReg
@@ -526,9 +474,6 @@ func (e *emitter) emitAsyncStubSemantics(role sdk.StubRole, tmpName, argsText st
 	}
 }
 
-// emitDirectCall emits the call and returns true when it bound the result into
-// `tmpName` (a `final tmpName = …` form), so the caller can make the return
-// register read as `tmpName` afterwards instead of the raw register.
 func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHint string, indent int) bool {
 	name := fmt.Sprintf("sub_%x", va)
 	if e.symbols != nil {
@@ -537,19 +482,9 @@ func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHi
 		}
 	}
 	name = cleanCalleeName(name)
-	// If this call allocates a `new <Class>`, the return register now holds a
-	// fresh instance of that class -- record it so subsequent field accesses on
-	// the object resolve to real field names (audit-driven P2 / value typing).
 	if cid := e.fir.AllocatedClassID(name); cid > 0 {
 		e.state.setRegClass(e.fir.ReturnReg, cid)
 	}
-	// P7: Async/await detection. Calls to suspend_state_init_async_ep or
-	// suspend_state_await_ep indicate this is an async function. Mark it
-	// so the signature gets `async`. Await calls are rendered as `await`
-	// rather than a regular call.
-	//
-	// Name matching lives in asyncStubRole (asyncstub.go), shared with the
-	// pre-pass in emit.go so the two cannot drift apart.
 	if handled, bound := e.emitAsyncStubSemantics(sdk.ClassifyStubRole(e.fir.DartVersion, name), tmpName, argsText, indent); handled {
 		return bound
 	}
@@ -563,17 +498,10 @@ func (e *emitter) emitDirectCall(tmpName string, va uint64, argsText, selectorHi
 	return true
 }
 
-// emitIndirectCall emits the indirect call and returns true when it bound the
-// result into `tmpName` (see emitDirectCall).
 func (e *emitter) emitIndirectCall(tmpName, targetText, argsText, selectorHint string, indent int) bool {
 	e.stats.IndirectCalls++
 
-	// A structural signal, checked before selector hints: the target register was
-	// just stored into Thread::vm_tag by TransitionGeneratedToNative. This proves
-	// a generated->native transition, but not its FFI direction: the same VM
-	// sequence is used by outbound FfiCall code and by NativeReturn when a
-	// native-to-Dart callback returns to native code.
-	if e.state.Regs[canonReg(targetText)] == nativeTransitionTargetSentinel {
+	if tv := e.state.Regs[canonReg(targetText)]; tv != nil && tv.Type().NativeTransition {
 		e.stats.SemanticIndirectCalls++
 		argCount := countArgs(argsText)
 		e.emit(indent, "final %s = %s%s); // generated-to-native transition (%d args, Thread vm_tag bookkeeping; direction requires metadata)", tmpName, nativeTransitionCallMarker, argsText, argCount)
