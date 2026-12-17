@@ -42,6 +42,9 @@ func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, pool PoolLookup) {
 		s.clearWrittenRegClasses(ins)
 		switch ins.Op {
 		case OpCall:
+			isSTC := isSubtypeTestCacheCall(fir, s, ins)
+			returnsBool := isBoolReturningCall(fir, ins)
+			s.clearVolatileBoolRegs()
 			// A call result is opaque to a pre-emission pass (its rendered value
 			// is an emission-time temp), so the return register becomes unknown.
 			s.clobberReg(fir.ReturnReg)
@@ -49,6 +52,16 @@ func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, pool PoolLookup) {
 			// Dart call writes (pairreturn.go).
 			if knownDartCall(fir, ins) {
 				s.clobberReg(fir.SecondReturnReg)
+			}
+			if returnsBool {
+				s.setBoolReg(fir.ReturnReg)
+			}
+			if isSTC {
+				delete(s.Regs, canonReg(fir.SubtypeTestCacheReg))
+				if fir.SubtypeTestCacheResultReg != "" {
+					s.clobberReg(fir.SubtypeTestCacheResultReg)
+					s.setBoolReg(fir.SubtypeTestCacheResultReg)
+				}
 			}
 			s.clearCmp()
 		case OpLoadPool:
@@ -123,7 +136,7 @@ func seedPinnedState(fir *FuncIR) *LiftState {
 // type-test ABI operands. A parameter register the signature does not declare
 // is not seeded: naming it `arg<i>` declared a parameter the signature did
 // not have, under a name the signature may give a different register.
-func seedEntryState(fir *FuncIR, params map[string]string) *LiftState {
+func seedEntryState(fir *FuncIR, params map[string]string, entryBoolRegs map[string]bool) *LiftState {
 	s := seedPinnedState(fir)
 	if fir.CodeReg != "" {
 		s.setReg(fir.CodeReg, sdk.SymCode)
@@ -133,6 +146,9 @@ func seedEntryState(fir *FuncIR, params map[string]string) *LiftState {
 	}
 	for reg, name := range params {
 		s.setReg(reg, name)
+	}
+	for reg := range entryBoolRegs {
+		s.setBoolReg(reg)
 	}
 	// Do not seed FPU argument registers with invented `fpargN` identifiers.
 	// ComputeCallingConvention allocates GPR and FPU locations from each logical
@@ -213,6 +229,20 @@ func joinStates(states []*LiftState) *LiftState {
 			}
 		}
 	}
+	if len(base.BoolRegs) > 0 {
+		for reg := range base.BoolRegs {
+			agree := true
+			for _, s := range states[1:] {
+				if !s.BoolRegs[reg] {
+					agree = false
+					break
+				}
+			}
+			if agree {
+				out.setBoolReg(reg)
+			}
+		}
+	}
 	// The pending comparison, under the same all-predecessors-agree rule.
 	//
 	// It was simply not carried: joinStates built a fresh state with only
@@ -226,8 +256,9 @@ func joinStates(states []*LiftState) *LiftState {
 	out.CmpBits = base.CmpBits
 	out.CmpKind = base.CmpKind
 	out.CmpIsClassID = base.CmpIsClassID
+	out.CmpBoolExpr = base.CmpBoolExpr
 	for _, s := range states[1:] {
-		if !s.HasCmp || s.LastCmp != out.LastCmp || s.CmpBits != out.CmpBits || s.CmpKind != out.CmpKind || s.CmpIsClassID != out.CmpIsClassID {
+		if !s.HasCmp || s.LastCmp != out.LastCmp || s.CmpBits != out.CmpBits || s.CmpKind != out.CmpKind || s.CmpIsClassID != out.CmpIsClassID || s.CmpBoolExpr != out.CmpBoolExpr {
 			out.clearCmp()
 			break
 		}
@@ -247,7 +278,7 @@ func joinStates(states []*LiftState) *LiftState {
 // (idiompath.go): their skipped blocks take no part in a join, and A binds the
 // register the walk binds. The result feeds seedFromFixpoint (fill unknown
 // live-ins).
-func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, phis map[int][]string, idioms map[int]idiomPath) (entry []*LiftState, converged bool) {
+func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, entryBoolRegs map[string]bool, phis map[int][]string, idioms map[int]idiomPath) (entry []*LiftState, converged bool) {
 	n := len(fir.Blocks)
 	if n == 0 {
 		return nil, true
@@ -270,7 +301,7 @@ func runFixpoint(fir *FuncIR, pool PoolLookup, params map[string]string, phis ma
 			var in *LiftState
 			preds := blk.Preds
 			if bi == entryID {
-				in = seedEntryState(fir, params)
+				in = seedEntryState(fir, params, entryBoolRegs)
 			} else if len(preds) == 0 {
 				// A predecessorless non-entry block is not another function entry.
 				// Seeding arg0/CODE/argsDesc here fabricates values for unreachable
@@ -360,7 +391,7 @@ func liftStatesEqual(a, b *LiftState) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if !regsEqual(a.Regs, b.Regs) || len(a.RegClass) != len(b.RegClass) || len(a.ClassIDRegs) != len(b.ClassIDRegs) {
+	if !regsEqual(a.Regs, b.Regs) || len(a.RegClass) != len(b.RegClass) || len(a.ClassIDRegs) != len(b.ClassIDRegs) || len(a.BoolRegs) != len(b.BoolRegs) {
 		return false
 	}
 	for reg, cid := range a.RegClass {
@@ -373,10 +404,15 @@ func liftStatesEqual(a, b *LiftState) bool {
 			return false
 		}
 	}
+	for reg := range a.BoolRegs {
+		if !b.BoolRegs[reg] {
+			return false
+		}
+	}
 	if a.HasCmp != b.HasCmp {
 		return false
 	}
-	return !a.HasCmp || (a.LastCmp == b.LastCmp && a.CmpBits == b.CmpBits && a.CmpKind == b.CmpKind && a.CmpIsClassID == b.CmpIsClassID)
+	return !a.HasCmp || (a.LastCmp == b.LastCmp && a.CmpBits == b.CmpBits && a.CmpKind == b.CmpKind && a.CmpIsClassID == b.CmpIsClassID && a.CmpBoolExpr == b.CmpBoolExpr)
 }
 
 func regsEqual(a, b map[string]string) bool {
@@ -417,10 +453,16 @@ func (e *emitter) seedFromFixpoint(id int) {
 			e.state.setClassIDReg(reg)
 		}
 	}
+	for reg := range st.BoolRegs {
+		if _, known := e.state.Regs[reg]; !known {
+			e.state.setBoolReg(reg)
+		}
+	}
 	// Additive here too: only supply a comparison the walk does not
 	// already have, so the emission's own path value always wins.
 	if !e.state.HasCmp && st.HasCmp {
 		e.state.setCmp(st.LastCmp[0], st.LastCmp[1], true, st.CmpBits, st.CmpKind)
 		e.state.CmpIsClassID = st.CmpIsClassID
+		e.state.CmpBoolExpr = st.CmpBoolExpr
 	}
 }

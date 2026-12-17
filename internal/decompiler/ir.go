@@ -132,6 +132,9 @@ type CalleeInfo struct {
 	// second field in FuncIR.SecondReturnReg (sdk.PairReturnSecondReg), as
 	// proved by a call site of it (PairReturnCallTargets).
 	ReturnsPair bool
+	// ReturnsBool: the callee's exact serialized return type is `bool`, or it
+	// is a known SDK bool-returning stub (`InstanceOf`). Used by F-009.
+	ReturnsBool bool
 }
 
 // FuncIR is one function's arch-neutral intermediate representation, the
@@ -220,6 +223,18 @@ type FuncIR struct {
 	// from internal/sdk; consulted only for functions that ARE such stubs,
 	// since in any other function these are ordinary registers.
 	TypeTestABIRegs map[string]string
+	// SubtypeTestCacheReg and SubtypeTestCacheResultReg hold the canonical
+	// TypeTestABI registers for SubtypeTestCache calls (x3/x7 ARM64, r9/r8
+	// x64 on 2.12+; x3/x1, r9/r8 on 2.10), from sdk.SubtypeTestCacheRegs.
+	SubtypeTestCacheReg       string `json:"-"`
+	SubtypeTestCacheResultReg string `json:"-"`
+	// FieldIsBool reports whether the field at (classID, byteOffset) has
+	// declared non-nullable `dart:core.bool` type (F-009). Nullable `bool?`
+	// and legacy `bool*` return false because `null` shares bit 4 with `true`.
+	FieldIsBool func(classID int, byteOffset int64) bool `json:"-"`
+	// ParamIsBool, aligned with ParamTypeNames when non-nil, marks parameters
+	// whose serialized TypeInfo is non-nullable `dart:core.bool`.
+	ParamIsBool []bool `json:"-"`
 
 	// PoolIndexOf turns a byte displacement off PoolReg into an object-pool
 	// index. The arithmetic differs per architecture -- the ARM64 pool
@@ -284,6 +299,7 @@ type FuncIR struct {
 	// resolveStackParams (cleared on return so FuncIR remains reusable).
 	stackParamBase       string
 	stackParamSlots      map[int64]string
+	boolStackSlots       map[int64]bool
 	receiverStackSlot    int64
 	hasReceiverStackSlot bool
 

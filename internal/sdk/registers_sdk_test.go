@@ -394,6 +394,9 @@ func TestStableObjectFactsMatchSDK(t *testing.T) {
 			}
 			requireSDKText(t, ptr, "kHeapObjectTag = 1", "heap object tag")
 			requireSDKText(t, ptr, "kObjectAlignment = 2 * word_size", "object alignment")
+			requireSDKText(t, ptr, "kObjectAlignmentLog2 = word_size_log2 + 1", "object alignment log2")
+			requireSDKText(t, ptr, "kBoolValueBitPosition = kObjectAlignmentLog2", "bool value bit position")
+			requireSDKText(t, ptr, "kBoolValueMask = 1 << kBoolValueBitPosition", "bool value mask")
 			requireSDKText(t, ptr, "kTrueOffsetFromNull = kObjectAlignment * 2", "true offset from null")
 			requireSDKText(t, ptr, "kFalseOffsetFromNull = kObjectAlignment * 3", "false offset from null")
 			if got, ok := BoolFromNullOffset(v, 32); !ok || got != "true" {
@@ -401,6 +404,12 @@ func TestStableObjectFactsMatchSDK(t *testing.T) {
 			}
 			if got, ok := BoolFromNullOffset(v, 48); !ok || got != "false" {
 				t.Errorf("false offset = (%q,%v)", got, ok)
+			}
+			if bit, ok := BoolValueBitPosition(v); !ok || bit != 4 {
+				t.Errorf("bool value bit = (%d,%v)", bit, ok)
+			}
+			if mask, ok := BoolValueMask(v); !ok || mask != 16 {
+				t.Errorf("bool value mask = (%d,%v)", mask, ok)
 			}
 
 			runtimeAPI, err := sdktest.SDKFileAtTag("runtime/vm/compiler/runtime_api.h", v)
@@ -453,4 +462,66 @@ func TestStableObjectFactsMatchSDK(t *testing.T) {
 
 		})
 	}
+}
+
+func TestSubtypeTestCacheRegsMatchSDK(t *testing.T) {
+	sdktest.SkipIfNoSDKTools(t)
+	reBoolToJump := regexp.MustCompile(`GenerateBoolToJump\((R\d+),\s*is_instance_lbl,\s*is_not_instance_lbl\)`)
+	reCacheReg := regexp.MustCompile(`kSubtypeTestCacheReg\s*=\s*(R\d+)`)
+	reResReg := regexp.MustCompile(`kSubtypeTestCacheResultReg\s*=\s*(R\d+)`)
+	for _, v := range snapshot.SupportedVersions() {
+		v := v
+		t.Run(v, func(t *testing.T) {
+			for _, arch := range []struct {
+				arm64   bool
+				constH  string
+				fgcCC   string
+				regName func(int) string
+			}{
+				{true, "runtime/vm/constants_arm64.h", "runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc", ARM64RegName},
+				{false, "runtime/vm/constants_x64.h", "runtime/vm/compiler/backend/flow_graph_compiler_x64.cc", X86RegName},
+			} {
+				constSrc, err := sdktest.SDKFileAtTag(arch.constH, v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mc := reCacheReg.FindStringSubmatch(constSrc)
+				if mc == nil {
+					t.Fatalf("%s@%s: missing kSubtypeTestCacheReg", arch.constH, v)
+				}
+				wantCache := arch.regName(mustParseSDKReg(t, mc[1]))
+				var wantRes string
+				if mr := reResReg.FindStringSubmatch(constSrc); mr != nil {
+					wantRes = arch.regName(mustParseSDKReg(t, mr[1]))
+				} else {
+					fgcSrc, err := sdktest.SDKFileAtTag(arch.fgcCC, v)
+					if err != nil {
+						t.Fatal(err)
+					}
+					mb := reBoolToJump.FindStringSubmatch(fgcSrc)
+					if mb == nil {
+						t.Fatalf("%s@%s: missing GenerateBoolToJump(R*, ...) for SubtypeTestCache", arch.fgcCC, v)
+					}
+					wantRes = arch.regName(mustParseSDKReg(t, mb[1]))
+				}
+				gotCache, gotRes, ok := SubtypeTestCacheRegs(v, arch.arm64)
+				if !ok || gotCache != wantCache || gotRes != wantRes {
+					t.Errorf("SubtypeTestCacheRegs(%s, arm64=%v) = (%q,%q,%v), SDK = (%q,%q)",
+						v, arch.arm64, gotCache, gotRes, ok, wantCache, wantRes)
+				}
+			}
+		})
+	}
+}
+
+func mustParseSDKReg(t *testing.T, tok string) int {
+	t.Helper()
+	if !strings.HasPrefix(tok, "R") {
+		t.Fatalf("unexpected SDK reg token %q", tok)
+	}
+	n, err := strconv.Atoi(tok[1:])
+	if err != nil {
+		t.Fatalf("parse SDK reg %q: %v", tok, err)
+	}
+	return n
 }

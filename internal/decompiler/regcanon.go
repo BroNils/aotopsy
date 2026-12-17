@@ -375,13 +375,20 @@ func (s *LiftState) setReg(dst, val string) {
 	if len(s.ClassIDRegs) > 0 {
 		delete(s.ClassIDRegs, key)
 	}
+	if len(s.BoolRegs) > 0 {
+		delete(s.BoolRegs, key)
+	}
 	if isClassIDExpr(val) {
 		s.setClassIDReg(key)
+	}
+	if isBoolLiteral(val) {
+		s.setBoolReg(key)
 	}
 	if len(val) > maxForwardedExprLen {
 		if s.spillSeq == nil {
 			delete(s.Regs, key)
 			delete(s.ClassIDRegs, key)
+			delete(s.BoolRegs, key)
 			return
 		}
 		*s.spillSeq++

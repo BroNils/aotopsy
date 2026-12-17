@@ -80,6 +80,7 @@ func BuildX86IR(name, dartVersion string, compressedPointers bool, insts []x86.D
 	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
 	fir.FpuReturnReg = sdk.X86FpuReturnRegStr
 	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, false)
+	fir.SubtypeTestCacheReg, fir.SubtypeTestCacheResultReg, _ = sdk.SubtypeTestCacheRegs(dartVersion, false)
 	fir.FirstFramedParamOff, fir.HasFramedParamOff = sdk.FirstFramedParamByteOffset(dartVersion, sdk.ArchX86)
 	fir.FirstFramelessParamOff, fir.HasFramelessParamOff = sdk.FirstFramelessParamByteOffset(dartVersion, sdk.ArchX86)
 
@@ -480,6 +481,9 @@ func x86TestPowerOfTwoBit(inst x86asm.Inst) int {
 	if inst.Op != x86asm.TEST || len(inst.Args) < 2 {
 		return -1
 	}
+	if _, isReg := inst.Args[0].(x86asm.Reg); !isReg {
+		return -1
+	}
 	imm, ok := inst.Args[1].(x86asm.Imm)
 	if !ok {
 		return -1
@@ -665,8 +669,14 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
 			src := operandExpr(fir, s, ops[1])
+			dstVal := s.lookupReg(dst)
+			bothBool := ((isRegisterToken(ops[1]) && s.isBoolReg(ops[1])) || isBoolLiteral(src)) &&
+				(s.isBoolReg(dst) || isBoolLiteral(dstVal))
 			suf := strings.TrimPrefix(mnemonic, "cmov")
-			s.setReg(dst, conditionalSelect(s, x86CondCodeFromSuffix(suf), suf, src, s.lookupReg(dst)))
+			s.setReg(dst, conditionalSelect(s, x86CondCodeFromSuffix(suf), suf, src, dstVal))
+			if bothBool {
+				s.setBoolReg(dst)
+			}
 		}
 		return "", false, true
 	}

@@ -271,4 +271,28 @@ func TestBoolFromNullOffset(t *testing.T) {
 	if _, ok := BoolFromNullOffset("3.99.0", 32); ok {
 		t.Error("unsupported version must not inherit bool/null offsets")
 	}
+	if bit, ok := BoolValueBitPosition("3.12.2"); !ok || bit != 4 {
+		t.Errorf("BoolValueBitPosition(3.12.2) = (%d,%v)", bit, ok)
+	}
+	if _, ok := BoolValueBitPosition("3.99.0"); ok {
+		t.Error("unsupported version must not return BoolValueBitPosition")
+	}
+	if mask, ok := BoolValueMask("3.12.2"); !ok || mask != 16 {
+		t.Errorf("BoolValueMask(3.12.2) = (%d,%v)", mask, ok)
+	}
+	if _, ok := BoolValueMask("3.99.0"); ok {
+		t.Error("unsupported version must not return BoolValueMask")
+	}
+	if c, r, ok := SubtypeTestCacheRegs("3.12.2", true); !ok || c != "x3" || r != "x7" {
+		t.Errorf("SubtypeTestCacheRegs(3.12.2, arm64) = (%q,%q,%v)", c, r, ok)
+	}
+	if c, r, ok := SubtypeTestCacheRegs("3.12.2", false); !ok || c != "r9" || r != "r8" {
+		t.Errorf("SubtypeTestCacheRegs(3.12.2, x64) = (%q,%q,%v)", c, r, ok)
+	}
+	if c, r, ok := SubtypeTestCacheRegs("2.10.0", true); !ok || c != "x3" || r != "x1" {
+		t.Errorf("SubtypeTestCacheRegs(2.10.0, arm64) = (%q,%q,%v)", c, r, ok)
+	}
+	if c, r, ok := SubtypeTestCacheRegs("2.10.0", false); !ok || c != "r9" || r != "r8" {
+		t.Errorf("SubtypeTestCacheRegs(2.10.0, x64) = (%q,%q,%v)", c, r, ok)
+	}
 }

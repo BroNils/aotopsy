@@ -120,10 +120,12 @@ type DecompileEnrichment struct {
 	PcDescByCode           map[int][]cluster.PcDescriptorEntry
 	ParamTypeByCodeIndex   map[int]*cluster.NamedObject
 	ClassNameToID          map[string]int
+	BoolClassID            int
 	ClassNameForCID        func(cid int) string
 	ClassRangeTypeForCID   func(lo, hi int) string
 	CallSiteAt             func(poolIndex int) (decompiler.CallSite, bool)
 	FieldTypeByClassOffset map[int]map[int64]int
+	BoolFieldOffsets       map[int]map[int64]bool
 	ParamFuncTypeByRef     map[int]*cluster.FuncTypeInfo
 	TypeParams             *naming.TypeParamResolver
 	FuncTypeGenerics       map[int][]naming.TypeParam
@@ -317,7 +319,9 @@ func ownRegisterParams(fir *decompiler.FuncIR, fixed int) ([]int, bool) {
 func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 	out := make(map[uint64]decompiler.CalleeInfo)
 	for va := range c.StubVAs {
-		out[va] = decompiler.CalleeInfo{Stub: true}
+		sym := c.SymbolNames[va]
+		returnsBool := sym == "InstanceOf" || strings.HasSuffix(sym, "_InstanceOfStub") || sym == "InstanceOfStub"
+		out[va] = decompiler.CalleeInfo{Stub: true, ReturnsBool: returnsBool}
 	}
 	img := cluster.CodeImage{CodeVA: c.CodeVA, CodeOff: c.CodeOff}
 	for _, r := range c.Ranges {
@@ -332,18 +336,38 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		if !ok || c.StubVAs[va] {
 			continue
 		}
+		returnsBool := false
+		if c.Enrichment != nil {
+			ce := cluster.CodeEntry{RefID: r.RefID, OwnerRef: r.OwnerRef, ClusterIndex: r.Index}
+			if owner, okO := naming.ResolveCodeOwner(ce, c.Pool.RefToNamed, c.Enrichment.ParamTypeByCodeIndex, c.Pool.CT); okO && owner != nil {
+				resultTypeRef := owner.ResultTypeRefID
+				if owner.SignatureRefID > 0 {
+					if ft, okFT := c.Enrichment.ParamFuncTypeByRef[owner.SignatureRefID]; okFT {
+						resultTypeRef = ft.ResultTypeRefID
+					}
+				}
+				if resultTypeRef > cluster.RefNull && c.Pool.ExactTypeName(resultTypeRef) == "bool" {
+					returnsBool = true
+				} else if owner.NameRefID >= 0 {
+					if fnName, okN := c.Pool.StringForRef(owner.NameRefID); okN && fnName == "==" {
+						// Dart language specification guarantees `operator ==` returns `bool`.
+						returnsBool = true
+					}
+				}
+			}
+		}
 		switch {
 		case ci.IsAllocationStub || (!ci.MayUseRegisterCC && !ci.MustUseStackCC):
 			// A Function-owned Code always gets one of the two convention
 			// dispositions (naming.functionCallConventionDisposition); a VM,
 			// type-testing or allocation stub gets neither.
-			out[va] = decompiler.CalleeInfo{Stub: true}
+			out[va] = decompiler.CalleeInfo{Stub: true, ReturnsBool: returnsBool}
 		case ci.MustUseStackCC:
-			out[va] = decompiler.CalleeInfo{MustUseStackCC: true}
+			out[va] = decompiler.CalleeInfo{MustUseStackCC: true, ReturnsBool: returnsBool}
 		case ci.MayUseRegisterCC && ci.ParamCountKnown:
-			out[va] = decompiler.CalleeInfo{FixedParams: ci.FixedParamsWithReceiver, OptionalParams: ci.OptionalParams}
+			out[va] = decompiler.CalleeInfo{FixedParams: ci.FixedParamsWithReceiver, OptionalParams: ci.OptionalParams, ReturnsBool: returnsBool}
 		case ci.MayUseRegisterCC:
-			out[va] = decompiler.CalleeInfo{ParamsUnknown: true}
+			out[va] = decompiler.CalleeInfo{ParamsUnknown: true, ReturnsBool: returnsBool}
 		}
 	}
 	// Calls land on the entry or the unchecked entry, not the payload start.
@@ -383,7 +407,6 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	offsetNames := map[int32]map[string]bool{}
 	c.Enrichment.ClassNameToID = BuildClassNameToID(layouts)
 	c.Enrichment.CallSiteAt = BuildCallSiteLookup(result, pl, c.Info.Version.DartVersion)
-	c.Enrichment.CalleeByVA = c.buildCalleeByVA()
 	// Straight from the Class objects, not from layouts: BuildClassLayouts
 	// drops classes with a zero instance size (variable-length ones such as the
 	// typed-data and string classes), which are exactly the ones cid-range
@@ -395,6 +418,9 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 		}
 		if s, ok := pl.StringForRef(ci.NameRefID); ok && s != "" {
 			cidNames[int(ci.ClassID)] = s
+			if s == "bool" && ci.LibraryRefID >= 0 && pl.ResolveObjectName(ci.LibraryRefID) == "dart:core" {
+				c.Enrichment.BoolClassID = int(ci.ClassID)
+			}
 		}
 	}
 	c.Enrichment.ClassNameForCID = func(cid int) string { return cidNames[cid] }
@@ -517,6 +543,7 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	// class ID, for typing field-load chains (`this.a.b`). Shared helper so the
 	// cmd decompile path types chains identically.
 	c.Enrichment.FieldTypeByClassOffset = BuildFieldTypeByClassOffset(result, pl, c.Info.Version.CompressedPointers)
+	c.Enrichment.BoolFieldOffsets = BuildBoolFieldOffsets(result, pl, c.Info.Version.CompressedPointers, c.Enrichment.BoolClassID)
 
 	c.Enrichment.ClosureParentByFunc = naming.BuildClosureParents(result, pl)
 
@@ -527,6 +554,7 @@ func (c *AnalysisContext) ensureDecompileMaps() error {
 	for i := range result.FuncTypes {
 		c.Enrichment.ParamFuncTypeByRef[result.FuncTypes[i].RefID] = &result.FuncTypes[i]
 	}
+	c.Enrichment.CalleeByVA = c.buildCalleeByVA()
 	c.Enrichment.TypeParams = naming.NewTypeParamResolver(result, pl)
 	c.Enrichment.FuncTypeGenerics = naming.BuildFuncTypeParamNames(result, pl)
 	c.Enrichment.PoolByIndex = make(map[int]cluster.PoolEntry, len(result.Pool))
@@ -870,6 +898,14 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 	if c.Enrichment == nil {
 		return fir, nil
 	}
+	if bfo := c.Enrichment.BoolFieldOffsets; len(bfo) > 0 {
+		fir.FieldIsBool = func(classID int, byteOffset int64) bool {
+			if m, ok := bfo[classID]; ok {
+				return m[byteOffset]
+			}
+			return false
+		}
+	}
 	fir.FieldNameResolver = c.Enrichment.FieldNameResolver
 	fir.StaticFieldResolver = c.Enrichment.StaticFieldResolver
 	fir.ClassNameToID = c.Enrichment.ClassNameToID
@@ -962,11 +998,22 @@ func (c *AnalysisContext) enrichSignatureAndAsync(fir *decompiler.FuncIR, r clus
 				resultTypeRef = ft.ResultTypeRefID
 				if c.Enrichment.TypeParams != nil {
 					names := c.Enrichment.TypeParams.ParamTypeNames(*ft)
+					isBool := c.Enrichment.TypeParams.ParamNonNullBools(*ft, c.Enrichment.BoolClassID)
 					if ft.HasImplicit && len(names) > 0 {
 						names = names[1:] // drop the implicit receiver's own type
+						if len(isBool) > 0 {
+							isBool = isBool[1:]
+						}
 						fir.ParamTypesDroppedImplicit = true
 					}
 					fir.ParamTypeNames = names
+					if len(isBool) == len(names) {
+						fir.ParamIsBool = isBool
+					} else if len(names) > 0 {
+						// Fail closed when bool class ID was absent: never treat
+						// untrusted or legacy param types as non-nullable bool.
+						fir.ParamIsBool = make([]bool, len(names))
+					}
 					fir.NamedParamNames = c.Enrichment.TypeParams.NamedParamNames(*ft)
 				}
 			}

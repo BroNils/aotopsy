@@ -32,11 +32,17 @@ type LiftState struct {
 	// (or `classId - lo` range offset) loaded from a frame spill slot or
 	// computed directly, so annotateClassIDCondition can annotate spilled
 	// class-id comparisons without reading mutable frame slots at branch time.
-	ClassIDRegs  map[string]bool
+	ClassIDRegs map[string]bool
+	// BoolRegs tracks canonical registers and frame spill slots (`local_mN`)
+	// whose current value is a proven Dart `bool` (F-009).
+	BoolRegs     map[string]bool
 	LastCmp      [2]string
 	HasCmp       bool
 	CmpBits      int // operand width for integer comparison; 0 when unknown/non-integer
 	CmpIsClassID bool
+	// CmpBoolExpr holds the full (untruncated) boolean expression tested by
+	// `tst`/`test` against kBoolValueMask (0x10) when proven bool (F-009).
+	CmpBoolExpr string
 	// CmpKind records which instruction family set the flags (cmpInt,
 	// cmpFloatA64, cmpFloatX64): a condition code means different things
 	// after each. See cond.go.
@@ -131,7 +137,7 @@ func newLiftState(nullReg string) *LiftState {
 func (s *LiftState) Clone() *LiftState {
 	// spillSeq is carried before the copy loop below: it decides whether an
 	// over-long value survives the clone as a name or is dropped.
-	c := &LiftState{Regs: make(map[string]string, len(s.Regs)), Locals: s.Locals, RegClass: make(map[string]int, len(s.RegClass)), LastCmp: s.LastCmp, HasCmp: s.HasCmp, CmpBits: s.CmpBits, CmpIsClassID: s.CmpIsClassID, CmpKind: s.CmpKind, DivDividend: s.DivDividend, Pool: s.Pool, spillSeq: s.spillSeq}
+	c := &LiftState{Regs: make(map[string]string, len(s.Regs)), Locals: s.Locals, RegClass: make(map[string]int, len(s.RegClass)), LastCmp: s.LastCmp, HasCmp: s.HasCmp, CmpBits: s.CmpBits, CmpIsClassID: s.CmpIsClassID, CmpBoolExpr: s.CmpBoolExpr, CmpKind: s.CmpKind, DivDividend: s.DivDividend, Pool: s.Pool, spillSeq: s.spillSeq}
 	for k, v := range s.Regs {
 		c.setReg(k, v)
 	}
@@ -142,6 +148,12 @@ func (s *LiftState) Clone() *LiftState {
 		c.ClassIDRegs = make(map[string]bool, len(s.ClassIDRegs))
 		for k := range s.ClassIDRegs {
 			c.ClassIDRegs[k] = true
+		}
+	}
+	if len(s.BoolRegs) > 0 {
+		c.BoolRegs = make(map[string]bool, len(s.BoolRegs))
+		for k := range s.BoolRegs {
+			c.BoolRegs[k] = true
 		}
 	}
 	if len(s.OutSlots) > 0 {
@@ -185,12 +197,13 @@ func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
 		}
 	}
 	// LastCmp: if both branches agree, keep it; otherwise clear.
-	if taken.HasCmp && fall.HasCmp && taken.LastCmp == fall.LastCmp && taken.CmpBits == fall.CmpBits && taken.CmpKind == fall.CmpKind && taken.CmpIsClassID == fall.CmpIsClassID {
+	if taken.HasCmp && fall.HasCmp && taken.LastCmp == fall.LastCmp && taken.CmpBits == fall.CmpBits && taken.CmpKind == fall.CmpKind && taken.CmpIsClassID == fall.CmpIsClassID && taken.CmpBoolExpr == fall.CmpBoolExpr {
 		merged.LastCmp = taken.LastCmp
 		merged.HasCmp = true
 		merged.CmpBits = taken.CmpBits
 		merged.CmpKind = taken.CmpKind
 		merged.CmpIsClassID = taken.CmpIsClassID
+		merged.CmpBoolExpr = taken.CmpBoolExpr
 	} else {
 		merged.HasCmp = false
 	}
@@ -208,6 +221,11 @@ func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
 			merged.setClassIDReg(reg)
 		}
 	}
+	for reg := range taken.BoolRegs {
+		if fall.BoolRegs[reg] {
+			merged.setBoolReg(reg)
+		}
+	}
 	return merged
 }
 
@@ -216,6 +234,7 @@ func (s *LiftState) clearCmp() {
 	s.LastCmp = [2]string{}
 	s.CmpBits = 0
 	s.CmpIsClassID = false
+	s.CmpBoolExpr = ""
 	s.CmpKind = cmpInt
 }
 
@@ -225,6 +244,7 @@ func (s *LiftState) setCmp(a, b string, ok bool, bits, kind int) {
 	s.HasCmp = ok
 	s.CmpBits = bits
 	s.CmpIsClassID = false
+	s.CmpBoolExpr = ""
 	s.CmpKind = kind
 }
 
@@ -322,17 +342,25 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string) {
 	if op.hasDisp {
 		disp = op.memDisp
 	}
-	if strings.ToLower(op.memBase) == fir.FrameReg && op.hasDisp {
-		if v, ok := s.Regs[localName(op.memDisp)]; ok && isClassIDExpr(v) {
+	baseLower := strings.ToLower(op.memBase)
+	if baseLower == fir.FrameReg && op.hasDisp {
+		slotKey := localName(op.memDisp)
+		if v, ok := s.Regs[slotKey]; ok && isClassIDExpr(v) {
 			s.setClassIDReg(dst)
 		}
+		if s.BoolRegs[slotKey] || isBoolLiteral(s.Regs[slotKey]) {
+			s.setBoolReg(dst)
+		}
+	}
+	if baseLower == fir.stackParamBase && baseLower != fir.FrameReg && fir.boolStackSlots[disp] {
+		s.setBoolReg(dst)
 	}
 	if fir.hasReceiverStackSlot && fir.ReceiverClassID > 0 &&
-		strings.ToLower(op.memBase) == fir.stackParamBase && disp == fir.receiverStackSlot {
+		baseLower == fir.stackParamBase && disp == fir.receiverStackSlot {
 		s.setRegClass(dst, fir.ReceiverClassID)
 		return
 	}
-	if fir.FieldTypeResolver == nil || !op.hasDisp {
+	if !op.hasDisp {
 		return
 	}
 	cid, ok := s.RegClass[canonReg(op.memBase)]
@@ -340,8 +368,14 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string) {
 		return
 	}
 	// +1 undoes the tagged-pointer offset, same as dartFieldResolver.
-	if ft := fir.FieldTypeResolver(cid, op.memDisp+1); ft > 0 {
-		s.setRegClass(dst, ft)
+	fieldOff := op.memDisp + 1
+	if fir.FieldTypeResolver != nil {
+		if ft := fir.FieldTypeResolver(cid, fieldOff); ft > 0 {
+			s.setRegClass(dst, ft)
+		}
+	}
+	if fir.FieldIsBool != nil && fir.FieldIsBool(cid, fieldOff) {
+		s.setBoolReg(dst)
 	}
 }
 
@@ -389,6 +423,9 @@ func (s *LiftState) clearRegClass(reg string) {
 	}
 	if len(s.ClassIDRegs) > 0 {
 		delete(s.ClassIDRegs, c)
+	}
+	if len(s.BoolRegs) > 0 {
+		delete(s.BoolRegs, c)
 	}
 }
 
@@ -1184,6 +1221,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				}
 			}
 			srcIsCID := isRegisterToken(ops[1]) && s.ClassIDRegs[canonReg(ops[1])]
+			srcIsBool := isRegisterToken(ops[1]) && s.isBoolReg(ops[1])
 			if v, ok := gprView(dst); ok && v.zeroExtendWrite && parseOperand(ops[1]).isMem && mnemonic == "mov" {
 				// `mov eax, [m]` loads a 32-bit field and zero-extends it: the
 				// field already is the 64-bit value (see the ARM64 LDR case).
@@ -1193,6 +1231,9 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			}
 			if srcIsCID {
 				s.setClassIDReg(dst)
+			}
+			if srcIsBool {
+				s.setBoolReg(dst)
 			}
 			// A register-to-register move carries the source's tracked class to
 			// the destination (the class was cleared for dst just before this).
@@ -1212,7 +1253,18 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				shiftTok = ops[3]
 			}
 			if isPointerDecompression(fir, mnemonic, ops[2], shiftTok) {
+				srcIsBool := isRegisterToken(ops[1]) && s.isBoolReg(ops[1])
+				srcClass := 0
+				if isRegisterToken(ops[1]) {
+					srcClass = s.RegClass[canonReg(ops[1])]
+				}
 				s.setReg(dst, operandExpr(fir, s, ops[1]))
+				if srcIsBool {
+					s.setBoolReg(dst)
+				}
+				if srcClass > 0 {
+					s.setRegClass(dst, srcClass)
+				}
 				break
 			}
 			srcIsCID := false
@@ -1274,6 +1326,11 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			}
 		}
 	case "mul", "imul", "and", "orr", "or", "eor", "xor":
+		if bDst, negExpr, ok := tryBoolNegate(fir, s, mnemonic, ops); ok {
+			s.setReg(bDst, negExpr)
+			s.setBoolReg(bDst)
+			break
+		}
 		op := binOpSymbol(mnemonic)
 		// A bitwise op on one register with itself is a constant or an
 		// identity, and both are worth folding at lift time rather than
@@ -1292,7 +1349,11 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			if op == "^" {
 				s.setReg(dst, "0")
 			} else { // & and | with self are identities
+				selfIsBool := s.isBoolReg(self)
 				s.setReg(dst, s.lookupReg(self))
+				if selfIsBool {
+					s.setBoolReg(dst)
+				}
 			}
 			break
 		}
@@ -1383,6 +1444,15 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				s.setCmp(lhs, "0", ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
 			} else {
 				s.setCmp(fmt.Sprintf("(%s & %s)", lhs, rhs), "0", ok, cmpBitWidthFromOperand(ops[0]), cmpInt)
+				if ok {
+					if mask, okM := sdk.BoolValueMask(fir.DartVersion); okM {
+						if v, okImm := parseImm(rhs); okImm && v == mask {
+							if bExpr, isB := isBoolOperand(fir, s, ops[0]); isB {
+								s.CmpBoolExpr = bExpr
+							}
+						}
+					}
+				}
 			}
 		}
 	// P3-feasible-1: Unary operations — common in Dart AOT compiled code.
@@ -1408,6 +1478,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 			c := canonReg(d)
 			delete(s.Regs, c)
 			delete(s.ClassIDRegs, c)
+			delete(s.BoolRegs, c)
 		}
 	}
 	return "", false
@@ -1491,6 +1562,7 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 	}
 	if base == fir.FrameReg && op.hasDisp {
 		slotKey := localName(op.memDisp)
+		srcIsBool := (isRegisterToken(srcTok) && s.isBoolReg(srcTok)) || isBoolLiteral(valExpr)
 		name, isParam := fir.StackParamAt(base, op.memDisp)
 		if !isParam {
 			if l, ok := s.Locals[op.memDisp]; ok {
@@ -1518,6 +1590,7 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 					s.Regs[k] = name
 				} else {
 					delete(s.Regs, k)
+					delete(s.BoolRegs, k)
 				}
 			}
 			if exprMentionsIdent(valExpr, name) {
@@ -1525,6 +1598,11 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 			} else {
 				s.setReg(slotKey, valExpr)
 			}
+		}
+		if srcIsBool {
+			s.setBoolReg(slotKey)
+		} else {
+			delete(s.BoolRegs, slotKey)
 		}
 		return fmt.Sprintf("%s = %s;", name, valExpr), true
 	}

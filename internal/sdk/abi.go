@@ -254,3 +254,38 @@ func TypeTestRegNames(dartVersion string, isARM64 bool) map[string]string {
 	}
 	return out
 }
+
+// SubtypeTestCacheRegs returns the canonical names of TypeTestABI's
+// SubtypeTestCache input register and its bool/null result register.
+// On Dart 2.12+, constants_{arm64,x64}.h defines kSubtypeTestCacheResultReg
+// (R7/x7 on ARM64, R8/r8 on x64). On Dart 2.10.0, that constant did not exist
+// yet; GenerateCallSubtypeTestStub returned the SubtypeTestCache result in
+// R1/x1 on ARM64 and R8/r8 on x64 (flow_graph_compiler_{arm64,x64}.cc), NOT
+// TypeTestABI::kResultReg (R0/RAX, which is the preserved instance register).
+func SubtypeTestCacheRegs(dartVersion string, isARM64 bool) (cacheReg, resultReg string, ok bool) {
+	abi, ok := TypeTestRegs(dartVersion, isARM64)
+	if !ok {
+		return "", "", false
+	}
+	name := X86RegName
+	if isARM64 {
+		name = ARM64RegName
+	}
+	cacheReg = name(abi.SubtypeTestCacheReg)
+	res := abi.SubtypeTestCacheResultReg
+	if res == AbsentRegister {
+		if dartVersion != "2.10.0" {
+			return "", "", false
+		}
+		if isARM64 {
+			res = 1 // R1 (flow_graph_compiler_arm64.cc @2.10.0)
+		} else {
+			res = 8 // R8 (flow_graph_compiler_x64.cc @2.10.0)
+		}
+	}
+	resultReg = name(res)
+	if cacheReg == "" || resultReg == "" {
+		return "", "", false
+	}
+	return cacheReg, resultReg, true
+}

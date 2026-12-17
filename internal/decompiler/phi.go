@@ -574,8 +574,10 @@ func (e *emitter) enterJoinBlock(id int) {
 	}
 	if real >= 2 {
 		var joined map[string]string
+		var joinedBool map[string]bool
 		if e.blockEntryState != nil && e.blockEntryState[id] != nil {
 			joined = e.blockEntryState[id].Regs
+			joinedBool = e.blockEntryState[id].BoolRegs
 		}
 		for k := range e.state.Regs {
 			if isFrameSlotName(k) {
@@ -587,12 +589,28 @@ func (e *emitter) enterJoinBlock(id int) {
 				e.state.Regs[k] = v
 			}
 		}
+		for k := range e.state.BoolRegs {
+			if isFrameSlotName(k) {
+				delete(e.state.BoolRegs, k)
+			}
+		}
+		for k := range joinedBool {
+			if isFrameSlotName(k) {
+				e.state.setBoolReg(k)
+			}
+		}
 	}
 	for _, r := range e.joinPhis[id] {
 		name := joinPhiName(id, r)
 		e.state.Regs[r] = name
 		delete(e.state.RegClass, r)
 		delete(e.state.ClassIDRegs, r)
+		if e.blockEntryState != nil && id >= 0 && id < len(e.blockEntryState) &&
+			e.blockEntryState[id] != nil && e.blockEntryState[id].BoolRegs[r] {
+			e.state.setBoolReg(r)
+		} else {
+			delete(e.state.BoolRegs, r)
+		}
 		e.phiUsed[name] = true
 	}
 }

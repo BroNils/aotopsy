@@ -801,6 +801,16 @@ func (e *emitter) buildCondition(ins Instr) (Condition, bool) {
 		}
 		return c, true
 	case "bittest0", "bittest1":
+		if boolBit, ok := sdk.BoolValueBitPosition(e.fir.DartVersion); ok && ins.CondBit == boolBit && e.state.isBoolReg(ins.CondReg) {
+			// FlowGraphCompiler::EmitBoolTest (pointer_tagging.h):
+			// bit 4 == 0 => true, bit 4 == 1 => false.
+			v := e.state.lookupReg(canonReg(ins.CondReg))
+			c := plainCond(v, negateBoolExpr(v))
+			if ins.CondKind == "bittest1" {
+				c.Pos, c.Neg = c.Neg, c.Pos
+			}
+			return c, true
+		}
 		v := e.state.lookupReg(ins.CondReg)
 		var c Condition
 		if ins.CondBit == 63 && cmpBitWidthFromOperand(ins.CondReg) == 64 {

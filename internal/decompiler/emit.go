@@ -346,6 +346,9 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		argList[i] = fmt.Sprintf("%s %s", typeName, paramName)
 		if ri >= 0 && ri < len(fir.ArgRegs) {
 			e.state.setReg(fir.ArgRegs[ri], paramName)
+			if paramIsNonNullBool(fir, i, effectiveParamTypes[i]) {
+				e.state.setBoolReg(fir.ArgRegs[ri])
+			}
 			if e.entryParams == nil {
 				e.entryParams = map[string]string{}
 			}
@@ -356,20 +359,35 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// the stack, and Dart >= 3.4.3 still uses the stack for closures, generics,
 	// dispatchers, forwarders, tear-offs, and register-CC overflow args.
 	prevStackBase, prevStackSlots := fir.stackParamBase, fir.stackParamSlots
+	prevBoolStackSlots := fir.boolStackSlots
 	prevRecvSlot, prevHasRecvSlot := fir.receiverStackSlot, fir.hasReceiverStackSlot
 	defer func() {
 		fir.stackParamBase, fir.stackParamSlots = prevStackBase, prevStackSlots
+		fir.boolStackSlots = prevBoolStackSlots
 		fir.receiverStackSlot, fir.hasReceiverStackSlot = prevRecvSlot, prevHasRecvSlot
 	}()
 	if spBase, spSlots, spParams, recvSlot, hasRecv := resolveStackParams(fir, len(argRegIdx)); len(spParams) > 0 {
 		fir.stackParamBase = spBase
 		fir.stackParamSlots = spSlots
+		fir.boolStackSlots = nil
 		fir.receiverStackSlot = recvSlot
 		fir.hasReceiverStackSlot = hasRecv
 		for _, sp := range spParams {
 			tName := "dynamic"
 			if sp.TypeName != "" {
 				tName = sp.TypeName
+			}
+			if sp.IsBool {
+				if spBase == fir.FrameReg {
+					// Framed stack params live in LiftState.BoolRegs so stores
+					// overwriting the slot and multi-pred joins invalidate them.
+					e.state.setBoolReg(localName(sp.Off))
+				} else {
+					if fir.boolStackSlots == nil {
+						fir.boolStackSlots = make(map[int64]bool)
+					}
+					fir.boolStackSlots[sp.Off] = true
+				}
 			}
 			argList = append(argList, fmt.Sprintf("%s %s", tName, sp.Name))
 			effectiveParamTypes = append(effectiveParamTypes, sp.TypeName)
@@ -405,7 +423,7 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// Pre-emission reaching-definition fixpoint: correct value state at each
 	// block entry regardless of the recursive walk's path (ssa.go). It starts
 	// from the parameters the signature declares, as the walk does.
-	entryStates, fixpointConverged := runFixpoint(fir, pool, e.entryParams, e.joinPhis, e.idioms)
+	entryStates, fixpointConverged := runFixpoint(fir, pool, e.entryParams, e.state.BoolRegs, e.joinPhis, e.idioms)
 	if fixpointConverged {
 		e.blockEntryState = entryStates
 	}

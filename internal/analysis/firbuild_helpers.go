@@ -61,6 +61,56 @@ func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups,
 	return out
 }
 
+// BuildBoolFieldOffsets maps (ownerClassID, field byte offset) -> true ONLY for
+// instance fields whose declared type is non-nullable `dart:core.bool`
+// (TypeNullabilityNonNullable). Nullable `bool?` and legacy `bool*` are
+// excluded because `null` shares bit 4 == 0 with `true`.
+func BuildBoolFieldOffsets(result *cluster.Result, pl *naming.PoolLookups, compressedPtrs bool, boolClassID int) map[int]map[int64]bool {
+	if boolClassID <= 0 {
+		return nil
+	}
+	wordSize := int64(8)
+	if compressedPtrs {
+		wordSize = 4
+	}
+	classByRef := make(map[int]*cluster.ClassInfo, len(result.Classes))
+	for i := range result.Classes {
+		classByRef[result.Classes[i].RefID] = &result.Classes[i]
+	}
+	nonNullBoolTypeRef := make(map[int]bool)
+	for i := range result.Types {
+		t := &result.Types[i]
+		if int(t.ClassID) == boolClassID && t.Nullability == cluster.TypeNullabilityNonNullable {
+			nonNullBoolTypeRef[t.RefID] = true
+		}
+	}
+	if len(nonNullBoolTypeRef) == 0 {
+		return nil
+	}
+	out := map[int]map[int64]bool{}
+	owners := NewLibraryResolver(result, pl)
+	for i := range result.Fields {
+		f := &result.Fields[i]
+		if f.HostOffset < 0 || !nonNullBoolTypeRef[f.TypeRefID] {
+			continue
+		}
+		wordOff, ok := result.MintValues[int(f.HostOffset)]
+		if !ok || wordOff < 0 {
+			continue
+		}
+		ownerClass, ok := classByRef[owners.EffectiveClassRef(f.OwnerRefID)]
+		if !ok || ownerClass.ClassID <= 0 {
+			continue
+		}
+		ocid := int(ownerClass.ClassID)
+		if out[ocid] == nil {
+			out[ocid] = map[int64]bool{}
+		}
+		out[ocid][wordOff*wordSize] = true
+	}
+	return out
+}
+
 // BuildClassNameToID maps a class name to its class ID, from class layouts.
 // Shared by both FuncIR-building paths so the decompiler's explicit-type
 // injection (which resolves a class name to an ID) works identically.

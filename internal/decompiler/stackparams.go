@@ -28,6 +28,7 @@ type stackParamSpec struct {
 	Off      int64
 	Name     string
 	TypeName string // empty when dynamic / untrusted
+	IsBool   bool   // true only for non-nullable dart:core.bool
 }
 
 const maxRecoveredStackParams = 64
@@ -206,13 +207,15 @@ func resolveStackParams(fir *FuncIR, regArgCount int) (base string, slots map[in
 			}
 		}
 		typeName := ""
+		isBool := false
 		if trustTypes && i >= typeShift {
 			if tn := fir.ParamTypeNames[i-typeShift]; tn != "" && tn != "?" {
 				typeName = tn
+				isBool = paramIsNonNullBool(fir, i-typeShift, tn)
 			}
 		}
 		slots[off] = argName
-		params[i] = stackParamSpec{Off: off, Name: argName, TypeName: typeName}
+		params[i] = stackParamSpec{Off: off, Name: argName, TypeName: typeName, IsBool: isBool}
 	}
 
 	// For a pure stack-CC instance method with a known receiver class, slot 0

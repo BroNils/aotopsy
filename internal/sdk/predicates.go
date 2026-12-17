@@ -240,6 +240,14 @@ func IsX86PointerDecompression(baseReg string, disp int64, thrFieldNames map[int
 const (
 	trueOffsetFromNull  = 32
 	falseOffsetFromNull = 48
+	// On 64-bit targets (kWordSizeLog2 = 3):
+	//   kObjectAlignmentLog2  = kWordSizeLog2 + 1 = 4
+	//   kBoolValueBitPosition = kObjectAlignmentLog2 = 4
+	//   kBoolValueMask        = 1 << kBoolValueBitPosition = 16 (0x10)
+	// Verified across all 23 supported Dart versions (2.10.0..3.13.0) in
+	// TestStableObjectFactsMatchSDK.
+	boolValueBitPosition = 4
+	boolValueMask        = int64(1) << boolValueBitPosition
 )
 
 // BoolFromNullOffset maps an offset from null to the Dart boolean literal
@@ -255,4 +263,24 @@ func BoolFromNullOffset(dartVersion string, off int64) (value string, ok bool) {
 		return "false", true
 	}
 	return "", false
+}
+
+// BoolValueBitPosition returns the bit tested by FlowGraphCompiler::EmitBoolTest
+// (ObjectAlignment::kBoolValueBitPosition = 4 on 64-bit targets: bit 0 => true,
+// bit 1 => false).
+func BoolValueBitPosition(dartVersion string) (int, bool) {
+	if !isSupportedDartVersion(dartVersion) {
+		return 0, false
+	}
+	return boolValueBitPosition, true
+}
+
+// BoolValueMask returns ObjectAlignment::kBoolValueMask (1 << 4 = 0x10 on
+// 64-bit targets), used by EmitBoolTest (`testq`/`tsti`) and BooleanNegateInstr
+// (`xorq`/`eori`).
+func BoolValueMask(dartVersion string) (int64, bool) {
+	if !isSupportedDartVersion(dartVersion) {
+		return 0, false
+	}
+	return boolValueMask, true
 }

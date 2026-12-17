@@ -793,7 +793,7 @@ func QualifiedCodeName(refID int, pl *PoolLookups, pcOffset uint32) string {
 // parameter list" from "empty display".
 type TypeParamResolver struct {
 	arrayByRef map[int]*cluster.ArrayInfo
-	typeByRef  map[int]int32
+	typeByRef  map[int]cluster.TypeInfo
 	result     *cluster.Result
 	pl         *PoolLookups
 }
@@ -806,9 +806,9 @@ func NewTypeParamResolver(result *cluster.Result, pl *PoolLookups) *TypeParamRes
 	for i := range result.Arrays {
 		r.arrayByRef[result.Arrays[i].RefID] = &result.Arrays[i]
 	}
-	r.typeByRef = make(map[int]int32, len(result.Types))
+	r.typeByRef = make(map[int]cluster.TypeInfo, len(result.Types))
 	for _, t := range result.Types {
-		r.typeByRef[t.RefID] = t.ClassID
+		r.typeByRef[t.RefID] = t
 	}
 	return r
 }
@@ -826,14 +826,36 @@ func (r *TypeParamResolver) ParamTypeNames(ft cluster.FuncTypeInfo) []string {
 	}
 	names := make([]string, len(arr.ElementRefIDs))
 	for i, elemRef := range arr.ElementRefIDs {
-		cid, ok := r.typeByRef[elemRef]
+		ti, ok := r.typeByRef[elemRef]
 		if !ok {
 			names[i] = "?"
 			continue
 		}
-		names[i] = r.classDisplayName(cid)
+		names[i] = r.classDisplayName(ti.ClassID)
 	}
 	return names
+}
+
+// ParamNonNullBools returns, aligned with ParamTypeNames(ft), whether each
+// parameter has exact non-nullable `dart:core.bool` type (rejecting `bool?`,
+// legacy pre-NNBD `bool*`, and unknown nullability so null cannot share bit 4
+// with `true`).
+func (r *TypeParamResolver) ParamNonNullBools(ft cluster.FuncTypeInfo, boolClassID int) []bool {
+	if boolClassID <= 0 || ft.ParamTypesArrayRefID < 0 {
+		return nil
+	}
+	arr, ok := r.arrayByRef[ft.ParamTypesArrayRefID]
+	if !ok {
+		return nil
+	}
+	out := make([]bool, len(arr.ElementRefIDs))
+	for i, elemRef := range arr.ElementRefIDs {
+		ti, ok := r.typeByRef[elemRef]
+		if ok && int(ti.ClassID) == boolClassID && ti.Nullability == cluster.TypeNullabilityNonNullable {
+			out[i] = true
+		}
+	}
+	return out
 }
 
 // classDisplayName resolves a ClassID to a name, trying (in order) the

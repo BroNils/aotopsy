@@ -72,7 +72,7 @@ func TestFixpointDoesNotSeedEntryArgsIntoPredecessorlessOrphan(t *testing.T) {
 	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{{Op: OpOther, Src: "mov x9, x1"}}})
 	fir.addBlock(Block{ID: 1, StartVA: 0x1010, Instrs: []Instr{{Op: OpReturn, Src: "ret"}}})
 	fir.ComputePreds()
-	entry, ok := runFixpoint(fir, nil, map[string]string{"x1": "arg0"}, nil, nil)
+	entry, ok := runFixpoint(fir, nil, map[string]string{"x1": "arg0"}, nil, nil, nil)
 	if !ok {
 		t.Fatal("fixpoint unexpectedly failed to converge")
 	}
@@ -235,7 +235,7 @@ func TestRunFixpointConvergesOnReverseIndexedChain(t *testing.T) {
 		fir.addBlock(b)
 	}
 	fir.ComputePreds()
-	entry, converged := runFixpoint(fir, nil, nil, nil, nil)
+	entry, converged := runFixpoint(fir, nil, nil, nil, nil, nil)
 	if !converged {
 		t.Fatal("acyclic reverse-indexed chain did not converge")
 	}

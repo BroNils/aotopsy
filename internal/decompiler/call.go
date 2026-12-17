@@ -188,6 +188,10 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	selectorHint := sniffSelectorHint(args)
 	argsText := strings.Join(args, ", ")
 
+	// Check bool-returning and SubtypeTestCache calls before clobbering state.
+	isSTC := isSubtypeTestCacheCall(e.fir, e.state, ins)
+	returnsBool := isBoolReturningCall(e.fir, ins)
+
 	// A call overwrites the return register with a result of unknown class;
 	// drop any stale tracked type. emitDirectCall re-establishes it only when the
 	// callee is an allocation stub (`new <Class>`).
@@ -219,6 +223,9 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	} else {
 		bound = e.emitIndirectCall(tmpName, ins.Target, argsText, selectorHint, indent)
 	}
+	// Calls clobber volatile registers; drop register bool proofs before
+	// re-establishing the callee's own return / SubtypeTestCache result.
+	e.state.clearVolatileBoolRegs()
 	// The call clobbers the return register. If it bound a result temp, the
 	// return register now holds that temp's value, so make reads of it render as
 	// the temp (this is the single largest source of raw-register leakage: every
@@ -232,6 +239,19 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 		e.bindReturnReg(tmpName)
 	default:
 		e.clobberReturnReg()
+	}
+	if returnsBool && !e.callReturnsPair {
+		e.state.setBoolReg(e.fir.ReturnReg)
+	}
+	if isSTC {
+		// Consume the SubtypeTestCache marker so a later unrelated indirect
+		// call cannot re-trigger isSubtypeTestCacheCall, and clobber any stale
+		// expression in SubtypeTestCacheResultReg before marking it bool.
+		delete(e.state.Regs, canonReg(e.fir.SubtypeTestCacheReg))
+		if e.fir.SubtypeTestCacheResultReg != "" {
+			e.state.clobberReg(e.fir.SubtypeTestCacheResultReg)
+			e.state.setBoolReg(e.fir.SubtypeTestCacheResultReg)
+		}
 	}
 	// A Dart call leaves nothing in the second return register unless it
 	// returned a record there; the value from before the call is gone. Left in
@@ -339,6 +359,7 @@ func (e *emitter) clobberReturnReg() {
 	}
 	delete(e.state.Regs, canonReg(rr))
 	delete(e.state.ClassIDRegs, canonReg(rr))
+	delete(e.state.BoolRegs, canonReg(rr))
 }
 
 // isStubCall reports whether a call enters a stub rather than a Dart

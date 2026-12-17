@@ -104,6 +104,14 @@ func flagCondition(s *LiftState, code string) (Condition, bool) {
 	if s == nil || !s.HasCmp || code == "" {
 		return Condition{}, false
 	}
+	if s.CmpBoolExpr != "" {
+		switch code {
+		case "eq":
+			return plainCond(s.CmpBoolExpr, negateBoolExpr(s.CmpBoolExpr)), true
+		case "ne":
+			return plainCond(negateBoolExpr(s.CmpBoolExpr), s.CmpBoolExpr), true
+		}
+	}
 	a, b := s.LastCmp[0], s.LastCmp[1]
 	switch s.CmpKind {
 	case cmpFloatA64:

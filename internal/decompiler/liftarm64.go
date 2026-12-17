@@ -62,6 +62,7 @@ func BuildARM64IR(name, dartVersion string, compressedPointers bool, insts []dis
 	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
 	fir.FpuReturnReg = sdk.ARM64FpuReturnRegStr
 	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, true)
+	fir.SubtypeTestCacheReg, fir.SubtypeTestCacheResultReg, _ = sdk.SubtypeTestCacheRegs(dartVersion, true)
 	fir.FirstFramedParamOff, fir.HasFramedParamOff = sdk.FirstFramedParamByteOffset(dartVersion, sdk.ArchARM64)
 	fir.FirstFramelessParamOff, fir.HasFramelessParamOff = sdk.FirstFramelessParamByteOffset(dartVersion, sdk.ArchARM64)
 
@@ -306,6 +307,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			if !ok1 || !ok2 || width <= 0 || lsb < 0 || lsb+width > 64 {
 				delete(s.Regs, canonReg(dst))
 				delete(s.ClassIDRegs, canonReg(dst))
+				delete(s.BoolRegs, canonReg(dst))
 				return "", false, true
 			}
 			src := operandExpr(fir, s, ops[1])
@@ -355,6 +357,7 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			if !ok {
 				delete(s.Regs, canonReg(dst))
 				delete(s.ClassIDRegs, canonReg(dst))
+				delete(s.BoolRegs, canonReg(dst))
 				return "", false, true
 			}
 			hi, lo := operandExpr(fir, s, ops[1]), operandExpr(fir, s, ops[2])
@@ -493,6 +496,9 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			dst := strings.ToLower(ops[0])
 			src1 := operandExpr(fir, s, ops[1])
 			src2 := operandExpr(fir, s, ops[2])
+			bothBool := mnemonic == "csel" &&
+				((isRegisterToken(ops[1]) && s.isBoolReg(ops[1])) || isBoolLiteral(src1)) &&
+				((isRegisterToken(ops[2]) && s.isBoolReg(ops[2])) || isBoolLiteral(src2))
 			var elseExpr string
 			switch mnemonic {
 			case "csel":
@@ -505,6 +511,9 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 				elseExpr = fmt.Sprintf("(-%s)", src2)
 			}
 			s.setReg(dst, conditionalSelect(s, arm64CondCode(ops[3]), ops[3], src1, elseExpr))
+			if bothBool {
+				s.setBoolReg(dst)
+			}
 		}
 		return "", false, true
 	case "cset", "csetm":
