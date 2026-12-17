@@ -2,8 +2,6 @@
 package output
 
 import (
-	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +9,7 @@ import (
 
 	"aotopsy/internal/artifactfs"
 	"aotopsy/internal/disasm"
+	"aotopsy/internal/jsonutil"
 	"aotopsy/internal/snapshot"
 )
 
@@ -18,7 +17,7 @@ import (
 // in provenance.json; sharing one filename for two incompatible schemas made
 // whichever writer ran last silently destroy the other's artifact.
 func WriteSnapshotInfoJSON(dir string, info *snapshot.Info) error {
-	return writeJSON(filepath.Join(dir, "snapshot_info.json"), info)
+	return jsonutil.WriteJSONFile(filepath.Join(dir, "snapshot_info.json"), info)
 }
 
 // SymbolEntry represents a named code address.
@@ -40,13 +39,13 @@ func WriteSymbolsJSON(dir string, symbols []SymbolEntry) error {
 		}
 		return ordered[i].Size < ordered[j].Size
 	})
-	return writeJSON(filepath.Join(dir, "symbols.json"), ordered)
+	return jsonutil.WriteJSONFile(filepath.Join(dir, "symbols.json"), ordered)
 }
 
 // WriteJSONFile atomically replaces a JSON artifact after successful encode,
-// sync and close. It is shared by higher-level pipeline metadata writers that
-// own their schema outside this package.
-func WriteJSONFile(path string, v any) error { return writeJSON(path, v) }
+// sync and close. It delegates to jsonutil.WriteJSONFile so all JSON writers
+// share identical atomic-publish and SetEscapeHTML(false) behavior.
+func WriteJSONFile(path string, v any) error { return jsonutil.WriteJSONFile(path, v) }
 
 // WriteStagedArtifact publishes rel beneath root like WriteArtifactAtomic but
 // defers fsync to the enclosing DirTransaction.Commit. root MUST be the
@@ -83,17 +82,6 @@ func WriteBin(dir string, name string, data []byte) error {
 	return WriteStagedArtifact(dir, "asm/"+name+".bin", 0o644, func(w io.Writer) error {
 		_, err := w.Write(data)
 		return err
-	})
-}
-
-func writeJSON(path string, v any) error {
-	return WriteAtomic(path, 0o644, func(w io.Writer) error {
-		enc := json.NewEncoder(w)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(v); err != nil {
-			return fmt.Errorf("output: encode %s: %w", path, err)
-		}
-		return nil
 	})
 }
 

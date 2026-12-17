@@ -327,3 +327,15 @@ func TestParseDispatchTableRejectsRepeatPastDeclaredEnd(t *testing.T) {
 		t.Fatal("repeat marker extending past declared table length was accepted")
 	}
 }
+
+func TestParseDispatchTableRejectsNegativeOneBasedSlot(t *testing.T) {
+	shape := rootsShapes[2] // Dart 3.7.0 uses 1-based code_index (CodeIndexOneBased=true)
+	profile := rootsProfile(t, shape)
+	// Encoded value 64 decodes to codeIndex = 64 - 64 = 0, which yields
+	// absoluteSlot = -1 on 1-based profiles and must fail closed.
+	data := buildDispatchTableStream(shape, profile.ObjectStoreAOTFieldCount, [][]byte{encTagged64(64)}, 1)
+	result := &Result{FillEnd: dispatchTableTestFillEnd}
+	if _, err := ParseDispatchTable(data, result, profile, &InstructionsTable{FirstEntryWithCode: 5}, dartfmt.Options{}); err == nil {
+		t.Fatal("ParseDispatchTable accepted code_index=0 producing negative 1-based StubIndex")
+	}
+}

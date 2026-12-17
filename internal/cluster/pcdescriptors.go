@@ -172,40 +172,42 @@ func DecodePcDescriptors(payload []byte) ([]PcDescriptorEntry, error) {
 //     stale. PcDescriptors::UnroundedSize(len) == HeaderSize() + len and
 //     PcDescriptors::New(data, size) takes the encoded size, and the identical
 //     field on UntaggedCodeSourceMap is documented "Length in bytes".
-func extractRODataPcDescriptors(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, isVM bool) []PcDescriptorsInfo {
+func extractRODataPcDescriptors(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]PcDescriptorsInfo, error) {
 	if profile.CIDs == nil {
-		return nil
+		return nil, nil
+	}
+	payloads, err := extractRODataPayloads(data, cm, profile.CIDs.PcDescriptors, dataImageObjStart, profile, budget)
+	if err != nil {
+		return nil, err
 	}
 	var out []PcDescriptorsInfo
-	for _, p := range extractRODataPayloads(data, cm, profile.CIDs.PcDescriptors, dataImageObjStart, profile) {
+	for _, p := range payloads {
 		entries, err := DecodePcDescriptors(p.Payload)
 		if len(entries) > 0 || err == nil {
 			out = append(out, PcDescriptorsInfo{RefID: p.RefID, Entries: entries})
 		}
 	}
-	return out
+	return out, nil
 }
 
 // extractRODataCodeSourceMaps is the CodeSourceMap sibling of
 // extractRODataPcDescriptors.
-//
-// It exists because CodeSourceMap follows the same compression-dependent split:
-// FillInlineBytes on compressed-pointer builds (2.18+), ROData otherwise. An
-// earlier revision wired CSM capture into the inline-bytes path ONLY, so Dart
-// < 2.18 decoded PcDescriptors but zero CodeSourceMaps -- an asymmetry with no
-// justification, since the ROData mechanism was already working next to it.
-func extractRODataCodeSourceMaps(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, isVM bool) []CodeSourceMapInfo {
+func extractRODataCodeSourceMaps(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]CodeSourceMapInfo, error) {
 	if profile.CIDs == nil {
-		return nil
+		return nil, nil
+	}
+	payloads, err := extractRODataPayloads(data, cm, profile.CIDs.CodeSourceMap, dataImageObjStart, profile, budget)
+	if err != nil {
+		return nil, err
 	}
 	var out []CodeSourceMapInfo
-	for _, p := range extractRODataPayloads(data, cm, profile.CIDs.CodeSourceMap, dataImageObjStart, profile) {
+	for _, p := range payloads {
 		entries, err := DecodeCodeSourceMap(p.Payload)
 		if len(entries) > 0 || err == nil {
 			out = append(out, CodeSourceMapInfo{RefID: p.RefID, Entries: entries})
 		}
 	}
-	return out
+	return out, nil
 }
 
 // rodataPayload is one variable-length ROData object's bytes plus its ref ID.
@@ -219,40 +221,19 @@ type rodataPayload struct {
 //
 // Shared by PcDescriptors and CodeSourceMap because their in-image layout is
 // identical: both are UntaggedObject + a uword length_ + that many bytes.
-func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageObjStart int64, profile *snapshot.VersionProfile) []rodataPayload {
+func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]rodataPayload, error) {
 	if cm == nil || profile == nil || profile.CIDs == nil {
-		return nil
+		return nil, nil
 	}
 	classIDTagPos, classIDTagSize, ok := snapshot.ClassIdTagLayout(profile.DartVersion)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	if len(cm.Lengths) == 0 || dataImageObjStart <= 0 || wantCID == 0 {
-		return nil
+		return nil, nil
 	}
 
-	// ROData running_offset delta is encoded in units of kObjectAlignment
-	// (RODataDeserializationCluster::ReadAlloc: running_offset += ReadUnsigned()
-	// << kObjectAlignmentLog2). kObjectAlignmentLog2 = 4 (kObjectAlignment = 16).
-	// This is the SAME delta stride used by extractRODataStrings in fill.go;
-	// the two functions must agree (they share the same ROData image layout).
-	// Previously this used dataImageAlignment(profile) (16 or 64), which is the
-	// IMAGE BASE alignment, not the delta stride — a conflation that only
-	// happened to work when dataImageAlignment == 16 (i.e. Dart <= 2.18).
 	alignShift := uint(4)
-
-	// No per-snapshot header adjustment: with the correct image-base alignment
-	// (kObjectStartAlignment, applied in dataImageObjStart) and the correct delta
-	// stride (kObjectAlignment=16, alignShift=4 above), the cumulative
-	// running_offset lands exactly on each object header for BOTH the VM and the
-	// isolate data images. Verified against real cid=94 OneByteString headers in
-	// both (same fix as extractRODataStrings in fill.go).
-	// Both images -- VM and isolate -- land on their object headers with no
-	// per-snapshot fudge, which is why there is no isVM parameter here any
-	// more. It survived the alignment fix as `_ = isVM` "for API
-	// compatibility"; nothing outside this file calls the function, so the
-	// only thing that compatibility preserved was the illusion that the
-	// distinction still mattered.
 	headerAdjust := int64(0)
 
 	runningOffset := int64(0)
@@ -279,8 +260,6 @@ func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageO
 			continue
 		}
 
-		// Confirm the object really is what we want before trusting the length
-		// word: an ROData cluster can hold other object kinds.
 		tags := binary.LittleEndian.Uint64(data[objPos : objPos+8])
 		cid := int((uint32(tags) >> classIDTagPos) & ((1 << classIDTagSize) - 1))
 		if cid != wantCID {
@@ -289,43 +268,31 @@ func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageO
 		}
 
 		length := int64(binary.LittleEndian.Uint64(data[objPos+8 : objPos+16]))
-		// These streams are at least a couple of bytes and realistically far
-		// under 1 MiB; anything else means we are not looking at what we think.
 		dataStart := objPos + 16 // safe because the header bound above proved it fits
 		if length <= 0 || length > 1<<20 || length > int64(len(data))-dataStart {
 			ref++
 			continue
 		}
+		if err := budget.charge(48 + length); err != nil {
+			return nil, err
+		}
 
 		out = append(out, rodataPayload{RefID: ref, Payload: data[dataStart : dataStart+length]})
 		ref++
 	}
-	return out
+	return out, nil
 }
 
 // extractRODataCompressedStackMaps extracts CSM objects from the read-only data
-// image used by non-compressed-pointer Full AOT snapshots. CSM is deliberately
-// separate from extractRODataPayloads: PcDescriptors/CodeSourceMap have a uword
-// length_ at +8, whereas CompressedStackMaps has a uint32 flags_and_size_ at +8
-// followed immediately by its byte payload.
-//
-// The payload offset is version-specific on the supported 64-bit targets:
-// Dart 2.10.0's generated runtime_offsets_extracted.h reports
-// AOT_CompressedStackMaps_HeaderSize=12, while 2.12.0 through 2.15.0 report 16.
-// The latter reflects the UntaggedObject layout change in that interval. These
-// are the only supported non-compressed releases that serialize CSMs as ROData;
-// later Full AOT builds put stack-map bytes in the InstructionsTable image.
-// Treating CSM like PcDescriptors combines flags with payload bytes into a
-// fictitious uint64 length; treating 2.10 like 2.12 drops the first four bytes
-// of every 2.10 stack-map payload.
-func extractRODataCompressedStackMaps(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile) []CompressedStackMapsInfo {
+// image used by non-compressed-pointer Full AOT snapshots.
+func extractRODataCompressedStackMaps(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]CompressedStackMapsInfo, error) {
 	if profile == nil || profile.CIDs == nil || profile.CompressedPointers ||
 		len(cm.Lengths) == 0 || dataImageObjStart <= 0 || profile.CIDs.CompressedStackMaps == 0 {
-		return nil
+		return nil, nil
 	}
 	classIDTagPos, classIDTagSize, ok := snapshot.ClassIdTagLayout(profile.DartVersion)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 
 	const (
@@ -338,7 +305,7 @@ func extractRODataCompressedStackMaps(data []byte, cm *ClusterMeta, dataImageObj
 	}
 	runningOffset := int64(0)
 	ref := cm.StartRef
-	out := make([]CompressedStackMapsInfo, 0, len(cm.Lengths))
+	out := make([]CompressedStackMapsInfo, 0, initialCaptureCap(int64(len(cm.Lengths)), len(data)))
 	for i := 0; i < len(cm.Lengths); i++ {
 		nextOffset, ok := advanceRODataOffset(runningOffset, cm.Lengths[i], alignShift)
 		if !ok {
@@ -368,13 +335,16 @@ func extractRODataCompressedStackMaps(data []byte, cm *ClusterMeta, dataImageObj
 			ref++
 			continue
 		}
+		if err := budget.charge(48 + 4 + length); err != nil {
+			return nil, err
+		}
 		payload := make([]byte, 4+int(length))
 		binary.LittleEndian.PutUint32(payload[:4], flagsAndSize)
 		copy(payload[4:], data[dataStart:dataStart+length])
 		out = append(out, CompressedStackMapsInfo{RefID: ref, Payload: payload})
 		ref++
 	}
-	return out
+	return out, nil
 }
 
 // ExpandOuterTryRegions adds the enclosing try blocks implied by nesting.

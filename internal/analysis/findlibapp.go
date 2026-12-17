@@ -58,7 +58,7 @@ func FindLibappInZip(zipPath string) (*FindResult, error) {
 			}
 			soFiles = append(soFiles, f)
 		}
-		if strings.HasSuffix(f.Name, ".apk") {
+		if isNestedAPKPath(f.Name) {
 			hasNestedAPK = true
 			nestedCount++
 			if nestedCount > maxNestedAPKCandidates {
@@ -67,10 +67,15 @@ func FindLibappInZip(zipPath string) (*FindResult, error) {
 		}
 	}
 
-	// Probe direct .so files.
+	// Probe direct .so files, enforcing aggregate actual expanded bytes so
+	// forged UncompressedSize64=0 headers cannot bypass maxArchiveProbeBytes.
+	var soExpanded uint64
 	for _, f := range soFiles {
 		c, err := probeSOFile(f, f.Name, work)
 		if err != nil {
+			return nil, fmt.Errorf("probe %q: %w", f.Name, err)
+		}
+		if err := checkedExpandedBudget(&soExpanded, c.Size, maxArchiveProbeBytes); err != nil {
 			return nil, fmt.Errorf("probe %q: %w", f.Name, err)
 		}
 		result.Candidates = append(result.Candidates, *c)
@@ -79,7 +84,7 @@ func FindLibappInZip(zipPath string) (*FindResult, error) {
 	// If no direct hits and nested APKs exist, probe those.
 	if !hasAnyHit(result.Candidates) && hasNestedAPK {
 		for _, f := range zr.File {
-			if !strings.HasSuffix(f.Name, ".apk") {
+			if !isNestedAPKPath(f.Name) {
 				continue
 			}
 			nested, err := probeNestedAPK(f, work)
@@ -162,6 +167,7 @@ func probeNestedAPK(f *zip.File, work *archiveWorkBudget) ([]FindCandidate, erro
 
 	var results []FindCandidate
 	var budget uint64
+	var expanded uint64
 	candidates := 0
 	for _, inf := range inner.File {
 		if isSupportedNativeLibraryPath(inf.Name) {
@@ -175,6 +181,9 @@ func probeNestedAPK(f *zip.File, work *archiveWorkBudget) ([]FindCandidate, erro
 			label := f.Name + "!" + inf.Name
 			c, err := probeSOFile(inf, label, work)
 			if err != nil {
+				return nil, fmt.Errorf("nested APK %q probe %q: %w", f.Name, inf.Name, err)
+			}
+			if err := checkedExpandedBudget(&expanded, c.Size, maxArchiveProbeBytes); err != nil {
 				return nil, fmt.Errorf("nested APK %q probe %q: %w", f.Name, inf.Name, err)
 			}
 			results = append(results, *c)
@@ -224,6 +233,10 @@ func classifyFindResult(r *FindResult) {
 	}
 }
 
+func isNestedAPKPath(name string) bool {
+	return strings.HasSuffix(strings.ToLower(name), ".apk")
+}
+
 func isSupportedNativeLibraryPath(name string) bool {
 	_, ok := nativeLibraryABI(name)
 	return ok && strings.HasSuffix(name, ".so")
@@ -233,14 +246,20 @@ func nativeLibraryABI(name string) (string, bool) {
 	if bang := strings.LastIndex(name, "!"); bang >= 0 {
 		name = name[bang+1:]
 	}
+	var abi, rest string
 	switch {
 	case strings.HasPrefix(name, "lib/arm64-v8a/"):
-		return "arm64-v8a", true
+		abi, rest = "arm64-v8a", strings.TrimPrefix(name, "lib/arm64-v8a/")
 	case strings.HasPrefix(name, "lib/x86_64/"):
-		return "x86_64", true
+		abi, rest = "x86_64", strings.TrimPrefix(name, "lib/x86_64/")
 	default:
 		return "", false
 	}
+	// Reject traversal or nested subpaths under lib/<abi>/.
+	if rest == "" || rest == "." || rest == ".." || strings.ContainsAny(rest, `/\`) {
+		return "", false
+	}
+	return abi, true
 }
 
 func validateNativeELFABI(ef *elfx.File, abi string) error {

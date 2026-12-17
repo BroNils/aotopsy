@@ -907,6 +907,21 @@ func TestFindLibappAcceptsX8664CandidateWithoutFabricatingHit(t *testing.T) {
 	}
 }
 
+func TestFindLibappRejectsPathTraversalAndMatchesUppercaseAPK(t *testing.T) {
+	for _, bad := range []string{
+		"lib/arm64-v8a/../../evil.so",
+		"lib/arm64-v8a/nested/libapp.so",
+		"lib/../arm64-v8a/libapp.so",
+	} {
+		if IsStandardLibappPath(bad) {
+			t.Errorf("IsStandardLibappPath(%q) = true, want false", bad)
+		}
+	}
+	if !isNestedAPKPath("splits/SPLIT_CONFIG.ARM64_V8A.APK") {
+		t.Error("isNestedAPKPath did not match uppercase .APK")
+	}
+}
+
 func TestRunFromExistingWritesSignalArtifactsOnlyToOutDir(t *testing.T) {
 	src := t.TempDir()
 	dst := t.TempDir()

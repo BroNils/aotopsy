@@ -45,3 +45,20 @@ func TestClosureFieldOffsetsAcrossLayoutBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveClosureFieldIgnoresNegativeHeaderTagsDisplacement(t *testing.T) {
+	// Object header tags load is at disp == -1 ([Xclosure - 1]). When
+	// closureEntryPointOffset returns -1 (Dart < 2.14) or an unsupported version
+	// returns -1 for both offsets, ResolveClosureField must return (_, false)
+	// rather than colliding with the sentinel.
+	base := KnownStub("Closure", 42)
+	for _, ctx := range []TypeContext{
+		{DartVersion: "2.12.0", WordSize: 8},
+		{DartVersion: "2.13.0", WordSize: 4, CompressedPointers: true},
+		{DartVersion: "9.9.9-unsupported", WordSize: 8},
+	} {
+		if got, ok := ResolveClosureField(&ctx, base, -1); ok {
+			t.Fatalf("version %s: ResolveClosureField(disp=-1) matched %+v, want false", ctx.DartVersion, got)
+		}
+	}
+}

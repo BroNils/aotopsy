@@ -31,6 +31,9 @@ type fillRefsResult struct {
 // For ICData, Script, LoadingUnit: captures all refs and scalars into
 // CID-specific structured types.
 func readFillRefs(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUnsigned bool, profile *snapshot.VersionProfile) (*fillRefsResult, error) {
+	if cm == nil || spec == nil || profile == nil {
+		return nil, fmt.Errorf("fill_refs: nil cluster metadata, spec, or version profile")
+	}
 	count := int(cm.Count)
 	if count <= 0 {
 		return &fillRefsResult{}, nil
@@ -74,25 +77,9 @@ func readFillRefs(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUns
 	var closureDataInfos []ClosureDataInfo
 	var typeParamInfos []TypeParametersInfo
 	var ffiTrampolineInfos []FfiTrampolineInfo
-	// Second line of defence for the nil-profile crash fixed in
-	// fillOneCluster: a nil profile (or nil CID table) now disables
-	// CID-specific capture instead of panicking. The scalar/ref *stream
-	// reads* below are driven by spec, not by profile, so skipping capture
-	// keeps the stream aligned.
 	var isICData, isCallSite, isMegamorphic, isScript, isLoadingUnit, isClosureData, isTypeParameters, isClosure, isFfiTrampoline bool
-	// isOldType marks the Dart 2.10-2.14 Type layout, where type_class_id is
-	// a REF (a Smi) inside ReadFromTo rather than a scalar. Capturing it
-	// needs allRefs, so it has to be in the set below -- it was not, so the
-	// capture block further down ("v2.x TypeClassIdIsRef") always saw an
-	// empty allRefs and never ran: clResult.Types came out EMPTY for every
-	// 2.x snapshot (2187 Type objects in the 2.12 sample, 0 captured).
-	//
-	// Everything typed hangs off that: FieldTypes (declared field types),
-	// BuildClassHierarchy (superclasses, hence LCA and CHA), and the pool's
-	// Type -> class resolution. With it empty, 2.x had no field types at all
-	// and dispatch resolution had almost nothing to work from.
 	var isOldType bool
-	if profile != nil && profile.CIDs != nil {
+	if profile.CIDs != nil {
 		isICData = cm.CID == profile.CIDs.ICData
 		isMegamorphic = profile.CIDs.MegamorphicCache != 0 && cm.CID == profile.CIDs.MegamorphicCache
 		isCallSite = isMegamorphic || (profile.CIDs.UnlinkedCall != 0 && cm.CID == profile.CIDs.UnlinkedCall)
@@ -390,7 +377,7 @@ func readFillRefs(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUns
 		//   v2.10 (NumRefs=5): type_test_stub(0), type_class_id(1), arguments(2), hash(3), signature(4)
 		//   v2.12-v2.13 (NumRefs=4): type_test_stub(0), type_class_id(1), arguments(2), hash(3)
 		//   v2.14 (NumRefs=3): type_class_id(0), arguments(1), hash(2)
-		if profile.TypeClassIdIsRef && profile.CIDs != nil && cm.CID == profile.CIDs.Type && len(allRefs) > 0 {
+		if isOldType && len(allRefs) > 0 {
 			typeClassIdIdx := 1 // default for v2.10-v2.13 (NumRefs >= 4)
 			if spec.NumRefs == 3 {
 				typeClassIdIdx = 0 // v2.14: type_class_id at index 0

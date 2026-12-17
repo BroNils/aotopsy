@@ -48,6 +48,16 @@ func (b *archiveWorkBudget) chargeExpanded(name string, n uint64) error {
 	return nil
 }
 
+func (b *archiveWorkBudget) remainingExpanded() uint64 {
+	if b == nil {
+		return maxArchiveWorkBytes
+	}
+	if b.expanded >= maxArchiveWorkBytes {
+		return 0
+	}
+	return maxArchiveWorkBytes - b.expanded
+}
+
 // extractZipEntryToTemp copies one zip entry through a hard byte limit and
 // computes its SHA-256 without rereading the whole expanded file into memory.
 // The caller owns the returned path and must remove it.
@@ -57,6 +67,10 @@ func extractZipEntryToTemp(f *zip.File, pattern string, maxBytes uint64, work *a
 	}
 	if err := work.reserveDeclared(f.Name, f.UncompressedSize64); err != nil {
 		return "", 0, "", err
+	}
+	copyLimit := maxBytes
+	if rem := work.remainingExpanded(); rem < copyLimit {
+		copyLimit = rem
 	}
 	rc, err := f.Open()
 	if err != nil {
@@ -77,9 +91,9 @@ func extractZipEntryToTemp(f *zip.File, pattern string, maxBytes uint64, work *a
 	}()
 
 	h := sha256.New()
-	// Read one byte beyond the limit so forged/unknown zip metadata cannot turn
-	// the header check above into the only line of defence.
-	limited := io.LimitReader(rc, int64(maxBytes)+1)
+	// Read at most one byte beyond min(maxBytes, remainingWorkBudget) so forged
+	// zip headers cannot overshoot either per-entry or cumulative disk limits.
+	limited := io.LimitReader(rc, int64(copyLimit)+1)
 	n, err = io.Copy(io.MultiWriter(tmp, h), limited)
 	if budgetErr := work.chargeExpanded(f.Name, uint64(n)); budgetErr != nil {
 		return "", n, "", budgetErr
@@ -105,5 +119,17 @@ func checkedArchiveBudget(total *uint64, f *zip.File, perEntry, aggregate uint64
 		return fmt.Errorf("archive candidate expansion exceeds %d-byte aggregate limit", aggregate)
 	}
 	*total += f.UncompressedSize64
+	return nil
+}
+
+func checkedExpandedBudget(total *uint64, n int64, aggregate uint64) error {
+	if n < 0 {
+		return fmt.Errorf("negative expanded size %d", n)
+	}
+	u := uint64(n)
+	if u > aggregate || *total > aggregate-u {
+		return fmt.Errorf("archive candidate actual expansion exceeds %d-byte aggregate limit", aggregate)
+	}
+	*total += u
 	return nil
 }

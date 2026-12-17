@@ -24,6 +24,16 @@ const (
 	// StackSlotBytes is the byte width of one Dart stack slot on 64-bit
 	// ARM64 and x86_64 (kWordSize = 8, including compressed-pointer builds).
 	StackSlotBytes int64 = 8
+
+	// ParamEndSlotFromFPConst is kParamEndSlotFromFp: one slot past the last
+	// incoming stack parameter in words relative to FP (SDK @2.10.0..3.13.0
+	// runtime/vm/stack_frame_arm64.h:48, runtime/vm/stack_frame_x64.h:51).
+	ParamEndSlotFromFPConst int64 = 1
+
+	// FirstLocalSlotFromFP is kFirstLocalSlotFromFp: word offset from FP to the
+	// first local/spill slot (SDK @2.10.0..3.13.0 runtime/vm/stack_frame_arm64.h:42,
+	// runtime/vm/stack_frame_x64.h:45).
+	FirstLocalSlotFromFP int64 = -3
 )
 
 // ParamEndSlotFromFP returns kParamEndSlotFromFp (one slot past the last
@@ -33,7 +43,7 @@ func ParamEndSlotFromFP(dartVersion string, isARM64 bool) (int64, bool) {
 	if !isSupportedDartVersion(dartVersion) {
 		return 0, false
 	}
-	return 1, true
+	return ParamEndSlotFromFPConst, true
 }
 
 // LastParamSlotFromEntrySP returns kLastParamSlotFromEntrySp (the word offset

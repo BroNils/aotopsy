@@ -1401,7 +1401,8 @@ func (f *File) DWARF() (*dwarf.Data, error) {
 		return nil, err
 	}
 	var logical uint64
-	for _, s := range f.elfFile.Sections {
+	debugIndices := make(map[uint32]bool)
+	for idx, s := range f.elfFile.Sections {
 		if s == nil {
 			continue
 		}
@@ -1417,10 +1418,41 @@ func (f *File) DWARF() (*dwarf.Data, error) {
 		if !strings.HasPrefix(s.Name, ".debug_") {
 			continue
 		}
+		debugIndices[uint32(idx)] = true
 		if s.Size > maxDWARFBytes || logical > maxDWARFBytes-s.Size {
 			return nil, fmt.Errorf("elfx: DWARF logical data exceeds %d-byte budget", maxDWARFBytes)
 		}
 		logical += s.Size
+	}
+	// debug/elf.File.DWARF also loads SHT_REL/SHT_RELA sections whose Info
+	// targets a .debug_* section on ET_DYN objects. Budget them too and refuse
+	// compressed relocation sections so a crafted .rela.debug_* cannot bypass
+	// maxDWARFBytes.
+	hasDebugReloc := false
+	for _, s := range f.elfFile.Sections {
+		if s == nil || (s.Type != elf.SHT_RELA && s.Type != elf.SHT_REL) {
+			continue
+		}
+		if !debugIndices[s.Info] {
+			continue
+		}
+		hasDebugReloc = true
+		if s.Flags&elf.SHF_COMPRESSED != 0 {
+			return nil, malformedf("compressed DWARF relocation section %q is not accepted", s.Name)
+		}
+		if s.Size > maxDWARFBytes || logical > maxDWARFBytes-s.Size {
+			return nil, malformedf("DWARF relocation data exceeds %d-byte budget", maxDWARFBytes)
+		}
+		logical += s.Size
+	}
+	// debug/elf.File.DWARF applies relocations on ET_DYN objects by reading
+	// SHT_SYMTAB + its linked .strtab via raw debug/elf. Validate .symtab bounds
+	// and SHF_COMPRESSED rejection first so a crafted symbol table cannot bypass
+	// elfx trust-boundary limits through DWARF().
+	if hasDebugReloc && f.symtabPresent {
+		if err := f.ensureStaticSymbolTable(); err != nil {
+			return nil, err
+		}
 	}
 	d, err := f.elfFile.DWARF()
 	if err != nil {

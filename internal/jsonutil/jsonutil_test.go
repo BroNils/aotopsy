@@ -466,3 +466,16 @@ func TestDecodeStrictObjectRejectsExcessiveNesting(t *testing.T) {
 		t.Fatalf("excessive nesting accepted or misreported: %v", err)
 	}
 }
+
+func TestDecodeStrictObjectRejectsMismatchedCaseOptionalKey(t *testing.T) {
+	// encoding/json matches struct tags with strings.EqualFold, which used to
+	// allow "OPTIONAL" to bypass nested required-key validation.
+	body := []byte(`{"payload":{"id":1,"meta":{"need":"x"}},"OPTIONAL":{"id":2,"meta":{}}}`)
+	if _, err := DecodeStrictObject[genericEnvelope[nestedRequiredRecord]](body); err == nil {
+		t.Fatal("DecodeStrictObject accepted mismatched-case optional key bypassing nested validation")
+	}
+	bodyScalar := []byte(`{"id":1,"name":"alpha","NOTE":"uppercase"}`)
+	if _, err := DecodeStrictObject[sampleRecord](bodyScalar); err == nil {
+		t.Fatal("DecodeStrictObject accepted mismatched-case key NOTE for note")
+	}
+}

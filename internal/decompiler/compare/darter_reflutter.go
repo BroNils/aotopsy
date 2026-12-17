@@ -1,9 +1,6 @@
 package compare
 
-import (
-	"fmt"
-	"strings"
-)
+import "fmt"
 
 // DarterCompatibility provides integration with darter (mildsunrise/darter),
 // a Python Dart snapshot parser that supports older Dart versions.
@@ -121,27 +118,4 @@ func DarterVersionSupport(aotopsyVersions []string) []string {
 		}
 	}
 	return darterOnly
-}
-
-// ReFlutterIntegration provides helpers for reFlutter's enginehash.csv,
-// which aotopsy already uses (internal/snapshot/version.go).
-// This module documents the integration and provides a helper to
-// check whether a snapshot hash is known to reFlutter.
-type ReFlutterIntegration struct {
-	// KnownHashes maps snapshot hashes to Dart versions, from
-	// reFlutter's enginehash.csv. Already populated in
-	// internal/snapshot/version.go's knownHashes map.
-	KnownHashes map[string]string
-}
-
-// IsKnown reports whether reFlutter knows about a snapshot hash.
-func (r *ReFlutterIntegration) IsKnown(hash string) bool {
-	_, ok := r.KnownHashes[strings.ToLower(hash)]
-	return ok
-}
-
-// VersionForHash returns the Dart version for a snapshot hash,
-// or "" if unknown.
-func (r *ReFlutterIntegration) VersionForHash(hash string) string {
-	return r.KnownHashes[strings.ToLower(hash)]
 }

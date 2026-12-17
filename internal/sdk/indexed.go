@@ -1,7 +1,5 @@
 package sdk
 
-import "aotopsy/internal/snapshot"
-
 // IndexedLayout holds the 64-bit AOT object-header / payload byte offsets used
 // by Dart's LoadIndexedInstr / StoreIndexedInstr (ElementAddressForRegIndex /
 // ElementAddressForIntIndex -> target::Instance::DataOffsetFor(cid) in
@@ -18,32 +16,20 @@ type IndexedLayout struct {
 }
 
 // IndexedObjectLayout returns the 64-bit AOT indexed-container byte offsets
-// for dartVersion and compressed pointer mode. Returns (_, false) for
-// unsupported versions. Verified across all 23 supported Dart versions
-// (2.10.0..3.13.0) in TestIndexedLayoutMatchSDK.
+// for dartVersion and compressed pointer mode, derived from CoreVMObjectLayout.
+// Returns (_, false) for unsupported versions. Verified across all 23 supported
+// Dart versions (2.10.0..3.13.0) in TestIndexedLayoutMatchSDK.
 func IndexedObjectLayout(dartVersion string, compressed bool) (IndexedLayout, bool) {
-	if !isSupportedDartVersion(dartVersion) {
+	core, ok := CoreVMObjectLayout(dartVersion, compressed)
+	if !ok {
 		return IndexedLayout{}, false
 	}
-	// Dart 2.13.0 had DART_COMPRESSED_POINTERS in headers but Array elements
-	// were still 8-byte uncompressed words (data_offset=24, length_offset=16)
-	// until Dart 2.14.0 (data_offset=16, length_offset=12, elem_size=4).
-	if compressed && snapshot.VersionAtLeast(dartVersion, "2.14.0") {
-		return IndexedLayout{
-			ArrayDataOff:         16,
-			ArrayLengthOff:       12,
-			ArrayElemSize:        4,
-			OneByteStringDataOff: 16,
-			TwoByteStringDataOff: 16,
-			TypedDataPayloadOff:  24,
-		}, true
-	}
 	return IndexedLayout{
-		ArrayDataOff:         24,
-		ArrayLengthOff:       16,
-		ArrayElemSize:        8,
-		OneByteStringDataOff: 16,
-		TwoByteStringDataOff: 16,
+		ArrayDataOff:         core.ArrayDataOff,
+		ArrayLengthOff:       core.ArrayLengthOff,
+		ArrayElemSize:        core.ArrayDataOff - core.ArrayLengthOff,
+		OneByteStringDataOff: core.OneByteStringData,
+		TwoByteStringDataOff: core.TwoByteStringData,
 		TypedDataPayloadOff:  24,
 	}, true
 }

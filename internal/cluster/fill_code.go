@@ -5,7 +5,6 @@ import (
 	"os"
 
 	"aotopsy/internal/dartfmt"
-	"aotopsy/internal/snapshot"
 )
 
 // readFillCode reads Code fill data, extracting owner refs and instruction metadata.
@@ -21,7 +20,7 @@ import (
 // the end but the profile routes it through stateBitsAtEnd. N>0 means
 // state_bits is read after first N refs (v2.13: N=1). DiscardedBit (bit 3) of
 // state_bits determines whether remaining refs are skipped.
-func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.CIDTable, fillRefUnsigned bool, instrIdxBase int, codeNumRefs int, textOffsetDelta bool, stateBitsAfterRef int, stateBitsAtEnd bool, hasIndexRefs bool) ([]CodeEntry, error) {
+func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, fillRefUnsigned bool, instrIdxBase int, codeNumRefs int, textOffsetDelta bool, stateBitsAfterRef int, stateBitsAtEnd bool, hasIndexRefs bool) ([]CodeEntry, error) {
 	// Dart 3.13.0+: the Code cluster's ReadFill opens with two ReadRefId
 	// values before the per-Code loop --
 	//

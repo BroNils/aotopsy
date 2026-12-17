@@ -958,7 +958,7 @@ func rewriteCallEdges(
 				e.Candidates = res.Candidates
 				bd.Monomorphic++
 			}
-		} else if name := naming.TtsCallTarget(e.Via, ttsByPoolIndex); name != "" {
+		} else if name := naming.PoolCallTarget(e.Via, ttsByPoolIndex); name != "" {
 			// A call through a pool slot holding a Type invokes that type's
 			// testing stub -- GenerateIndirectTTSCall, see ttscall.go. One
 			// known callee, so it counts as a stub rather than a Dart-level

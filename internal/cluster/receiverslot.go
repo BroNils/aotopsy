@@ -1,5 +1,7 @@
 package cluster
 
+import "aotopsy/internal/sdk"
+
 // Receiver frame-slot recovery for Dart versions before 3.4.3.
 //
 // Up to and including 3.3.x there is no register calling convention --
@@ -53,10 +55,6 @@ package cluster
 // parser.cc, scopes.cc, frame_layout.h and object.h at tag 3.3.0, and
 // cross-checked at 2.12.0, 2.17.6, 2.19.0, 3.0.5, 3.1.0, 3.2.5 and 3.4.3.
 
-// ParamEndSlotFromFP is kParamEndSlotFromFp: one slot past the last parameter.
-// 1 on ARM64 (stack_frame_arm64.h) and x64 (stack_frame_x64.h).
-const ParamEndSlotFromFP = 1
-
 // ReceiverFrameSlot returns the FP-relative BYTE offset at which the receiver
 // of an instance method arrives, for Dart versions before 3.4.3.
 //
@@ -99,5 +97,5 @@ func ParamFrameSlot(numFixedWithReceiver, numOptional int, suspendable bool, ind
 		// Function::MakesCopyOfParameters(). No static slot exists.
 		return 0, false
 	}
-	return int64(ParamEndSlotFromFP+numFixedWithReceiver-index) * wordSize, true
+	return (sdk.ParamEndSlotFromFPConst + int64(numFixedWithReceiver-index)) * wordSize, true
 }

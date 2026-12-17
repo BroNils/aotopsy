@@ -859,3 +859,35 @@ func TestFuncSymbolsStrippedIsNotError(t *testing.T) {
 		t.Fatalf("dynsym-only StaticExecutableSymbols = %#v,%v; want nil,error", syms, err)
 	}
 }
+
+func TestDWARFRejectsCompressedDebugRelocationSection(t *testing.T) {
+	f := &File{
+		elfFile: &elf.File{
+			Sections: []*elf.Section{
+				{SectionHeader: elf.SectionHeader{Name: "", Type: elf.SHT_NULL}},
+				{SectionHeader: elf.SectionHeader{Name: ".debug_info", Type: elf.SHT_PROGBITS, Size: 64}},
+				{SectionHeader: elf.SectionHeader{Name: ".rela.debug_info", Type: elf.SHT_RELA, Flags: elf.SHF_COMPRESSED, Info: 1, Size: 64}},
+			},
+		},
+	}
+	if _, err := f.DWARF(); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("DWARF(compressed .rela.debug_info) = %v, want ErrMalformed", err)
+	}
+}
+
+func TestDWARFValidatesSymtabWhenDebugRelocationsPresent(t *testing.T) {
+	f := &File{
+		symtabPresent: true,
+		elfFile: &elf.File{
+			Sections: []*elf.Section{
+				{SectionHeader: elf.SectionHeader{Name: "", Type: elf.SHT_NULL}},
+				{SectionHeader: elf.SectionHeader{Name: ".debug_info", Type: elf.SHT_PROGBITS, Size: 64}},
+				{SectionHeader: elf.SectionHeader{Name: ".rela.debug_info", Type: elf.SHT_RELA, Info: 1, Size: 24}},
+				{SectionHeader: elf.SectionHeader{Name: ".symtab", Type: elf.SHT_SYMTAB, Flags: elf.SHF_COMPRESSED, Size: 64, FileSize: 64, Entsize: elf.Sym64Size}},
+			},
+		},
+	}
+	if _, err := f.DWARF(); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("DWARF(debug reloc + compressed .symtab) = %v, want ErrMalformed", err)
+	}
+}

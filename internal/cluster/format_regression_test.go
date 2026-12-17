@@ -467,7 +467,7 @@ func TestSimd128ClusterBoundaryAndRawPayload(t *testing.T) {
 	if spec := GetFillSpec(oldCID, &ClusterMeta{CID: oldCID}, old); spec.Kind != FillUnknown {
 		t.Fatalf("3.3 SIMD fill kind=%d, want FillUnknown", spec.Kind)
 	}
-	if _, err := skipAllocV(dartfmt.NewStream(encUnsigned(1)), &ClusterMeta{CID: oldCID}, false, old.CIDs, false, old, nil, 100); err == nil {
+	if _, err := skipAllocV(dartfmt.NewStream(encUnsigned(1)), &ClusterMeta{CID: oldCID}, false, old.CIDs, false, old, 100); err == nil {
 		t.Fatal("3.3 SIMD alloc accepted despite no SDK serialization cluster")
 	}
 
@@ -612,7 +612,7 @@ func TestAbstractStringFullAOTRouteStartsAt213(t *testing.T) {
 				t.Fatalf("String CID %d fill kind=%v, want %v", cid, got, tc.want)
 			}
 			if tc.want == FillUnknown {
-				if _, err := skipAllocV(dartfmt.NewStream(nil), &ClusterMeta{CID: cid}, false, profile.CIDs, false, profile, nil, 100); err == nil ||
+				if _, err := skipAllocV(dartfmt.NewStream(nil), &ClusterMeta{CID: cid}, false, profile.CIDs, false, profile, 100); err == nil ||
 					!strings.Contains(err.Error(), "no Full-AOT serialization cluster") {
 					t.Fatalf("pre-2.13 abstract String alloc error=%v", err)
 				}
@@ -702,7 +702,7 @@ func TestDeltaEncodedTypedDataExactShape(t *testing.T) {
 	if got := GetFillSpec(cid, &ClusterMeta{CID: cid}, old).Kind; got != FillUnknown {
 		t.Fatalf("2.18 CID-1 fill kind=%d, want FillUnknown", got)
 	}
-	if _, err := skipAllocV(dartfmt.NewStream(encUnsigned(1)), &ClusterMeta{CID: cid}, false, old.CIDs, false, old, nil, 100); err == nil {
+	if _, err := skipAllocV(dartfmt.NewStream(encUnsigned(1)), &ClusterMeta{CID: cid}, false, old.CIDs, false, old, 100); err == nil {
 		t.Fatal("2.18 CID-1 cluster accepted before DeltaEncodedTypedData existed")
 	}
 
@@ -1060,7 +1060,7 @@ func TestWeakSerializationReferenceBoundary(t *testing.T) {
 			// Pin the version-dependent alloc payload independently of ClassifyAlloc.
 			stream := dartfmt.NewStream(encUnsigned(1))
 			cm := &ClusterMeta{CID: cid}
-			count, err := skipAllocV(stream, cm, false, profile.CIDs, false, profile, nil, 100)
+			count, err := skipAllocV(stream, cm, false, profile.CIDs, false, profile, 100)
 			if !snapshot.VersionAtLeast(tc.version, "2.13.0") {
 				if err != nil || count != 1 || stream.Position() == 0 {
 					t.Fatalf("legacy WSR alloc count=%d pos=%d err=%v", count, stream.Position(), err)

@@ -47,7 +47,7 @@
   "sha256": {
     "address_callers_xref.jsonl": "51af66caf5f3e452f48fbd1311be58c7f7a4547e32c9f8e26b6de8c97b24198a",
     "aotopsy.r2": "65f1a296ec62fd463adf6040234593134efc19eac53cd20cac161d7b22edd55b",
-    "aotopsy.sarif": "b13fc551089ba732e9d1aa196ab68e3ee291ed98ded3c5e99888b3c7cb2345f6",
+    "aotopsy.sarif": "7ce636ad8ede1d14193e204a3343912b38643e3b72976cfc1cd46a572cbf3369",
     "behavioral_findings.jsonl": "312652cdc738678c44e87a3223fb3db699759f76ad63d920d124a93e35f27d9b",
     "call_edges.jsonl": "298c27448849f3eca1889c105928454dff9a8ecf584221dcc6d6d10ef5407a9d",
     "classes.jsonl": "fa706524226b5fa934f084e5f0f45ea9d13e4b93e62303047f876ec766c015f4",

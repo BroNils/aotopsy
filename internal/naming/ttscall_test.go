@@ -28,14 +28,14 @@ func TestTTSCallResolvesAPoolTypeToItsStub(t *testing.T) {
 	pl, pool := ttsFixture()
 	byIdx := BuildTTSCallTargets(pool, pl)
 
-	if got, want := TtsCallTarget("pp[6963] <Type>", byIdx), "TypeTestingStub_RenderBox"; got != want {
+	if got, want := PoolCallTarget("pp[6963] <Type>", byIdx), "TypeTestingStub_RenderBox"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	// The annotation is not always carrying a display suffix.
-	if got := TtsCallTarget("pp[6963]", byIdx); got != "TypeTestingStub_RenderBox" {
+	if got := PoolCallTarget("pp[6963]", byIdx); got != "TypeTestingStub_RenderBox" {
 		t.Errorf("bare pool annotation should resolve too, got %q", got)
 	}
-	if got := TtsCallTarget("PP[6963] <Type>", byIdx); got != "TypeTestingStub_RenderBox" {
+	if got := PoolCallTarget("PP[6963] <Type>", byIdx); got != "TypeTestingStub_RenderBox" {
 		t.Errorf("ARM64 uppercase PP annotation should resolve too, got %q", got)
 	}
 }
@@ -57,7 +57,7 @@ func TestTTSCallIgnoresPoolSlotsThatAreNotTypes(t *testing.T) {
 		"THR.write_barrier_entry_point",
 		"",
 	} {
-		if got := TtsCallTarget(via, byIdx); got != "" {
+		if got := PoolCallTarget(via, byIdx); got != "" {
 			t.Errorf("via %q resolved to %q; it is not a type-testing stub call", via, got)
 		}
 	}
@@ -70,7 +70,7 @@ func TestTTSCallResolvesNothingWithoutStubNames(t *testing.T) {
 	if got := BuildTTSCallTargets(pool, &PoolLookups{}); got != nil {
 		t.Errorf("expected no targets without stub names, got %v", got)
 	}
-	if got := TtsCallTarget("pp[6963] <Type>", nil); got != "" {
+	if got := PoolCallTarget("pp[6963] <Type>", nil); got != "" {
 		t.Errorf("expected no resolution, got %q", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"aotopsy/internal/dartfmt"
+	"aotopsy/internal/sdk"
 )
 
 // CompressedStackMaps decoding.
@@ -127,16 +128,11 @@ func (e StackMapEntry) ObjectSpillSlotOffsets(wordSize int64) []int64 {
 	var out []int64
 	for i := 0; i < e.SpillSlotCount; i++ {
 		if e.IsSpillObject(i) {
-			out = append(out, (FirstLocalSlotFromFP-int64(i))*wordSize)
+			out = append(out, (sdk.FirstLocalSlotFromFP-int64(i))*wordSize)
 		}
 	}
 	return out
 }
-
-// FirstLocalSlotFromFP is kFirstLocalSlotFromFp: the word offset from FP to
-// the first local slot. -3 on ARM64 (stack_frame_arm64.h:42) and on x64
-// (stack_frame_x64.h:45).
-const FirstLocalSlotFromFP int64 = -3
 
 // DecodeCompressedStackMaps decodes a CSM payload into per-PC register/spill
 // liveness entries. Returns entries sorted by PC offset.

@@ -1,6 +1,7 @@
 package compare
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -23,16 +24,16 @@ import (
 // plugin.
 //
 // r2flutter output format (gh api verified from README.md):
-//   - f name @ addr      — flag (symbol) at address
-//   - f name.class @ addr — class flag
-//   - CC comment @ addr   — comment at address
-//   - af+ addr name       — function definition
-//   - Cf size @ addr      — format (structure) at address
+//   - f name @ addr         — flag (symbol) at address
+//   - f name.class @ addr   — class flag
+//   - CCu base64:... @ addr — safe base64-encoded comment at address
+//   - af+ addr name         — function definition
+//   - Cf size @ addr        — format (structure) at address
 //
 // aotopsy exports:
 //   - Function names as flags (f)
-//   - Class layouts as comments (CC)
-//   - String references as comments (CC)
+//   - Class layouts as base64 comments (CCu base64:)
+//   - String references as base64 comments (CCu base64:)
 //   - Call edges as code xrefs (axt)
 type R2Export struct {
 	Lines []string
@@ -57,37 +58,42 @@ func (r *R2Export) AddFunction(va uint64, name string) {
 	r.Lines = append(r.Lines, fmt.Sprintf("f %s @ 0x%x", r2Name, va))
 }
 
-// AddComment adds a comment at an address.
+// AddComment adds a base64-encoded comment at an address so untrusted snapshot
+// strings containing r2 command separators (`;`, `!`, backticks, `|`, `$()`)
+// cannot execute commands when imported with `r2 -i`.
 func (r *R2Export) AddComment(va uint64, comment string) {
 	if comment == "" {
 		return
 	}
-	// r2 comments use CC (comment core).
-	r.Lines = append(r.Lines, fmt.Sprintf("CC %s @ 0x%x", escapeR2Comment(comment), va))
+	r.Lines = append(r.Lines, fmt.Sprintf("CCu base64:%s @ 0x%x", base64.StdEncoding.EncodeToString([]byte(comment)), va))
 }
 
-// AddClassLayout adds a class layout as a comment at the class's
-// first function address.
+// AddClassLayout adds a class layout as a base64-encoded comment.
 func (r *R2Export) AddClassLayout(className string, fields []string) {
 	if className == "" || len(fields) == 0 {
 		return
 	}
 	comment := fmt.Sprintf("class %s: %s", className, strings.Join(fields, ", "))
-	r.Lines = append(r.Lines, fmt.Sprintf("CC %s", escapeR2Comment(comment)))
+	r.Lines = append(r.Lines, fmt.Sprintf("CCu base64:%s", base64.StdEncoding.EncodeToString([]byte(comment))))
 }
 
-// AddStringRef adds a string reference comment.
+// AddStringRef adds a base64-encoded string reference comment.
 func (r *R2Export) AddStringRef(va uint64, value string) {
 	if value == "" {
 		return
 	}
-	r.Lines = append(r.Lines, fmt.Sprintf("CC str: %s @ 0x%x", escapeR2Comment(value), va))
+	r.AddComment(va, "str: "+value)
+}
+
+func (r *R2Export) sortedLines() []string {
+	cp := append([]string(nil), r.Lines...)
+	sort.Strings(cp)
+	return cp
 }
 
 // Write writes the r2 script to a file.
 func (r *R2Export) Write(path string) error {
-	sort.Strings(r.Lines)
-	content := strings.Join(r.Lines, "\n") + "\n"
+	content := strings.Join(r.sortedLines(), "\n") + "\n"
 	return artifactfs.WriteAtomic(path, 0o644, func(w io.Writer) error {
 		_, err := io.WriteString(w, content)
 		return err
@@ -99,15 +105,7 @@ func (r *R2Export) WriteToDir(outDir string) error {
 	return r.Write(filepath.Join(outDir, "aotopsy.r2"))
 }
 
-// String returns the r2 script as a string.
+// String returns the r2 script as a string without mutating r.Lines.
 func (r *R2Export) String() string {
-	sort.Strings(r.Lines)
-	return strings.Join(r.Lines, "\n") + "\n"
-}
-
-// escapeR2Comment escapes a string for use in an r2 CC comment.
-func escapeR2Comment(s string) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", "")
-	return s
+	return strings.Join(r.sortedLines(), "\n") + "\n"
 }

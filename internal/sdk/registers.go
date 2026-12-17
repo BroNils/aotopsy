@@ -39,21 +39,22 @@ const (
 const (
 	// ARM64 register numbers (0-based, as used by the hardware and the SDK's
 	// R0–R30 enum).
-	ARM64PP             = 27 // PP   = R27 — object pool pointer
-	ARM64THR            = 26 // THR  = R26 — thread pointer
-	ARM64DT             = 21 // dispatch table register (X21, used by typetrack)
-	ARM64HeapBaseLegacy = 23 // HEAP_BASE = R23 through Dart 2.13 compressed-pointer builds
-	ARM64HeapBits       = 28 // HEAP_BITS = R28 (Dart 2.14+: write_barrier_mask<<32 | heap_base>>32; Dart 2.10–2.13: BARRIER_MASK = R28)
-	ARM64CodeReg        = 24 // CODE_REG  = R24 — current Code object
-	ARM64ArgsDesc       = 4  // ARGS_DESC_REG = R4 — arguments descriptor
-	ARM64ICData         = 5  // IC_DATA_REG = R5 — UnlinkedCall / MegamorphicCache of an instance call
-	ARM64SPReg          = 15 // SPREG = R15 — Dart stack pointer (NOT hardware CSP)
-	ARM64NullReg        = 22 // NULL_REG = R22 — caches Object::null() (ARM64-only)
-	ARM64TMP            = 16 // TMP  = R16 — assembler scratch
-	ARM64TMP2           = 17 // TMP2 = R17 — assembler scratch / large immediate materialization
-	ARM64FrameReg       = 29 // FPREG = R29 — frame pointer
-	ARM64LinkReg        = 30 // LR    = R30 — link register
-	ARM64ReturnReg      = 0  // R0 — return value
+	ARM64PP               = 27 // PP   = R27 — object pool pointer
+	ARM64THR              = 26 // THR  = R26 — thread pointer
+	ARM64DT               = 21 // dispatch table register (X21, used by typetrack)
+	ARM64HeapBaseLegacy   = 23 // HEAP_BASE = R23 through Dart 2.13 compressed-pointer builds
+	ARM64HeapBits         = 28 // HEAP_BITS = R28 (Dart 2.14+: write_barrier_mask<<32 | heap_base>>32; Dart 2.10–2.13: BARRIER_MASK = R28)
+	ARM64CodeReg          = 24 // CODE_REG  = R24 — current Code object
+	ARM64ArgsDesc         = 4  // ARGS_DESC_REG = R4 — arguments descriptor
+	ARM64ICData           = 5  // IC_DATA_REG = R5 — UnlinkedCall / MegamorphicCache of an instance call
+	ARM64SPReg            = 15 // SPREG = R15 — Dart stack pointer (NOT hardware CSP)
+	ARM64NullReg          = 22 // NULL_REG = R22 — caches Object::null() (ARM64-only)
+	ARM64TMP              = 16 // TMP  = R16 — assembler scratch
+	ARM64TMP2             = 17 // TMP2 = R17 — assembler scratch / large immediate materialization
+	ARM64FrameReg         = 29 // FPREG = R29 — frame pointer
+	ARM64LinkReg          = 30 // LR    = R30 — link register
+	ARM64ReturnReg        = 0  // R0 — return value / closure receiver
+	ARM64ClosureCallEntry = 2  // R2 — cached entry point register in ClosureCallInstr::EmitNativeCode
 )
 
 // ARM64BarrierMask is the alias for R28 in Dart 2.10.0–2.13.0 before HEAP_BITS.
@@ -160,15 +161,16 @@ const (
 const (
 	// x86_64 canonical register numbers (RAX=0 .. R15=15, matching
 	// sdk.X86CanonReg).
-	X86PP        = 15 // PP   = R15 — object pool pointer
-	X86THR       = 14 // THR  = R14 — thread pointer
-	X86CodeReg   = 12 // CODE_REG = R12 — current Code object
-	X86ArgsDesc  = 10 // ARGS_DESC_REG = R10 — arguments descriptor
-	X86SPReg     = 4  // SPREG = RSP — Dart stack pointer
-	X86FrameReg  = 5  // FPREG = RBP — frame pointer
-	X86ReturnReg = 0  // RAX — return value
-	X86ICData    = 3  // IC_DATA_REG = RBX — UnlinkedCall / MegamorphicCache of an instance call
-	X86CallStub  = 1  // RCX — where EmitInstanceCallAOT puts the stub it then calls
+	X86PP               = 15 // PP   = R15 — object pool pointer
+	X86THR              = 14 // THR  = R14 — thread pointer
+	X86CodeReg          = 12 // CODE_REG = R12 — current Code object
+	X86ArgsDesc         = 10 // ARGS_DESC_REG = R10 — arguments descriptor
+	X86SPReg            = 4  // SPREG = RSP — Dart stack pointer
+	X86FrameReg         = 5  // FPREG = RBP — frame pointer
+	X86ReturnReg        = 0  // RAX — return value / closure receiver
+	X86ICData           = 3  // IC_DATA_REG = RBX — UnlinkedCall / MegamorphicCache of an instance call
+	X86CallStub         = 1  // RCX — where EmitInstanceCallAOT puts the stub it then calls
+	X86ClosureCallEntry = 1  // RCX — cached entry point register in ClosureCallInstr::EmitNativeCode
 )
 
 // x86_64 register string names (for the decompiler's string-rewriting model).
@@ -429,17 +431,11 @@ const (
 //
 // TestClosureEntryPointDispMatchesSDK re-derives this table from the SDK.
 func ClosureEntryPointDisp(dartVersion string, compressedPointers bool) (int, bool) {
-	if !isSupportedDartVersion(dartVersion) || !snapshot.VersionAtLeast(dartVersion, "2.14.0") {
+	layout, ok := ClosureObjectLayout(dartVersion, compressedPointers)
+	if !ok || layout.EntryPointOff < 0 {
 		return 0, false
 	}
-	switch {
-	case snapshot.VersionAtLeast(dartVersion, "3.13.0"):
-		return 8 - HeapObjectTag, true
-	case compressedPointers:
-		return 32 - HeapObjectTag, true
-	default:
-		return 56 - HeapObjectTag, true
-	}
+	return int(layout.EntryPointOff) - HeapObjectTag, true
 }
 
 // IsCodeEntryPointDisp reports whether off is an instruction displacement for

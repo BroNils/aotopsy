@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -709,6 +710,9 @@ func PathsOverlap(a, b string) (bool, error) {
 	if aAbs == bAbs {
 		return true, nil
 	}
+	if !sameVolume(filepath.VolumeName(aAbs), filepath.VolumeName(bAbs)) {
+		return false, nil
+	}
 	for _, pair := range [][2]string{{aAbs, bAbs}, {bAbs, aAbs}} {
 		rel, err := filepath.Rel(pair[0], pair[1])
 		if err != nil {
@@ -719,6 +723,13 @@ func PathsOverlap(a, b string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func sameVolume(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // ContainsPath reports whether path is the container itself or is below it.
@@ -738,7 +749,7 @@ func ContainsPath(container, path string) (bool, error) {
 	// corpus path). After canonicalPath has resolved existing aliases, distinct
 	// volumes cannot contain one another, so this is a clean non-overlap rather
 	// than a trust-boundary failure.
-	if filepath.VolumeName(c) != filepath.VolumeName(p) {
+	if !sameVolume(filepath.VolumeName(c), filepath.VolumeName(p)) {
 		return false, nil
 	}
 	rel, err := filepath.Rel(c, p)
@@ -942,7 +953,7 @@ func cloneTree(src, dst string, clonedDurable map[string]os.FileInfo) error {
 		// generation is immutable by contract: aotopsy writers publish replacements
 		// with rename/unlink rather than truncating an existing inode.
 		if sourceDurable && rel != GenerationMarker {
-			linked, linkErr := cloneByHardLink(srcAbs, dstAbs, rel, openedInfo)
+			linked, linkErr := cloneByHardLink(srcAbs, dstAbs, dstRoot, rel, openedInfo)
 			if linkErr != nil {
 				_ = in.Close()
 				return linkErr
@@ -983,7 +994,7 @@ func cloneTree(src, dst string, clonedDurable map[string]os.FileInfo) error {
 	})
 }
 
-func cloneByHardLink(srcAbs, dstAbs, rel string, expected os.FileInfo) (bool, error) {
+func cloneByHardLink(srcAbs, dstAbs string, dstRoot *os.Root, rel string, expected os.FileInfo) (bool, error) {
 	srcPath := filepath.Join(srcAbs, rel)
 	dstPath := filepath.Join(dstAbs, rel)
 	if err := linkFile(srcPath, dstPath); err != nil {
@@ -992,13 +1003,13 @@ func cloneByHardLink(srcAbs, dstAbs, rel string, expected os.FileInfo) (bool, er
 		// fall back to the ordinary copy path.
 		return false, nil
 	}
-	linkedInfo, err := os.Lstat(dstPath)
+	linkedInfo, err := dstRoot.Lstat(rel)
 	if err == nil && linkedInfo.Mode().IsRegular() && os.SameFile(expected, linkedInfo) {
 		return true, nil
 	}
 	// The source pathname may have been replaced between opening it and Link.
 	// Never keep a link whose inode is not the already-pinned source file.
-	if removeErr := os.Remove(dstPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+	if removeErr := dstRoot.Remove(rel); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 		return false, fmt.Errorf("remove mismatched clone link %s: %w", rel, removeErr)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

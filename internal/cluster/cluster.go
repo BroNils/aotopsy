@@ -362,6 +362,7 @@ func ScanClusters(data []byte, clusterStart int, profile *snapshot.VersionProfil
 	ct := profile.CIDs
 	nextRef := int(result.Header.NumBaseObjects) + 1
 	allocFailed := false
+	var captureBytes int64
 	for i := 0; i < nc; i++ {
 		tagPos := s.Position()
 
@@ -423,18 +424,26 @@ func ScanClusters(data []byte, clusterStart int, profile *snapshot.VersionProfil
 		// Mint clusters are handled separately to capture ref→value mapping.
 		allocPos := s.Position()
 		var count int64
+		var mintVals []int64
 		var err error
 		if ClassifyAlloc(cid, ct) == AllocMint {
-			var mintVals []int64
 			count, mintVals, err = readMintAlloc(s, profile.PreCanonicalSplit, maxSteps)
+		} else {
+			count, err = skipAllocV(s, &cm, canonical, ct, isVM, profile, maxSteps)
+		}
+		if len(mintVals) > 0 && (err == nil || opts.Mode != dartfmt.ModeStrict) {
 			if result.MintValues == nil {
-				result.MintValues = make(map[int]int64)
+				result.MintValues = make(map[int]int64, len(mintVals))
 			}
 			for j, v := range mintVals {
 				result.MintValues[nextRef+j] = v
 			}
-		} else {
-			count, err = skipAllocV(s, &cm, canonical, ct, isVM, profile, &diags, maxSteps)
+		}
+		if opts.MaxBytes > 0 {
+			captureBytes += int64(len(cm.Lengths))*8 + int64(len(cm.PredefCIDs))*8 + int64(len(mintVals))*24
+			if captureBytes > int64(opts.MaxBytes) {
+				return nil, fmt.Errorf("cluster %d (CID %d): alloc capture %d bytes exceeds max_bytes %d", i, cid, captureBytes, opts.MaxBytes)
+			}
 		}
 		if err != nil {
 			name := CidNameV(cid, ct)

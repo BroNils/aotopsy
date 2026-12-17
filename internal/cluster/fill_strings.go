@@ -85,13 +85,13 @@ func readFillStrings(s *dartfmt.Stream, cm *ClusterMeta, oldFormat bool, ct *sna
 //     (was hardcoded << 5 = 32, matching NEITHER — P0-3/D-001)
 //   - CID decode: uses DecodeTags (bits 12-31, 20-bit mask) for v3.x+
 //     (was hardcoded >> 16 & 0xFFFF, wrong for CIDs > 65535 — P0-4/D-002)
-func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, dataImageObjStart int64, profile *snapshot.VersionProfile, isVM bool) []ParsedString {
+func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]ParsedString, error) {
 	classIDTagPos, classIDTagSize, ok := snapshot.ClassIdTagLayout(profile.DartVersion)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	if len(cm.Lengths) == 0 || dataImageObjStart <= 0 {
-		return nil
+		return nil, nil
 	}
 
 	// The ROData running_offset delta is encoded in units of kObjectAlignment
@@ -103,30 +103,13 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 	// runs for non-compressed-pointers snapshots, which are 64-bit in practice.
 	alignShift := uint(4)
 
-	// No per-snapshot header adjustment: with the correct image-base alignment
-	// (kObjectStartAlignment, applied in dataImageObjStart) and the correct delta
-	// stride (kObjectAlignment=16, alignShift=4 above), the cumulative
-	// running_offset lands exactly on each object header for BOTH the VM and the
-	// isolate data images -- verified against real cid=94 OneByteString headers in
-	// both. The previous isVM-only +16 fudge only compensated for a wrong stride.
 	headerAdjust := int64(0)
-	_ = isVM
 
 	runningOffset := int64(0)
 	ref := cm.StartRef
 	var strings []ParsedString
 
 	for i := 0; i < len(cm.Lengths); i++ {
-		// C-3 fix: delta is the offset from DataImage start to this object.
-		// Objects begin at DataImage + kHeaderSize (16 bytes image header).
-		// GetObjectAt(running_offset) = DataImage + running_offset.
-		// But our dataImageObjStart = DataImage offset within data[].
-		// The image header (kHeaderSize=16) is at DataImage[0..15].
-		// First object is at DataImage+16, but CID there may be 0 (padding).
-		// String objects are at DataImage+32, +64, +96, etc. (step 32).
-		// Delta sequence: 1, 2, 2, 2... → runningOffset: 16, 48, 80...
-		// But strings are at 32, 64, 96... = runningOffset + 16.
-		// Fix: add kHeaderSize (= align = 16) to objPos.
 		nextOffset, ok := advanceRODataOffset(runningOffset, cm.Lengths[i], alignShift)
 		if !ok {
 			break
@@ -148,17 +131,6 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 		}
 
 		tags := binary.LittleEndian.Uint64(data[objPos : objPos+8])
-		// Object header tags use the ClassIdTag bitfield, NOT the cluster
-		// stream tag style, and the layout changes at 2.19.0 (pos 16/size 16
-		// before, pos 12/size 20 after).
-		//
-		// This used to branch on profile.PreV32Format, which is a statement
-		// about PatchClass refs and ObjectPool type bits, not about the tags
-		// word. It is set for 2.19.0, 3.0.5 and 3.1.0 -- three versions that
-		// already use the 20-bit layout -- so those three read bits 16..31 of
-		// a field living at 12..31 and every OneByteString test below would
-		// have failed. Measured as unreachable (no String cluster on those
-		// versions takes the ROData path), but wrong is wrong.
 		cid := int((uint32(tags) >> classIDTagPos) & ((1 << classIDTagSize) - 1))
 
 		// Check if this is a string object.
@@ -175,6 +147,9 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 		strLen := lenSmi >> 1 // Smi decode (kSmiTagShift=1 on arm64)
 
 		if strLen < 0 || strLen > 1<<20 {
+			if err := budget.charge(48); err != nil {
+				return nil, err
+			}
 			strings = append(strings, ParsedString{RefID: ref, Value: "", IsOneByte: isOneByte})
 			ref++
 			continue
@@ -185,9 +160,15 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 		if isTwoByte {
 			nbytes := strLen * 2
 			if dataStart < 0 || dataStart > int64(len(data)) || nbytes > int64(len(data))-dataStart {
+				if err := budget.charge(48); err != nil {
+					return nil, err
+				}
 				strings = append(strings, ParsedString{RefID: ref, Value: "", IsOneByte: false})
 				ref++
 				continue
+			}
+			if err := budget.charge(48 + strLen*8); err != nil {
+				return nil, err
 			}
 			runes := make([]rune, strLen)
 			for j := int64(0); j < strLen; j++ {
@@ -197,9 +178,15 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 			value = string(runes)
 		} else {
 			if dataStart < 0 || dataStart > int64(len(data)) || strLen > int64(len(data))-dataStart {
+				if err := budget.charge(48); err != nil {
+					return nil, err
+				}
 				strings = append(strings, ParsedString{RefID: ref, Value: "", IsOneByte: true})
 				ref++
 				continue
+			}
+			if err := budget.charge(48 + strLen); err != nil {
+				return nil, err
 			}
 			value = string(data[dataStart : dataStart+strLen])
 		}
@@ -212,5 +199,5 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 		ref++
 	}
 
-	return strings
+	return strings, nil
 }

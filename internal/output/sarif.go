@@ -496,6 +496,7 @@ func WriteSARIF(dir string, findings []SignalFinding, toolVersion string, identi
 	path := filepath.Join(dir, "aotopsy.sarif")
 	return WriteAtomic(path, 0o644, func(w io.Writer) error {
 		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(log); err != nil {
 			return fmt.Errorf("sarif: encode: %w", err)

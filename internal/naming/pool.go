@@ -285,7 +285,7 @@ func BuildPoolLookups(result *cluster.Result, ct *snapshot.CIDTable, vmResult *c
 
 	// Build code ref→name.
 	l.CodeNames = make(map[int]CodeNameInfo)
-	typeNames, typeArgNames := buildTypeNames(result, l, ct, dartVersion)
+	typeNames, typeArgNames := buildTypeNames(result, l, ct)
 	l.TypeNames = typeNames
 	l.TypeArgumentNames = typeArgNames
 	l.TypeTestingStubNames = buildExactTypeTestingStubNames(result, l, ct, dartVersion)

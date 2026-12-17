@@ -52,10 +52,10 @@ func closureCallARM64(insts []Inst, i int, entry ClosureEntry) bool {
 		return false
 	}
 	mem, ok := arm64.Load64Immediate(insts[i].Raw)
-	if !ok || mem.Mode != arm64.AddressOffset || mem.BaseReg != 0 || mem.Reg != 2 || mem.ByteOffset != entry.Disp {
+	if !ok || mem.Mode != arm64.AddressOffset || mem.BaseReg != sdk.ARM64ReturnReg || mem.Reg != sdk.ARM64ClosureCallEntry || mem.ByteOffset != entry.Disp {
 		return false
 	}
-	if rn, ok := arm64.BLR(insts[i+1].Raw); !ok || rn != 2 {
+	if rn, ok := arm64.BLR(insts[i+1].Raw); !ok || rn != sdk.ARM64ClosureCallEntry {
 		return false
 	}
 	for j := i - 1; j >= 0 && j >= i-closureCallArgsDescWindow; j-- {
@@ -108,7 +108,7 @@ func closureCallX86(decoded []x86.Decoded, i int, entry ClosureEntry) bool {
 		return false
 	}
 	target, ok := call.Args[0].(x86asm.Reg)
-	if !ok || x86.CanonReg(target) != 1 { // RCX
+	if !ok || x86.CanonReg(target) != sdk.X86ClosureCallEntry {
 		return false
 	}
 	load := decoded[i-1].Inst
@@ -116,11 +116,11 @@ func closureCallX86(decoded []x86.Decoded, i int, entry ClosureEntry) bool {
 		return false
 	}
 	dst, ok := load.Args[0].(x86asm.Reg)
-	if !ok || x86.CanonReg(dst) != 1 {
+	if !ok || x86.CanonReg(dst) != sdk.X86ClosureCallEntry {
 		return false
 	}
 	mem, ok := load.Args[1].(x86asm.Mem)
-	if !ok || x86.CanonReg(mem.Base) != 0 || mem.Index != 0 || mem.Disp != int64(entry.Disp) { // RAX
+	if !ok || x86.CanonReg(mem.Base) != sdk.X86ReturnReg || mem.Index != 0 || mem.Disp != int64(entry.Disp) {
 		return false
 	}
 	for j := i - 2; j >= 0 && j >= i-1-closureCallArgsDescWindow; j-- {

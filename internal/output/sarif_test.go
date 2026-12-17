@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -341,5 +342,31 @@ func TestDescribeArtifactEncodesRelativeURI(t *testing.T) {
 	got := describeArtifact(ArtifactIdentity{URI: filepath.Join(t.TempDir(), "app #100%.so")})
 	if got.Location.URI != "app%20%23100%25.so" {
 		t.Fatalf("artifact URI = %q, want percent-encoded relative URI", got.Location.URI)
+	}
+}
+
+func TestWriteSARIFDoesNotEscapeHTMLCharacters(t *testing.T) {
+	dir := t.TempDir()
+	findings := []SignalFinding{{
+		Category:           "url",
+		StringValue:        "https://example.test/?a=1&b=2 -> List<String>",
+		Function:           "List<String>.add",
+		PC:                 "0x1000",
+		AddressKind:        "function",
+		ProducerConfidence: "high",
+	}}
+	if err := WriteSARIF(dir, findings, "1.0.0", ArtifactIdentity{}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "aotopsy.sarif"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if strings.Contains(s, `\u003c`) || strings.Contains(s, `\u003e`) || strings.Contains(s, `\u0026`) {
+		t.Fatalf("WriteSARIF HTML-escaped generic/query characters:\n%s", s)
+	}
+	if !strings.Contains(s, "List<String>") || !strings.Contains(s, "a=1&b=2 -> List<String>") {
+		t.Fatalf("WriteSARIF missing literal generic/query text:\n%s", s)
 	}
 }

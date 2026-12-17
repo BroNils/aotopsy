@@ -293,6 +293,11 @@ func ParseDispatchTable(data []byte, result *Result, profile *snapshot.VersionPr
 				} else {
 					value = DispatchTableEntry{Kind: DispatchCode, ClusterIndex: absoluteSlot}
 				}
+			} else if absoluteSlot < 0 {
+				// SDK @3.9.2 runtime/vm/app_snapshot.cc:9260-9273: 1-based
+				// code_index == 0 maps to LazyCompile (not an instructions table
+				// slot) and is never emitted into release AOT dispatch tables.
+				return entries, fmt.Errorf("dispatch table: entry %d invalid 1-based code index %d", i, codeIndex)
 			} else if absoluteSlot < firstEntryWithCode {
 				value = DispatchTableEntry{Kind: DispatchStub, StubIndex: absoluteSlot}
 			} else {

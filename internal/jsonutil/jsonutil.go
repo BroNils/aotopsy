@@ -428,10 +428,12 @@ func validateRequiredValue(raw []byte, t reflect.Type, path string, depth int, r
 			}
 		}
 		for key, value := range obj {
-			if ft, ok := schema.fields[key]; ok {
-				if err := validateRequiredValue(value, ft, jsonPath(path, key), depth+1, false); err != nil {
-					return err
-				}
+			ft, ok := schema.fields[key]
+			if !ok {
+				return fmt.Errorf("unknown key %q at %s", key, path)
+			}
+			if err := validateRequiredValue(value, ft, jsonPath(path, key), depth+1, false); err != nil {
+				return err
 			}
 		}
 	case reflect.Slice:

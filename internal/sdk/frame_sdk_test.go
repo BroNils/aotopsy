@@ -17,6 +17,7 @@ import (
 
 var (
 	reParamEndSlotFromFp       = regexp.MustCompile(`kParamEndSlotFromFp\s*=\s*(-?\d+)\s*;`)
+	reFirstLocalSlotFromFp     = regexp.MustCompile(`kFirstLocalSlotFromFp\s*=\s*(-?\d+)\s*;`)
 	reLastParamSlotFromEntrySp = regexp.MustCompile(`kLastParamSlotFromEntrySp\s*=\s*(-?\d+)\s*;`)
 	reBareFrameLayout          = regexp.MustCompile(`(?s)bare_instructions_frame_layout\s*=\s*\{([^}]+)\}`)
 )
@@ -49,6 +50,18 @@ func TestStackFrameParamLayoutMatchSDK(t *testing.T) {
 				wantEnd, ok := ParamEndSlotFromFP(tag, tc.isARM64)
 				if !ok || gotEnd != wantEnd {
 					t.Fatalf("%s %s: kParamEndSlotFromFp = %d, want %d (ok=%v)", tag, tc.name, gotEnd, wantEnd, ok)
+				}
+
+				mLocal := reFirstLocalSlotFromFp.FindStringSubmatch(src)
+				if mLocal == nil {
+					t.Fatalf("%s %s: kFirstLocalSlotFromFp not found in %s", tag, tc.name, tc.hdr)
+				}
+				gotLocal, err := strconv.ParseInt(mLocal[1], 10, 64)
+				if err != nil {
+					t.Fatalf("%s %s: parse kFirstLocalSlotFromFp: %v", tag, tc.name, err)
+				}
+				if gotLocal != FirstLocalSlotFromFP {
+					t.Fatalf("%s %s: kFirstLocalSlotFromFp = %d, want %d", tag, tc.name, gotLocal, FirstLocalSlotFromFP)
 				}
 
 				mSP := reLastParamSlotFromEntrySp.FindStringSubmatch(src)

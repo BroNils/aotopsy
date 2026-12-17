@@ -915,7 +915,7 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 			}
 
 		case FillCode:
-			codes, err := readFillCode(s, cm, profile.CIDs, fillRefUnsigned, instrIdx, profile.CodeNumRefs, profile.CodeTextOffsetDelta, profile.CodeStateBitsAfterRef, profile.CodeStateBitsAtEnd, profile.CodeFillHasIndexRefs)
+			codes, err := readFillCode(s, cm, fillRefUnsigned, instrIdx, profile.CodeNumRefs, profile.CodeTextOffsetDelta, profile.CodeStateBitsAfterRef, profile.CodeStateBitsAtEnd, profile.CodeFillHasIndexRefs)
 			if err != nil {
 				return fmt.Errorf("fill: cluster %d (Code): %w", i, err)
 			}
@@ -1039,6 +1039,8 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 	// field tables, DispatchTable). See ParseDispatchTable.
 	result.FillEnd = s.Position()
 
+	roBudget := newRODataBudget(len(data), opts.MaxBytes)
+
 	// C-3 fix: extract ROData strings from the data image region.
 	// The data image position is computed from the snapshot header's
 	// length field (verified against dart-lang/sdk snapshot.h at 2.12.0).
@@ -1046,7 +1048,10 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 		objStart := dataImageObjStart(len(data), snapshotSize, profile)
 		if objStart > 0 {
 			for _, cm := range rodataStringClusters {
-				strs := extractRODataStrings(data, cm, ct, objStart, profile, isVM)
+				strs, err := extractRODataStrings(data, cm, ct, objStart, profile, roBudget)
+				if err != nil {
+					return err
+				}
 				result.Strings = append(result.Strings, strs...)
 			}
 		}
@@ -1058,19 +1063,28 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 		objStart := dataImageObjStart(len(data), snapshotSize, profile)
 		if objStart > 0 {
 			for _, cm := range rodataPcDescClusters {
-				result.PcDescriptors = append(result.PcDescriptors,
-					extractRODataPcDescriptors(data, cm, objStart, profile, isVM)...)
+				pcds, err := extractRODataPcDescriptors(data, cm, objStart, profile, roBudget)
+				if err != nil {
+					return err
+				}
+				result.PcDescriptors = append(result.PcDescriptors, pcds...)
 			}
 			for _, cm := range rodataCSMClusters {
-				result.CodeSourceMaps = append(result.CodeSourceMaps,
-					extractRODataCodeSourceMaps(data, cm, objStart, profile, isVM)...)
+				csms, err := extractRODataCodeSourceMaps(data, cm, objStart, profile, roBudget)
+				if err != nil {
+					return err
+				}
+				result.CodeSourceMaps = append(result.CodeSourceMaps, csms...)
 			}
 			// CompressedStackMaps has a different ROData object header from
 			// PcDescriptors/CodeSourceMap: flags_and_size replaces their uword
 			// length_. Use its dedicated extractor so the flags survive.
 			for _, cm := range rodataCSM2Clusters {
-				result.CompressedStackMaps = append(result.CompressedStackMaps,
-					extractRODataCompressedStackMaps(data, cm, objStart, profile)...)
+				csm2, err := extractRODataCompressedStackMaps(data, cm, objStart, profile, roBudget)
+				if err != nil {
+					return err
+				}
+				result.CompressedStackMaps = append(result.CompressedStackMaps, csm2...)
 			}
 		}
 	}
@@ -1078,6 +1092,36 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 	resolveTypeClassIDs(result)
 	resolveStaticFieldIDs(result)
 
+	return nil
+}
+
+// rodataBudget bounds cumulative bytes extracted from ROData image clusters so
+// crafted delta=0 entries cannot repeatedly re-extract the same large object
+// into unbounded heap allocations.
+type rodataBudget struct {
+	used  int64
+	limit int64
+}
+
+func newRODataBudget(dataLen, maxBytes int) *rodataBudget {
+	limit := int64(maxBytes)
+	if limit <= 0 {
+		limit = int64(dataLen) * 4
+		if limit < 64<<20 {
+			limit = 64 << 20
+		}
+	}
+	return &rodataBudget{limit: limit}
+}
+
+func (b *rodataBudget) charge(n int64) error {
+	if b == nil || b.limit <= 0 {
+		return nil
+	}
+	if n < 0 || b.used > math.MaxInt64-n || b.used+n > b.limit {
+		return fmt.Errorf("fill: ROData extracted bytes exceed max_bytes %d", b.limit)
+	}
+	b.used += n
 	return nil
 }
 
@@ -1130,7 +1174,7 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 		case FillRefs, FillCode, FillObjectPool, FillArray, FillExceptionHandlers,
 			FillContext, FillTypeArguments, FillClass, FillField, FillInstance:
 			fixed = 192
-		case FillString, FillInlineBytes:
+		case FillString, FillInlineBytes, FillROData:
 			fixed = 48
 		}
 		if fixed != 0 {
@@ -1240,6 +1284,24 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 					return 0, err
 				}
 			}
+		case FillInstance:
+			headerWords := int64(1)
+			if profile.CompressedPointers {
+				headerWords = 2
+			}
+			if slots := int64(cm.NextFieldOffsetInWords) - headerWords; slots > 0 {
+				totalSlots, err := mul(count, slots)
+				if err != nil {
+					return 0, err
+				}
+				n, err := mul(totalSlots, 16)
+				if err != nil {
+					return 0, err
+				}
+				if err := add(n); err != nil {
+					return 0, err
+				}
+			}
 		}
 	}
 	return total, nil
@@ -1324,7 +1386,7 @@ func fillOneCluster(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefU
 	case FillDouble:
 		return skipFillDouble(s, cm, profile.PreCanonicalSplit)
 	case FillCode:
-		_, err := readFillCode(s, cm, profile.CIDs, fillRefUnsigned, *instrIdx, profile.CodeNumRefs, profile.CodeTextOffsetDelta, profile.CodeStateBitsAfterRef, profile.CodeStateBitsAtEnd, profile.CodeFillHasIndexRefs)
+		_, err := readFillCode(s, cm, fillRefUnsigned, *instrIdx, profile.CodeNumRefs, profile.CodeTextOffsetDelta, profile.CodeStateBitsAfterRef, profile.CodeStateBitsAtEnd, profile.CodeFillHasIndexRefs)
 		*instrIdx += int(cm.MainCount)
 		return err
 	case FillObjectPool:

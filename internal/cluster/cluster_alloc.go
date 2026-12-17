@@ -7,7 +7,7 @@ import (
 	"aotopsy/internal/snapshot"
 )
 
-func skipAllocV(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool, ct *snapshot.CIDTable, isVM bool, profile *snapshot.VersionProfile, diags *dartfmt.Diags, maxSteps int) (int64, error) {
+func skipAllocV(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool, ct *snapshot.CIDTable, isVM bool, profile *snapshot.VersionProfile, maxSteps int) (int64, error) {
 	cid := cm.CID
 	if ct != nil && ct.NativePointerCid != 0 && cid == ct.NativePointerCid &&
 		!snapshot.VersionAtLeast(profile.DartVersion, "2.19.0") {
@@ -252,14 +252,17 @@ func skipStringAlloc(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool, maxSt
 	if count < 0 || int(count) > maxSteps {
 		return 0, fmt.Errorf("string count %d out of range", count)
 	}
-	cm.Lengths = make([]int64, count)
+	if count > int64(s.Remaining()) {
+		return 0, fmt.Errorf("string count %d exceeds remaining %d bytes", count, s.Remaining())
+	}
+	cm.Lengths = make([]int64, 0, initialCaptureCap(count, s.Remaining()))
 	for i := int64(0); i < count; i++ {
 		// Each string alloc reads: encoded = ReadUnsigned() (length<<1 | cid_flag)
 		encoded, err := s.ReadUnsigned()
 		if err != nil {
 			return count, fmt.Errorf("string %d/%d alloc: %w", i, count, err)
 		}
-		cm.Lengths[i] = encoded
+		cm.Lengths = append(cm.Lengths, encoded)
 	}
 	if isCanonical {
 		// String canonical sets in ≥2.17 always write first_element (kAllCanonical=true
@@ -283,8 +286,11 @@ func readMintAlloc(s *dartfmt.Stream, preCanonicalSplit bool, maxSteps int) (int
 	if count < 0 || int(count) > maxSteps {
 		return 0, nil, fmt.Errorf("mint count %d out of range", count)
 	}
+	if count > int64(s.Remaining()) {
+		return 0, nil, fmt.Errorf("mint count %d exceeds remaining %d bytes", count, s.Remaining())
+	}
 	// Each mint reads its value during alloc (to determine Smi vs heap Mint).
-	values := make([]int64, count)
+	values := make([]int64, 0, initialCaptureCap(count, s.Remaining()))
 	for i := int64(0); i < count; i++ {
 		if preCanonicalSplit {
 			// v2.10: Read<bool>(is_canonical) = 1 raw byte.
@@ -296,7 +302,7 @@ func readMintAlloc(s *dartfmt.Stream, preCanonicalSplit bool, maxSteps int) (int
 		if err != nil {
 			return count, values, fmt.Errorf("mint %d/%d value: %w", i, count, err)
 		}
-		values[i] = v
+		values = append(values, v)
 	}
 	return count, values, nil
 }
@@ -319,7 +325,10 @@ func skipTypeArgumentsAlloc(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool
 	if count < 0 || int(count) > maxSteps {
 		return 0, fmt.Errorf("type_arguments count %d out of range", count)
 	}
-	cm.Lengths = make([]int64, count)
+	if count > int64(s.Remaining()) {
+		return 0, fmt.Errorf("type_arguments count %d exceeds remaining %d bytes", count, s.Remaining())
+	}
+	cm.Lengths = make([]int64, 0, initialCaptureCap(count, s.Remaining()))
 	for i := int64(0); i < count; i++ {
 		length, err := s.ReadUnsigned()
 		if err != nil {
@@ -328,7 +337,7 @@ func skipTypeArgumentsAlloc(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool
 		if length < 0 || length > int64(maxSteps) {
 			return count, fmt.Errorf("type_arguments %d/%d length %d exceeds max_steps %d", i, count, length, maxSteps)
 		}
-		cm.Lengths[i] = length
+		cm.Lengths = append(cm.Lengths, length)
 	}
 	if isCanonical {
 		if err := skipCanonicalSet(s, int(count), readFirstElement, maxSteps); err != nil {
@@ -380,14 +389,17 @@ func skipClassAlloc(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.CIDTable, f
 	if int(predefined) > ct.NumPredefinedCids {
 		return 0, fmt.Errorf("predefined class count %d exceeds SDK kNumPredefinedCids %d", predefined, ct.NumPredefinedCids)
 	}
-	cm.PredefCIDs = make([]int64, predefined)
+	if predefined > int64(s.Remaining()) {
+		return 0, fmt.Errorf("predefined class count %d exceeds remaining %d bytes", predefined, s.Remaining())
+	}
+	cm.PredefCIDs = make([]int64, 0, initialCaptureCap(predefined, s.Remaining()))
 	for i := int64(0); i < predefined; i++ {
 		// ReadCid() = Read<int32_t>() with kEndByteMarker=192.
 		cid, err := s.ReadTagged32()
 		if err != nil {
 			return 0, fmt.Errorf("predefined class %d/%d cid: %w", i, predefined, err)
 		}
-		cm.PredefCIDs[i] = int64(cid)
+		cm.PredefCIDs = append(cm.PredefCIDs, int64(cid))
 	}
 	newCount, err := s.ReadUnsigned()
 	if err != nil {
@@ -475,7 +487,10 @@ func skipCountedLengthAlloc(s *dartfmt.Stream, cm *ClusterMeta, maxSteps int, la
 	if count < 0 || int(count) > maxSteps {
 		return 0, fmt.Errorf("%s count %d out of range", label, count)
 	}
-	cm.Lengths = make([]int64, count)
+	if count > int64(s.Remaining()) {
+		return 0, fmt.Errorf("%s count %d exceeds remaining %d bytes", label, count, s.Remaining())
+	}
+	cm.Lengths = make([]int64, 0, initialCaptureCap(count, s.Remaining()))
 	for i := int64(0); i < count; i++ {
 		length, err := s.ReadUnsigned()
 		if err != nil {
@@ -484,7 +499,7 @@ func skipCountedLengthAlloc(s *dartfmt.Stream, cm *ClusterMeta, maxSteps int, la
 		if boundLength && (length < 0 || length > int64(maxSteps)) {
 			return count, fmt.Errorf("%s %d/%d length %d exceeds max_steps %d", label, i, count, length, maxSteps)
 		}
-		cm.Lengths[i] = length
+		cm.Lengths = append(cm.Lengths, length)
 	}
 	return count, nil
 }
@@ -505,8 +520,11 @@ func skipRODataAlloc(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool, readF
 	if count < 0 || int(count) > maxSteps {
 		return 0, fmt.Errorf("rodata count %d out of range", count)
 	}
+	if count > int64(s.Remaining()) {
+		return 0, fmt.Errorf("rodata count %d exceeds remaining %d bytes", count, s.Remaining())
+	}
 	if cm != nil {
-		cm.Lengths = make([]int64, count)
+		cm.Lengths = make([]int64, 0, initialCaptureCap(count, s.Remaining()))
 	}
 	for i := int64(0); i < count; i++ {
 		delta, err := s.ReadUnsigned()
@@ -514,7 +532,7 @@ func skipRODataAlloc(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool, readF
 			return count, fmt.Errorf("rodata %d/%d offset: %w", i, count, err)
 		}
 		if cm != nil {
-			cm.Lengths[i] = delta
+			cm.Lengths = append(cm.Lengths, delta)
 		}
 	}
 	// ROData canonical set is only for String CID, but we pass isCanonical

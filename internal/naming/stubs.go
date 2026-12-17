@@ -304,7 +304,7 @@ func BuildDiscardedFunctionSymbols(named []cluster.NamedObject, ct *snapshot.CID
 // It also returns the TypeArguments names -- `<int, String>` for a
 // TypeArguments object reached directly, as the object pool holds them -- since
 // both come from the same three lookups.
-func buildTypeNames(result *cluster.Result, l *PoolLookups, ct *snapshot.CIDTable, dartVersion string) (typeNames, argNames map[int]string) {
+func buildTypeNames(result *cluster.Result, l *PoolLookups, ct *snapshot.CIDTable) (typeNames, argNames map[int]string) {
 	// This was OFF below 2.16 for two reasons, both of which are now gone.
 	//
 	// The first was a real 2.12.0 sample resolving ALL 251 type-owned Codes
@@ -559,11 +559,4 @@ func BuildTTSCallTargets(pool []cluster.PoolEntry, pl *PoolLookups) map[int]stri
 		}
 	}
 	return out
-}
-
-// TtsCallTarget returns the type-testing stub a call site invokes, given the
-// provenance annotation of the called register, or "" when the site is not
-// one of these.
-func TtsCallTarget(via string, byPoolIndex map[int]string) string {
-	return PoolCallTarget(via, byPoolIndex)
 }
