@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"golang.org/x/arch/arm64/arm64asm"
+	"aotopsy/internal/arch/arm64"
 )
 
 // Inst is a decoded ARM64 instruction with address and raw bytes.
@@ -66,7 +66,7 @@ func Disassemble(data []byte, opts Options) []Inst {
 		}
 		raw := binary.LittleEndian.Uint32(data[off : off+4])
 
-		inst, err := arm64asm.Decode(data[off : off+4])
+		inst, err := arm64.DecodeInst(data[off : off+4])
 		var mnemonic, operands, text string
 		bad := false
 		if err != nil {
@@ -185,7 +185,7 @@ func Format(insts []Inst, lookup SymbolLookup, annotators ...Annotator) string {
 func DisasmOne(raw uint32) string {
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], raw)
-	inst, err := arm64asm.Decode(buf[:])
+	inst, err := arm64.DecodeInst(buf[:])
 	if err != nil {
 		return ""
 	}

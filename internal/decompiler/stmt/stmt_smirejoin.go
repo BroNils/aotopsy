@@ -88,6 +88,9 @@ var callInCondRe = regexp.MustCompile(`(\.?)([A-Za-z_]\w*)\s*\(`)
 // int.toSigned/toUnsigned are pure: they are how a sign or zero extension of a
 // register is written (SmiTag `sbfiz #1, #31` is `x.toSigned(31) << 1`).
 func hasCall(cond string) bool {
+	if !strings.Contains(cond, "(") {
+		return false
+	}
 	for _, m := range callInCondRe.FindAllStringSubmatch(cond, -1) {
 		if m[1] == "." && (m[2] == "toSigned" || m[2] == "toUnsigned") {
 			continue

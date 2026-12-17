@@ -141,34 +141,21 @@ Whole-program type inference and receiver recovery:
 
 ### `internal/decompiler`
 
-Dart-AOT-aware native pseudocode decompiler (ARM64 + x86_64):
-1. **IR Lift** (`lift.go`, `liftarm64.go`, `liftx86.go`): Machine code converted to SSA instructions with canonical register value-graphs. SIMD&FP is lifted once for both architectures (`lift_float.go`) — the semantics are identical and only the mnemonic and operand count differ (ARM64 is three-operand non-destructive, x86_64 two-operand destructive).
-2. **Exception Handling**: PC bounds bound mathematically via `ExceptionHandlerTable` and `PcDescriptors`.
-3. **Multi-Pass AST Compaction**:
-   - Control-flow restructuring: `for-in`, `while`, `for`, `try-catch-finally` (`stmt_for_in.go`, `stmt_loops.go`).
-   - Async/Await linearizer: Rewrites `_SuspendState._await` helper calls and `_StreamIterator` loops into `await` / `await for`. It does not flatten the `state == N` branch tree: the resume value is a PC, and user branches on an integer would be removed with it (`async_linearizer.go`).
-   - Closure synthesis: Inlines `AllocateClosure` callbacks as arrow functions at call sites (`stmt_closure.go`).
-   - Idiom recognition: Cascades (`..`), null-aware navigation (`?.`, `??`), Set/List/Map literals, string interpolation (`stmt_idioms.go`).
-4. **Whole-Project Synthesizer** (`project_synthesizer.go`): Reconstructs full modular `.dart` projects mapped by library URIs.
+Inverse Dart AOT compiler / native pseudocode decompiler (ARM64 + x86_64, Dart `2.10`–`3.13`, compressed & uncompressed pointers, obfuscated & non-obfuscated):
 
-**Emission model (`emit.go`, `emit_walk.go`).** The walk inlines a successor
-when it is a tree edge — one predecessor — because that is what makes the output
-read like source rather than a basic-block dump. A *join* (two or more
-predecessors) that has already been emitted is referenced with `goto block_N;`
-instead. Re-inlining joins is combinatorial: it once made ten functions in a
-thousand produce 45% of all output, at 45x–83x lines per machine instruction.
-Helper sub-emitters share the "already emitted" set with their parent, but not
-`visits`, which is a per-emitter recursion budget answering a different question.
-
-Every recursion site goes through `emitBlock`, which holds all five guards
-(depth, cycle, visit cap, bounds, step budget). Calling `emitBlockBody` directly
-bypasses all of them at once — the switch-case path did, and killed six corpus
-samples with OOM at recursion depth ~5,400.
-
-Blocks the structured walk cannot reach are emitted after the body rather than
-dropped (`emitOrphanBlocks`). Unreachable code is frequently the thing an analyst
-is looking for, and silently omitting instructions that are present in the binary
-is the worst failure mode available to a tool whose job is to show what is there.
+1. **Typed SSA Expression IR (`internal/decompiler/ir/`)**: Machine registers and expressions are represented as immutable typed AST nodes (`Const`, `Var`, `Field`, `Index`, `Unary`, `Binary`, `Ternary`, `Call`, `TypeOp`, `ClassID`, `Alloc`, `RecordField`, `BitField`, `Deref`, `Raw`) carrying a `ValType` provenance/type lattice (`Repr`, `VMKind`, `ClassID`, `PoolIndex`, `TTSTypeName`, `CodeTarget`, `IsCodeEntry`, `IsClosureEntry`, `NonNull`, `IsBool`, `IsClassID`) plus structured branch comparison state (`CmpState` / `CmpKind`). Algebraic simplification, Smi/Int64/Double folding, compressed-pointer unmasking, and precedence-aware Dart rendering operate directly on the typed AST rather than regex-rewriting strings.
+2. **IR Lift & Inverse-Compiler Semantics (`lift.go`, `liftarm64.go`, `liftx86.go`, `lift_float.go`, `ssa.go`, `async_suspend.go`, `pool_operand.go`)**:
+   - Unified ARM64/x86_64 lifting including FP/SIMD (`fminnm`/`fmaxnm`, `Float32x4`/`Float64x2`/`Int32x4`), `CmpAddOverflow` / `CmpZFSF` flag comparisons, and `OptimizedIdenticalWithNumberCheck`.
+   - Indirect call resolution: `ObjectPool` Code targets (`ObjectPool::SnapshotBehavior`), `AssertAssignableInstr` / `TypeTestingStub` (`x as T` with `dst_name`), `ClosureCallInstr` (`.call`), Thread-cached stubs (`suspend_state_*_entry_point`, `*_stub`), and `FfiCallInstr` (`THR.exit_through_ffi`).
+   - Core VM object layouts (`internal/sdk/corelayouts.go`, SDK drift-gated across all supported releases): CID-driven, obfuscate-safe field resolution for `Untagged*` VM/core objects (`_GrowableList`, `_OneByteString`, `_TwoByteString`, `_Closure`, `_Record`, `_SuspendState`, `_TypedDataView`, etc.) plus `TypeTestABI` and `ArgsDescReg` provenance.
+   - Async/generator `SuspendState` recovery: x64 5-byte `SuspendInstr` resume-PC epilogues (`SuspendStubABI::kResumePcDistance == 5`) are rewired back into fallthrough CFG edges (`wireX64SuspendResumeEdges`), and `DartReturnInstr` tail-jumps to `ReturnAsync*` stubs are folded into `return`.
+   - Register calling convention recovery (`DartCallingConvention::SimpleAllocator`): live-in parameter recovery and gap-aware call argument reconstruction, paired with `Precompiler::DropFunctions` honesty (never inventing dropped signatures).
+3. **Post-Dominator & Natural-Loop CFG Structurer (`postdom.go`, `loops.go`, `structurer.go`, `emit.go`)**:
+   - Cooper–Harvey–Kennedy dominator/post-dominator trees and natural-loop detection replace bounded recursive-descent duplication (`maxVisitCount`).
+   - Structured region emission handles `if`/`else`/`else if`, short-circuit `&&`/`||`, ternary `?:`, `while`/`do-while`/labeled multi-exit loops with `break`/`continue`, `switch` (jump-table and comparison chains), and `try`/`catch`/`on T`/`finally` bounded by `ExceptionHandlerTable` and `PcDescriptors`.
+   - Every emission entry point enforces recursion depth, step, and region-ownership guards. Blocks unreachable from structured control flow are preserved after the function body (`emitOrphanBlocks`) rather than silently dropped.
+4. **Statement-Tree Compaction (`internal/decompiler/stmt/`)**: Scope-aware copy propagation, CSE, single-use temp inlining, `for-in` / `await` / `await for` idioms, closure arrow inlining, null-aware (`?.`, `??`), cascades (`..`), collection literals, and string interpolation.
+5. **Parallel Whole-Project Synthesizer (`project_synthesizer.go`, `cmd/aotopsy/cmd_export_dart.go`)**: Reconstructs modular `.dart` files mapped by library URIs with class inheritance (`extends`), field layouts (`+0xNN` offsets), recovered signatures, generic type parameters, async/generator modifiers, and `@va` annotations. `AnalysisContext.EnsureDecompileMaps()` (`sync.Once`) and mutex-guarded `arm64.DecodeInst` enable deterministic, race-free parallel worker execution (`--workers N`).
 
 ### `internal/output`
 

@@ -48,15 +48,20 @@ func IsWriteBarrierStmt(line string) bool {
 	return containsWriteBarrierMask(line)
 }
 
+var writeBarrierWSReplacer = strings.NewReplacer(" ", "", "\t", "", "\r", "", "\n", "")
+
 func containsWriteBarrierMask(s string) bool {
 	if strings.Contains(s, "write_barrier_mask") || strings.Contains(s, SymBarrierMask) {
 		return true
+	}
+	if !strings.Contains(s, SymHeapBits) {
+		return false
 	}
 	// HEAP_BITS itself is not barrier-only: `HEAP_BITS << 32` is compressed
 	// pointer decompression. Only the SDK's right-shifted high half is the
 	// write-barrier mask; the shift is an LSR, which the decompiler prints as
 	// `>>>`.
-	compact := strings.NewReplacer(" ", "", "\t", "", "\r", "", "\n", "").Replace(s)
+	compact := writeBarrierWSReplacer.Replace(s)
 	return strings.Contains(compact, SymHeapBits+">>>32")
 }
 

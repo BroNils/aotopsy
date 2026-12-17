@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
@@ -91,9 +92,9 @@ type AnalysisContext struct {
 	DartVersion string
 
 	// Enrichment holds lazy-built decompile maps. Nil until ensureDecompileMaps.
-	Enrichment      *DecompileEnrichment
-	enrichmentBuilt bool
-	enrichmentErr   error
+	Enrichment     *DecompileEnrichment
+	enrichmentOnce sync.Once
+	enrichmentErr  error
 }
 
 // Image returns a CodeImage providing unified function slicing.
@@ -413,11 +414,21 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 	return out
 }
 
+// EnsureDecompileMaps eagerly initializes lazy decompilation enrichment maps
+// once in a thread-safe manner so concurrent callers of FuncIRFor perform zero
+// mutations on AnalysisContext.
+func (c *AnalysisContext) EnsureDecompileMaps() error {
+	return c.ensureDecompileMaps()
+}
+
 func (c *AnalysisContext) ensureDecompileMaps() error {
-	if c.enrichmentBuilt {
-		return c.enrichmentErr
-	}
-	c.enrichmentBuilt = true
+	c.enrichmentOnce.Do(func() {
+		c.enrichmentErr = c.buildDecompileMaps()
+	})
+	return c.enrichmentErr
+}
+
+func (c *AnalysisContext) buildDecompileMaps() error {
 	if c.Result == nil || c.Pool == nil || c.Info == nil {
 		return nil
 	}
@@ -844,7 +855,7 @@ func (c *AnalysisContext) buildAccessorFieldNames() {
 		if !identRe.MatchString(fieldName) {
 			continue
 		}
-		fir, err := c.FuncIRFor(r) // re-enters ensureDecompileMaps as a no-op
+		fir, err := c.funcIRFor(r, true, false) // already inside enrichmentOnce.Do
 		if err != nil || fir == nil {
 			continue
 		}
@@ -893,10 +904,10 @@ func (c *AnalysisContext) buildAccessorFieldNames() {
 // aggregation pass that's only worth paying for when a caller actually
 // needs it, see resolveArgRegIndices's doc comment in decompile_native_cmd.go).
 func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, error) {
-	return c.funcIRFor(r, true)
+	return c.funcIRFor(r, true, true)
 }
 
-func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont bool) (*decompiler.FuncIR, error) {
+func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensureMaps bool) (*decompiler.FuncIR, error) {
 	fs, ok := c.Slice(r)
 	if !ok {
 		return nil, fmt.Errorf("empty function range")
@@ -914,6 +925,12 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont bool)
 	if off := c.EntryOffsets[fs.VA]; off > 0 && off < uint64(len(fs.Code)) {
 		fs.VA += off
 		fs.Code = fs.Code[off:]
+	}
+
+	if ensureMaps {
+		if err := c.ensureDecompileMaps(); err != nil {
+			return nil, err
+		}
 	}
 
 	// A register table existing in this SDK version does not prove that this
@@ -1043,10 +1060,7 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont bool)
 	// Enrich: field names, receiver class, closure parent, and ground-truth
 	// try/catch -- the metadata that turns `.fNN` into `.fieldName` and recovers
 	// exception structure on the pipeline path (previously only the cmd path had
-	// these).
-	if err := c.ensureDecompileMaps(); err != nil {
-		return nil, err
-	}
+	// these). ensureDecompileMaps already ran above before reading c.Enrichment.
 	if aliases := c.SymbolAliases[payloadVA]; len(aliases) > 0 {
 		fir.AlsoNames = aliases
 	}
@@ -1121,7 +1135,7 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont bool)
 				}
 				if resolvePre218Cont {
 					if target, okCont := c.Enrichment.Pre218ContByFunc[owner.RefID]; okCont && target.Range.RefID != r.RefID {
-						if contIR, errCont := c.funcIRFor(target.Range, false); errCont == nil && contIR != nil {
+						if contIR, errCont := c.funcIRFor(target.Range, false, ensureMaps); errCont == nil && contIR != nil {
 							contIR.Pre218ContinuationKind = target.Kind
 							fir.Pre218ContinuationIR = contIR
 						}

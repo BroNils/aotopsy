@@ -164,22 +164,25 @@ aotopsy find-libapp --apk app.apk  # locate libapp.so inside an APK
 
 ### Whole-Project Dart Source Export
 
-Reconstructs all classes, fields, methods, getters, setters, and constructors into modular `.dart` files mapped by original library URIs:
+Reconstructs classes (with inheritance and field byte offsets), methods, getters, setters, constructors, async/generator modifiers, and `@va` annotations into modular `.dart` files mapped by original library URIs:
 
 ```bash
-aotopsy export-dart --lib libapp.so --out ./reconstructed_lib/   # full project export
-aotopsy export-dart --lib libapp.so --out ./lib/ --app-only      # filter out core/flutter framework
-aotopsy export-dart --lib libapp.so --out ./lib/ --filter Auth   # targeted export by name
+aotopsy export-dart --lib libapp.so --out ./reconstructed_lib/             # full project export (parallel across CPUs)
+aotopsy export-dart --lib libapp.so --out ./lib/ --app-only              # filter out core/flutter framework
+aotopsy export-dart --lib libapp.so --out ./lib/ --filter Auth           # targeted export by name
+aotopsy export-dart --lib libapp.so --out ./lib/ --workers 4 --fast      # tune worker pool or skip call-site evidence
 ```
+
+Flags: `--out <dir>`, `--app-only`, `--filter <substr>`, `--max <n>`, `--workers <n>` (default `GOMAXPROCS`, output is byte-identical regardless of worker count), `--fast` (skip whole-binary call-site arity/pair-return scan).
 
 ### High-Level Native Decompiler (ARM64 + x86_64)
 
-Produces clean, idiomatic Dart code directly from binary machine instructions:
-- **Structural Control Flow**: `for-in` iterators, `while`, `for`, `try-catch-finally` with exact PC bounding.
-- **Async/Await Linearization**: Rewrites `_SuspendState._await` helper calls and `_StreamIterator` loops into `await future` and `await for`; the resume-state branch structure is preserved.
-- **Lambda Inlining**: Synthesizes arrow callbacks `(item) => process(item)` directly at call sites.
-- **Type Lattice**: Propagates concrete Dart types (`String`, `int`, `UserModel`) across SSA values without running a live VM.
-- **Dart Idioms**: Null-aware (`?.`, `??`, `??=`), cascade (`..`), Set/List/Map literals, string interpolation (`"${a}${b}"`).
+Produces clean, idiomatic Dart code directly from binary machine instructions via a typed SSA expression IR (`internal/decompiler/ir`) and post-dominator/natural-loop CFG structurer:
+- **Structural Control Flow**: Post-dominator `if`/`else`/`else if`, short-circuit `&&`/`||`, ternary `?:`, `while`/`do-while`/labeled loops, `switch`, `for-in`, and `try-catch-finally` bounded by `ExceptionHandlerTable` and `PcDescriptors`.
+- **Inverse-Compiler Semantics**: Resolves `AssertAssignable` / `TypeTestingStub` (`x as T`), `ObjectPool` code targets, closure `.call`, `FfiCallInstr`, Thread-cached stubs, SDK drift-gated core VM object layouts (`Untagged*`, obfuscate-safe), x64 `SuspendInstr` resume epilogues, and FP/SIMD (`fminnm`/`fmaxnm`, `Float32x4`/`Float64x2`/`Int32x4`).
+- **Async/Await Linearization**: Rewrites `_SuspendState._await` helper calls, x64 `SuspendInstr` fallthrough edges, `ReturnAsync*` tail-jumps, and `_StreamIterator` loops into `await` / `await for`.
+- **Lambda Inlining & Dart Idioms**: Arrow callbacks, null-aware (`?.`, `??`, `??=`), cascades (`..`), Set/List/Map literals, and string interpolation (`"${a}${b}"`).
+- **Typed Value Lattice**: Propagates concrete Dart types, VM object kinds, and class IDs across SSA values without running a live VM, while staying honest about hard AOT floors (`Precompiler::DropFields` / `DropFunctions`).
 
 ```bash
 aotopsy _debug decompile-native --lib libapp.so --find MyClass         # locate by name

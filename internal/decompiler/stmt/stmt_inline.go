@@ -30,10 +30,21 @@ func InlineSingleUseTempsStmt(stmts []Stmt) ([]Stmt, bool) {
 	}
 
 	// Count total whole-word occurrences of each identifier across the function.
-	identCounts := map[string]int{}
+	identCounts := make(map[string]int, len(flat)*2)
 	for _, r := range flat {
-		for _, id := range identRe.FindAllString(CodeOutsideStrings(r.line.Text), -1) {
-			identCounts[id]++
+		code := CodeOutsideStrings(r.line.Text)
+		for i := 0; i < len(code); {
+			c := code[i]
+			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+				j := i + 1
+				for j < len(code) && isWordChar(code[j]) {
+					j++
+				}
+				identCounts[code[i:j]]++
+				i = j
+			} else {
+				i++
+			}
 		}
 	}
 
@@ -55,8 +66,11 @@ func InlineSingleUseTempsStmt(stmts []Stmt) ([]Stmt, bool) {
 				continue
 			}
 
+			if !strings.HasPrefix(line.Text, "final ") {
+				continue
+			}
 			m := singleUseDeclRe.FindStringSubmatch(line.Text)
-			if m == nil || !strings.HasPrefix(line.Text, "final ") {
+			if m == nil {
 				continue
 			}
 			temp, rhs := m[1], strings.TrimSpace(m[2])

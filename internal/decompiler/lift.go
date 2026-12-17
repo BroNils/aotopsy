@@ -115,8 +115,12 @@ func (s *LiftState) Clone() *LiftState {
 // are joined via lattice meet. Disagreement drops the value while keeping any
 // shared type provenance (e.g. both arms produce a bool or same ClassID).
 func (s *LiftState) MergeJoin(taken, fall *LiftState) *LiftState {
+	capHint := len(taken.Regs)
+	if len(fall.Regs) < capHint {
+		capHint = len(fall.Regs)
+	}
 	merged := &LiftState{
-		Regs:        make(map[string]ir.Expr),
+		Regs:        make(map[string]ir.Expr, capHint),
 		Locals:      s.Locals,
 		Pool:        s.Pool,
 		InFfiNative: taken.InFfiNative && fall.InFfiNative,
@@ -580,7 +584,7 @@ func splitOperands(src string) (string, []string) {
 }
 
 func splitTopLevelCommas(rest string) []string {
-	var ops []string
+	ops := make([]string, 0, 4)
 	depth := 0
 	start := 0
 	for i, c := range rest {

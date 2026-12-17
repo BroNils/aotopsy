@@ -67,20 +67,17 @@ func poolDisplayToExpr(display string, poolIdx int) ir.Expr {
 		c := ir.NullConst()
 		vt := c.ValType
 		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
-		c.ValType = vt
-		return c
+		return c.WithType(vt)
 	case "true":
 		c := ir.BoolConst(true)
 		vt := c.ValType
 		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
-		c.ValType = vt
-		return c
+		return c.WithType(vt)
 	case "false":
 		c := ir.BoolConst(false)
 		vt := c.ValType
 		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
-		c.ValType = vt
-		return c
+		return c.WithType(vt)
 	case "<SubtypeTestCache>":
 		vt := poolVT
 		vt.Repr = ir.ReprTaggedPtr
@@ -92,23 +89,20 @@ func poolDisplayToExpr(display string, poolIdx int) ir.Expr {
 		c := ir.StringConst(d)
 		vt := c.ValType
 		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
-		c.ValType = vt
-		return c
+		return c.WithType(vt)
 	}
 	if v, ok := parseImm(d); ok {
 		c := ir.IntConst(v)
 		vt := c.ValType
 		vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
-		c.ValType = vt
-		return c
+		return c.WithType(vt)
 	}
 	if strings.ContainsAny(d, ".eE") {
 		if f, err := strconv.ParseFloat(d, 64); err == nil {
 			c := ir.DoubleConst(f)
 			vt := c.ValType
 			vt.HasPoolIndex, vt.PoolIndex = poolVT.HasPoolIndex, poolVT.PoolIndex
-			c.ValType = vt
-			return c
+			return c.WithType(vt)
 		}
 	}
 	// ResolvePoolDisplay formats Type pool entries as "Type: Foo" (naming/pool.go:1049);

@@ -65,10 +65,17 @@ type Const struct {
 	ValType   ValType
 }
 
-func (*Const) exprNode()                 {}
-func (c *Const) Type() ValType           { return c.ValType }
-func (c *Const) WithType(t ValType) Expr { cp := *c; cp.ValType = t; return &cp }
-func (*Const) Pure() bool                { return true }
+func (*Const) exprNode()       {}
+func (c *Const) Type() ValType { return c.ValType }
+func (c *Const) WithType(t ValType) Expr {
+	if c.ValType == t {
+		return c
+	}
+	cp := *c
+	cp.ValType = t
+	return &cp
+}
+func (*Const) Pure() bool { return true }
 func (c *Const) Prec() int {
 	if (c.Kind == ConstInt || c.Kind == ConstSmi) && !c.Hex && c.IntVal < 0 {
 		return PrecPrefix
@@ -79,11 +86,38 @@ func (c *Const) Prec() int {
 	return PrecSelector
 }
 
+const (
+	smallConstMin = -1
+	smallConstMax = 64
+)
+
+var (
+	nullConstSingleton  = &Const{Kind: ConstNull, ValType: ValType{Repr: ReprNull}}
+	trueConstSingleton  = &Const{Kind: ConstBool, BoolVal: true, ValType: ValType{Repr: ReprBool, IsBool: true, NonNull: true}}
+	falseConstSingleton = &Const{Kind: ConstBool, BoolVal: false, ValType: ValType{Repr: ReprBool, IsBool: true, NonNull: true}}
+	smallIntSingletons  [smallConstMax - smallConstMin + 1]Const
+	smallSmiSingletons  [smallConstMax - smallConstMin + 1]Const
+)
+
+func init() {
+	for v := smallConstMin; v <= smallConstMax; v++ {
+		i := v - smallConstMin
+		smallIntSingletons[i] = Const{Kind: ConstInt, IntVal: int64(v), ValType: ValType{Repr: ReprInt64, NonNull: true}}
+		smallSmiSingletons[i] = Const{Kind: ConstSmi, IntVal: int64(v), ValType: ValType{Repr: ReprSmi, NonNull: true}}
+	}
+}
+
 func IntConst(v int64) *Const {
+	if v >= smallConstMin && v <= smallConstMax {
+		return &smallIntSingletons[v-smallConstMin]
+	}
 	return &Const{Kind: ConstInt, IntVal: v, ValType: ValType{Repr: ReprInt64, NonNull: true}}
 }
 
 func SmiConst(v int64) *Const {
+	if v >= smallConstMin && v <= smallConstMax {
+		return &smallSmiSingletons[v-smallConstMin]
+	}
 	return &Const{Kind: ConstSmi, IntVal: v, ValType: ValType{Repr: ReprSmi, NonNull: true}}
 }
 
@@ -96,11 +130,14 @@ func DoubleConst(v float64) *Const {
 }
 
 func BoolConst(v bool) *Const {
-	return &Const{Kind: ConstBool, BoolVal: v, ValType: ValType{Repr: ReprBool, IsBool: true, NonNull: true}}
+	if v {
+		return trueConstSingleton
+	}
+	return falseConstSingleton
 }
 
 func NullConst() *Const {
-	return &Const{Kind: ConstNull, ValType: ValType{Repr: ReprNull}}
+	return nullConstSingleton
 }
 
 func StringConst(quoted string) *Const {
@@ -154,11 +191,18 @@ type Var struct {
 	ValType    ValType
 }
 
-func (*Var) exprNode()                 {}
-func (v *Var) Type() ValType           { return v.ValType }
-func (v *Var) WithType(t ValType) Expr { cp := *v; cp.ValType = t; return &cp }
-func (*Var) Pure() bool                { return true }
-func (*Var) Prec() int                 { return PrecSelector }
+func (*Var) exprNode()       {}
+func (v *Var) Type() ValType { return v.ValType }
+func (v *Var) WithType(t ValType) Expr {
+	if v.ValType == t {
+		return v
+	}
+	cp := *v
+	cp.ValType = t
+	return &cp
+}
+func (*Var) Pure() bool { return true }
+func (*Var) Prec() int  { return PrecSelector }
 
 func ParamVar(name string, vt ValType) *Var { return &Var{Kind: VarParam, Name: name, ValType: vt} }
 func LocalVar(name string, off int64, vt ValType) *Var {
@@ -181,11 +225,18 @@ type Field struct {
 	ValType      ValType
 }
 
-func (*Field) exprNode()                 {}
-func (f *Field) Type() ValType           { return f.ValType }
-func (f *Field) WithType(t ValType) Expr { cp := *f; cp.ValType = t; return &cp }
-func (f *Field) Pure() bool              { return f.Base != nil && f.Base.Pure() }
-func (*Field) Prec() int                 { return PrecSelector }
+func (*Field) exprNode()       {}
+func (f *Field) Type() ValType { return f.ValType }
+func (f *Field) WithType(t ValType) Expr {
+	if f.ValType == t {
+		return f
+	}
+	cp := *f
+	cp.ValType = t
+	return &cp
+}
+func (f *Field) Pure() bool { return f.Base != nil && f.Base.Pure() }
+func (*Field) Prec() int    { return PrecSelector }
 
 // Index is a folded subscript access `Base[Idx]`.
 type Index struct {
@@ -196,11 +247,18 @@ type Index struct {
 	ValType  ValType
 }
 
-func (*Index) exprNode()                 {}
-func (x *Index) Type() ValType           { return x.ValType }
-func (x *Index) WithType(t ValType) Expr { cp := *x; cp.ValType = t; return &cp }
-func (x *Index) Pure() bool              { return x.Base != nil && x.Base.Pure() && x.Idx != nil && x.Idx.Pure() }
-func (*Index) Prec() int                 { return PrecSelector }
+func (*Index) exprNode()       {}
+func (x *Index) Type() ValType { return x.ValType }
+func (x *Index) WithType(t ValType) Expr {
+	if x.ValType == t {
+		return x
+	}
+	cp := *x
+	cp.ValType = t
+	return &cp
+}
+func (x *Index) Pure() bool { return x.Base != nil && x.Base.Pure() && x.Idx != nil && x.Idx.Pure() }
+func (*Index) Prec() int    { return PrecSelector }
 
 // UnOp enumerates unary prefix operators and pure value conversions.
 type UnOp uint8
@@ -232,10 +290,17 @@ type Unary struct {
 	ValType ValType
 }
 
-func (*Unary) exprNode()                 {}
-func (u *Unary) Type() ValType           { return u.ValType }
-func (u *Unary) WithType(t ValType) Expr { cp := *u; cp.ValType = t; return &cp }
-func (u *Unary) Pure() bool              { return u.X != nil && u.X.Pure() }
+func (*Unary) exprNode()       {}
+func (u *Unary) Type() ValType { return u.ValType }
+func (u *Unary) WithType(t ValType) Expr {
+	if u.ValType == t {
+		return u
+	}
+	cp := *u
+	cp.ValType = t
+	return &cp
+}
+func (u *Unary) Pure() bool { return u.X != nil && u.X.Pure() }
 func (u *Unary) Prec() int {
 	switch u.Op {
 	case UnNeg, UnBitNot, UnLogNot:
@@ -285,11 +350,18 @@ type Binary struct {
 	ValType  ValType
 }
 
-func (*Binary) exprNode()                 {}
-func (b *Binary) Type() ValType           { return b.ValType }
-func (b *Binary) WithType(t ValType) Expr { cp := *b; cp.ValType = t; return &cp }
-func (b *Binary) Pure() bool              { return b.L != nil && b.L.Pure() && b.R != nil && b.R.Pure() }
-func (b *Binary) Prec() int               { return BinOpPrec(b.Op) }
+func (*Binary) exprNode()       {}
+func (b *Binary) Type() ValType { return b.ValType }
+func (b *Binary) WithType(t ValType) Expr {
+	if b.ValType == t {
+		return b
+	}
+	cp := *b
+	cp.ValType = t
+	return &cp
+}
+func (b *Binary) Pure() bool { return b.L != nil && b.L.Pure() && b.R != nil && b.R.Pure() }
+func (b *Binary) Prec() int  { return BinOpPrec(b.Op) }
 
 // BinOpPrec returns Dart's exact precedence for op.
 func BinOpPrec(op BinOp) int {
@@ -327,9 +399,16 @@ type Ternary struct {
 	ValType          ValType
 }
 
-func (*Ternary) exprNode()                  {}
-func (t *Ternary) Type() ValType            { return t.ValType }
-func (t *Ternary) WithType(vt ValType) Expr { cp := *t; cp.ValType = vt; return &cp }
+func (*Ternary) exprNode()       {}
+func (t *Ternary) Type() ValType { return t.ValType }
+func (t *Ternary) WithType(vt ValType) Expr {
+	if t.ValType == vt {
+		return t
+	}
+	cp := *t
+	cp.ValType = vt
+	return &cp
+}
 func (t *Ternary) Pure() bool {
 	return t.Cond != nil && t.Cond.Pure() && t.Then != nil && t.Then.Pure() && t.Else != nil && t.Else.Pure()
 }
@@ -375,10 +454,17 @@ type Call struct {
 	ValType       ValType
 }
 
-func (*Call) exprNode()                  {}
-func (c *Call) Type() ValType            { return c.ValType }
-func (c *Call) WithType(vt ValType) Expr { cp := *c; cp.ValType = vt; return &cp }
-func (*Call) Pure() bool                 { return false }
+func (*Call) exprNode()       {}
+func (c *Call) Type() ValType { return c.ValType }
+func (c *Call) WithType(vt ValType) Expr {
+	if c.ValType == vt {
+		return c
+	}
+	cp := *c
+	cp.ValType = vt
+	return &cp
+}
+func (*Call) Pure() bool { return false }
 func (c *Call) Prec() int {
 	if c.IsAwait {
 		return PrecPrefix
@@ -406,11 +492,18 @@ type TypeOp struct {
 	ValType  ValType
 }
 
-func (*TypeOp) exprNode()                  {}
-func (t *TypeOp) Type() ValType            { return t.ValType }
-func (t *TypeOp) WithType(vt ValType) Expr { cp := *t; cp.ValType = vt; return &cp }
-func (t *TypeOp) Pure() bool               { return t.Op != TypeAs && t.X != nil && t.X.Pure() }
-func (*TypeOp) Prec() int                  { return PrecRelational }
+func (*TypeOp) exprNode()       {}
+func (t *TypeOp) Type() ValType { return t.ValType }
+func (t *TypeOp) WithType(vt ValType) Expr {
+	if t.ValType == vt {
+		return t
+	}
+	cp := *t
+	cp.ValType = vt
+	return &cp
+}
+func (t *TypeOp) Pure() bool { return t.Op != TypeAs && t.X != nil && t.X.Pure() }
+func (*TypeOp) Prec() int    { return PrecRelational }
 
 // ClassID represents `classId(X)`.
 type ClassID struct {
@@ -418,11 +511,18 @@ type ClassID struct {
 	ValType ValType
 }
 
-func (*ClassID) exprNode()                  {}
-func (c *ClassID) Type() ValType            { return c.ValType }
-func (c *ClassID) WithType(vt ValType) Expr { cp := *c; cp.ValType = vt; return &cp }
-func (c *ClassID) Pure() bool               { return c.X != nil && c.X.Pure() }
-func (*ClassID) Prec() int                  { return PrecSelector }
+func (*ClassID) exprNode()       {}
+func (c *ClassID) Type() ValType { return c.ValType }
+func (c *ClassID) WithType(vt ValType) Expr {
+	if c.ValType == vt {
+		return c
+	}
+	cp := *c
+	cp.ValType = vt
+	return &cp
+}
+func (c *ClassID) Pure() bool { return c.X != nil && c.X.Pure() }
+func (*ClassID) Prec() int    { return PrecSelector }
 
 func NewClassID(x Expr) *ClassID {
 	return &ClassID{X: x, ValType: ValType{Repr: ReprClassID, IsClassID: true, NonNull: true}}
@@ -452,11 +552,18 @@ type Alloc struct {
 	ValType   ValType
 }
 
-func (*Alloc) exprNode()                  {}
-func (a *Alloc) Type() ValType            { return a.ValType }
-func (a *Alloc) WithType(vt ValType) Expr { cp := *a; cp.ValType = vt; return &cp }
-func (*Alloc) Pure() bool                 { return false }
-func (*Alloc) Prec() int                  { return PrecSelector }
+func (*Alloc) exprNode()       {}
+func (a *Alloc) Type() ValType { return a.ValType }
+func (a *Alloc) WithType(vt ValType) Expr {
+	if a.ValType == vt {
+		return a
+	}
+	cp := *a
+	cp.ValType = vt
+	return &cp
+}
+func (*Alloc) Pure() bool { return false }
+func (*Alloc) Prec() int  { return PrecSelector }
 
 // RecordField is a positional (`r.$1`) or named (`r.x`) record field access.
 type RecordField struct {
@@ -466,11 +573,18 @@ type RecordField struct {
 	ValType ValType
 }
 
-func (*RecordField) exprNode()                  {}
-func (r *RecordField) Type() ValType            { return r.ValType }
-func (r *RecordField) WithType(vt ValType) Expr { cp := *r; cp.ValType = vt; return &cp }
-func (r *RecordField) Pure() bool               { return r.Base != nil && r.Base.Pure() }
-func (*RecordField) Prec() int                  { return PrecSelector }
+func (*RecordField) exprNode()       {}
+func (r *RecordField) Type() ValType { return r.ValType }
+func (r *RecordField) WithType(vt ValType) Expr {
+	if r.ValType == vt {
+		return r
+	}
+	cp := *r
+	cp.ValType = vt
+	return &cp
+}
+func (r *RecordField) Pure() bool { return r.Base != nil && r.Base.Pure() }
+func (*RecordField) Prec() int    { return PrecSelector }
 
 // BitField represents an explicit bitfield extraction when not simplified to shifts/masks.
 type BitField struct {
@@ -481,11 +595,18 @@ type BitField struct {
 	ValType ValType
 }
 
-func (*BitField) exprNode()                  {}
-func (b *BitField) Type() ValType            { return b.ValType }
-func (b *BitField) WithType(vt ValType) Expr { cp := *b; cp.ValType = vt; return &cp }
-func (b *BitField) Pure() bool               { return b.X != nil && b.X.Pure() }
-func (*BitField) Prec() int                  { return PrecSelector }
+func (*BitField) exprNode()       {}
+func (b *BitField) Type() ValType { return b.ValType }
+func (b *BitField) WithType(vt ValType) Expr {
+	if b.ValType == vt {
+		return b
+	}
+	cp := *b
+	cp.ValType = vt
+	return &cp
+}
+func (b *BitField) Pure() bool { return b.X != nil && b.X.Pure() }
+func (*BitField) Prec() int    { return PrecSelector }
 
 // Deref represents an explicit pointer dereference `*(Addr)`.
 type Deref struct {
@@ -495,11 +616,18 @@ type Deref struct {
 	ValType ValType
 }
 
-func (*Deref) exprNode()                  {}
-func (d *Deref) Type() ValType            { return d.ValType }
-func (d *Deref) WithType(vt ValType) Expr { cp := *d; cp.ValType = vt; return &cp }
-func (d *Deref) Pure() bool               { return d.Addr != nil && d.Addr.Pure() }
-func (*Deref) Prec() int                  { return PrecPrefix }
+func (*Deref) exprNode()       {}
+func (d *Deref) Type() ValType { return d.ValType }
+func (d *Deref) WithType(vt ValType) Expr {
+	if d.ValType == vt {
+		return d
+	}
+	cp := *d
+	cp.ValType = vt
+	return &cp
+}
+func (d *Deref) Pure() bool { return d.Addr != nil && d.Addr.Pure() }
+func (*Deref) Prec() int    { return PrecPrefix }
 
 // Raw is an explicit fallback for genuinely unmodeled/opaque expression fragments.
 type Raw struct {
@@ -509,11 +637,18 @@ type Raw struct {
 	ValType ValType
 }
 
-func (*Raw) exprNode()                  {}
-func (r *Raw) Type() ValType            { return r.ValType }
-func (r *Raw) WithType(vt ValType) Expr { cp := *r; cp.ValType = vt; return &cp }
-func (r *Raw) Pure() bool               { return r.IsPure }
-func (r *Raw) Prec() int                { return r.P }
+func (*Raw) exprNode()       {}
+func (r *Raw) Type() ValType { return r.ValType }
+func (r *Raw) WithType(vt ValType) Expr {
+	if r.ValType == vt {
+		return r
+	}
+	cp := *r
+	cp.ValType = vt
+	return &cp
+}
+func (r *Raw) Pure() bool { return r.IsPure }
+func (r *Raw) Prec() int  { return r.P }
 
 func RawExpr(text string, prec int, vt ValType) *Raw {
 	return &Raw{Text: text, P: prec, IsPure: true, ValType: vt}

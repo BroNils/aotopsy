@@ -3,7 +3,6 @@ package stmt
 import (
 	"regexp"
 	"strings"
-	"sync"
 )
 
 // IsIdentChar reports whether c is an identifier character.
@@ -11,21 +10,20 @@ func IsIdentChar(c byte) bool {
 	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
-// identRegexCache caches compiled regexes for ReplaceIdent, keyed by the
-// identifier being replaced. regex.MustCompile is too expensive to call
-// per-line per-rename inside nested loops.
-var identRegexCache sync.Map
-
 // ReplaceIdent replaces whole-word identifiers in Dart code, including live
 // interpolation expressions inside strings, while preserving literal string
 // data. A complex replacement for `$ident` is upgraded to `${expr}` so the
 // replacement remains one interpolation expression.
 func ReplaceIdent(line, old, new string) string {
-	if old == "" {
+	if old == "" || !strings.Contains(line, old) {
 		return line
 	}
 	return rewriteDartCode(line, func(code string) string {
+		if !strings.Contains(code, old) {
+			return code
+		}
 		var b strings.Builder
+		b.Grow(len(code))
 		pos := 0
 		for pos < len(code) {
 			idx := strings.Index(code[pos:], old)
@@ -59,16 +57,34 @@ func HasSideEffect(expr string) bool {
 	return strings.ContainsAny(expr, "()") || strings.Contains(expr, "=")
 }
 
+func isWordChar(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
 // ReferencesIdent reports whether expr mentions ident as a whole word.
 func ReferencesIdent(expr, ident string) bool {
-	var re *regexp.Regexp
-	if cached, ok := identRegexCache.Load(ident); ok {
-		re = cached.(*regexp.Regexp)
-	} else {
-		re = regexp.MustCompile(`\b` + regexp.QuoteMeta(ident) + `\b`)
-		identRegexCache.Store(ident, re)
+	if ident == "" || !strings.Contains(expr, ident) {
+		return false
 	}
-	return re.MatchString(CodeOutsideStrings(expr))
+	code := CodeOutsideStrings(expr)
+	firstWord := isWordChar(ident[0])
+	lastWord := isWordChar(ident[len(ident)-1])
+	pos := 0
+	for pos < len(code) {
+		idx := strings.Index(code[pos:], ident)
+		if idx < 0 {
+			return false
+		}
+		abs := pos + idx
+		end := abs + len(ident)
+		prevWord := abs > 0 && isWordChar(code[abs-1])
+		nextWord := end < len(code) && isWordChar(code[end])
+		if prevWord != firstWord && nextWord != lastWord {
+			return true
+		}
+		pos = abs + 1
+	}
+	return false
 }
 
 // AnyAssignRe matches any assignment target at the start of a statement,
@@ -123,7 +139,11 @@ func ReplaceExactSubstring(s, old, new string) string {
 // line. Literal string data and trailing comments are omitted, but `$ident`
 // and `${expr}` interpolation code is retained.
 func CodeOutsideStrings(s string) string {
+	if !strings.ContainsAny(s, "'\"/") {
+		return s
+	}
 	var b strings.Builder
+	b.Grow(len(s))
 	codeStart := 0
 	for i := 0; i < len(s); {
 		if s[i] == '\'' || s[i] == '"' {

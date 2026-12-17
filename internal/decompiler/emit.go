@@ -746,34 +746,50 @@ var gotoRefRe = regexp.MustCompile(`goto block_(\d+);`)
 //     unreachable from the walk, or dropped by the step budget -- becomes a
 //     comment, rather than naming a label that does not exist.
 func dropUnusedLabels(source string, preserve map[int]bool) string {
+	if !strings.Contains(source, "block_") {
+		return source
+	}
 	lines := strings.Split(source, "\n")
 	used := map[string]bool{}
 	declared := map[string]bool{}
 	for _, line := range lines {
-		for _, m := range gotoRefRe.FindAllStringSubmatch(line, -1) {
-			used[m[1]] = true
+		if !strings.Contains(line, "block_") {
+			continue
 		}
-		if m := stmt.LabelDeclRe.FindStringSubmatch(line); m != nil {
-			declared[m[1]] = true
+		if strings.Contains(line, "goto ") {
+			for _, m := range gotoRefRe.FindAllStringSubmatch(line, -1) {
+				used[m[1]] = true
+			}
+		}
+		if strings.Contains(line, ":") {
+			if m := stmt.LabelDeclRe.FindStringSubmatch(line); m != nil {
+				declared[m[1]] = true
+			}
 		}
 	}
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
-		if m := stmt.LabelDeclRe.FindStringSubmatch(line); m != nil {
-			id, _ := strconv.Atoi(m[1])
-			if !used[m[1]] && !preserve[id] {
-				continue
+		if strings.Contains(line, "block_") {
+			if strings.Contains(line, ":") {
+				if m := stmt.LabelDeclRe.FindStringSubmatch(line); m != nil {
+					id, _ := strconv.Atoi(m[1])
+					if !used[m[1]] && !preserve[id] {
+						continue
+					}
+					out = append(out, line)
+					continue
+				}
 			}
-			out = append(out, line)
-			continue
+			if strings.Contains(line, "goto ") {
+				line = gotoRefRe.ReplaceAllStringFunc(line, func(g string) string {
+					m := gotoRefRe.FindStringSubmatch(g)
+					if declared[m[1]] {
+						return g
+					}
+					return "/* goto block_" + m[1] + ": block not emitted */"
+				})
+			}
 		}
-		line = gotoRefRe.ReplaceAllStringFunc(line, func(g string) string {
-			m := gotoRefRe.FindStringSubmatch(g)
-			if declared[m[1]] {
-				return g
-			}
-			return "/* goto block_" + m[1] + ": block not emitted */"
-		})
 		out = append(out, line)
 	}
 	return strings.Join(out, "\n")

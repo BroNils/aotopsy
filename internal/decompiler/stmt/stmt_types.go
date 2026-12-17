@@ -59,6 +59,10 @@ func TypedDeclarationsStmt(stmts []Stmt) ([]Stmt, bool) {
 			}
 
 			t := strings.TrimSpace(line.Text)
+			if !(strings.HasPrefix(t, "final ") || strings.HasPrefix(t, "final\t") ||
+				strings.HasPrefix(t, "var ") || strings.HasPrefix(t, "var\t")) {
+				continue
+			}
 			m := untypedFinalDeclRe.FindStringSubmatch(t)
 			if m == nil {
 				continue

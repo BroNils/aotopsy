@@ -393,6 +393,9 @@ func deadStoreEliminationStmt(body []Stmt) ([]Stmt, bool) {
 // splitSimpleAssign splits `name = expr;` into its parts. It rejects
 // declarations, compound assignments and comparisons.
 func splitSimpleAssign(text string) (lhs, rhs string, ok bool) {
+	if !strings.HasSuffix(text, ";") || !strings.Contains(text, "=") {
+		return "", "", false
+	}
 	m := SimpleAssignRe.FindStringSubmatch(text)
 	if m == nil {
 		return "", "", false

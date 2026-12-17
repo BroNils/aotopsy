@@ -12,9 +12,24 @@ package arm64
 
 import (
 	"encoding/binary"
+	"sync"
 
 	"golang.org/x/arch/arm64/arm64asm"
 )
+
+// arm64asmMu serializes calls to golang.org/x/arch/arm64/arm64asm.Decode, which
+// unconditionally mutates a package-global decoderCover slice on every call
+// without synchronization (unlike x86asm.Decode, which guards it behind nil).
+var arm64asmMu sync.Mutex
+
+// DecodeInst decodes a single 4-byte ARM64 instruction safely from concurrent
+// goroutines.
+func DecodeInst(src []byte) (arm64asm.Inst, error) {
+	arm64asmMu.Lock()
+	inst, err := arm64asm.Decode(src)
+	arm64asmMu.Unlock()
+	return inst, err
+}
 
 // ── Branch instructions ───────────────────────────────────────────────
 
@@ -880,7 +895,7 @@ func DstRegsOfInst(raw uint32) []int {
 	// the supported Dart corpus, so it is a suitable ISA validity oracle here.
 	var word [4]byte
 	binary.LittleEndian.PutUint32(word[:], raw)
-	if _, err := arm64asm.Decode(word[:]); err != nil && !isKnownValidWriterOutsideXArch(raw) {
+	if _, err := DecodeInst(word[:]); err != nil && !isKnownValidWriterOutsideXArch(raw) {
 		return nil
 	}
 
