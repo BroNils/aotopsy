@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"aotopsy/internal/cluster"
@@ -16,6 +17,7 @@ type DecompileNativeDeps struct {
 	Libapp               string
 	IsARM64              bool
 	SymbolNames          map[uint64]string
+	SymbolAliases        map[uint64][]string
 	SymbolSizes          map[uint64]uint32
 	PoolDisplay          map[int]string
 	BuildFuncIR          func(cluster.CodeRange) (*decompiler.FuncIR, error)
@@ -47,6 +49,7 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 	codeVA := ctx.CodeVA
 	pl := ctx.Pool
 	symbolNames := ctx.SymbolNames
+	symbolAliases := ctx.SymbolAliases
 	symbolSizes := ctx.SymbolSizes
 
 	symbolLookup := func(va uint64) (string, bool) {
@@ -177,6 +180,7 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		Libapp:                    libapp,
 		IsARM64:                   ctx.IsARM64,
 		SymbolNames:               symbolNames,
+		SymbolAliases:             symbolAliases,
 		SymbolSizes:               symbolSizes,
 		PoolDisplay:               ctx.PoolDisplay,
 		BuildFuncIR:               buildFuncIR,
@@ -191,15 +195,53 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 	}, nil
 }
 
-// FindFunctionsByName searches symbolNames for entries containing substr,
-// printing VA + name + size for each match.
-func FindFunctionsByName(symbolNames map[uint64]string, symbolSizes map[uint64]uint32, substr string) int {
-	hits := 0
+// FindFunctionsByName searches symbolNames and deduplicated symbolAliases for
+// entries containing substr, printing VA + size + canonical name (plus any
+// deduplicated aliases) in ascending VA order for each match.
+func FindFunctionsByName(symbolNames map[uint64]string, symbolAliases map[uint64][]string, symbolSizes map[uint64]uint32, substr string) int {
+	var matchedVAs []uint64
 	for va, name := range symbolNames {
-		if strings.Contains(name, substr) {
-			fmt.Printf("0x%x  size=%d  %s\n", va, symbolSizes[va], name)
-			hits++
+		if strings.Contains(name, substr) || anyAliasContains(symbolAliases[va], substr) {
+			matchedVAs = append(matchedVAs, va)
 		}
 	}
-	return hits
+	sort.Slice(matchedVAs, func(i, j int) bool { return matchedVAs[i] < matchedVAs[j] })
+	for _, va := range matchedVAs {
+		aliases := symbolAliases[va]
+		if len(aliases) == 0 {
+			fmt.Printf("0x%x  size=%d  %s\n", va, symbolSizes[va], symbolNames[va])
+			continue
+		}
+		fmt.Printf("0x%x  size=%d  %s  (also: %s)\n", va, symbolSizes[va], symbolNames[va], formatFindAliases(aliases, substr))
+	}
+	return len(matchedVAs)
+}
+
+func anyAliasContains(aliases []string, substr string) bool {
+	for _, a := range aliases {
+		if strings.Contains(a, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// formatFindAliases places aliases matching substr first and caps long
+// deduplication groups cleanly so the searched name is always visible.
+func formatFindAliases(aliases []string, substr string) string {
+	const maxShow = 8
+	ordered := make([]string, 0, len(aliases))
+	var rest []string
+	for _, a := range aliases {
+		if substr != "" && strings.Contains(a, substr) {
+			ordered = append(ordered, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	ordered = append(ordered, rest...)
+	if len(ordered) <= maxShow {
+		return strings.Join(ordered, ", ")
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(ordered[:maxShow], ", "), len(ordered)-maxShow)
 }

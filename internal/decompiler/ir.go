@@ -485,6 +485,10 @@ type FuncIR struct {
 	// helper calls fold both when inlined and when decompiled standalone.
 	Pre218ContinuationKind string `json:"-"`
 
+	// AlsoNames lists the sorted display names of other functions whose machine
+	// code was deduplicated onto this same VA by Dart's precompiler (F-036).
+	AlsoNames []string `json:"-"`
+
 	// SwitchDispatches maps a dispatch block's ID (ending in IndirectGotoInstr's
 	// indirect branch) to its recovered jump-table metadata: the Smi-tagged index
 	// register, where jump-table address computation starts in that block, and

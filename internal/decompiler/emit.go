@@ -488,6 +488,17 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	if fir.EnclosingFunction != "" {
 		e.lines = append(e.lines, fmt.Sprintf("// closure declared in: %s", fir.EnclosingFunction))
 	}
+	// Deduplicated code owners (F-036): surface other functions sharing this
+	// exact instructions payload right above the signature.
+	if len(fir.AlsoNames) > 0 {
+		const maxDisplayAlso = 12
+		if len(fir.AlsoNames) <= maxDisplayAlso {
+			e.lines = append(e.lines, "// also: "+strings.Join(fir.AlsoNames, ", "))
+		} else {
+			e.lines = append(e.lines, fmt.Sprintf("// also: %s (+%d more)",
+				strings.Join(fir.AlsoNames[:maxDisplayAlso], ", "), len(fir.AlsoNames)-maxDisplayAlso))
+		}
+	}
 	// Most specific modifier wins. async* intentionally also sets IsAsync for
 	// shared state-machine handling, while sync* remains a distinct non-async
 	// generator kind.

@@ -38,6 +38,7 @@ type DecompLoopDeps struct {
 	Ranges               []cluster.CodeRange
 	CodeOff, CodeVA      uint64
 	SymbolNames          map[uint64]string
+	SymbolAliases        map[uint64][]string
 	FilterSubstr         string
 	SkipFuncs            int
 	MaxFuncs             int
@@ -86,34 +87,68 @@ func RunDecompileLoop(d DecompLoopDeps) error {
 		if d.FilterSubstr == "" {
 			return true
 		}
-		return strings.Contains(d.SymbolNames[funcVA], d.FilterSubstr)
+		return strings.Contains(d.SymbolNames[funcVA], d.FilterSubstr) ||
+			anyAliasContains(d.SymbolAliases[funcVA], d.FilterSubstr)
 	}
 
-	totalMatching := 0
-	for _, r := range d.Ranges {
-		if rangeMatchesFilter(r) {
-			totalMatching++
+	var matchedRanges []OwnerRange
+	if d.FilterSubstr == "" {
+		for _, r := range d.Ranges {
+			if !rangeMatchesFilter(r) {
+				continue
+			}
+			owner := ""
+			if r.RefID >= 0 {
+				if ci, ok := d.Pl.CodeNames[r.RefID]; ok && ci.OwnerName != "" {
+					owner = ci.OwnerName
+				}
+			}
+			matchedRanges = append(matchedRanges, OwnerRange{R: r, Owner: owner})
+		}
+	} else {
+		// On Dart <=2.15 multiple CodeRange entries can share one deduplicated
+		// funcVA (ResolveCodeRangesFromTextOffset). Deduplicate by funcVA so
+		// `--all --filter <alias>` emits the shared body once rather than
+		// repeating it across every unrelated owner sharing that payload,
+		// preferring a CodeRange whose own display name matches FilterSubstr.
+		idxByVA := make(map[uint64]int)
+		ownMatchByVA := make(map[uint64]bool)
+		for _, r := range d.Ranges {
+			if !rangeMatchesFilter(r) {
+				continue
+			}
+			funcVA, ok := im.FuncVA(r)
+			if !ok {
+				continue
+			}
+			owner := ""
+			ownMatch := false
+			if r.RefID >= 0 && d.Pl != nil {
+				if ci, ok := d.Pl.CodeNames[r.RefID]; ok {
+					owner = ci.OwnerName
+					if strings.Contains(ci.DisplayName(), d.FilterSubstr) {
+						ownMatch = true
+					}
+				}
+			}
+			if prevIdx, seen := idxByVA[funcVA]; seen {
+				if ownMatch && !ownMatchByVA[funcVA] {
+					matchedRanges[prevIdx] = OwnerRange{R: r, Owner: owner}
+					ownMatchByVA[funcVA] = true
+				}
+				continue
+			}
+			idxByVA[funcVA] = len(matchedRanges)
+			ownMatchByVA[funcVA] = ownMatch
+			matchedRanges = append(matchedRanges, OwnerRange{R: r, Owner: owner})
 		}
 	}
+	totalMatching := len(matchedRanges)
 	if d.SkipFuncs >= totalMatching {
 		cli.Errf("--skip %d >= %d total matching functions -- nothing to do, this shard is past the end\n", d.SkipFuncs, totalMatching)
 		return nil
 	}
-
 	matched := 0
-	var matchedRanges []OwnerRange
-	for _, r := range d.Ranges {
-		if !rangeMatchesFilter(r) {
-			continue
-		}
-		owner := ""
-		if r.RefID >= 0 {
-			if ci, ok := d.Pl.CodeNames[r.RefID]; ok && ci.OwnerName != "" {
-				owner = ci.OwnerName
-			}
-		}
-		matchedRanges = append(matchedRanges, OwnerRange{R: r, Owner: owner})
-	}
 	sort.SliceStable(matchedRanges, func(i, j int) bool {
 		return matchedRanges[i].Owner < matchedRanges[j].Owner
 	})

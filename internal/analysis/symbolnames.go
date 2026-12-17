@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
@@ -18,6 +19,12 @@ type SymbolNameSet struct {
 	// CodeRange: Dart functions, isolate and VM stubs, and discarded-code
 	// functions.
 	Names map[uint64]string
+	// Aliases maps a start VA whose instructions payload was deduplicated across
+	// multiple owners by Dart's precompiler (ProgramVisitor::DedupInstructions /
+	// DedupInstructionsWithSameMetadataVisitor, program_visitor.cc) to the
+	// sorted, deduplicated display names of every OTHER owner besides Names[va].
+	// Sparse: absent for non-deduplicated addresses.
+	Aliases map[uint64][]string
 	// VMForm carries the VM's own spelling for the addresses where it
 	// differs from the display name -- currently type-testing stubs. Not an
 	// output; the symtab differential compares against whichever notation a
@@ -58,10 +65,11 @@ func BuildSymbolNames(
 	isolateData []byte,
 ) (SymbolNameSet, error) {
 	out := SymbolNameSet{
-		Names:  make(map[uint64]string, len(ranges)),
-		VMForm: make(map[uint64]string),
-		Sizes:  make(map[uint64]uint32, len(ranges)),
-		Stubs:  make(map[uint64]bool),
+		Names:   make(map[uint64]string, len(ranges)),
+		Aliases: make(map[uint64][]string),
+		VMForm:  make(map[uint64]string),
+		Sizes:   make(map[uint64]uint32, len(ranges)),
+		Stubs:   make(map[uint64]bool),
 	}
 
 	// Isolate stubs: their Code objects have no owner, so the only place their
@@ -91,28 +99,53 @@ func BuildSymbolNames(
 		}
 	}
 
+	// Track every non-stub owner display name per VA so deduplicated code
+	// payloads surface all owners (F-036) while keeping out.Names[va] unchanged.
+	candidates := make(map[uint64][]string)
+	pcOffByVA := make(map[uint64]uint32, len(ranges))
+	qualifiedByVA := make(map[uint64]bool, len(ranges))
+	realStubs := make(map[uint64]bool)
+	codeRefToVA := make(map[int]uint64, len(ranges))
+	addCandidate := func(va uint64, name string) {
+		if name == "" {
+			return
+		}
+		candidates[va] = append(candidates[va], name)
+	}
+
 	for _, r := range ranges {
 		va, ok := image.FuncVA(r)
 		if !ok {
 			continue
 		}
+		pcOffByVA[va] = r.PCOffset
 		out.Sizes[va] = r.Size
 		if r.RefID < 0 {
 			out.Names[va] = fmt.Sprintf("stub_%x", r.PCOffset)
 			out.Stubs[va] = true
+			qualifiedByVA[va] = false
 			continue
 		}
+		codeRefToVA[r.RefID] = va
 		if n, ok := rootStubs[r.RefID]; ok {
 			out.Names[va] = n
 			out.Stubs[va] = true
+			realStubs[va] = true
+			qualifiedByVA[va] = false
 			continue
 		}
 		if n, ok := isoStubs[r.RefID]; ok {
 			out.Names[va] = n
 			out.Stubs[va] = true
+			realStubs[va] = true
+			qualifiedByVA[va] = false
 			continue
 		}
 		out.Names[va] = naming.QualifiedCodeName(r.RefID, pl, r.PCOffset)
+		qualifiedByVA[va] = true
+		if ci, ok := pl.CodeNames[r.RefID]; ok {
+			addCandidate(va, ci.DisplayName())
+		}
 		if owner, ok := ttsOwnerByCodeRef[r.RefID]; ok {
 			if vm := pl.TypeTestingStubSDKNames[owner]; vm != "" {
 				out.VMForm[va] = vm
@@ -123,6 +156,8 @@ func BuildSymbolNames(
 	for _, s := range vmStubs {
 		out.Names[s.VA] = s.Name
 		out.Stubs[s.VA] = true
+		realStubs[s.VA] = true
+		qualifiedByVA[s.VA] = false
 	}
 	// The isolate stubs whose ObjectStore field is past to_snapshot(): a Code
 	// with no owner, not named above, whose instructions are a VM stub's.
@@ -137,14 +172,88 @@ func BuildSymbolNames(
 		if name, ok := naming.VMStubByCode(code, vmStubs, arm64); ok {
 			out.Names[va] = name
 			out.Stubs[va] = true
+			realStubs[va] = true
+			qualifiedByVA[va] = false
 		}
 	}
 	for va, name := range naming.BuildDiscardedFunctionSymbols(
 		clResult.Named, info.Version.CIDs, table, pl,
 		image.CodeVA, image.CodeOff, info.Version.CodeIndexOneBased) {
 		out.Names[va] = name
+		qualifiedByVA[va] = false
 	}
+
+	// Collect every Function -> VA mapping (both discarded and non-discarded)
+	// so functions deduplicated onto one canonical Code object
+	// (DedupInstructionsWithSameMetadataVisitor) or onto shared InstructionsTable
+	// PCOffsets are all preserved as aliases.
+	if ct := info.Version.CIDs; ct != nil && pl != nil {
+		for i := range clResult.Named {
+			no := &clResult.Named[i]
+			if no.CID != ct.Function || no.CodeIndex <= 0 {
+				continue
+			}
+			var (
+				va    uint64
+				pcOff uint32
+				ok    bool
+			)
+			if info.Version.CodeIndexOneBased {
+				if table == nil {
+					continue
+				}
+				idx := no.CodeIndex - 1
+				if idx < 0 || idx >= len(table.Entries) {
+					continue
+				}
+				pcOff = table.Entries[idx].PCOffset
+				va, ok = image.VAAt(pcOff)
+			} else {
+				va, ok = codeRefToVA[no.CodeIndex]
+				if ok {
+					pcOff = pcOffByVA[va]
+				}
+			}
+			if !ok {
+				continue
+			}
+			if _, hasOff := pcOffByVA[va]; !hasOff {
+				pcOffByVA[va] = pcOff
+			}
+			addCandidate(va, pl.FunctionDisplayNameOf(no))
+		}
+	}
+
 	registerWriteBarrierWrapperEntries(&out, vmStubs, info.Version.DartVersion, arm64)
+
+	for va, names := range candidates {
+		if realStubs[va] {
+			continue
+		}
+		canonical := out.Names[va]
+		if canonical == "" {
+			continue
+		}
+		canonicalBase := canonical
+		if qualifiedByVA[va] {
+			if pcOff, ok := pcOffByVA[va]; ok {
+				canonicalBase = strings.TrimSuffix(canonical, fmt.Sprintf("_%x", pcOff))
+			}
+		}
+		seen := make(map[string]bool, len(names))
+		var aliases []string
+		for _, n := range names {
+			if n == canonical || n == canonicalBase || seen[n] {
+				continue
+			}
+			seen[n] = true
+			aliases = append(aliases, n)
+		}
+		if len(aliases) > 0 {
+			sort.Strings(aliases)
+			out.Aliases[va] = aliases
+		}
+	}
 	return out, nil
 }
 

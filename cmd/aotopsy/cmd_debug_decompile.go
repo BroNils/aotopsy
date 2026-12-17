@@ -98,7 +98,7 @@ func cmdDecompileNative(args []string) error {
 	defer func() { _ = deps.Ctx.Close() }()
 
 	if *findSubstr != "" {
-		hits := analysis.FindFunctionsByName(deps.SymbolNames, deps.SymbolSizes, *findSubstr)
+		hits := analysis.FindFunctionsByName(deps.SymbolNames, deps.SymbolAliases, deps.SymbolSizes, *findSubstr)
 		cli.Errf("%d match(es) for %q among %d functions\n", hits, *findSubstr, len(deps.SymbolNames))
 		return nil
 	}
@@ -205,6 +205,7 @@ func cmdDecompileNative(args []string) error {
 			CodeOff:              deps.Ctx.CodeOff,
 			CodeVA:               deps.Ctx.CodeVA,
 			SymbolNames:          deps.SymbolNames,
+			SymbolAliases:        deps.SymbolAliases,
 			FilterSubstr:         *filterSubstr,
 			SkipFuncs:            *skipFuncs,
 			MaxFuncs:             *maxFuncs,

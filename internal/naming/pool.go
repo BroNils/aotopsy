@@ -590,14 +590,14 @@ func (l *PoolLookups) FunctionDisplayName(ref int) string {
 	if !ok || no == nil || no.CID != l.CT.Function {
 		return ""
 	}
-	return l.functionDisplayName(no)
+	return l.FunctionDisplayNameOf(no)
 }
 
-// functionDisplayName resolves an already-identified app Function without
+// FunctionDisplayNameOf resolves an already-identified app Function without
 // requiring that the caller re-find it in RefToNamed. This is needed for
-// discarded Functions, whose NamedObject is already the authoritative object
-// being traversed.
-func (l *PoolLookups) functionDisplayName(no *cluster.NamedObject) string {
+// discarded and deduplicated Functions, whose NamedObject is already the
+// authoritative object being traversed.
+func (l *PoolLookups) FunctionDisplayNameOf(no *cluster.NamedObject) string {
 	if l == nil || l.CT == nil || no == nil || no.CID != l.CT.Function {
 		return ""
 	}

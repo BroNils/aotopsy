@@ -245,7 +245,7 @@ func BuildDiscardedFunctionSymbols(named []cluster.NamedObject, ct *snapshot.CID
 		if idx < 0 || idx >= firstEntryWithCode || idx >= len(table.Entries) {
 			continue // not a discarded entry (or out of range) -- already handled by the normal Code cluster path
 		}
-		name := pl.functionDisplayName(no)
+		name := pl.FunctionDisplayNameOf(no)
 		if name == "" {
 			continue
 		}

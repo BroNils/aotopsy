@@ -61,8 +61,11 @@ type AnalysisContext struct {
 	// SymbolNames/SymbolSizes map a function's start VA to its
 	// resolved display name / byte size, covering every CodeRange
 	// (Dart functions, discarded-code functions, VM/isolate stubs).
-	SymbolNames map[uint64]string
-	SymbolSizes map[uint64]uint32
+	// SymbolAliases maps a deduplicated start VA to every OTHER owner's
+	// display name (F-036).
+	SymbolNames   map[uint64]string
+	SymbolAliases map[uint64][]string
+	SymbolSizes   map[uint64]uint32
 	// StubVAs marks the entries of VM and isolate stubs (SymbolNameSet.Stubs).
 	StubVAs map[uint64]bool
 	// EntryOffsets maps a function's payload start to the offset of its entry
@@ -218,6 +221,7 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 		CodeVA:            sc.CodeVA,
 		CodeOff:           sc.CodeOff,
 		SymbolNames:       syms.Names,
+		SymbolAliases:     syms.Aliases,
 		SymbolNamesVMForm: syms.VMForm,
 		SymbolSizes:       syms.Sizes,
 		StubVAs:           syms.Stubs,
@@ -756,12 +760,22 @@ func (c *AnalysisContext) buildAccessorFieldNames() {
 		}
 		art := decompiler.EmitPseudocode(fir, symLk, poolLk)
 		// Require EXACTLY ONE distinct instance-field displacement in the
-		// accessor body (excluding THR.* / THR.field_table_values.fNNN).
-		cleaned := thrFieldRe.ReplaceAllString(art.Source, "")
+		// accessor body (excluding comments such as `// also: ...` and
+		// THR.* / THR.field_table_values.fNNN).
 		distinct := map[int64]bool{}
-		for _, m := range fieldDispRe.FindAllStringSubmatch(cleaned, -1) {
-			if d, err := strconv.ParseInt(m[1], 10, 64); err == nil {
-				distinct[d] = true
+		for _, line := range strings.Split(art.Source, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "//") {
+				continue
+			}
+			if idx := strings.Index(trimmed, "//"); idx >= 0 {
+				trimmed = trimmed[:idx]
+			}
+			cleaned := thrFieldRe.ReplaceAllString(trimmed, "")
+			for _, m := range fieldDispRe.FindAllStringSubmatch(cleaned, -1) {
+				if d, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+					distinct[d] = true
+				}
 			}
 		}
 		if len(distinct) != 1 {
@@ -913,6 +927,9 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont bool)
 	// these).
 	if err := c.ensureDecompileMaps(); err != nil {
 		return nil, err
+	}
+	if aliases := c.SymbolAliases[payloadVA]; len(aliases) > 0 {
+		fir.AlsoNames = aliases
 	}
 
 	if c.Enrichment == nil {
