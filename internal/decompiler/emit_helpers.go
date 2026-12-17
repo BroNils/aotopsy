@@ -79,6 +79,8 @@ func (e *emitter) appendHelperFunctions() {
 			// extracted code keeps fixpoint live-in seeding and its join
 			// variables; which variables a helper uses is its own.
 			loopHeaders:     e.loopHeaders,
+			lcfg:            e.lcfg,
+			loopTree:        e.loopTree,
 			blockEntryState: e.blockEntryState,
 			joinPhis:        e.joinPhis,
 			idioms:          e.idioms,
@@ -157,6 +159,7 @@ func (e *emitter) appendHelperFunctions() {
 		e.stats.IndirectCalls += sub.stats.IndirectCalls
 		e.stats.NonLastBranch += sub.stats.NonLastBranch
 		e.stats.OrphanBlocks += sub.stats.OrphanBlocks
+		e.duplicatedReturns += sub.duplicatedReturns
 	}
 
 	// Replace `return _block_N();` calls with the inlined body where the
@@ -195,73 +198,6 @@ func (e *emitter) appendHelperFunctions() {
 		}
 		e.lines = out
 	}
-}
-
-// extractLoopCondition tries to recover the loop condition from a loop
-// header block's branch instruction. Returns "" if the condition cannot
-// be recovered (falls back to `while (true)`).
-//
-// Pattern: loop header block ends with a conditional branch where:
-//   - taken (T) successor is NOT a back-edge (continues into loop body)
-//   - fall-through (F) successor exits the loop (not a back-edge)
-//
-// If the taken branch continues the loop, the condition is used as-is.
-// If the taken branch EXITS the loop (taken is back-edge or exit), the
-// condition is inverted (negated) so `while (!cond)` becomes `while (cond)`.
-//
-// Stack overflow checks (CMP SP, THR.stack_limit) are skipped — they are
-// not real loop conditions.
-func (e *emitter) extractLoopCondition(id int) string {
-	if id < 0 || id >= len(e.fir.Blocks) {
-		return ""
-	}
-	blk := &e.fir.Blocks[id]
-	if len(blk.Instrs) == 0 {
-		return ""
-	}
-	lastInst := blk.Instrs[len(blk.Instrs)-1]
-	if lastInst.Op != OpBranch {
-		return ""
-	}
-	if _, isIdiom := e.idioms[id]; isIdiom {
-		return ""
-	}
-	// Build the condition expression
-	c, ok := e.buildCondition(lastInst)
-	if !ok || c.Pos == "" {
-		return ""
-	}
-	// Skip stack overflow checks — they are not real loop conditions.
-	if sdk.IsStackOverflowCond(c.Pos) {
-		return ""
-	}
-
-	// Determine which successor continues the loop vs exits.
-	// If taken (T) continues into loop body (not a back-edge), cond is as-is.
-	// If taken (T) exits (back-edge or exit block), invert cond.
-	takenID := -1
-	for _, s := range blk.Succs {
-		if s.Cond == "T" {
-			takenID = s.BlockID
-		}
-	}
-
-	// Check if taken successor is a back-edge (exits loop by branching back).
-	// Dominance, not address order: a backward JUMP is not a back EDGE, and
-	// treating the two as the same inverted loop conditions on the strength of
-	// a stack-overflow slow path. See dom.go.
-	takenIsBackEdge := dominates(e.idom, takenID, blk.ID)
-
-	if takenIsBackEdge {
-		// Taken = back-edge (exit loop), fall-through = continue: the loop
-		// runs while the branch is NOT taken. Condition.Neg is that exact
-		// negation, built from the flags (cond.go) rather than by flipping an
-		// operator in the text, which is wrong for floating-point compares.
-		return c.Neg
-	}
-
-	// Taken = continue loop (forward edge). Condition is as-is.
-	return c.Pos
 }
 
 func isAllDigits(s string) bool {

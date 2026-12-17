@@ -51,6 +51,9 @@ type Artifact struct {
 	// into `await` / `yield` / `yield*` / `throw`, so raw OpReturn counts no
 	// longer equal emitted `return` statement counts.
 	Pre218Linearized bool `json:"-"`
+	// DuplicatedReturns counts intentional tiny tail-return duplications performed
+	// by the CFG structurer to avoid `goto` jumps to shared return epilogues.
+	DuplicatedReturns int `json:"-"`
 }
 
 type CFGEdge struct {
@@ -59,26 +62,15 @@ type CFGEdge struct {
 }
 
 const (
-	maxDepth = 20 // Fase 7: increased from 12 to reach loop headers in deep CFGs
-	// Re-emission cap. Lowered from 24: coverage is set by each block's FIRST
-	// emission (unaffected here), so anything above this only DUPLICATES already-
-	// emitted code. On dense 100+ block state machines (chunked-JSON parser) the
-	// old cap re-inlined blocks up to ~42x, inflating both line count and the
-	// raw-register census by the same factor. At 4, average CFG coverage is
-	// unchanged (verified 87.9% on dart-3.9.2-gt-arm64, identical to 24) while
-	// emitted lines and duplicated raw-register leaks drop ~60-68%.
-	maxVisitCount = 4
+	maxDepth = 64
+	// Single-visit emission: the post-dominator structurer emits every join
+	// block once after its owning construct closes rather than combinatorially
+	// re-inlining subtrees across reaching paths.
+	maxVisitCount = 1
 	maxHelpers    = 64
 	// maxStepsPerEmitter caps total emitBlock invocations for one
 	// emitter instance (the main function body, or one helper
-	// sub-emitter) -- a hard backstop against combinatorial blowup.
-	// maxDepth/maxVisitCount bound any SINGLE recursive path, but a
-	// pathological CFG with many blocks each independently reachable
-	// via many different paths can still multiply out to an enormous
-	// total amount of work across a whole function; found necessary
-	// after this exact command crashed the host running unbounded
-	// against a real full Flutter framework build (not just a
-	// hypothetical -- a genuine incident during this porting session).
+	// sub-emitter) -- a hard backstop against runaway walks.
 	// Configurable via --max-steps flag (0 = use default).
 	defaultMaxStepsPerEmitter = 20000
 )
@@ -142,11 +134,14 @@ type emitter struct {
 	steps       int
 	budgetHit   bool
 	stats       Stats
-	loopHeaders map[int]bool // Fase 7 TASK 2: blocks that are loop entry points
-	// idom is the dominator tree, computed once per function. Every question
-	// of the form "is this edge a back edge?" goes through it -- see dom.go
-	// for why block addresses cannot answer that.
-	idom []int
+	loopHeaders map[int]bool
+	// lcfg and loopTree drive post-dominator stop-boundary and natural-loop structuring.
+	lcfg              *logicalCFG
+	loopTree          *LoopTree
+	stopStack         []*stopFrame
+	loopStack         []*activeLoop
+	switchDepth       int
+	duplicatedReturns int
 
 	// blockTryRegion maps a block ID to its innermost try index (key into tryInfos).
 	blockTryRegion map[int]int
@@ -177,14 +172,6 @@ type emitter struct {
 
 	// emittedAnywhere records every block already written out by this
 	// emitter OR by any helper sub-emitter, and is SHARED with them.
-	//
-	// visits is deliberately not shared: it drives canInline's recursion
-	// budget, which is per-emitter. This map answers a different question
-	// -- "is this block's text already somewhere in the output?" -- and
-	// that question is global, because a `goto block_N;` refers to a label
-	// wherever it was emitted. Without it every helper re-walked its whole
-	// subtree from a fresh visit map and re-emitted join blocks the main
-	// body had already shown.
 	emittedAnywhere map[int]bool
 	// elidedSlowPaths holds the successor blocks of stack-overflow and
 	// write-barrier checks that the emitter deliberately drops (runtime/GC
@@ -297,8 +284,7 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	}
 
 	// Fase 7 TASK 2: identify loop headers (blocks targeted by back-edges).
-	e.idom = dominators(fir)
-	e.loopHeaders = identifyLoopHeaders(fir, e.idom)
+	e.loopHeaders = identifyLoopHeaders(fir, dominators(fir))
 	if len(fir.InlineFrames) > 0 {
 		e.inlineMarked = make(map[uint64]bool, len(fir.InlineFrames))
 	}
@@ -439,6 +425,19 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		e.tryOpened = make(map[int]bool, len(e.tryInfos))
 		e.handlerBlocks = make(map[int]bool)
 	}
+	var handlerRoots []int
+	var handlerEntrySet map[int]bool
+	for _, ti := range e.tryInfos {
+		if ti != nil && ti.HandlerBlockID >= 0 {
+			handlerRoots = append(handlerRoots, ti.HandlerBlockID)
+			if handlerEntrySet == nil {
+				handlerEntrySet = make(map[int]bool)
+			}
+			handlerEntrySet[ti.HandlerBlockID] = true
+		}
+	}
+	e.lcfg = buildLogicalCFG(fir, e.idioms, e.isRuntimeSlowPathBlock, handlerRoots)
+	e.loopTree = buildLoopTree(e.lcfg, e.blockTryIndex, handlerEntrySet)
 	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, e.idiomSkip)
 	entryStates, fixpointConverged := runFixpoint(fir, e.symbols, pool, e.state.Regs, e.joinPhis, e.idioms)
 	if fixpointConverged {
@@ -670,6 +669,7 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 
 	e.appendHelperFunctions() // appends sibling "_block_N()" top-level functions, if any
 
+	e.lines = stripRedundantFallthroughGotos(e.lines)
 	source := strings.Join(e.lines, "\n")
 	source = dropUnusedLabels(source, e.orphanBlocks)
 	// Structural compaction, dataflow and expression cleanup all run inside
@@ -678,15 +678,9 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// over the text here (constant folding, negated comparisons, wrapped
 	// member access, outer parens).
 	source = compactLines(source, fir.Pre218ContinuationKind, fir.CompressedPointers)
-	// Hoist long, repeated string literals to function-local consts. The
-	// control-flow walk re-emits blocks, so a compiler-generated character table
-	// can appear dozens of times in one function; naming it once is a large, safe
-	// size reduction (constants have no CSE-invariance hazard).
+	// Hoist long, repeated string literals to function-local consts.
 	source = hoistStringLiterals(source)
 	source = localTypeInference(source, effectiveParamTypes, fir.LocalTypeHints)
-	// For-loop recovery, guard merging and null-check annotation now run
-	// inside compactLines, on the statement tree -- see stmt_loops.go, which
-	// records what each of them used to get wrong as a text pass.
 	source = applyNamingPass(source, fir)
 
 	visited := make(map[int]bool, len(e.visits))
@@ -714,12 +708,13 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	})
 
 	art := Artifact{
-		FunctionName:     fir.Name,
-		Source:           source,
-		Stats:            e.stats,
-		VisitedBlocks:    visited,
-		EmittedEdges:     emittedEdges,
-		Pre218Linearized: fir.Pre218ContinuationKind != "",
+		FunctionName:      fir.Name,
+		Source:            source,
+		Stats:             e.stats,
+		VisitedBlocks:     visited,
+		EmittedEdges:      emittedEdges,
+		Pre218Linearized:  fir.Pre218ContinuationKind != "",
+		DuplicatedReturns: e.duplicatedReturns,
 	}
 	if fir.Pre218ContinuationIR != nil {
 		art = inlinePre218Continuation(fir, art, symbols, pool)
@@ -835,8 +830,3 @@ func (e *emitter) emit(indent int, format string, args ...interface{}) {
 		e.lines = append(e.lines, pad+l)
 	}
 }
-
-// identifyLoopHeaders finds blocks that are targets of back-edges (loops).
-// Fase 7 TASK 2: used to wrap loop bodies in `while (true) { ... }`.
-// Uses address-based heuristic: a back-edge is a successor whose StartVA
-// is <= the current block's StartVA (backward branch in the code layout).

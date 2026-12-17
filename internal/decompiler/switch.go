@@ -251,7 +251,7 @@ type switchCaseGroup struct {
 // Each case arm receives a fresh clone of e.state so case bodies never inherit
 // stale temporaries or register values from earlier cases; defaultBlock receives
 // defaultState when provided (the state before jump-table setup/BoxInt64).
-func (e *emitter) emitJumpTableSwitch(blk *Block, sw *SwitchDispatch, ins Instr, indent, depth int, defaultBlock int, defaultState *LiftState, scrutineeOverride string, biasOverride *int64) {
+func (e *emitter) emitJumpTableSwitch(rootBlockID int, blk *Block, sw *SwitchDispatch, ins Instr, indent, depth int, defaultBlock int, defaultState *LiftState, scrutineeOverride string, biasOverride *int64) {
 	scrutinee := scrutineeOverride
 	var bias int64
 	if scrutinee == "" {
@@ -289,20 +289,44 @@ func (e *emitter) emitJumpTableSwitch(blk *Block, sw *SwitchDispatch, ins Instr,
 		}
 	}
 
+	targets := make([]int, 0, len(groups)+1)
+	for _, g := range groups {
+		if g.blockID >= 0 {
+			targets = append(targets, g.blockID)
+		}
+	}
+	if defaultBlock >= 0 {
+		targets = append(targets, defaultBlock)
+	}
+	topStop := e.topStopTarget()
+	merge := -1
+	if e.lcfg != nil {
+		merge = e.lcfg.findSwitchMerge(rootBlockID, targets, topStop, func(m int) bool {
+			return e.allowedMergeBlock(rootBlockID, m)
+		})
+	}
+	ownMerge := merge >= 0 && merge != topStop
+	frame := e.pushStop(merge) // barrier (-1) if no merge
+	e.switchDepth++
+
 	baseState := e.state.Clone()
 	e.emit(indent, "switch (%s) {", scrutinee)
 	for _, g := range groups {
 		for _, val := range g.values {
 			e.emit(indent+1, "case %d:", val)
 		}
+		armStart := len(e.lines)
 		if g.blockID >= 0 && g.blockID < len(e.fir.Blocks) {
 			e.state = baseState.Clone()
+			e.state.AttachSpillSink(e.spillSeq)
 			e.recordEmittedEdge(blk.ID, g.blockID)
 			e.emitSuccessorOpt(g.blockID, indent+2, depth, false)
 		} else {
 			e.emit(indent+2, "// case target block %d not recovered", g.blockID)
 		}
-		e.emit(indent+2, "break;")
+		if !lastLineTerminatesCase(e.lines[armStart:]) {
+			e.emit(indent+2, "break;")
+		}
 	}
 	if sawHoleToDefault {
 		e.recordEmittedEdge(blk.ID, defaultBlock)
@@ -314,12 +338,40 @@ func (e *emitter) emitJumpTableSwitch(blk *Block, sw *SwitchDispatch, ins Instr,
 		} else {
 			e.state = baseState.Clone()
 		}
+		e.state.AttachSpillSink(e.spillSeq)
 		e.emitSuccessorOpt(defaultBlock, indent+2, depth, false)
 	} else {
 		e.emit(indent+2, "// unreachable")
 	}
 	e.emit(indent, "}")
+	e.switchDepth--
+	e.popStop()
+	if ownMerge {
+		e.emitOwnedMerge(merge, frame, indent, depth)
+		return
+	}
+	if merge >= 0 && merge == topStop && frame.reached {
+		if outer := e.topStop(); outer != nil {
+			mergeLiftStateInto(&outer.state, frame.state)
+			outer.reached = true
+		}
+	}
 	e.state = baseState
+}
+
+func lastLineTerminatesCase(armLines []string) bool {
+	for i := len(armLines) - 1; i >= 0; i-- {
+		t := strings.TrimSpace(armLines[i])
+		if t == "" || strings.HasPrefix(t, "//") {
+			continue
+		}
+		return strings.HasPrefix(t, "return ") || t == "return;" ||
+			strings.HasPrefix(t, "throw ") ||
+			strings.HasPrefix(t, "goto ") ||
+			strings.HasPrefix(t, "break") ||
+			strings.HasPrefix(t, "continue")
+	}
+	return false
 }
 
 // intDomain represents the set of integer values reaching a decision-tree node:
@@ -985,7 +1037,7 @@ func (e *emitter) tryEmitComparisonSwitch(blk *Block, ins Instr, indent, depth i
 		saved := e.state
 		e.state = jtState
 		bias := jtBias
-		e.emitJumpTableSwitch(jtBlock, jtSwitch, jtBlock.Instrs[len(jtBlock.Instrs)-1], indent, depth, defaultBlock, defaultState, scrutinee, &bias)
+		e.emitJumpTableSwitch(blk.ID, jtBlock, jtSwitch, jtBlock.Instrs[len(jtBlock.Instrs)-1], indent, depth, defaultBlock, defaultState, scrutinee, &bias)
 		e.state = saved
 		return true
 	}
@@ -1038,17 +1090,40 @@ func (e *emitter) tryEmitComparisonSwitch(blk *Block, ins Instr, indent, depth i
 		}
 	}
 
+	targets := make([]int, 0, len(groups)+1)
+	for _, g := range groups {
+		if g.blockID >= 0 {
+			targets = append(targets, g.blockID)
+		}
+	}
+	if defaultBlock >= 0 {
+		targets = append(targets, defaultBlock)
+	}
+	topStop := e.topStopTarget()
+	merge := -1
+	if e.lcfg != nil {
+		merge = e.lcfg.findSwitchMerge(blk.ID, targets, topStop, func(m int) bool {
+			return e.allowedMergeBlock(blk.ID, m)
+		})
+	}
+	ownMerge := merge >= 0 && merge != topStop
+	frame := e.pushStop(merge)
+	e.switchDepth++
+
 	baseState := e.state.Clone()
 	e.emit(indent, "switch (%s) {", scrutinee)
 	for i, g := range groups {
 		for _, v := range g.values {
 			e.emit(indent+1, "case %d:", v)
 		}
+		armStart := len(e.lines)
 		armState := groupState[i].Clone()
 		armState.AttachSpillSink(e.spillSeq)
 		e.state = armState
 		e.emitSuccessorOpt(g.blockID, indent+2, depth, false)
-		e.emit(indent+2, "break;")
+		if !lastLineTerminatesCase(e.lines[armStart:]) {
+			e.emit(indent+2, "break;")
+		}
 	}
 	if defaultBlock >= 0 && defaultBlock < len(e.fir.Blocks) {
 		e.emit(indent+1, "default:")
@@ -1062,6 +1137,18 @@ func (e *emitter) tryEmitComparisonSwitch(blk *Block, ins Instr, indent, depth i
 		e.emitSuccessorOpt(defaultBlock, indent+2, depth, false)
 	}
 	e.emit(indent, "}")
+	e.switchDepth--
+	e.popStop()
+	if ownMerge {
+		e.emitOwnedMerge(merge, frame, indent, depth)
+		return true
+	}
+	if merge >= 0 && merge == topStop && frame.reached {
+		if outer := e.topStop(); outer != nil {
+			mergeLiftStateInto(&outer.state, frame.state)
+			outer.reached = true
+		}
+	}
 	e.state = baseState
 	return true
 }

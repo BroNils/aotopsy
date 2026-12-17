@@ -177,8 +177,9 @@ func VerifyCFG(fir *FuncIR, artifact Artifact) CFGVerification {
 		v.MatchedReturns = v.TotalReturns
 		v.MismatchedReturns = 0
 	} else {
-		v.MatchedReturns = min(v.TotalReturns, pseudocodeReturns)
-		v.MismatchedReturns = abs(v.TotalReturns - pseudocodeReturns)
+		expectedReturns := v.TotalReturns + artifact.DuplicatedReturns
+		v.MatchedReturns = min(expectedReturns, pseudocodeReturns)
+		v.MismatchedReturns = abs(expectedReturns - pseudocodeReturns)
 	}
 
 	return v

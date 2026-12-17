@@ -151,11 +151,29 @@ func (e *emitter) emitBlock(id, indent, depth int) {
 		return
 	}
 
-	// Fase 7 TASK 2: loop header while(true) wrapping is handled in
-	// emitSuccessor, not here, to ensure the wrapper is emitted at the
-	// point where the loop is entered (not where the header block is
-	// first reached during CFG walk).
+	// Real try/catch structuring (trycatch.go): when a loop header is also the
+	// first block of an unopened try, wrap the try outside the loop if the entire
+	// loop body is inside that try, or wrap the loop outside the try otherwise.
+	if tidx, ok := e.blockTryRegion[id]; ok && e.curTryRegion != tidx+1 {
+		if lp := e.loopTree.LoopAtHeader(id); lp != nil && !e.isLoopActive(id) && !e.allInTry(lp.Body, tidx) {
+			e.emitStructuredLoop(lp, indent, depth)
+			return
+		}
+		e.emitTryStructured(id, tidx, indent, depth)
+		return
+	}
 
+	// Natural loop header: structure as `while (cond)`, `do { ... } while (cond);`,
+	// or `while (true)` and emit PrimaryExit linearly after the loop closes.
+	if lp := e.loopTree.LoopAtHeader(id); lp != nil && !e.isLoopActive(id) {
+		e.emitStructuredLoop(lp, indent, depth)
+		return
+	}
+
+	e.enterAndEmitBlockBody(id, indent, depth)
+}
+
+func (e *emitter) enterAndEmitBlockBody(id, indent, depth int) {
 	e.active[id] = true
 	e.visits[id]++
 	prevBlock := e.currentBlock
@@ -163,29 +181,13 @@ func (e *emitter) emitBlock(id, indent, depth int) {
 	defer delete(e.active, id)
 	defer func() { e.currentBlock = prevBlock }()
 
-	// Real try/catch structuring (trycatch.go): handles nested tries from
-	// outermost to innermost and emits seeded, typed `on T` catch clauses.
-	if tidx, ok := e.blockTryRegion[id]; ok && e.curTryRegion != tidx+1 {
-		e.emitTryStructured(id, tidx, indent, depth)
-		return
-	}
-
 	e.emitBlockBody(id, indent, depth)
 }
 
 // emitBlockBody emits one block's instructions and follows its fallthrough
-// successor. Split out of emitBlock so the try/catch wrapper there can emit the
-// same body at a deeper indent without re-running emitBlock's recursion guards
-// (which have already fired for this block).
+// successor.
 func (e *emitter) emitBlockBody(id, indent, depth int) {
 	blk := &e.fir.Blocks[id]
-	// A3: Emit a label for every block, then drop the unreferenced ones in a
-	// post-pass (dropUnusedLabels). Deciding here from Preds alone was wrong:
-	// a single-predecessor block still gets `goto block_N;` when it was
-	// already visited, and the label it needed was never emitted -- a
-	// dangling goto.
-	// A new block starts with no outgoing-argument slots written (they are
-	// consumed within the block that stores them, see outargs.go).
 	e.blockLineStart = len(e.lines)
 	e.state.OutSlots = nil
 	e.state.Pushed = nil
@@ -197,8 +199,8 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 	e.annotateInlineFrames(blk.StartVA, indent)
 	// A join reads its variables, whichever edge it was entered by (phi.go).
 	e.enterJoinBlock(id)
-	// Reaching-definition fixpoint: fill live-in registers the recursive walk
-	// left unknown but a value-flow fixpoint proves consistent (see ssa.go).
+	// Reaching-definition fixpoint: fill live-in registers the walk left
+	// unknown but value-flow fixpoint proves consistent (see ssa.go).
 	e.seedFromFixpoint(id)
 	swStart := switchMachineryStart(e.fir, blk)
 	for i, ins := range blk.Instrs {
@@ -206,12 +208,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 		if !isLast && i >= swStart {
 			continue
 		}
-		// RegClass invariant: drop the tracked class of any register this
-		// instruction overwrites BEFORE lifting it, so a stale type can never
-		// survive a redefinition (see LiftState.RegClass).
 		e.state.clearWrittenRegClasses(e.fir, ins)
-		// The CallSiteData in IC_DATA_REG is only meaningful until the register
-		// is overwritten (the instruction that loads it sets it again below).
 		if e.state.ICSite != nil && instrWritesReg(ins, e.fir.ICDataReg) {
 			e.state.ICSite = nil
 		}
@@ -239,11 +236,8 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 			}
 		case OpBranch:
 			if isLast {
-				e.emitBranch(blk, ins, indent, depth)
+				e.emitStructuredBranch(blk, ins, indent, depth)
 			} else {
-				// A3: Non-last branch — emit real if/else when possible.
-				// If the taken successor has only this block as predecessor,
-				// inline its body. Otherwise fall back to goto.
 				c, ok := e.buildCondition(ins)
 				cond := c.Pos
 				if !ok {
@@ -261,32 +255,20 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 						fallID = s.BlockID
 					}
 				}
-				// No side swap here: the `if (cond) { goto taken; }` fallback
-				// leaves the not-taken path as the code that follows, so the
-				// exact taken condition (with its NaN term) is printed as is.
-				// Check if taken successor can be inlined (only 1 pred = this block, not yet visited,
-				// and inside the current try/catch scope).
 				canInlineTaken := takenID >= 0 && takenID < len(e.fir.Blocks) &&
 					len(e.fir.Blocks[takenID].Preds) == 1 && e.visits[takenID] == 0 && e.inCurrentTryCatchScope(takenID)
 				canInlineFall := fallID >= 0 && fallID < len(e.fir.Blocks) &&
 					len(e.fir.Blocks[fallID].Preds) == 1 && e.visits[fallID] == 0 && e.inCurrentTryCatchScope(fallID)
-				// The conditional itself represents both CFG transitions. Record
-				// them from the actual parent before entering either child; child
-				// emission then owns any edges it follows from there.
 				e.recordEmittedEdge(blk.ID, takenID)
 				e.recordEmittedEdge(blk.ID, fallID)
 
-				// Both inline targets have this block as their only predecessor,
-				// so they are never joins; the gotos carry their edge's moves.
 				if canInlineTaken && canInlineFall {
-					// Both branches can be inlined — emit real if/else
 					e.emit(indent, "if (%s) {", cond)
 					e.emitBlock(takenID, indent+1, depth+1)
 					e.emit(indent, "} else {")
 					e.emitBlock(fallID, indent+1, depth+1)
 					e.emit(indent, "}")
 				} else if canInlineTaken {
-					// Only taken branch can be inlined
 					e.emit(indent, "if (%s) {", cond)
 					e.emitBlock(takenID, indent+1, depth+1)
 					e.emit(indent, "}")
@@ -296,7 +278,6 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 						e.emit(indent, "goto block_%d;", fallID)
 					}
 				} else if takenID >= 0 {
-					// Fall back to goto
 					e.emit(indent, "if (%s) {", cond)
 					e.noteScopeExit(takenID, e.state)
 					e.emitEdgeMoves(takenID, indent+1)
@@ -311,10 +292,6 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 			if isLast {
 				e.emitJump(blk, ins, indent, depth)
 			} else {
-				// Non-last jump: emit a real goto. Targets are block IDs --
-				// the VA must be mapped through BlockByVA first. Emitting
-				// `goto block_<hex VA>;` (as this did) named a label that
-				// never exists, since labels are `block_<block ID>`.
 				if va, okVA := parseHexVA(ins.Target); okVA {
 					if bid, okB := e.fir.BlockByVA(va); okB {
 						e.emitEdgeMoves(bid, indent)
@@ -334,20 +311,14 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 			line, ok := ApplyOther(e.fir, e.state, ins)
 			e.dropRestoredPushes()
 			e.applyPairedPoolLoad(ins)
-			// Declarations first: `line` may read a name that was just spilled.
 			e.drainSpills(indent)
 			if ok && !sdk.IsWriteBarrierStmt(line) {
 				e.emit(indent, "%s", line)
 			}
 		}
-		// Catches the paths that set registers without returning a line of
-		// their own (pool loads, call results).
 		e.drainSpills(indent)
 	}
 
-	// Fallthrough / unconditional-jump successor for blocks whose last
-	// instruction wasn't itself a control-flow op (e.g. ends mid-block
-	// due to a leader boundary from an incoming branch target).
 	if len(blk.Instrs) == 0 || !isControlFlowOp(blk.Instrs[len(blk.Instrs)-1].Op) {
 		for _, s := range blk.Succs {
 			if s.Cond == "" {
@@ -369,32 +340,6 @@ func (e *emitter) recordEmittedEdge(from, to int) {
 	e.emittedEdges[key] = true
 }
 
-// emitSuccessor dispatches control to a successor block: inline it if the
-// recursion budget allows, emit a bare "continue;" if it is a genuine loop
-// back-edge (the target is still on the active recursion stack -- same
-// convention as emitJump's pre-existing back-edge handling below), or fall
-// back to helper-function extraction otherwise. Using "continue;" instead
-// of extracting a fresh-state "_block_N()" helper for back-edges is the
-// fix for a real bug found comparing decompiled output against known Dart
-// source (StringTools.countVowels): loop-carried register state (e.g. the
-// loop counter/accumulator) was silently reset to empty because the loop
-// body got rendered as a separate helper function with a brand-new
-// LiftState instead of continuing inline with the live one. This only
-// covers back-edges reached via a conditional branch or fallthrough/jump
-// successor dispatch (emitBranch/emitBlock); emitJump had its own
-// equivalent special case already.
-// emitContinuation follows an edge that stays at the SAME indentation -- a
-// fallthrough, an unconditional jump, or the normal edge of an elided
-// stack-overflow/write-barrier check. No construct is opened for it, so it adds
-// no nesting and must not consume nesting depth: maxDepth bounds how deeply the
-// output nests, not how many blocks a straight-line function has. Charging a
-// block per chain link pushed ordinary 20+ block functions over the budget and
-// turned the rest of the function into `// orphan block` text.
-//
-// Termination is unchanged: a block already on the walk stack (active), the
-// per-block re-emission cap (maxVisitCount) and the step budget
-// (maxStepsPerEmitter) still bound the walk, and the step budget bounds the Go
-// recursion depth.
 func (e *emitter) emitContinuation(id, indent, depth int) {
 	e.emitSuccessor(id, indent, depth-1)
 }
@@ -412,9 +357,41 @@ func (e *emitter) emitSuccessorOpt(id, indent, depth int, recordEdge bool) {
 	if recordEdge {
 		e.recordEmittedEdge(e.currentBlock, id)
 	}
-	// A source-level try may only contain blocks whose full extents were proven
-	// protected by buildBlockTryIndex. Do not let the recursive CFG walk inline a
-	// successor outside the currently open region before the try brace closes.
+	// 1. Active loop back-edge (`continue;` or labeled `continue loop_N;`).
+	// Checked before try/catch boundaries because Dart allows structured
+	// `continue`/`break` directly out of `try`/`catch` (finally is inlined by AOT).
+	for i := len(e.loopStack) - 1; i >= 0; i-- {
+		al := e.loopStack[i]
+		if id == al.header {
+			e.emitEdgeMoves(id, indent)
+			if i == len(e.loopStack)-1 {
+				e.emit(indent, "continue;")
+			} else {
+				al.labelUsed = true
+				e.emit(indent, "continue %s;", al.label)
+			}
+			return
+		}
+	}
+
+	// 2. Active loop exit (`break;` or labeled `break loop_N;`).
+	for i := len(e.loopStack) - 1; i >= 0; i-- {
+		al := e.loopStack[i]
+		if al.breakTarget >= 0 && id == al.breakTarget {
+			e.emitEdgeMoves(id, indent)
+			mergeLiftStateInto(&al.exitState, e.state)
+			al.exitReached = true
+			if i == len(e.loopStack)-1 && e.switchDepth == 0 {
+				e.emit(indent, "break;")
+			} else {
+				al.labelUsed = true
+				e.emit(indent, "break %s;", al.label)
+			}
+			return
+		}
+	}
+
+	// 3. Respect open try/catch boundaries before stop-frames or normal inlining.
 	if e.curTryRegion != 0 {
 		want := e.curTryRegion - 1
 		if !e.isBlockInsideTry(id, want) {
@@ -424,8 +401,6 @@ func (e *emitter) emitSuccessorOpt(id, indent, depth int, recordEdge bool) {
 			return
 		}
 	}
-	// Do not let a catch arm inline the post-try continuation; emit a goto and
-	// merge its exit state so the continuation is emitted once after `} catch { }`.
 	if e.catchStopBlocks != nil {
 		if owner := e.catchStopBlocks[id]; owner != nil {
 			owner.mergeState(id, e.state)
@@ -434,68 +409,52 @@ func (e *emitter) emitSuccessorOpt(id, indent, depth int, recordEdge bool) {
 			return
 		}
 	}
-	if e.active[id] {
-		// Back-edge: emit continue; (inside while loop if loop header was emitted)
-		e.emitEdgeMoves(id, indent)
-		e.emit(indent, "continue;")
-		return
-	}
-	// A4: While-loop pattern recovery. If target is a loop header and not
-	// yet visited, try to extract the loop condition from the header's
-	// branch instruction. Emit `while (cond) { ... }` instead of
-	// `while (true) { ... }` when the condition can be recovered.
-	if e.loopHeaders[id] && e.visits[id] == 0 {
-		if !e.canInline(id, depth) {
-			e.emitOmittedPath(id, indent)
+
+	// 4. Active stop-boundary (post-dominator merge of enclosing if/switch):
+	// if id matches the TOP frame, fall through cleanly; if it matches a DEEPER
+	// frame, merge state and emit `goto block_N;` so the outer owner still emits
+	// id once after closing its braces (never stolen by an inner construct).
+	if idx, f := e.findStopFrame(id); f != nil {
+		if idx < len(e.stopStack)-1 && e.isTinyTerminatorTail(id) {
+			e.emitTinyTerminatorTail(id, indent, depth)
 			return
 		}
 		e.emitEdgeMoves(id, indent)
-		// A4: Try while-loop condition (for-loop is a post-emit pass). A recovered
-		// condition that is really a runtime stack-overflow or write-barrier check
-		// (a back-edge safepoint the loop detector latched onto) is not a source
-		// loop condition -- fall back to while(true) rather than printing the
-		// compiler bookkeeping as the loop guard.
-		loopCond := e.extractLoopCondition(id)
-		if loopCond != "" && (sdk.IsStackOverflowCond(loopCond) || sdk.IsWriteBarrierCond(loopCond)) {
-			loopCond = ""
+		mergeLiftStateInto(&f.state, e.state)
+		f.reached = true
+		if idx < len(e.stopStack)-1 {
+			e.emit(indent, "goto block_%d;", id)
 		}
-		if loopCond != "" {
-			e.emit(indent, "while (%s) {", loopCond)
-		} else {
-			e.emit(indent, "while (true) {")
-		}
-		e.emitBlock(id, indent+1, depth+1)
-		e.emit(indent, "}")
 		return
 	}
-	// A join point that has already been emitted is referenced, not
-	// emitted again.
-	//
-	// Without this the walk re-INLINES it, and with it the whole subtree
-	// below it, once per reaching path up to maxVisitCount. That is
-	// combinatorial, and it dominated the output: ten functions out of a
-	// thousand produced 45% of all emitted lines, at 45x-83x LINES PER
-	// MACHINE INSTRUCTION (_StringBase._createStringFromIterable: 331
-	// instructions -> 27,563 lines). Nothing was wrong with any single
-	// line; there were simply tens of thousands of them, which for a tool
-	// whose job is to make a stripped binary readable is its own kind of
-	// failure. The `analysis budget exceeded` backstop never fired
-	// (measured budgetHit=0), so none of this was even caught as runaway.
-	//
-	// Blocks with ONE predecessor are still inlined: that is a tree edge,
-	// inlining it is what makes the output read like source rather than
-	// like a basic-block dump, and it cannot multiply. Only a real join --
-	// two or more predecessors, already emitted once -- becomes a goto.
-	// The label is emitted for every block in emitBlockBody and pruned
-	// later by dropUnusedLabels, so referencing one is always safe here:
-	// visits>0 means the block, and therefore its label, is in the output.
-	if e.emittedAnywhere[id] && len(e.fir.Blocks[id].Preds) > 1 {
+
+	// 5. Already-active block (irreducible multi-entry cycle): emit honest goto.
+	if e.active[id] {
 		e.emitEdgeMoves(id, indent)
 		e.emit(indent, "goto block_%d;", id)
 		return
 	}
+
+	// 6. Already-emitted block: duplicate tiny terminating tails (return,
+	// tail-jump, throw) or tiny pure bridges into topStop/loop targets in place
+	// to avoid `goto block_N;`; otherwise emit an honest `goto block_N;`.
+	if e.emittedAnywhere[id] {
+		if e.isTinyTerminatorTail(id) {
+			e.emitTinyTerminatorTail(id, indent, depth)
+			return
+		}
+		if succ, ok := e.isTinyPureBridge(id); ok {
+			if e.emitTinyPureBridge(id, succ, indent, depth) {
+				return
+			}
+		}
+		e.emitEdgeMoves(id, indent)
+		e.emit(indent, "goto block_%d;", id)
+		return
+	}
+
+	// 7. Unemitted block: check depth/visit budget, emit edge moves, and enter.
 	if !e.canInline(id, depth) {
-		// The helper receives the join variables as arguments.
 		e.emitOmittedPath(id, indent)
 		return
 	}
@@ -525,131 +484,16 @@ func (e *emitter) emitOmittedPath(id, indent int) {
 	if !e.omittedSet[id] {
 		e.omittedSet[id] = true
 		e.omitted = append(e.omitted, id)
-		// Capture live register state at extraction point for helper.
 		if e.omittedStates == nil {
 			e.omittedStates = map[int]*LiftState{}
 		}
 		e.omittedStates[id] = e.state.Clone()
 	}
-	// A helper entered at a join takes the join variables as parameters: each
-	// call site passes its own edge's values.
 	args := make([]string, len(e.joinPhis[id]))
 	for i, r := range e.joinPhis[id] {
 		args[i] = e.state.lookupReg(r)
 	}
 	e.emit(indent, "return _block_%d(%s);", id, strings.Join(args, ", "))
-}
-
-// emitBranch resolves the branch condition against live LiftState and
-// emits "if (cond) { <taken> } else { <fallthrough> }" (or a placeholder
-// if the condition can't be resolved -- e.g. no preceding cmp was seen).
-//
-// After both branches complete, MergeJoin keeps a register only when BOTH
-// paths prove the same value. A write on just one branch, or two different
-// writes, is a phi/disagreement and is dropped to unknown rather than choosing
-// one path or resurrecting the pre-branch value. Loop-carried phis are handled
-// separately by the bounded SSA pass.
-func (e *emitter) emitBranch(blk *Block, ins Instr, indent, depth int) {
-	c, ok := e.buildCondition(ins)
-	var takenID, fallID = -1, -1
-	for _, s := range blk.Succs {
-		switch s.Cond {
-		case "T":
-			takenID = s.BlockID
-		case "F":
-			fallID = s.BlockID
-		}
-	}
-	if p, isIdiom := e.idioms[blk.ID]; isIdiom {
-		if p.reg != "" {
-			e.state.setRegFull(p.reg, idiomValue(e.fir, e.state, p))
-		}
-		e.markElidedSlowPath(takenID, fallID, p.fast)
-		for _, s := range p.skip {
-			if e.elidedSlowPaths != nil {
-				e.elidedSlowPaths[s] = true
-			}
-			for _, succ := range e.fir.Blocks[s].Succs {
-				e.recordEmittedEdge(s, succ.BlockID)
-			}
-		}
-		e.emitContinuation(p.fast, indent, depth)
-		return
-	}
-
-	cond := c.Pos
-	if !ok {
-		e.stats.PlaceholderIfs++
-		cond = "/* cond */"
-	}
-
-	// D1: Stack overflow check elision.
-	// In Dart AOT, functions check stack limit at entry or in loops:
-	// "cmp SP, THR.stack_limit; b.ls <runtime_stub>".
-	// The slow path calls the runtime and exits/retries; the fallthrough
-	// is the normal body. Modeling this as 2-way if/else duplicates the entire body.
-	// We elide the check and continue directly into the normal function body.
-	if sdk.IsStackOverflowCond(cond) {
-		normalID := fallID
-		if strings.Contains(cond, ">") || strings.Contains(cond, "!=") {
-			normalID = takenID
-		}
-		if normalID < 0 {
-			normalID = fallID
-			if normalID < 0 {
-				normalID = takenID
-			}
-		}
-		if normalID >= 0 {
-			e.markElidedSlowPath(takenID, fallID, normalID)
-			e.emitContinuation(normalID, indent, depth)
-			return
-		}
-	}
-
-	// Generational write-barrier check elision (see isWriteBarrierCond). The
-	// ZERO/EQ edge skips the barrier stub -- that is the normal continuation, and
-	// the store the check guards was already emitted, so follow it and drop the
-	// stub-call path entirely.
-	if sdk.IsWriteBarrierCond(cond) {
-		normalID := takenID // b(&done, ZERO): the taken (== 0) edge skips the stub
-		if normalID < 0 {
-			normalID = fallID
-		}
-		if normalID >= 0 {
-			e.markElidedSlowPath(takenID, fallID, normalID)
-			e.emitContinuation(normalID, indent, depth)
-			return
-		}
-	}
-
-	// Reconstruct range-checked jump-table switches, binary-search switches
-	// (Dart 2.19+), and linear-scan switches (Dart <= 2.18) as `switch (x)` (F-017).
-	if ok && e.tryEmitComparisonSwitch(blk, ins, indent, depth) {
-		return
-	}
-
-	// The side that needs no NaN term is printed first (Condition.PreferNeg),
-	// with the two successors exchanged to match.
-	firstID, secondID := takenID, fallID
-	if ok && c.PreferNeg {
-		cond = c.Neg
-		firstID, secondID = fallID, takenID
-	}
-
-	savedState := e.state
-
-	e.emit(indent, "if (%s) {", cond)
-	takenState := e.state.Clone()
-	e.state = takenState
-	e.emitSuccessor(firstID, indent+1, depth)
-	e.emit(indent, "} else {")
-	fallState := savedState.Clone()
-	e.state = fallState
-	e.emitSuccessor(secondID, indent+1, depth)
-	// Item 7: Merge branch states instead of restoring pre-branch state.
-	e.state = savedState.MergeJoin(takenState, fallState)
-	e.emit(indent, "}")
 }
 
 // isPaddingBlock reports whether block i is unreachable alignment padding: no
@@ -846,7 +690,7 @@ func (e *emitter) emitJump(blk *Block, ins Instr, indent, depth int) {
 	// Must run BEFORE the single-successor check below because AddSwitchDispatch
 	// populates blk.Succs with the case targets.
 	if sw := e.fir.SwitchDispatches[blk.ID]; sw != nil {
-		e.emitJumpTableSwitch(blk, sw, ins, indent, depth, -1, nil, "", nil)
+		e.emitJumpTableSwitch(blk.ID, blk, sw, ins, indent, depth, -1, nil, "", nil)
 		return
 	}
 	var targetID = -1
@@ -857,9 +701,13 @@ func (e *emitter) emitJump(blk *Block, ins Instr, indent, depth int) {
 		e.emitContinuation(targetID, indent, depth)
 		return
 	}
-	// P6: Indirect branch (br xN) — not a wired jump-table dispatch, so it is
-	// not known to be a switch.
+	// P6: Indirect branch (br xN / jmp [r14+off]) — not a wired jump-table dispatch.
 	if ins.Target != "" && !strings.HasPrefix(ins.Target, "0x") {
+		if stubName, ok := e.thrStubTarget(ins.Target); ok {
+			markSuspendableStubRole(e.fir, sdk.ClassifyStubRole(e.fir.DartVersion, stubName))
+			e.emit(indent, "return %s(); // Thread-cached stub tail-jump", stubName)
+			return
+		}
 		// Calling every unresolved indirect jump a "switch dispatch" was a
 		// mislabel, and a load-bearing one: dart-3.7.0-sampleapp2-x64 has 45 jump
 		// tables in the entire binary against 270 of these in 400 functions, so

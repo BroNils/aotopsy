@@ -639,7 +639,7 @@ func (e *emitter) emitTryStructured(id, targetTry, indent, depth int) {
 				e.emit(indent, "// [still in try #%d -> %s at 0x%x]", ti.TryIndex, ti.catchClause(), ti.HandlerVA)
 			}
 		}
-		e.emitBlockBody(id, indent, depth)
+		e.enterAndEmitBlockBody(id, indent, depth)
 		return
 	}
 
@@ -660,24 +660,31 @@ func (e *emitter) emitTryChain(id int, chain []int, indent, depth int) {
 
 	frame := &tryExitFrame{}
 	e.tryExitStack = append(e.tryExitStack, frame)
+	e.pushStop(-1)
 
 	if len(chain) > 1 {
 		e.emitTryChain(id, chain[1:], indent+1, depth)
+	} else if lp := e.loopTree.LoopAtHeader(id); lp != nil && !e.isLoopActive(id) {
+		e.emitStructuredLoop(lp, indent+1, depth)
 	} else {
-		e.emitBlockBody(id, indent+1, depth)
+		e.emitBlock(id, indent+1, depth)
 	}
 
+	e.popStop()
 	e.tryExitStack = e.tryExitStack[:len(e.tryExitStack)-1]
 	e.curTryRegion = prevRegion
+	e.pushStop(-1)
 	if ti != nil {
 		e.emitCatchClauses(ti, frame, indent, depth)
 	} else {
 		e.emit(indent, "} catch (e) {")
 		e.emit(indent, "}")
 	}
+	e.popStop()
 
 	// Emit post-try continuations (or forward exits that also leave an outer
-	// try) now that both the try body and all catch clauses have closed.
+	// try/loop/stop) now that both the try body and all catch clauses have closed.
+	var toEmit []int
 	for _, exitID := range frame.exits {
 		if prevRegion != 0 && !e.isBlockInsideTry(exitID, prevRegion-1) {
 			e.recordTryExit(exitID, frame.states[exitID])
@@ -689,10 +696,40 @@ func (e *emitter) emitTryChain(id int, chain []int, indent, depth int) {
 				continue
 			}
 		}
+		// Never inline an enclosing loop's header or breakTarget inside the loop body.
+		handledByLoop := false
+		for i := len(e.loopStack) - 1; i >= 0; i-- {
+			al := e.loopStack[i]
+			if exitID == al.header {
+				handledByLoop = true
+				break
+			}
+			if al.breakTarget >= 0 && exitID == al.breakTarget {
+				mergeLiftStateInto(&al.exitState, frame.states[exitID])
+				al.exitReached = true
+				handledByLoop = true
+				break
+			}
+		}
+		if handledByLoop {
+			continue
+		}
+		// Never steal a merge owned by any enclosing stopFrame (top or deeper).
+		if _, sf := e.findStopFrame(exitID); sf != nil {
+			mergeLiftStateInto(&sf.state, frame.states[exitID])
+			sf.reached = true
+			continue
+		}
 		if e.emittedAnywhere[exitID] || e.active[exitID] || e.visits[exitID] > 0 {
 			continue
 		}
 		if e.handlerBlocks != nil && e.handlerBlocks[exitID] {
+			continue
+		}
+		toEmit = append(toEmit, exitID)
+	}
+	for i, exitID := range toEmit {
+		if e.emittedAnywhere[exitID] || e.active[exitID] || e.visits[exitID] > 0 {
 			continue
 		}
 		if st := frame.states[exitID]; st != nil {
@@ -700,7 +737,17 @@ func (e *emitter) emitTryChain(id int, chain []int, indent, depth int) {
 			nextSt.AttachSpillSink(e.spillSeq)
 			e.state = nextSt
 		}
+		// If additional post-try exits follow this one, push a barrier stopFrame(-1)
+		// so reaching an outer topStop inside this exit emits `goto block_outer;`
+		// instead of falling straight through into toEmit[i+1].
+		pushedBarrier := i < len(toEmit)-1
+		if pushedBarrier {
+			e.pushStop(-1)
+		}
 		e.emitBlock(exitID, indent, depth)
+		if pushedBarrier {
+			e.popStop()
+		}
 	}
 }
 
