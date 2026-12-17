@@ -103,3 +103,60 @@ func TestResolvePositionalLibRejectsDirectories(t *testing.T) {
 		t.Fatal("regular file did not resolve as positional library")
 	}
 }
+
+func TestParseInterspersedDoubleDashPreservesDashPrefixedPositional(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	quiet := fs.Bool("quiet", false, "")
+	if err := parseInterspersed(fs, []string{"--quiet", "--", "-weird.so", "--not-a-flag"}); err != nil {
+		t.Fatal(err)
+	}
+	if !*quiet {
+		t.Fatal("expected --quiet before -- to be parsed")
+	}
+	if fs.NArg() != 2 || fs.Arg(0) != "-weird.so" || fs.Arg(1) != "--not-a-flag" {
+		t.Fatalf("args = %q, want [-weird.so --not-a-flag]", fs.Args())
+	}
+}
+
+func TestUsageErrorsMapToExitCode2(t *testing.T) {
+	fs := flag.NewFlagSet("flag-only", flag.ContinueOnError)
+	_ = fs.Bool("quiet", false, "")
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"parseNoPositionals", parseNoPositionals(fs, []string{"--quiet", "extra"})},
+		{"requireNonNegativeFlag", requireNonNegativeFlag("max", -1)},
+		{"parseHexAddress", func() error { _, err := parseHexAddress("func", "0x0"); return err }()},
+		{"cmdCompareBlutter missing args", cmdCompareBlutter([]string{"only-one"})},
+		{"cmdImportDarter missing args", cmdImportDarter([]string{"only-one"})},
+		{"cmdInspect missing lib", cmdInspect([]string{"--func", "0x1000"})},
+		{"cmdInspect both func and find", cmdInspect([]string{"libapp.so", "--func", "0x1000", "--find", "main"})},
+		{"cmdInspect negative max", cmdInspect([]string{"libapp.so", "--find", "main", "--max", "-2"})},
+		{"cmdInspect gen-frida-out without gen-frida", cmdInspect([]string{"libapp.so", "--func", "0x1000", "--gen-frida-out", "hook.js"})},
+		{"cmdInspect gen-frida stdout mixed with decompile", cmdInspect([]string{"libapp.so", "--func", "0x1000", "--decompile", "--gen-frida"})},
+		{"cmdExportDart negative workers", cmdExportDart([]string{"libapp.so", "--workers", "-3"})},
+		{"cmdExportDart zero workers", cmdExportDart([]string{"libapp.so", "--workers", "0"})},
+		{"cmdStrings xref with max-steps", cmdStrings([]string{"--lib", "libapp.so", "--find", "http", "--xref", "--max-steps", "10"})},
+	}
+	for _, tc := range cases {
+		if tc.err == nil {
+			t.Fatalf("%s: expected error, got nil", tc.name)
+		}
+		if code := commandErrorExitCode(tc.err); code != 2 {
+			t.Fatalf("%s: exit code = %d (err=%v), want 2", tc.name, code, tc.err)
+		}
+	}
+}
+
+func TestCompareAndImportCommandsSupportHelp(t *testing.T) {
+	if err := cmdCompareBlutter([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("cmdCompareBlutter --help = %v, want flag.ErrHelp", err)
+	}
+	if err := cmdImportDarter([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("cmdImportDarter --help = %v, want flag.ErrHelp", err)
+	}
+	if err := cmdInspect([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("cmdInspect --help = %v, want flag.ErrHelp", err)
+	}
+}

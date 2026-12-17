@@ -123,7 +123,10 @@ func cmdDecompileNative(args []string) error {
 			return err
 		}
 		fmt.Println(art.Source)
-		statsData, _ := json.MarshalIndent(art.Stats, "", "  ")
+		statsData, err := json.MarshalIndent(art.Stats, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal decompile stats: %w", err)
+		}
 		cli.Errf("stats: %s\n", statsData)
 		if *genFrida {
 			if err := analysis.EmitSingleFuncFrida(*libapp, deps.IsARM64, fir, art, targetVA, *genFridaOut, fridaOpts); err != nil {

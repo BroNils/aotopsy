@@ -14,16 +14,25 @@ fi
 [ -z "$DART" ] && { echo "no dart SDK found (set DART=/path/to/dart)"; exit 2; }
 [ -e "$SAMPLE" ] || { echo "sample not found: $SAMPLE (set SAMPLE=...)"; exit 2; }
 
-OUT="$(mktemp -d)"; trap 'rm -rf "$OUT"' EXIT
+OUT="$(mktemp -d)"
+REPORT="$(mktemp)"
+trap 'rm -rf "$OUT" "$REPORT"' EXIT
+BIN="${BIN:-./aotopsy}"
+[ -x "$BIN" ] || { echo "aotopsy binary not found at $BIN (run 'make build' first)" >&2; exit 2; }
 echo "export-dart $SAMPLE -> $OUT ..." >&2
-go run ./cmd/aotopsy export-dart --lib "$SAMPLE" --out "$OUT" --app-only --max 500 >&2
+"$BIN" export-dart --lib "$SAMPLE" --out "$OUT" --app-only --max 500 >&2
 
-REPORT="$(mktemp)"; trap 'rm -f "$REPORT"' EXIT
-"$DART" analyze "$OUT" > "$REPORT" 2>&1 || true
+analyze_rc=0
+"$DART" analyze "$OUT" > "$REPORT" 2>&1 || analyze_rc=$?
 
 syntax=$(grep -cE 'expected_token|missing_identifier|expected_identifier_but_got_keyword|unterminated' "$REPORT" || true)
 errors=$(grep -cE '^  error ' "$REPORT" || true)
-total=$(grep -E 'issues? found|No issues' "$REPORT" | tail -1)
+total=$(grep -E 'issues? found|No issues' "$REPORT" | tail -1 || true)
+if [ -z "$total" ]; then
+  echo "dart analyze failed unexpectedly (exit $analyze_rc):" >&2
+  cat "$REPORT" >&2
+  exit "${analyze_rc:-1}"
+fi
 echo "== dart analyze cross-check ($DART) =="
 echo "  syntax errors (parse-breaking): $syntax"
 echo "  total analyzer errors:          $errors"

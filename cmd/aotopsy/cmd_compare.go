@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -13,13 +14,18 @@ import (
 )
 
 // cmdCompareBlutter compares aotopsy output against blutter output.
-// Usage: aotopsy compare-blutter <blutter_dir> <aotopsy_dir>
+// Usage: aotopsy compare-blutter [--out <path>] <blutter_dir> <aotopsy_dir>
 func cmdCompareBlutter(args []string) error {
-	if len(args) != 2 {
-		return fmt.Errorf("usage: aotopsy compare-blutter <blutter_dir> <aotopsy_dir>")
+	fs := flag.NewFlagSet("compare-blutter", flag.ContinueOnError)
+	outPath := fs.String("out", "", "path for JSON comparison report (default: <aotopsy_dir>/blutter_comparison.json)")
+	if err := parseInterspersed(fs, args); err != nil {
+		return err
 	}
-	blutterDir := args[0]
-	aotopsyDir := args[1]
+	if fs.NArg() != 2 {
+		return usageErrorf("usage: aotopsy compare-blutter [--out <path>] <blutter_dir> <aotopsy_dir>")
+	}
+	blutterDir := fs.Arg(0)
+	aotopsyDir := fs.Arg(1)
 
 	result, err := compare.CompareBlutter(blutterDir, aotopsyDir)
 	if err != nil {
@@ -28,7 +34,26 @@ func cmdCompareBlutter(args []string) error {
 	fmt.Print(result.Summary())
 
 	// Write full report as JSON.
-	reportPath := filepath.Join(aotopsyDir, "blutter_comparison.json")
+	reportPath := *outPath
+	if reportPath == "" {
+		reportPath = filepath.Join(aotopsyDir, "blutter_comparison.json")
+	}
+	for _, protected := range []string{
+		blutterDir,
+		aotopsyDir,
+		filepath.Join(aotopsyDir, "functions.jsonl"),
+		filepath.Join(aotopsyDir, "classes.jsonl"),
+		filepath.Join(blutterDir, "objs.txt"),
+		filepath.Join(blutterDir, "pp.txt"),
+	} {
+		same, err := output.SamePath(reportPath, protected)
+		if err != nil {
+			return fmt.Errorf("compare report path: %w", err)
+		}
+		if same {
+			return usageErrorf("compare-blutter --out must not overwrite input path %s", protected)
+		}
+	}
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode report: %w", err)
@@ -44,11 +69,15 @@ func cmdCompareBlutter(args []string) error {
 // cmdImportDarter imports darter output for older Dart versions.
 // Usage: aotopsy import-darter <darter.json> <output.r2>
 func cmdImportDarter(args []string) error {
-	if len(args) != 2 {
-		return fmt.Errorf("usage: aotopsy import-darter <darter.json> <output.r2>")
+	fs := flag.NewFlagSet("import-darter", flag.ContinueOnError)
+	if err := parseInterspersed(fs, args); err != nil {
+		return err
 	}
-	darterPath := args[0]
-	outputPath := args[1]
+	if fs.NArg() != 2 {
+		return usageErrorf("usage: aotopsy import-darter <darter.json> <output.r2>")
+	}
+	darterPath := fs.Arg(0)
+	outputPath := fs.Arg(1)
 	same, err := output.SamePath(darterPath, outputPath)
 	if err != nil {
 		return fmt.Errorf("compare darter input/output paths: %w", err)

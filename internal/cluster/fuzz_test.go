@@ -1,6 +1,11 @@
 package cluster
 
-import "testing"
+import (
+	"testing"
+
+	"aotopsy/internal/dartfmt"
+	"aotopsy/internal/snapshot"
+)
 
 // FuzzDecodeCodeSourceMap asserts the CodeSourceMap bytecode interpreter never
 // panics on arbitrary payloads. It runs a little stack machine over untrusted
@@ -32,5 +37,25 @@ func FuzzDecodeCompressedStackMaps(f *testing.F) {
 	f.Add([]byte{8, 0, 0, 0, 0, 0})
 	f.Fuzz(func(t *testing.T, payload []byte) {
 		_, _ = DecodeCompressedStackMaps(payload, nil)
+	})
+}
+
+// FuzzScanClusters asserts that bounded cluster alloc scanning never panics or
+// OOMs on malformed snapshot streams.
+func FuzzScanClusters(f *testing.F) {
+	f.Add([]byte{})
+	f.Add([]byte{0x00, 0x01, 0x00, 0x00})
+	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+	prof := snapshot.ProfileForVersion("3.9.2")
+	opts := dartfmt.Options{
+		Mode:     dartfmt.ModeStrict,
+		MaxSteps: 10000,
+		MaxBytes: 1 << 20,
+	}
+	f.Fuzz(func(t *testing.T, payload []byte) {
+		if prof == nil {
+			return
+		}
+		_, _ = ScanClusters(payload, 0, prof, false, opts)
 	})
 }

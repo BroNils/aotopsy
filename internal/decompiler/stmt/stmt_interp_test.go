@@ -180,3 +180,104 @@ func TestFoldInterpolationSubscriptAndMixedStores(t *testing.T) {
 		}
 	})
 }
+
+func TestFoldInterpolationAliasDeadAfterNestedCall(t *testing.T) {
+	t.Run("overwritten_by_next_allocation_and_dead_before_return", func(t *testing.T) {
+		src := "dynamic f(dynamic buf) {\n" +
+			"  final t3 = AllocateArray();\n" +
+			"  local_m16 = t3;\n" +
+			"  t3[0] = \"k0: \";\n" +
+			"  *(t3 + 19) = sha256K0();\n" +
+			"  final t6 = StringBuffer.writeln(buf, _StringBase._interpolate(local_m16));\n" +
+			"  final t7 = AllocateArray();\n" +
+			"  local_m16 = t7;\n" +
+			"  t7[0] = \"h0: \";\n" +
+			"  *(t7 + 19) = sha256H0();\n" +
+			"  final t10 = StringBuffer.writeln(buf, _StringBase._interpolate(local_m16));\n" +
+			"  return buf.toString();\n" +
+			"}"
+		got, changed := foldInterp(src)
+		want := "dynamic f(dynamic buf) {\n" +
+			"  final t6 = StringBuffer.writeln(buf, \"k0: ${sha256K0()}\");\n" +
+			"  final t10 = StringBuffer.writeln(buf, \"h0: ${sha256H0()}\");\n" +
+			"  return buf.toString();\n" +
+			"}"
+		if !changed || got != want {
+			t.Fatalf("changed=%v\n got:\n%s\nwant:\n%s", changed, got, want)
+		}
+	})
+
+	t.Run("kept_when_inside_try_and_not_overwritten_by_call_lhs", func(t *testing.T) {
+		src := "dynamic f(dynamic buf) {\n" +
+			"  try {\n" +
+			"    final t3 = AllocateArray();\n" +
+			"    local_m16 = t3;\n" +
+			"    t3[0] = \"k0: \";\n" +
+			"    *(t3 + 19) = sha256K0();\n" +
+			"    final t6 = StringBuffer.writeln(buf, _StringBase._interpolate(local_m16));\n" +
+			"    local_m16 = null;\n" +
+			"  } catch (e) {\n" +
+			"    return local_m16;\n" +
+			"  }\n" +
+			"}"
+		if got, changed := foldInterp(src); changed {
+			t.Fatalf("folded inside try where catch reads alias:\n%s", got)
+		}
+	})
+
+	t.Run("kept_when_inside_try_even_if_call_lhs_overwrites_alias", func(t *testing.T) {
+		src := "dynamic f(dynamic x) {\n" +
+			"  try {\n" +
+			"    final t3 = AllocateArray();\n" +
+			"    local_m16 = t3;\n" +
+			"    t3[0] = \"k0: \";\n" +
+			"    t3[1] = mayThrow(x);\n" +
+			"    local_m16 = _StringBase._interpolate(local_m16);\n" +
+			"  } catch (e) {\n" +
+			"    return local_m16;\n" +
+			"  }\n" +
+			"}"
+		if got, changed := foldInterp(src); changed {
+			t.Fatalf("folded inside try when call LHS assigns alias:\n%s", got)
+		}
+	})
+
+	t.Run("kept_when_array_var_v_stays_live_in_call_or_tail", func(t *testing.T) {
+		for name, src := range map[string]string{
+			"extra_arg_in_call": "dynamic f(dynamic x) {\n" +
+				"  final t1 = AllocateArray();\n" +
+				"  t1[0] = \"a=\";\n" +
+				"  t1[1] = x;\n" +
+				"  return pair(t1, _StringBase._interpolate(t1));\n" +
+				"}",
+			"read_in_tail": "dynamic f(dynamic x) {\n" +
+				"  final t1 = AllocateArray();\n" +
+				"  t1[0] = \"a=\";\n" +
+				"  t1[1] = x;\n" +
+				"  final s = _StringBase._interpolate(t1);\n" +
+				"  return t1;\n" +
+				"}",
+			"equality_not_overwrite": "dynamic f(dynamic x) {\n" +
+				"  final t3 = AllocateArray();\n" +
+				"  local_m16 = t3;\n" +
+				"  t3[0] = \"a=\";\n" +
+				"  t3[1] = x;\n" +
+				"  local_m16 == _StringBase._interpolate(t3);\n" +
+				"  return local_m16;\n" +
+				"}",
+			"string_literal_not_call": "dynamic f(dynamic x) {\n" +
+				"  final t1 = AllocateArray();\n" +
+				"  t1[0] = \"a=\";\n" +
+				"  t1[1] = x;\n" +
+				"  log(\"_StringBase._interpolate(t1)\");\n" +
+				"  return t1;\n" +
+				"}",
+		} {
+			t.Run(name, func(t *testing.T) {
+				if got, changed := foldInterp(src); changed {
+					t.Fatalf("%s: unexpectedly folded:\n%s", name, got)
+				}
+			})
+		}
+	})
+}

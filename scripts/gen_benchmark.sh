@@ -5,11 +5,15 @@
 set -euo pipefail
 OUT="${1:-BENCHMARK.md}"
 ROWS="$(mktemp)"
-trap 'rm -f "$ROWS"' EXIT
+LOG="$(mktemp)"
+trap 'rm -f "$ROWS" "$LOG"' EXIT
 
 echo "Running symtab differential (this needs the local ground-truth twins)..." >&2
-go test ./internal/analysis/ -run TestSymtabDifferential -count=1 -timeout 60m -v 2>&1 \
-  | grep -oE "BENCHROW	.*" | sed 's/^BENCHROW	//' > "$ROWS" || true
+if ! go test ./internal/analysis/ -run TestSymtabDifferential -count=1 -timeout 60m -v > "$LOG" 2>&1; then
+  cat "$LOG" >&2
+  exit 1
+fi
+grep -oE "BENCHROW	.*" "$LOG" | sed 's/^BENCHROW	//' > "$ROWS" || true
 
 n="$(wc -l < "$ROWS" | tr -d ' ')"
 if [ "$n" -eq 0 ]; then

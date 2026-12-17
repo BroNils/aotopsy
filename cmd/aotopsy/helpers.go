@@ -18,6 +18,10 @@ type cliUsageError struct {
 func (e *cliUsageError) Error() string { return e.err.Error() }
 func (e *cliUsageError) Unwrap() error { return e.err }
 
+func usageErrorf(format string, args ...any) error {
+	return &cliUsageError{err: fmt.Errorf(format, args...)}
+}
+
 // parseCLIFlags keeps flag parsing inside the handler error contract. Parse
 // errors become usage errors that main maps to exit code 2; help remains the
 // standard flag.ErrHelp signal and its generated option list is printed once.
@@ -25,7 +29,7 @@ func (e *cliUsageError) Unwrap() error { return e.err }
 // (once by flag and once by main).
 func parseCLIFlags(fs *flag.FlagSet, args []string) error {
 	if fs == nil {
-		return &cliUsageError{err: fmt.Errorf("nil FlagSet")}
+		return usageErrorf("nil FlagSet")
 	}
 	var captured bytes.Buffer
 	original := fs.Output()
@@ -75,16 +79,19 @@ func resolvePositionalLib(arg string) string {
 //	aotopsy --out out libapp.so --max-steps 100
 //
 // where --max-steps was silently ignored. We use the FlagSet schema so values
-// belonging to non-bool flags are never mistaken for positionals.
+// belonging to non-bool flags are never mistaken for positionals, and preserve
+// the "--" terminator when present so dash-prefixed positionals stay positional.
 func parseInterspersed(fs *flag.FlagSet, args []string) error {
 	if fs == nil {
-		return fmt.Errorf("nil FlagSet")
+		return usageErrorf("nil FlagSet")
 	}
 	flags := make([]string, 0, len(args))
 	positionals := make([]string, 0, len(args))
+	sawDoubleDash := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			sawDoubleDash = true
 			positionals = append(positionals, args[i+1:]...)
 			break
 		}
@@ -120,7 +127,13 @@ func parseInterspersed(fs *flag.FlagSet, args []string) error {
 		i++
 		flags = append(flags, args[i])
 	}
-	return parseCLIFlags(fs, append(flags, positionals...))
+	reordered := make([]string, 0, len(flags)+len(positionals)+1)
+	reordered = append(reordered, flags...)
+	if sawDoubleDash && len(positionals) > 0 {
+		reordered = append(reordered, "--")
+	}
+	reordered = append(reordered, positionals...)
+	return parseCLIFlags(fs, reordered)
 }
 
 // parseNoPositionals parses a flag-only command and rejects stray positional
@@ -132,7 +145,7 @@ func parseNoPositionals(fs *flag.FlagSet, args []string) error {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return fmt.Errorf("%s does not accept positional arguments: %q", fs.Name(), fs.Args())
+		return usageErrorf("%s does not accept positional arguments: %q", fs.Name(), fs.Args())
 	}
 	return nil
 }
@@ -156,7 +169,7 @@ func flagWasSet(fs *flag.FlagSet, names ...string) bool {
 
 func requireNonNegativeFlag(name string, value int) error {
 	if value < 0 {
-		return fmt.Errorf("--%s must be >= 0", name)
+		return usageErrorf("--%s must be >= 0", name)
 	}
 	return nil
 }
@@ -166,11 +179,11 @@ func parseHexAddress(name, raw string) (uint64, error) {
 	value = strings.TrimPrefix(value, "0x")
 	value = strings.TrimPrefix(value, "0X")
 	if value == "" {
-		return 0, fmt.Errorf("--%s requires a hexadecimal address", name)
+		return 0, usageErrorf("--%s requires a hexadecimal address", name)
 	}
 	v, err := strconv.ParseUint(value, 16, 64)
 	if err != nil || v == 0 {
-		return 0, fmt.Errorf("--%s %q is not a valid non-zero hexadecimal address", name, raw)
+		return 0, usageErrorf("--%s %q is not a valid non-zero hexadecimal address", name, raw)
 	}
 	return v, nil
 }

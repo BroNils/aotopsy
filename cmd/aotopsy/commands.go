@@ -34,6 +34,7 @@ var primaryCommands = []Command{
 	{Name: "compare-blutter", Usage: "compare-blutter <blutter-dir> <aotopsy-dir>", Short: "Compare output with blutter", Run: cmdCompareBlutter},
 	{Name: "import-darter", Usage: "import-darter <darter.json> <out.r2>", Short: "Import darter output for older Dart versions", Run: cmdImportDarter},
 	{Name: "export-dart", Usage: "export-dart [<libapp.so> [out-dir]] [flags]", Short: "Export decompiled Dart project structure to .dart files", Run: cmdExportDart},
+	{Name: "inspect", Usage: "inspect <libapp.so> (--func <va> | --find <substr>) [flags]", Short: "Inspect function disassembly, Dart pseudocode, xrefs, and Frida hooks (ARM64 + x64)", Run: cmdInspect},
 	{Name: "sdk-check", Usage: "sdk-check [flags]", Short: "Verify SDK tables (THR, ObjectStore, stubs, roots) against dart-lang/sdk", Run: cmdSDKCheck},
 	{Name: "signal", Usage: "signal <libapp.so> [flags] | signal --from <dir> [flags]", Short: "Signal analysis", Run: cmdSignalPipeline},
 	{Name: "_debug", Usage: "_debug <command> [args]", Short: "Internal commands", Run: cmdDebug},

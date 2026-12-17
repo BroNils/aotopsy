@@ -44,6 +44,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   types, and method-scoped `_block_N` helpers. Guided by `pprof`, cut
   `BenchmarkEmitPseudocodeDiamondLoop` from `659µs / 141KB / 2134 allocs` to
   `575µs / 106KB (-25%) / 1792 allocs (-16%)` with bit-identical output.
+- **Unified `aotopsy inspect` primary command & thin CLI layer.** Added
+  `aotopsy inspect <libapp.so> (--func <va> | --find <substr>) [--disasm]
+  [--decompile] [--xrefs] [--gen-frida]` (`internal/analysis/inspect.go`) for
+  architecture-agnostic ARM64 + x86_64 per-function inspection; extracted
+  `RunExportDart` into `internal/analysis/export_dart.go` (discarding `FuncIR`
+  per worker and routing progress to `stderr`); eliminated double-parse in
+  `_debug strings --xref`; standardized exit code 2 usage errors, `--`
+  preservation in `parseInterspersed`, `--help`/`--out` on `compare-blutter`,
+  and a 2-minute timeout on `dot` invocations.
+- **Full-system hardening, tooling overhaul & fuzz coverage (OM1–OM5).**
+  Hardened ELF/snapshot/archive/JSON parsers against DoS/OOM and added 5 new
+  fuzz targets (12 total in `Makefile` and `.github/workflows/fuzz.yml`);
+  made `FuncIR.MaxSteps` and `CallSiteEvidence` race-free; parallelized
+  `decompile_stage` and `disasm_stagex86`; upgraded `funcdiff` Tier 1 semantic
+  normalization, `ffitrace` (`THR.exit_through_ffi`), and `signal` (FIPS 197
+  AES S-box + ARM64 64-bit `MOVZ/MOVN+MOVK`); overhauled Frida (`jsString`,
+  VA dedup, Frida <16.5 fallback, `--module-name` end-to-end, x64 indirect call
+  scanning), Ghidra/IDA (SDK-verified versioned `__dartcall` with `d0..d31`
+  killed-by-call, `elf_base` rebase delta, `--scripts` replacing CWD lookup,
+  removed dead `AARCH64_dart.cspec`), reFlutter (`0x`/`0X`, `library::class`,
+  stale Frida binding cleanup), and HTML/DOT rendering; extended interpolation
+  array folding to dead alias slots after nested `_interpolate` calls (cutting
+  ground-truth `interpolate_call` 123 → 3/2 and `local_mN` 493/577 → 255/335).
 
 ### Fixed
 - **The `gh` fallback tests run on Windows.** `internal/sdktest` faked `gh` with a

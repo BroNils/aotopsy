@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"aotopsy/internal/analysis"
 	"aotopsy/internal/cli"
@@ -299,8 +301,12 @@ func generateCFGs(logger *cli.Logger, funcs []disasm.FuncRecord, edges []disasm.
 	return count, cfgLinks, nil
 }
 
+const dotCommandTimeout = 2 * time.Minute
+
 func runDot(dotPath, outPath, format string) (string, error) {
-	cmd := exec.Command("dot", "-T"+format, "-o", outPath, dotPath)
+	ctx, cancel := context.WithTimeout(context.Background(), dotCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "dot", "-T"+format, "-o", outPath, dotPath)
 	stderr := cli.NewDiagnosticBuffer(cli.DefaultDiagnosticCaptureLimit)
 	cmd.Stderr = stderr
 	err := cmd.Run()

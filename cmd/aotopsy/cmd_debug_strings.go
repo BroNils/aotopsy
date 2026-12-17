@@ -31,114 +31,161 @@ func cmdStrings(args []string) error {
 	if err := parseNoPositionals(fs, args); err != nil {
 		return err
 	}
-	for name, value := range map[string]int{
-		"max-steps":     *maxSteps,
-		"max-len":       *maxLen,
-		"xref-max-scan": *xrefMaxScan,
-		"xref-max-refs": *xrefMaxRefs,
+	for _, check := range []struct {
+		name  string
+		value int
+	}{
+		{"max-steps", *maxSteps},
+		{"max-len", *maxLen},
+		{"xref-max-scan", *xrefMaxScan},
+		{"xref-max-refs", *xrefMaxRefs},
 	} {
-		if err := requireNonNegativeFlag(name, value); err != nil {
+		if err := requireNonNegativeFlag(check.name, check.value); err != nil {
 			return err
 		}
 	}
 	if *libapp == "" {
-		return fmt.Errorf("--lib is required")
+		return usageErrorf("--lib is required")
 	}
 	if *which != "vm" && *which != "isolate" && *which != "both" {
-		return fmt.Errorf("invalid --which %q (want vm, isolate, or both)", *which)
+		return usageErrorf("invalid --which %q (want vm, isolate, or both)", *which)
 	}
 	if *xref && *find == "" {
-		return fmt.Errorf("--xref requires --find")
+		return usageErrorf("--xref requires --find")
 	}
-
-	opts := dartfmt.Options{
-		Mode:     dartfmt.ModeBestEffort,
-		MaxSteps: *maxSteps,
-	}
-
-	ef, info, err := analysis.LoadSnapshotRaw(*libapp, opts)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = ef.Close() }()
-
-	if info.Version == nil {
-		return fmt.Errorf("HALT_UNKNOWN_VERSION: snapshot hash %s has no verified parser profile", info.SnapshotHash())
-	}
-	if info.Version != nil && info.Version.DartVersion != "" {
-		cli.Errf("Dart SDK version: %s\n", info.Version.DartVersion)
-	}
-	if !info.Version.Supported {
-		return fmt.Errorf("HALT_UNSUPPORTED_VERSION: Dart %s (hash %s)", info.Version.DartVersion, info.SnapshotHash())
-	}
-
-	type target struct {
-		name         string
-		data         []byte
-		snapshotSize int64
-	}
-	var targets []target
-	if info.UnifiedSnapshot {
-		if *which == "vm" {
-			return fmt.Errorf("--which vm is unavailable: this Dart version has a unified snapshot")
-		}
-		h := info.PrimaryHeader()
-		if h == nil {
-			return fmt.Errorf("unified snapshot has no parsed header")
-		}
-		targets = []target{{"Unified", info.IsolateData.Data, h.TotalSize}}
-	} else {
-		if *names && flagWasSet(fs, "which") && *which != "both" {
-			return fmt.Errorf("--names requires --which both on legacy split snapshots because owner/name resolution spans VM and isolate snapshots")
-		}
-		if info.VmHeader == nil || info.IsolateHeader == nil {
-			return fmt.Errorf("legacy snapshot is missing VM or isolate header")
-		}
-		switch {
-		case *names:
-			targets = []target{
-				{"VM", info.VmData.Data, info.VmHeader.TotalSize},
-				{"Isolate", info.IsolateData.Data, info.IsolateHeader.TotalSize},
-			}
-		case *which == "vm":
-			targets = []target{{"VM", info.VmData.Data, info.VmHeader.TotalSize}}
-		case *which == "isolate":
-			targets = []target{{"Isolate", info.IsolateData.Data, info.IsolateHeader.TotalSize}}
-		case *which == "both":
-			targets = []target{
-				{"VM", info.VmData.Data, info.VmHeader.TotalSize},
-				{"Isolate", info.IsolateData.Data, info.IsolateHeader.TotalSize},
-			}
-		}
+	if *xref && flagWasSet(fs, "max-steps") && *maxSteps > 0 {
+		return usageErrorf("--max-steps cannot be combined with --xref (xref requires a complete strict snapshot parse)")
 	}
 
 	type parsedTarget struct {
 		name   string
 		result *cluster.Result
 	}
-	var parsed []parsedTarget
+	var (
+		parsed  []parsedTarget
+		info    *snapshot.Info
+		xrefCtx *analysis.AnalysisContext
+	)
 
-	for _, t := range targets {
-		if len(t.data) < 64 {
-			return fmt.Errorf("%s: data too short (%d bytes)", t.name, len(t.data))
-		}
-
-		clusterStart, err := snapshot.FindClusterDataStart(t.data)
+	if *xref {
+		ctx, err := analysis.LoadContext(*libapp)
 		if err != nil {
-			return fmt.Errorf("%s cluster start: %w", t.name, err)
+			return fmt.Errorf("--xref: load context: %w", err)
+		}
+		defer func() { _ = ctx.Close() }()
+		xrefCtx = ctx
+		info = ctx.Info
+		if info.Version != nil && info.Version.DartVersion != "" {
+			cli.Errf("Dart SDK version: %s\n", info.Version.DartVersion)
+		}
+		if info.UnifiedSnapshot {
+			if *which == "vm" {
+				return fmt.Errorf("--which vm is unavailable: this Dart version has a unified snapshot")
+			}
+			parsed = append(parsed, parsedTarget{name: "Unified", result: ctx.Result})
+		} else {
+			if *names && flagWasSet(fs, "which") && *which != "both" {
+				return fmt.Errorf("--names requires --which both on legacy split snapshots because owner/name resolution spans VM and isolate snapshots")
+			}
+			switch {
+			case *names || *which == "both":
+				if ctx.VMResult != nil {
+					parsed = append(parsed, parsedTarget{name: "VM", result: ctx.VMResult})
+				}
+				parsed = append(parsed, parsedTarget{name: "Isolate", result: ctx.Result})
+			case *which == "vm":
+				if ctx.VMResult != nil {
+					parsed = append(parsed, parsedTarget{name: "VM", result: ctx.VMResult})
+				}
+			case *which == "isolate":
+				parsed = append(parsed, parsedTarget{name: "Isolate", result: ctx.Result})
+			}
+		}
+	} else {
+		opts := dartfmt.Options{
+			Mode:     dartfmt.ModeBestEffort,
+			MaxSteps: *maxSteps,
 		}
 
-		isVM := t.name == "VM"
-		result, err := cluster.ScanClusters(t.data, clusterStart, info.Version, isVM, opts)
+		ef, rawInfo, err := analysis.LoadSnapshotRaw(*libapp, opts)
 		if err != nil {
-			return fmt.Errorf("%s scan: %w", t.name, err)
+			return err
+		}
+		defer func() { _ = ef.Close() }()
+		info = rawInfo
+
+		if info.Version == nil {
+			return fmt.Errorf("HALT_UNKNOWN_VERSION: snapshot hash %s has no verified parser profile", info.SnapshotHash())
+		}
+		if info.Version != nil && info.Version.DartVersion != "" {
+			cli.Errf("Dart SDK version: %s\n", info.Version.DartVersion)
+		}
+		if !info.Version.Supported {
+			return fmt.Errorf("HALT_UNSUPPORTED_VERSION: Dart %s (hash %s)", info.Version.DartVersion, info.SnapshotHash())
 		}
 
-		if err := cluster.ReadFill(t.data, result, info.Version, isVM, t.snapshotSize, opts); err != nil {
-			return fmt.Errorf("%s fill: %w", t.name, err)
+		type target struct {
+			name         string
+			data         []byte
+			snapshotSize int64
+		}
+		var targets []target
+		if info.UnifiedSnapshot {
+			if *which == "vm" {
+				return fmt.Errorf("--which vm is unavailable: this Dart version has a unified snapshot")
+			}
+			h := info.PrimaryHeader()
+			if h == nil {
+				return fmt.Errorf("unified snapshot has no parsed header")
+			}
+			targets = []target{{"Unified", info.IsolateData.Data, h.TotalSize}}
+		} else {
+			if *names && flagWasSet(fs, "which") && *which != "both" {
+				return fmt.Errorf("--names requires --which both on legacy split snapshots because owner/name resolution spans VM and isolate snapshots")
+			}
+			if info.VmHeader == nil || info.IsolateHeader == nil {
+				return fmt.Errorf("legacy snapshot is missing VM or isolate header")
+			}
+			switch {
+			case *names:
+				targets = []target{
+					{"VM", info.VmData.Data, info.VmHeader.TotalSize},
+					{"Isolate", info.IsolateData.Data, info.IsolateHeader.TotalSize},
+				}
+			case *which == "vm":
+				targets = []target{{"VM", info.VmData.Data, info.VmHeader.TotalSize}}
+			case *which == "isolate":
+				targets = []target{{"Isolate", info.IsolateData.Data, info.IsolateHeader.TotalSize}}
+			case *which == "both":
+				targets = []target{
+					{"VM", info.VmData.Data, info.VmHeader.TotalSize},
+					{"Isolate", info.IsolateData.Data, info.IsolateHeader.TotalSize},
+				}
+			}
 		}
 
-		parsed = append(parsed, parsedTarget{name: t.name, result: result})
+		for _, t := range targets {
+			if len(t.data) < 64 {
+				return fmt.Errorf("%s: data too short (%d bytes)", t.name, len(t.data))
+			}
+
+			clusterStart, err := snapshot.FindClusterDataStart(t.data)
+			if err != nil {
+				return fmt.Errorf("%s cluster start: %w", t.name, err)
+			}
+
+			isVM := t.name == "VM"
+			result, err := cluster.ScanClusters(t.data, clusterStart, info.Version, isVM, opts)
+			if err != nil {
+				return fmt.Errorf("%s scan: %w", t.name, err)
+			}
+
+			if err := cluster.ReadFill(t.data, result, info.Version, isVM, t.snapshotSize, opts); err != nil {
+				return fmt.Errorf("%s fill: %w", t.name, err)
+			}
+
+			parsed = append(parsed, parsedTarget{name: t.name, result: result})
+		}
 	}
 
 	refToStr := make(map[int]string)
@@ -192,7 +239,15 @@ func cmdStrings(args []string) error {
 			if *find != "" && !strings.Contains(strings.ToLower(ps.Value), findLower) {
 				continue
 			}
-			matchedRefIDs = append(matchedRefIDs, ps.RefID)
+			if pt.name == "VM" && xrefCtx != nil && xrefCtx.Pool != nil {
+				if ps.RefID < xrefCtx.Pool.BaseObjLimit {
+					if _, shadowed := xrefCtx.Pool.RefToStr[ps.RefID]; !shadowed {
+						matchedRefIDs = append(matchedRefIDs, ps.RefID)
+					}
+				}
+			} else {
+				matchedRefIDs = append(matchedRefIDs, ps.RefID)
+			}
 			display := ps.Value
 			display = strings.ReplaceAll(display, "\n", "\\n")
 			display = strings.ReplaceAll(display, "\r", "\\r")
@@ -253,11 +308,7 @@ func cmdStrings(args []string) error {
 		}
 		cli.Errf("\n--xref: cross-referencing %d matched string ref(s) against every function's object-pool references...\n", len(matchedRefIDs))
 
-		ctx, err := analysis.LoadContext(*libapp)
-		if err != nil {
-			return fmt.Errorf("--xref: load context: %w", err)
-		}
-		defer func() { _ = ctx.Close() }()
+		ctx := xrefCtx
 
 		refSet := make(map[int]bool, len(matchedRefIDs))
 		for _, r := range matchedRefIDs {

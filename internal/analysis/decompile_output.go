@@ -58,6 +58,10 @@ func FinalizeFridaOutput(genFridaOut, outDir, libPath string, isARM64 bool, hook
 
 // PrintAggregateStats marshals and prints the aggregate stats to stderr.
 func PrintAggregateStats(agg decompiler.Stats) {
-	statsData, _ := json.MarshalIndent(agg, "", "  ")
+	statsData, err := json.MarshalIndent(agg, "", "  ")
+	if err != nil {
+		cli.Errf("aggregate stats: marshal failed: %v\n", err)
+		return
+	}
 	cli.Errf("aggregate stats: %s\n", statsData)
 }

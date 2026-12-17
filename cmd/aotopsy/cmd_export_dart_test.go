@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"aotopsy/internal/analysis"
 	"aotopsy/internal/naming"
 )
 
@@ -59,9 +60,9 @@ func TestSplitExportOwnerAndMethod(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			gotOwner, gotMethod := splitExportOwnerAndMethod(tc.funcName, tc.ci)
+			gotOwner, gotMethod := analysis.SplitExportOwnerAndMethod(tc.funcName, tc.ci)
 			if gotOwner != tc.wantOwner || gotMethod != tc.wantMethod {
-				t.Errorf("splitExportOwnerAndMethod(%q) = (%q, %q), want (%q, %q)",
+				t.Errorf("SplitExportOwnerAndMethod(%q) = (%q, %q), want (%q, %q)",
 					tc.funcName, gotOwner, gotMethod, tc.wantOwner, tc.wantMethod)
 			}
 		})

@@ -45,8 +45,10 @@ cosign verify-blob \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   SHA256SUMS.txt
 
-# build provenance of a downloaded binary:
-gh attestation verify ./aotopsy --repo BroNils/aotopsy
+# build provenance of a downloaded release archive, checksum file, or SBOM
+# (release.yml attests dist/*.tar.gz, dist/*.zip, dist/SHA256SUMS.txt, dist/*.sbom.json):
+gh attestation verify ./aotopsy_<version>_<os>_<arch>.tar.gz --repo BroNils/aotopsy
+gh attestation verify ./SHA256SUMS.txt --repo BroNils/aotopsy
 ```
 
 ## Responsible use

@@ -62,7 +62,7 @@ make build
 ./aotopsy libapp.so                    # full pipeline
 ./aotopsy doctor libapp.so             # quick diagnostic
 ./aotopsy export-dart --lib libapp.so --out ./lib  # reconstruct entire Dart source project
-./aotopsy _debug decompile-native --lib libapp.so --find MyClass  # find and decompile a function
+./aotopsy inspect libapp.so --find MyClass --disasm --decompile --xrefs  # unified per-function view
 ```
 
 See [DEMO.md](DEMO.md) for a five-minute walkthrough on a real snapshot, or `WORKFLOW.md` for the step-by-step methodology when you have a raw APK and don't know where to start.
@@ -185,27 +185,29 @@ Produces clean, idiomatic Dart code directly from binary machine instructions vi
 - **Typed Value Lattice**: Propagates concrete Dart types, VM object kinds, and class IDs across SSA values without running a live VM, while staying honest about hard AOT floors (`Precompiler::DropFields` / `DropFunctions`).
 
 ```bash
-aotopsy _debug decompile-native --lib libapp.so --find MyClass         # locate by name
-aotopsy _debug decompile-native --lib libapp.so --func 0x1a92728       # one function at a VA
-aotopsy _debug decompile-native --lib libapp.so --from-main --out out/ # reachability from app entry
-aotopsy _debug decompile-native --lib libapp.so --all --filter MyClass # bulk, filtered
+aotopsy inspect libapp.so --find MyClass                                 # locate by name/alias
+aotopsy inspect libapp.so --func 0x1a92728 --disasm --decompile --xrefs  # unified ARM64/x64 view
+aotopsy inspect libapp.so --func 0x1a92728 --gen-frida --gen-frida-out hooks.js
+aotopsy _debug decompile-native --lib libapp.so --from-main --out out/   # reachability from app entry
+aotopsy _debug decompile-native --lib libapp.so --all --filter MyClass   # bulk, filtered
 ```
 
-Warning: `--all` without a small `--max` can require ~64GB RAM on a real app. Prefer `--find`/`--func`/`--from-main`.
+Warning: `--all` without a small `--max` can require ~64GB RAM on a real app. Prefer `inspect` or `--from-main`.
 
 ### Ghidra / IDA (ARM64 only)
 
 ```bash
-aotopsy ghidra libapp.so        # headless Ghidra with metadata injection
-aotopsy ida libapp.so           # headless IDA via idalib
+aotopsy ghidra libapp.so        # headless Ghidra with metadata injection (supports --scripts <dir>)
+aotopsy ida libapp.so           # headless IDA via idalib (supports --scripts <dir>)
 ```
 
-Both reject x86_64 input. Use `decompile-native` for x86_64 pseudocode.
+Both reject x86_64 input. Use `inspect` / `export-dart` for x86_64 pseudocode and disassembly.
 
 ### Frida script generation
 
 ```bash
-aotopsy _debug decompile-native --lib libapp.so --func 0x1a92728 --gen-frida --gen-frida-out hooks.js
+aotopsy inspect libapp.so --func 0x1a92728 --gen-frida --gen-frida-out hooks.js
+aotopsy frida-export --lib libapp.so --gen-script --module-name libapp.so
 frida -U -f com.example.app -l hooks.js
 ```
 

@@ -260,10 +260,117 @@ func elementIndices(stores []elemStore) ([]int, bool) {
 // FoldInterpolationArrayStmt rebuilds string templates from the array element
 // stores (see the file comment).
 func FoldInterpolationArrayStmt(stmts []Stmt) ([]Stmt, bool) {
-	return mapBodies(stmts, foldInterpolationBody)
+	return foldInterpolationWalk(stmts, false)
 }
 
-func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
+func foldInterpolationWalk(stmts []Stmt, inTry bool) ([]Stmt, bool) {
+	changed := false
+	for _, s := range stmts {
+		c := asConstruct(s)
+		if c == nil {
+			continue
+		}
+		for i := range c.Clauses {
+			clauseInTry := inTry || c.Clauses[i].Header == "try {" || strings.HasPrefix(c.Clauses[i].Header, "try ")
+			b, ch := foldInterpolationWalk(c.Clauses[i].Body, clauseInTry)
+			c.Clauses[i].Body = b
+			changed = changed || ch
+		}
+	}
+	out, ch := foldInterpolationBody(stmts, inTry)
+	return out, changed || ch
+}
+
+var plainAssignRe = regexp.MustCompile(`^([A-Za-z_]\w*)\s*=\s*([^=].*);$`)
+
+func stmtsReferenceIdent(stmts []Stmt, ident string) bool {
+	for _, s := range stmts {
+		switch n := s.(type) {
+		case *Line:
+			if ReferencesIdent(n.Text, ident) {
+				return true
+			}
+		case *Construct:
+			for i := range n.Clauses {
+				if ReferencesIdent(n.Clauses[i].Header, ident) || stmtsReferenceIdent(n.Clauses[i].Body, ident) {
+					return true
+				}
+			}
+		case *Verbatim:
+			if strings.TrimSpace(n.Raw) != "" && ReferencesIdent(n.Raw, ident) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// aliasDeadAfterCall reports whether varName is dead after callText consumes
+// the array inside callText[callStart:callEnd]. Inside a try block this always
+// returns false because an exception thrown during argument evaluation or the
+// call itself jumps to catch before any post-call overwrite executes. Outside a
+// try block it is true when:
+//   - callText itself assigns to varName (not `==`) without reading varName
+//     elsewhere on the RHS, or
+//   - varName is not read elsewhere in callText and is unconditionally
+//     overwritten or exited (return/throw) in straight-line following statements
+//     before any read, label, or control-flow transfer.
+func aliasDeadAfterCall(varName, callText string, callStart, callEnd int, tail []Stmt, inTry bool) bool {
+	if inTry {
+		return false
+	}
+	if m := callLhsRe.FindStringSubmatchIndex(callText); m != nil && callText[m[2]:m[3]] == varName {
+		if eq := strings.IndexByte(callText[m[3]:m[1]], '='); eq >= 0 {
+			afterEq := m[3] + eq + 1
+			if afterEq < len(callText) && callText[afterEq] != '=' {
+				rhsOutside := ""
+				if afterEq <= callStart {
+					rhsOutside = callText[afterEq:callStart] + callText[callEnd:]
+				} else {
+					rhsOutside = callText[afterEq:]
+				}
+				return !ReferencesIdent(rhsOutside, varName)
+			}
+		}
+	}
+	outside := callText[:callStart] + callText[callEnd:]
+	if ReferencesIdent(outside, varName) {
+		return false
+	}
+	for _, s := range tail {
+		if v, isV := s.(*Verbatim); isV {
+			if strings.TrimSpace(v.Raw) != "" {
+				return false
+			}
+			continue
+		}
+		l := asLine(s)
+		if l == nil {
+			return false
+		}
+		t := strings.TrimSpace(l.Text)
+		if t == "" || strings.HasPrefix(t, "//") {
+			continue
+		}
+		if l.isLabel() || strings.HasPrefix(t, "goto ") ||
+			t == "break;" || strings.HasPrefix(t, "break ") ||
+			t == "continue;" || strings.HasPrefix(t, "continue ") {
+			return false
+		}
+		if m := plainAssignRe.FindStringSubmatch(t); m != nil && m[1] == varName {
+			return !ReferencesIdent(m[2], varName)
+		}
+		if ReferencesIdent(t, varName) {
+			return false
+		}
+		if t == "return;" || strings.HasPrefix(t, "return ") || strings.HasPrefix(t, "throw ") {
+			return true
+		}
+	}
+	return false
+}
+
+func foldInterpolationBody(body []Stmt, inTry bool) ([]Stmt, bool) {
 	changed := false
 	for i := 0; i < len(body); i++ {
 		decl := asLine(body[i])
@@ -274,6 +381,7 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 		if !ok {
 			continue
 		}
+		isFinalDecl := strings.HasPrefix(strings.TrimSpace(decl.Text), "final ")
 		inlinePush := v == "stack_sp" // `stack_sp = AllocateArray(...)..`: the array is the pushed argument
 		names := map[string]bool{v: true}
 		drop := map[int]bool{i: true}
@@ -296,7 +404,7 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 		for j := i + 1; j < len(body); j++ {
 			l := asLine(body[j])
 			if l == nil {
-				if _, isV := body[j].(*Verbatim); isV {
+				if vNode, isV := body[j].(*Verbatim); isV && strings.TrimSpace(vNode.Raw) == "" {
 					continue
 				}
 				break // a construct between allocation and call: pieces may be conditional
@@ -333,7 +441,7 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 					continue
 				}
 			}
-			if interpolateCallRe.MatchString(t) {
+			if m := interpolateCallRe.FindStringSubmatchIndex(t); m != nil && isCodePosition(t, m[0]) {
 				callIdx = j
 				break
 			}
@@ -348,7 +456,7 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 		}
 		call := asLine(body[callIdx])
 		cm := interpolateCallRe.FindStringSubmatchIndex(call.Text)
-		if cm == nil || call.Text[cm[2]:cm[3]] != "_interpolate" {
+		if cm == nil || call.Text[cm[2]:cm[3]] != "_interpolate" || !isCodePosition(call.Text, cm[0]) {
 			continue
 		}
 		open := strings.Index(call.Text[cm[0]:], "(") + cm[0]
@@ -368,12 +476,18 @@ func foldInterpolationBody(body []Stmt) ([]Stmt, bool) {
 		if !usesV && !prevPush {
 			continue
 		}
-		if aliasVar != "" {
-			// The alias copy is dropped only when the call overwrites it.
-			m := callLhsRe.FindStringSubmatch(call.Text)
-			if m == nil || m[1] != aliasVar {
+		if !inlinePush {
+			if isFinalDecl {
+				outside := call.Text[:cm[0]] + call.Text[closeIdx+1:]
+				if ReferencesIdent(outside, v) || stmtsReferenceIdent(body[callIdx+1:], v) {
+					continue
+				}
+			} else if !aliasDeadAfterCall(v, call.Text, cm[0], closeIdx+1, body[callIdx+1:], inTry) {
 				continue
 			}
+		}
+		if aliasVar != "" && !aliasDeadAfterCall(aliasVar, call.Text, cm[0], closeIdx+1, body[callIdx+1:], inTry) {
+			continue
 		}
 		if inlinePush && len(others) > 0 {
 			continue // the call must directly follow the pushed array

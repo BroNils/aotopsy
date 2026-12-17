@@ -106,18 +106,17 @@ Pick the right mode based on what you know:
 | One specific address | `--func <hex VA>` |
 
 ```bash
-aotopsy _debug decompile-native --lib libapp.so --find MathTools
+aotopsy inspect libapp.so --find MathTools
 # 0x1b7e54  size=96  MathTools.factorial
 
-aotopsy _debug decompile-native --lib libapp.so --func 0x1b7e54
-# dynamic MathTools_factorial(dynamic arg0) {
-#   local_m8 = arg0;
-#   if ((x15 - 8) <= THR.f56) {
-#     final t1 = StackOverflowSharedWithoutFPURegs(arg0, arg0, x2, x3);
-#     ...
+aotopsy inspect libapp.so --func 0x1b7e54 --disasm --decompile --xrefs
+# === MathTools.factorial @ 0x1b7e54 (size 96 bytes) ===
+# // --- Cross-references (...) ---
+# // --- Disassembly ---
+# // --- Decompiled Dart ---
 ```
 
-Warning: `--all` without a small `--max` can need ~64GB RAM and crash the host. Use targeted modes whenever possible.
+Warning: `_debug decompile-native --all` without a small `--max` can need ~64GB RAM and crash the host. Prefer `inspect` or targeted modes whenever possible.
 
 ### Decompiling everything in one pass
 

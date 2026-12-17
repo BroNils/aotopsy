@@ -8,9 +8,21 @@ build:
 test:
 	go test ./cmd/... ./internal/... ./tools/...
 
+FUZZTIME ?= 30s
+
 fuzz:
-	go test -fuzz=FuzzELFOpen -fuzztime=30s ./internal/elfx/
-	go test -fuzz=FuzzExtract -fuzztime=30s ./internal/snapshot/
+	go test -run='^$$' -fuzz='^FuzzELFOpen$$' -fuzztime=$(FUZZTIME) ./internal/elfx/
+	go test -run='^$$' -fuzz='^FuzzExtract$$' -fuzztime=$(FUZZTIME) ./internal/snapshot/
+	go test -run='^$$' -fuzz='^FuzzParseImageHeader$$' -fuzztime=$(FUZZTIME) ./internal/snapshot/
+	go test -run='^$$' -fuzz='^FuzzParseInstructionsSection$$' -fuzztime=$(FUZZTIME) ./internal/snapshot/
+	go test -run='^$$' -fuzz='^FuzzDecodeCodeSourceMap$$' -fuzztime=$(FUZZTIME) ./internal/cluster/
+	go test -run='^$$' -fuzz='^FuzzDecodePcDescriptors$$' -fuzztime=$(FUZZTIME) ./internal/cluster/
+	go test -run='^$$' -fuzz='^FuzzDecodeCompressedStackMaps$$' -fuzztime=$(FUZZTIME) ./internal/cluster/
+	go test -run='^$$' -fuzz='^FuzzScanClusters$$' -fuzztime=$(FUZZTIME) ./internal/cluster/
+	go test -run='^$$' -fuzz='^FuzzReadStream$$' -fuzztime=$(FUZZTIME) ./internal/dartfmt/
+	go test -run='^$$' -fuzz='^FuzzBuildARM64IR$$' -fuzztime=$(FUZZTIME) ./internal/decompiler/
+	go test -run='^$$' -fuzz='^FuzzValidateRelativePath$$' -fuzztime=$(FUZZTIME) ./internal/artifactfs/
+	go test -run='^$$' -fuzz='^FuzzFindLibappInZip$$' -fuzztime=$(FUZZTIME) ./internal/analysis/
 
 # Integration assets, listed one by one rather than globbed: a missing file
 # then names itself in the install error instead of expanding to nothing

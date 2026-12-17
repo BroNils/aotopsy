@@ -30,12 +30,12 @@ sequenceDiagram
 ## Generating a Script
 
 ```bash
-# One function
-aotopsy _debug decompile-native --lib libapp.so --func 0x2bb4c4 --gen-frida
+# One function (unified inspector, ARM64 or x86_64)
+aotopsy inspect libapp.so --func 0x2bb4c4 --gen-frida
 
-# Write to file
-aotopsy _debug decompile-native --lib libapp.so --func 0x2bb4c4 \
-  --gen-frida --gen-frida-out hooks.js
+# Write to file (optionally overriding runtime module name if renamed on device)
+aotopsy inspect libapp.so --func 0x2bb4c4 \
+  --gen-frida --gen-frida-out hooks.js --module-name libapp.so
 
 # Bulk mode -> <out>/hooks.js
 aotopsy _debug decompile-native --lib libapp.so --all --filter MyClass \
@@ -47,7 +47,7 @@ aotopsy _debug decompile-native --lib libapp.so --from-main \
 # Pipeline export / import commands. --out is metadata JSON; --gen-script
 # publishes the matching JavaScript in the same generation.
 aotopsy frida-export --lib libapp.so --gen-script
-# Reuse an existing static generation instead of rerunning analysis:
+# Reuse an existing static generation (with optional --module-name override):
 aotopsy frida-export --from libapp.aotopsy --gen-script
 
 # Run the generated script and capture stdout/events:

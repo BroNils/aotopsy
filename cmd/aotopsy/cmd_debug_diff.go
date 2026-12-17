@@ -61,7 +61,10 @@ func cmdSymbolMap(args []string) error {
 	}
 
 	if *outDir == "" {
-		data, _ := json.MarshalIndent(rep, "", "  ")
+		data, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return fmt.Errorf("symbolmap: marshal: %w", err)
+		}
 		fmt.Println(string(data))
 		return nil
 	}
