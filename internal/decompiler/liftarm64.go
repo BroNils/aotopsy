@@ -2,12 +2,13 @@ package decompiler
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"aotopsy/internal/arch/arm64"
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/sdk"
+	"aotopsy/internal/snapshot"
 )
 
 // ARM64 Dart AOT reserved-register roles are now defined in internal/sdk,
@@ -15,51 +16,77 @@ import (
 // them into the FuncIR; the constants themselves are shared with disasm,
 // typetrack, and signal.
 
-// arm64ArgRegs is the SDK-verified Dart calling-convention argument
-// register set (constants_arm64.h DartCallingConvention::kCpuRegistersForArgs
-// = {R1, R2, R3, R5, R6, R7}), NOT the C ABI x0–x7. The previous x0–x7 list
-// included R0 (kClassIdReg) and R4 (ARGS_DESC_REG), which are NOT argument
-// registers — declaring them as args leaked confident-wrong parameter names.
-var arm64ArgRegs = sdk.DartArgRegNames(sdk.ArchARM64)
-
 // BuildARM64IR lifts a disassembled ARM64 function (as produced by
 // aotopsy's existing internal/disasm.Disassemble+BuildCFG) into the
-// arch-neutral FuncIR the pseudocode emitter consumes.
-func BuildARM64IR(name string, insts []disasm.Inst) *FuncIR {
+// arch-neutral FuncIR the pseudocode emitter consumes. cc is deliberately a
+// per-function input: a global SDK register table does not prove that this
+// particular Function uses it.
+func BuildARM64IR(name, dartVersion string, compressedPointers bool, insts []disasm.Inst, cc sdk.RegisterCallingConvention) *FuncIR {
 	if len(insts) == 0 {
-		return newFuncIR(name, 0)
+		fir := newFuncIR(name, 0)
+		fir.DartVersion = dartVersion
+		return fir
 	}
 	cfg := disasm.BuildCFG(name, insts)
+	poolLoadsByPC := make(map[uint64][]disasm.ARM64PoolAccess)
+	for _, access := range disasm.ExtractARM64PoolAccesses(insts, nil) {
+		if access.Kind != disasm.ARM64PoolAccessLoad || access.RegClass != disasm.ARM64PoolRegGPR {
+			continue
+		}
+		poolLoadsByPC[access.PC] = append(poolLoadsByPC[access.PC], access)
+	}
 	fir := newFuncIR(name, insts[0].Addr)
-	fir.ArgRegs = arm64ArgRegs
+	fir.DartVersion = dartVersion
+	fir.ArgRegs = append([]string(nil), cc.GPRNames...)
+	if callCC, ok := sdk.DartRegisterCallingConvention(dartVersion, true); ok {
+		fir.CallArgRegs = callCC.GPRNames
+	}
 	fir.FrameReg = sdk.ARM64FrameRegStr
 	fir.ReturnReg = sdk.ARM64ReturnRegStr
+	fir.SecondReturnReg, _ = sdk.PairReturnSecondReg(dartVersion, sdk.ArchARM64)
 	fir.LinkReg = sdk.ARM64LinkRegStr
 	fir.PoolReg = sdk.ARM64PoolRegStr
 	// PP is untagged on ARM64, so the displacement is a plain 16+8*index.
 	fir.PoolIndexOf = func(disp int64) (int, bool) { return disasm.ARM64PoolIndex(int(disp)) }
 	fir.ThreadReg = sdk.ARM64ThreadRegStr
 	fir.NullReg = sdk.ARM64NullRegStr
-	fir.HeapBitsReg = sdk.ARM64HeapBitsStr
+	fir.HeapBitsReg, fir.HeapBaseReg, fir.BarrierMaskReg = sdk.ARM64HeapRegisterRoles(dartVersion, compressedPointers)
+	fir.CompressedPointers = compressedPointers
+	fir.SmiStoreReg, _ = sdk.SmiConstantStoreReg(dartVersion, sdk.ArchARM64)
 	fir.StackReg = sdk.ARM64StackRegStr
 	fir.CodeReg = sdk.ARM64CodeRegStr
 	fir.ArgsDescReg = sdk.ARM64ArgsDescStr
-	fir.FpuArgRegs = sdk.ARM64FpuArgRegNames()
-	fir.FpuReturnReg = sdk.ARM64FpuReturnRegName
-	fir.TypeTestABIRegs = sdk.TypeTestRegNames(true)
+	fir.ICDataReg = sdk.ARM64ICDataStr
+	fir.RuntimeEntryReg = sdk.ARM64RuntimeEntryStr
+	fir.RuntimeArgcReg = sdk.ARM64RuntimeArgcStr
+	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
+	fir.FpuReturnReg = sdk.ARM64FpuReturnRegStr
+	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, true)
+	fir.SubtypeTestCacheReg, fir.SubtypeTestCacheResultReg, _ = sdk.SubtypeTestCacheRegs(dartVersion, true)
+	fir.FirstFramedParamOff, fir.HasFramedParamOff = sdk.FirstFramedParamByteOffset(dartVersion, sdk.ArchARM64)
+	fir.FirstFramelessParamOff, fir.HasFramelessParamOff = sdk.FirstFramelessParamByteOffset(dartVersion, sdk.ArchARM64)
 
 	for _, bb := range cfg.Blocks {
 		blk := Block{ID: bb.ID, IsTerm: bb.IsTerm}
 		if bb.Start < len(insts) {
 			blk.StartVA = insts[bb.Start].Addr
 		}
-		// Pool bases established by `add xT, PP, #hi` earlier in this
-		// block, keyed by destination register. Block-local on purpose:
-		// carrying them across a control-flow join would pair an ADD on
-		// one path with an LDR on another.
-		poolBase := map[int]int64{}
 		for i := bb.Start; i < bb.End && i < len(insts); i++ {
-			blk.Instrs = append(blk.Instrs, liftARM64Instr(insts[i], poolBase))
+			var scalarPoolLoad *disasm.ARM64PoolAccess
+			loads := poolLoadsByPC[insts[i].Addr]
+			// FuncIR has one Op/Target per machine instruction. A scalar LDR
+			// therefore maps exactly; an LDP has two independent destinations
+			// and remains OpOther until the IR grows a multi-result operation.
+			if len(loads) == 1 {
+				scalarPoolLoad = &loads[0]
+			}
+			lifted := liftARM64Instr(insts[i], scalarPoolLoad)
+			if len(loads) == 2 && strings.EqualFold(insts[i].Mnemonic, "ldp") {
+				for _, l := range loads {
+					lifted.PoolLoads = append(lifted.PoolLoads, PoolLoad{Reg: sdk.ARM64RegName(l.Reg), Index: l.PoolIndex})
+				}
+			}
+			blk.Instrs = append(blk.Instrs, lifted)
 		}
 		for _, s := range bb.Succs {
 			blk.Succs = append(blk.Succs, Succ{BlockID: s.BlockID, Cond: s.Cond})
@@ -69,24 +96,23 @@ func BuildARM64IR(name string, insts []disasm.Inst) *FuncIR {
 	return fir
 }
 
-// liftARM64Instr lifts one instruction. poolBase carries the two-instruction
-// object-pool form across the block (see trackARM64PoolBase); it is mutated
-// as instructions define and redefine registers.
-func liftARM64Instr(inst disasm.Inst, poolBase map[int]int64) Instr {
+// liftARM64Instr lifts one instruction. scalarPoolLoad is supplied by the same
+// canonical SDK-shape extractor used by disassembly/dataflow and strxref, so
+// pool provenance cannot drift between those consumers.
+func liftARM64Instr(inst disasm.Inst, scalarPoolLoad *disasm.ARM64PoolAccess) Instr {
 	mnemonic := strings.ToLower(inst.Mnemonic)
 	src := strings.ToLower(inst.Text)
 	ir := Instr{Addr: inst.Addr, Src: src, PoolIndex: -1}
+	for _, reg := range arm64.DstRegsOfInst(inst.Raw) {
+		if name := sdk.ARM64RegName(reg); name != "" {
+			ir.DefRegs = append(ir.DefRegs, name)
+		}
+	}
 
-	// Resolve against the base BEFORE this instruction updates the map:
-	// `add x2, x27, #0x4000; ldr x2, [x2, #8]` reuses the same register,
-	// and the load reads the base the add produced.
-	baseIdx := arm64PoolIndexViaBase(inst, poolBase)
-	defer trackARM64PoolBase(inst, poolBase)
-
-	if baseIdx >= 0 && (mnemonic == "ldr" || mnemonic == "ldur") {
+	if scalarPoolLoad != nil {
 		ir.Op = OpLoadPool
-		ir.PoolIndex = baseIdx
-		ir.Target = firstOperandReg(inst.Operands)
+		ir.PoolIndex = scalarPoolLoad.PoolIndex
+		ir.Target = sdk.ARM64RegName(scalarPoolLoad.Reg)
 		return ir
 	}
 
@@ -127,7 +153,7 @@ func liftARM64Instr(inst disasm.Inst, poolBase map[int]int64) Instr {
 		ir.Op = OpBranch
 		ir.Target = fmt.Sprintf("0x%x", bi.Target)
 		ir.CondKind = "cmp"
-		ir.CondOp = arm64CondOp(strings.ToLower(firstOperandToken(inst.Operands)))
+		ir.CondCode = arm64CondCode(firstOperandToken(inst.Operands))
 	case mnemonic == "br":
 		// P6: br xN — indirect branch (jump table, tail call, or computed goto).
 		// Mark as OpJump with the register as target so the emitter can
@@ -164,10 +190,6 @@ func liftARM64Instr(inst disasm.Inst, poolBase map[int]int64) Instr {
 				}
 			}
 		}
-	case (mnemonic == "ldr" || mnemonic == "ldur") && isARM64PoolLoad(inst.Operands):
-		ir.Op = OpLoadPool
-		ir.PoolIndex = arm64PoolIndex(inst.Operands)
-		ir.Target = firstOperandReg(inst.Operands)
 	}
 	return ir
 }
@@ -187,40 +209,6 @@ func splitARM64Operands(operands string) []string {
 	return splitTopLevelCommas(strings.TrimSpace(operands))
 }
 
-// arm64CondOp maps a B.cc condition-code suffix to a Dart comparison
-// operator. Unsigned variants (hi/ls/lo/hs) map to the same operators as
-// their signed counterparts -- a known, documented simplification also
-// present in flutterdec's own cond_from_cmp (it loses the signed/unsigned
-// distinction identically).
-func arm64CondOp(cc string) string {
-	switch cc {
-	case "eq":
-		return "=="
-	case "ne":
-		return "!="
-	case "lt", "lo", "cc":
-		return "<"
-	case "le", "ls":
-		return "<="
-	case "gt", "hi":
-		return ">"
-	case "ge", "hs", "cs":
-		return ">="
-	}
-	// AL/NV are handled before this point: DecodeBranch reports them as
-	// unconditional, so they never become an OpBranch. They used to map to
-	// the string "true", which buildCondition then spliced into its
-	// "%s %s %s" comparison template, emitting `lhs true rhs`. Falling
-	// through to "?" here means that shape is not reachable even if a caller
-	// classifies one as conditional by mistake.
-	// mi/pl/vs/vc (sign/overflow-flag-only conditions) have no direct
-	// Dart comparison-operator equivalent without knowing the specific
-	// arithmetic op that set the flags -- left unresolved on purpose
-	// (renders as a placeholder "/* cond */" via the emitter's existing
-	// "no CondOp match" fallback) rather than emitting a wrong operator.
-	return "?"
-}
-
 // firstOperandToken extracts the first comma-separated token from an
 // operand string, e.g. "LS, .+0x3c" -> "LS" (the condition-code token
 // this disassembler's "b" mnemonic rendering puts first).
@@ -232,163 +220,237 @@ func firstOperandToken(operands string) string {
 	return strings.TrimSpace(parts[0])
 }
 
-// trackARM64PoolBase maintains the register -> pool-base map for the
-// two-instruction object-pool form.
-//
-// Dart's LoadWordFromPoolIndex emits a single `ldr xD, [PP, #imm]` only
-// while the displacement fits the 12-bit unsigned-offset field. Past that
-// it emits `add xT, PP, #hi` then `ldr xD, [xT, #lo]`, and the lifter
-// recognised only the first form -- so on a real production binary 38716
-// of 64601 pool loads (60%) produced no OpLoadPool at all, and every
-// string, class and stub reference behind them was invisible to the
-// pseudocode, to strxref, and to anything else reading PoolIndex.
-func trackARM64PoolBase(inst disasm.Inst, poolBase map[int]int64) {
-	if rd, rn, imm, ok := arm64.ADD64Immediate(inst.Raw); ok && rn == sdk.ARM64PP && rd < 31 {
-		poolBase[rd] = int64(imm)
-		return
-	}
-	// Anything else that writes a tracked register invalidates it. A base
-	// that survived its register being overwritten would resolve a later
-	// load against an address that no longer exists.
-	for _, rd := range arm64.DstRegsOfInst(inst.Raw) {
-		delete(poolBase, rd)
-	}
-}
-
-// arm64PoolIndexViaBase resolves `ldr xD, [xT, #lo]` where xT was set by
-// an earlier `add xT, PP, #hi`, returning the pool slot index or -1.
-func arm64PoolIndexViaBase(inst disasm.Inst, poolBase map[int]int64) int {
-	if len(poolBase) == 0 {
-		return -1
-	}
-	base, off, ok := arm64.LDR64UnsignedOffset(inst.Raw)
-	if !ok {
-		b, _, o, uok := arm64.LDUR64(inst.Raw)
-		if !uok {
-			return -1
-		}
-		base, off = b, o
-	}
-	hi, tracked := poolBase[base]
-	if !tracked {
-		return -1
-	}
-	idx, ok := disasm.ARM64PoolIndex(int(hi + int64(off)))
-	if !ok {
-		return -1
-	}
-	return idx
-}
-
-// isARM64PoolLoad recognizes "ldr/ldur xD, [x27, #imm]" (or w-register
-// variants) -- a load from the object pool register.
-func isARM64PoolLoad(operands string) bool {
-	lower := strings.ToLower(operands)
-	return strings.Contains(lower, "["+sdk.ARM64PoolRegStr) || strings.Contains(lower, "[ "+sdk.ARM64PoolRegStr)
-}
-
-// arm64PoolIndex extracts the #imm offset from a "[x27, #imm]" operand
-// and converts it to a pool slot index via disasm.ARM64PoolIndex, which
-// carries the SDK layout constants (elements start at +16, 8 bytes each,
-// PP untagged on ARM64).
-func arm64PoolIndex(operands string) int {
-	i := strings.Index(operands, "#")
-	if i < 0 {
-		return -1
-	}
-	rest := operands[i+1:]
-	end := strings.IndexAny(rest, "] \t")
-	if end >= 0 {
-		rest = rest[:end]
-	}
-	rest = strings.TrimSuffix(rest, "]")
-	var v int64
-	var err error
-	if strings.HasPrefix(rest, "0x") {
-		v, err = strconv.ParseInt(rest[2:], 16, 64)
-	} else {
-		v, err = strconv.ParseInt(rest, 10, 64)
-	}
-	if err != nil || v < 0 {
-		return -1
-	}
-	idx, ok := disasm.ARM64PoolIndex(int(v))
-	if !ok {
-		return -1
-	}
-	return idx
-}
-
 // applyOtherARM64 handles ARM64-only mnemonics in ApplyOther's switch.
 // Returns (line, hasLine, handled=true) if the mnemonic was consumed,
 // (handled=false) if it should fall through to the shared/x86 cases.
 // Mnemonics are arch-disjoint: an ARM64 mnemonic never appears in an
 // x86 binary and vice versa, so the handled flag is sufficient.
-func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line string, hasLine, handled bool) {
+// applyFlagSettingARM64 lifts ADDS/SUBS/ANDS/BICS/NEGS: the flags are taken
+// from the operands before the destination is written (it may be one of them).
+func applyFlagSettingARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (string, bool, bool) {
+	intVT := ir.ValType{Repr: ir.ReprInt64, NonNull: true}
+	if mnemonic == "negs" {
+		if len(ops) < 2 {
+			return "", false, true
+		}
+		o, ok := shiftedOperand(fir, s, ops, 1)
+		line, hasLine := applyOther(fir, s, Instr{Op: OpOther, Src: "neg " + strings.Join(ops, ", ")})
+		s.setCmp(ir.IntConst(0), o, ok, cmpBitWidthFromOperand(ops[0]), ir.CmpInt)
+		return line, hasLine, true
+	}
+	if len(ops) < 3 {
+		return "", false, true
+	}
+	n := operandExpr(fir, s, ops[1])
+	o, ok := shiftedOperand(fir, s, ops, 2)
+	bits := cmpBitWidthFromOperand(ops[0])
+	var lhs, rhs ir.Expr
 	switch mnemonic {
+	case "subs":
+		lhs, rhs = n, o
+	case "adds":
+		lhs, rhs = n, negateExpr(o)
+	case "ands":
+		lhs, rhs = ir.Simplify(&ir.Binary{Op: ir.BinBitAnd, L: n, R: o, ValType: intVT}), ir.IntConst(0)
+	case "bics":
+		lhs, rhs = ir.Simplify(&ir.Binary{Op: ir.BinBitAnd, L: n, R: &ir.Unary{Op: ir.UnBitNot, X: o, ValType: intVT}, ValType: intVT}), ir.IntConst(0)
+	}
+	line, hasLine := "", false
+	if !isZeroReg(strings.ToLower(strings.TrimSpace(ops[0]))) {
+		line, hasLine = applyOther(fir, s, Instr{Op: OpOther, Src: strings.TrimSuffix(mnemonic, "s") + " " + strings.Join(ops, ", ")})
+	}
+	s.setCmp(lhs, rhs, ok, bits, ir.CmpInt)
+	return line, hasLine, true
+}
+
+func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line string, hasLine, handled bool) {
+	intVT := ir.ValType{Repr: ir.ReprInt64, NonNull: true}
+	switch mnemonic {
+	case "adds", "subs", "ands", "bics", "negs":
+		return applyFlagSettingARM64(fir, s, mnemonic, ops)
 	case "movk":
-		// MOVK (ARM64 move-keep) inserts a 16-bit immediate at a shifted
-		// position while preserving other bits. Unlike mov/movz which
-		// overwrite the full register, movk merges with the existing value.
-		// Format: movk dst, #imm, lsl #shift
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
 			imm := operandExpr(fir, s, ops[1])
-			shift := "0"
+			shift := int64(0)
 			if len(ops) >= 3 {
-				// ops[2] is like "lsl #16" — extract the shift amount.
-				shiftSpec := strings.TrimSpace(ops[2])
-				if idx := strings.Index(shiftSpec, "#"); idx >= 0 {
-					shift = strings.TrimSpace(shiftSpec[idx+1:])
+				if v, ok := shiftAmount(ops[2]); ok {
+					shift = v
 				}
 			}
-			old := s.lookupReg(dst)
-			s.setReg(dst, fmt.Sprintf("(%s | (%s << %s))", old, imm, shift))
+			old := s.lookupRegExpr(dst)
+			oldV, okOld := ir.IntValOf(old)
+			immV, okImm := ir.IntValOf(imm)
+			if okOld && okImm {
+				mask := uint64(0xffff) << uint(shift)
+				u := (uint64(oldV) &^ mask) | ((uint64(immV) & 0xffff) << uint(shift))
+				s.setReg(dst, ir.IntConst(int64(u)))
+			} else {
+				clearMask := &ir.Unary{Op: ir.UnBitNot, X: &ir.Binary{Op: ir.BinShl, L: ir.HexConst(0xffff), R: ir.IntConst(shift), ValType: intVT}, ValType: intVT}
+				insBits := &ir.Binary{Op: ir.BinShl, L: &ir.Binary{Op: ir.BinBitAnd, L: imm, R: ir.HexConst(0xffff), ValType: intVT}, R: ir.IntConst(shift), ValType: intVT}
+				s.setReg(dst, &ir.Binary{
+					Op:      ir.BinBitOr,
+					L:       &ir.Binary{Op: ir.BinBitAnd, L: old, R: clearMask, ValType: intVT},
+					R:       insBits,
+					ValType: intVT,
+				})
+			}
 		}
 		return "", false, true
-	case "ubfx":
+	case "ubfx", "ubfiz", "sbfx", "sbfiz", "bfi", "bfxil":
 		if len(ops) >= 4 {
 			dst := strings.ToLower(ops[0])
-			src := operandExpr(fir, s, ops[1])
-			pos, ok1 := parseImm(ops[2])
+			lsb, ok1 := parseImm(ops[2])
 			width, ok2 := parseImm(ops[3])
-			expr := fmt.Sprintf("bitField(%s, %s, %s)", src, cleanImmPrefix(ops[2]), cleanImmPrefix(ops[3]))
-			// The well-known Dart object class-id bitfield idiom
-			// (lsb=12 / 0xc, width=20 / 0x14 on ARM64) renders directly as
-			// classId(...) instead of the generic bitField(...) form.
-			if ok1 && ok2 && pos == sdk.ClassIdTagPosV3 && width == sdk.ClassIdTagSizeV3 {
-				expr = fmt.Sprintf("classId(%s)", strings.TrimSuffix(src, "._tag"))
+			if !ok1 || !ok2 || width <= 0 || lsb < 0 || lsb+width > 64 {
+				delete(s.Regs, canonReg(dst))
+				return "", false, true
 			}
-			s.setReg(dst, expr)
-		}
-		return "", false, true
-	case "ldr", "ldur":
-		if len(ops) >= 2 {
-			dst := strings.ToLower(ops[0])
-			if fir.ThreadStubOffsets != nil {
-				if memOp := parseOperand(ops[1]); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == fir.ThreadReg {
-					if name, ok := fir.ThreadStubOffsets[memOp.memDisp]; ok {
-						s.setReg(dst, thrStubSentinelPrefix+name)
+			src := operandExpr(fir, s, ops[1])
+			if mnemonic == "ubfx" {
+				if pos, size, ok := snapshot.ClassIdTagLayout(fir.DartVersion); ok && lsb == int64(pos) && width == int64(size) {
+					if f, okF := src.(*ir.Field); okF && f.IsTag {
+						s.setRegFull(dst, ir.NewClassID(f.Base))
 						return "", false, true
 					}
 				}
 			}
-			s.setReg(dst, operandExpr(fir, s, ops[1]))
-			propagateLoadedFieldClass(fir, s, dst, ops[1])
+			if (mnemonic == "sbfx" || mnemonic == "ubfx") && lsb == 1 && width >= 21 {
+				if cidExpr, ok := ir.UntagClassID(src); ok {
+					s.setRegFull(dst, cidExpr)
+					return "", false, true
+				}
+			}
+			s.setReg(dst, bitfieldExpr(mnemonic, s.lookupRegExpr(dst), src, lsb, width, regBits(dst)))
+		}
+		return "", false, true
+	case "sxtb", "sxth", "sxtw", "uxtb", "uxth", "uxtw":
+		if len(ops) >= 2 {
+			bits := map[byte]int64{'b': 8, 'h': 16, 'w': 32}[mnemonic[3]]
+			src := operandExpr(fir, s, ops[1])
+			if mnemonic[0] == 's' {
+				s.setReg(strings.ToLower(ops[0]), signExtendExpr(src, bits))
+			} else {
+				s.setReg(strings.ToLower(ops[0]), ir.Simplify(&ir.Binary{
+					Op:      ir.BinBitAnd,
+					L:       src,
+					R:       ir.HexConst((uint64(1) << uint(bits)) - 1),
+					ValType: intVT,
+				}))
+			}
+		}
+		return "", false, true
+	case "ror":
+		if len(ops) >= 3 {
+			dst := strings.ToLower(ops[0])
+			src := operandExpr(fir, s, ops[1])
+			n := operandExpr(fir, s, ops[2])
+			bits := regBits(dst)
+			s.setReg(dst, ir.Simplify(&ir.Binary{
+				Op: ir.BinBitOr,
+				L:  &ir.Binary{Op: ir.BinUshr, L: src, R: n, ValType: intVT},
+				R: &ir.Binary{
+					Op:      ir.BinShl,
+					L:       src,
+					R:       &ir.Binary{Op: ir.BinSub, L: ir.IntConst(bits), R: n, ValType: intVT},
+					ValType: intVT,
+				},
+				ValType: intVT,
+			}))
+		}
+		return "", false, true
+	case "extr":
+		if len(ops) >= 4 {
+			dst := strings.ToLower(ops[0])
+			lsb, ok := parseImm(ops[3])
+			if !ok {
+				delete(s.Regs, canonReg(dst))
+				return "", false, true
+			}
+			hi, lo := operandExpr(fir, s, ops[1]), operandExpr(fir, s, ops[2])
+			s.setReg(dst, ir.Simplify(&ir.Binary{
+				Op:      ir.BinBitOr,
+				L:       &ir.Binary{Op: ir.BinShl, L: hi, R: ir.IntConst(regBits(dst) - lsb), ValType: intVT},
+				R:       &ir.Binary{Op: ir.BinUshr, L: lo, R: ir.IntConst(lsb), ValType: intVT},
+				ValType: intVT,
+			}))
+		}
+		return "", false, true
+	case "madd", "msub":
+		if len(ops) >= 4 {
+			dst := strings.ToLower(ops[0])
+			n, m, a := operandExpr(fir, s, ops[1]), operandExpr(fir, s, ops[2]), operandExpr(fir, s, ops[3])
+			if mnemonic == "msub" {
+				if div, okD := n.(*ir.Binary); okD && div.Op == ir.BinTruncDiv && ir.EqualValue(div.L, a) && ir.EqualValue(div.R, m) {
+					s.setReg(dst, &ir.Binary{Op: ir.BinRem, L: a, R: m, ValType: intVT})
+					return "", false, true
+				}
+			}
+			op := ir.BinAdd
+			if mnemonic == "msub" {
+				op = ir.BinSub
+			}
+			s.setReg(dst, ir.Simplify(&ir.Binary{
+				Op:      op,
+				L:       a,
+				R:       &ir.Binary{Op: ir.BinMul, L: n, R: m, ValType: intVT},
+				ValType: intVT,
+			}))
+		}
+		return "", false, true
+	case "mneg":
+		if len(ops) >= 3 {
+			s.setReg(strings.ToLower(ops[0]), &ir.Unary{
+				Op:      ir.UnNeg,
+				X:       &ir.Binary{Op: ir.BinMul, L: operandExpr(fir, s, ops[1]), R: operandExpr(fir, s, ops[2]), ValType: intVT},
+				ValType: intVT,
+			})
+		}
+		return "", false, true
+	case "sdiv":
+		if len(ops) >= 3 {
+			s.setReg(strings.ToLower(ops[0]), &ir.Binary{
+				Op:      ir.BinTruncDiv,
+				L:       operandExpr(fir, s, ops[1]),
+				R:       operandExpr(fir, s, ops[2]),
+				ValType: intVT,
+			})
+		}
+		return "", false, true
+	case "ldr", "ldur", "ldrb", "ldurb", "ldrh", "ldurh", "ldrsb", "ldursb", "ldrsh", "ldursh", "ldrsw", "ldursw",
+		"ldar", "ldarb", "ldarh", "ldapr":
+		if len(ops) >= 2 {
+			dst := strings.ToLower(ops[0])
+			if memOp := parseOperand(ops[1]); memOp.isMem && memOp.hasDisp && strings.ToLower(memOp.memBase) == fir.ThreadReg {
+				if name, ok := thrStubAtOffset(fir, memOp.memDisp); ok {
+					s.setTHRStub(dst, name)
+					return "", false, true
+				}
+			}
+			if strings.HasSuffix(mnemonic, "h") && !strings.Contains(mnemonic, "s") {
+				if obj, ok := halfwordClassIDLoad(fir, s, ops[1]); ok {
+					s.setRegFull(dst, ir.NewClassID(obj))
+					return "", false, true
+				}
+			}
+			baseVT := memBaseValType(s, ops[1])
+			val := operandExpr(fir, s, ops[1])
+			if fp, fp32 := isFPReg(dst); fp {
+				val = reinterpretIntConstAsFloat(val, fp32)
+			}
+			s.setRegFull(dst, val)
+			propagateLoadedFieldClass(fir, s, dst, ops[1], baseVT)
 		}
 		return "", false, true
 	case "cmn":
-		// Flags come from rn + o, so equality means rn == -o. Sharing the
-		// cmp path, as this used to, reported the wrong sign.
 		if len(ops) >= 2 {
 			rhs, ok := shiftedOperand(fir, s, ops, 1)
-			s.LastCmp = [2]string{operandExpr(fir, s, ops[0]), negateExpr(rhs)}
-			s.HasCmp = ok
+			s.setCmp(operandExpr(fir, s, ops[0]), negateExpr(rhs), ok, cmpBitWidthFromOperand(ops[0]), ir.CmpInt)
 		}
 		return "", false, true
-	case "str", "stur":
+	case "str", "stur", "stlr", "stlrb", "stlrh":
 		if len(ops) >= 2 {
-			line, hasLine := applyStore(fir, s, ops[1], ops[0])
+			line, hasLine := applyStore(fir, s, ops[1], ops[0], 0)
 			return line, hasLine, true
 		}
 		return "", false, true
@@ -402,21 +464,28 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 		if len(ops) >= 3 {
 			dst1 := strings.ToLower(strings.TrimSpace(ops[0]))
 			dst2 := strings.ToLower(strings.TrimSpace(ops[1]))
-			if (dst1 == "x29" || dst1 == "fp" || dst1 == sdk.ARM64FrameRegStr) &&
-				(dst2 == "x30" || dst2 == "lr" || dst2 == sdk.ARM64LinkRegStr) {
-				memOp := parseOperand(ops[2])
-				if memOp.isMem && (memOp.memBase == sdk.ARM64StackRegStr || memOp.memBase == "sp" || memOp.memBase == "csp") {
-					// Epilogue frame restore — elide in high-level pseudocode
-					return "", false, true
-				}
+			if isFrameLinkPair(dst1, dst2) && isNativeStackOperand(ops[2]) {
+				return "", false, true
 			}
-			s.setReg(dst1, operandExpr(fir, s, ops[2]))
-			// Second register gets the next memory location (base+8).
+			stride := int64(8)
+			if regBits(dst1) == 32 {
+				stride = 4
+			}
+			baseVT := memBaseValType(s, ops[2])
+			expr1 := operandExpr(fir, s, ops[2])
+			var memPlus string
+			var expr2 ir.Expr
 			if op := parseOperand(ops[2]); op.isMem {
-				memPlus8 := fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+8)
-				s.setReg(dst2, operandExpr(fir, s, memPlus8))
+				memPlus = fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+stride)
+				expr2 = operandExpr(fir, s, memPlus)
 			} else {
-				s.setReg(dst2, fmt.Sprintf("*(%s + 8)", operandExpr(fir, s, ops[2])))
+				expr2 = &ir.Deref{Addr: addConstExpr(expr1, stride)}
+			}
+			s.setRegFull(dst1, expr1)
+			propagateLoadedFieldClass(fir, s, dst1, ops[2], baseVT)
+			s.setRegFull(dst2, expr2)
+			if memPlus != "" {
+				propagateLoadedFieldClass(fir, s, dst2, memPlus, baseVT)
 			}
 		}
 		return "", false, true
@@ -424,20 +493,18 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 		if len(ops) >= 3 {
 			src1 := strings.ToLower(strings.TrimSpace(ops[0]))
 			src2 := strings.ToLower(strings.TrimSpace(ops[1]))
-			if (src1 == "x29" || src1 == "fp" || src1 == sdk.ARM64FrameRegStr) &&
-				(src2 == "x30" || src2 == "lr" || src2 == sdk.ARM64LinkRegStr) {
-				memOp := parseOperand(ops[2])
-				if memOp.isMem && (memOp.memBase == sdk.ARM64StackRegStr || memOp.memBase == "sp" || memOp.memBase == "csp") {
-					// Prologue frame pointer & link register save — elide in high-level pseudocode
-					return "", false, true
-				}
+			if isFrameLinkPair(src1, src2) && isNativeStackOperand(ops[2]) {
+				return "", false, true
 			}
-			// Store pair: stp src1, src2, [mem] — emit as two stores.
-			line1, handled := applyStore(fir, s, ops[2], ops[0])
+			stride := int64(8)
+			if regBits(src1) == 32 {
+				stride = 4
+			}
+			line1, handled := applyStore(fir, s, ops[2], ops[0], 0)
 			op := parseOperand(ops[2])
 			if op.isMem {
-				memPlus8 := fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+8)
-				line2, _ := applyStore(fir, s, memPlus8, ops[1])
+				memPlus := fmt.Sprintf("[%s, #%d]", op.memBase, op.memDisp+stride)
+				line2, _ := applyStore(fir, s, memPlus, ops[1], 0)
 				if line2 != "" {
 					if line1 != "" {
 						return line1 + "\n" + line2, true, true
@@ -453,41 +520,30 @@ func applyOtherARM64(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (
 			dst := strings.ToLower(ops[0])
 			src1 := operandExpr(fir, s, ops[1])
 			src2 := operandExpr(fir, s, ops[2])
-			condOp := arm64CondOp(strings.ToLower(strings.TrimSpace(ops[3])))
-			condStr := fmt.Sprintf("/* %s */", strings.ToLower(ops[3]))
-			if s.HasCmp && condOp != "?" {
-				condStr = fmt.Sprintf("%s %s %s", s.LastCmp[0], condOp, s.LastCmp[1])
-			}
-			var elseExpr string
+			var elseExpr ir.Expr
 			switch mnemonic {
 			case "csel":
 				elseExpr = src2
 			case "csinc":
-				elseExpr = fmt.Sprintf("(%s + 1)", src2)
+				elseExpr = addConstExpr(src2, 1)
 			case "csinv":
-				elseExpr = fmt.Sprintf("(~%s)", src2)
+				elseExpr = ir.Simplify(&ir.Unary{Op: ir.UnBitNot, X: src2, ValType: intVT})
 			case "csneg":
-				elseExpr = fmt.Sprintf("(-%s)", src2)
+				elseExpr = negateExpr(src2)
 			}
-			s.setReg(dst, fmt.Sprintf("(%s ? %s : %s)", condStr, src1, elseExpr))
+			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, arm64CondCode(ops[3]), ops[3], src1, elseExpr))
 		}
 		return "", false, true
 	case "cset", "csetm":
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
-			condOp := arm64CondOp(strings.ToLower(strings.TrimSpace(ops[1])))
-			condStr := fmt.Sprintf("/* %s */", strings.ToLower(ops[1]))
-			if s.HasCmp && condOp != "?" {
-				condStr = fmt.Sprintf("%s %s %s", s.LastCmp[0], condOp, s.LastCmp[1])
+			one := ir.IntConst(1)
+			if mnemonic == "csetm" {
+				one = ir.IntConst(-1)
 			}
-			if mnemonic == "cset" {
-				s.setReg(dst, fmt.Sprintf("(%s ? 1 : 0)", condStr))
-			} else {
-				s.setReg(dst, fmt.Sprintf("(%s ? -1 : 0)", condStr))
-			}
+			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, arm64CondCode(ops[1]), ops[1], one, ir.IntConst(0)))
 		}
 		return "", false, true
-		// SIMD&FP mnemonics are handled by applyFloat, shared with x86_64.
 	}
 	return "", false, false
 }

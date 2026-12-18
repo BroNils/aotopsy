@@ -2,11 +2,9 @@ package analysis
 
 import (
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 )
 
 // FindPython locates a python3 binary that can import idapro.
@@ -32,15 +30,17 @@ func FindPython(explicit string) (string, error) {
 	// Conda base environment.
 	condaPaths := []string{
 		"/opt/homebrew/Caskroom/miniconda/base/bin/python3",
-		filepath.Join(os.Getenv("HOME"), "miniconda3", "bin", "python3"),
-		filepath.Join(os.Getenv("HOME"), "anaconda3", "bin", "python3"),
-		filepath.Join(os.Getenv("CONDA_PREFIX"), "bin", "python3"),
 	}
-	for _, p := range condaPaths {
-		if p != "/bin/python3" { // skip if env var was empty
-			candidates = append(candidates, p)
-		}
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		condaPaths = append(condaPaths,
+			filepath.Join(homeDir, "miniconda3", "bin", "python3"),
+			filepath.Join(homeDir, "anaconda3", "bin", "python3"),
+		)
 	}
+	if condaPrefix := os.Getenv("CONDA_PREFIX"); condaPrefix != "" {
+		condaPaths = append(condaPaths, filepath.Join(condaPrefix, "bin", "python3"))
+	}
+	candidates = append(candidates, condaPaths...)
 
 	// Test each candidate for idapro importability.
 	for _, p := range candidates {
@@ -60,41 +60,64 @@ Install idapro into your Python:
   python3 /Applications/IDA*/Contents/MacOS/idalib/python/py-activate-idalib.py -d /Applications/IDA*/Contents/MacOS
 
 Or specify a python that has it:
-  aotopsy ida --python /path/to/python3 --in <dir>`)
+  aotopsy ida <libapp.so> --python /path/to/python3`)
 }
 
 // FindIDAScript locates ida_scripts/aotopsy_apply.py.
-func FindIDAScript() (string, error) {
-	exe, _ := os.Executable()
-	exeDir := filepath.Dir(exe)
-	homeDir, _ := os.UserHomeDir()
+// If explicit is provided and non-empty, only that file (or aotopsy_apply.py
+// inside that directory) is checked; otherwise trusted installation locations
+// (~/.aotopsy and next to the executable) are searched without falling back to
+// an untrusted CWD.
+func FindIDAScript(explicit ...string) (string, error) {
+	regularFile := func(p string) (string, bool) {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", false
+		}
+		st, err := os.Stat(abs)
+		if err != nil {
+			return "", false
+		}
+		if st.IsDir() {
+			candidate := filepath.Join(abs, "aotopsy_apply.py")
+			if cst, err := os.Stat(candidate); err == nil && cst.Mode().IsRegular() {
+				return candidate, true
+			}
+			return "", false
+		}
+		if !st.Mode().IsRegular() {
+			return "", false
+		}
+		return abs, true
+	}
 
-	candidates := []string{
-		filepath.Join(homeDir, ".aotopsy", "ida_scripts", "aotopsy_apply.py"),
-		filepath.Join(homeDir, ".aotopsy", "aotopsy_apply.py"),
-		filepath.Join(exeDir, "ida_scripts", "aotopsy_apply.py"),
-		"ida_scripts/aotopsy_apply.py",
-		filepath.Join(exeDir, "..", "ida_scripts", "aotopsy_apply.py"),
+	if len(explicit) > 0 && explicit[0] != "" {
+		if abs, ok := regularFile(explicit[0]); ok {
+			return abs, nil
+		}
+		return "", fmt.Errorf("explicit --scripts path %q is not an IDA script file or directory containing aotopsy_apply.py", explicit[0])
+	}
+
+	var candidates []string
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		candidates = append(candidates,
+			filepath.Join(homeDir, ".aotopsy", "ida_scripts", "aotopsy_apply.py"),
+			filepath.Join(homeDir, ".aotopsy", "aotopsy_apply.py"),
+		)
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "ida_scripts", "aotopsy_apply.py"),
+			filepath.Join(exeDir, "..", "ida_scripts", "aotopsy_apply.py"),
+		)
 	}
 
 	for _, c := range candidates {
-		abs, _ := filepath.Abs(c)
-		if _, err := os.Stat(abs); err == nil {
+		if abs, ok := regularFile(c); ok {
 			return abs, nil
 		}
 	}
 
-	return "", fmt.Errorf("cannot find ida_scripts/aotopsy_apply.py; run from the aotopsy project root or install with 'make install'")
-}
-
-// CountDecompiledFiles counts .c files in a directory tree.
-func CountDecompiledFiles(dir string) int {
-	count := 0
-	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".c") {
-			count++
-		}
-		return nil
-	})
-	return count
+	return "", fmt.Errorf("cannot find ida_scripts/aotopsy_apply.py; install with 'make install' or pass --scripts /path/to/ida_scripts")
 }

@@ -113,6 +113,9 @@ func CopyPropagationStmt(stmts []Stmt) bool {
 	assignCount := map[string]int{}
 	declaredFinal := map[string]bool{}
 	for _, t := range texts {
+		if !strings.Contains(t, "=") {
+			continue
+		}
 		if m := tempAssignRe.FindStringSubmatch(t); m != nil {
 			assignCount[m[1]]++
 			if strings.HasPrefix(t, "final ") {
@@ -123,6 +126,9 @@ func CopyPropagationStmt(stmts []Stmt) bool {
 	srcAssign := map[string]int{}
 	lastSrcAssign := map[string]int{}
 	for i, t := range texts {
+		if !strings.Contains(t, "=") {
+			continue
+		}
 		if m := AnyAssignRe.FindStringSubmatch(t); m != nil {
 			srcAssign[m[1]]++
 			lastSrcAssign[m[1]] = i
@@ -130,6 +136,9 @@ func CopyPropagationStmt(stmts []Stmt) bool {
 	}
 
 	eligible := func(l *Line) (temp, src string, ok bool) {
+		if len(l.Text) < 5 || l.Text[0] != 't' || !strings.Contains(l.Text, "=") {
+			return "", "", false
+		}
 		m := simpleCopyRe.FindStringSubmatch(l.Text)
 		if m == nil {
 			return "", "", false
@@ -149,9 +158,12 @@ func CopyPropagationStmt(stmts []Stmt) bool {
 
 	changed := false
 	apply := func(env map[string]string, text string) string {
+		if len(env) == 0 {
+			return text
+		}
 		for temp, src := range env {
-			if re := identBoundaryRe(temp); re.MatchString(text) {
-				text = re.ReplaceAllString(text, src)
+			if got := ReplaceIdent(text, temp, src); got != text {
+				text = got
 				changed = true
 			}
 		}
@@ -197,11 +209,6 @@ func CopyPropagationStmt(stmts []Stmt) bool {
 	return changed
 }
 
-// identBoundaryRe builds a whole-word matcher for an identifier.
-func identBoundaryRe(id string) *regexp.Regexp {
-	return regexp.MustCompile(`\b` + regexp.QuoteMeta(id) + `\b`)
-}
-
 // commonSubexpressionEliminationStmt replaces a repeated expression with the
 // temp that already holds it:
 //
@@ -225,12 +232,18 @@ func CommonSubexpressionEliminationStmt(stmts []Stmt) bool {
 
 	assignCount := map[string]int{}
 	for _, t := range texts {
+		if !strings.Contains(t, "=") {
+			continue
+		}
 		if m := tempAssignRe.FindStringSubmatch(t); m != nil {
 			assignCount[m[1]]++
 		}
 	}
 	assigns := map[string][]int{}
 	for i, t := range texts {
+		if !strings.Contains(t, "=") {
+			continue
+		}
 		if m := AnyAssignRe.FindStringSubmatch(t); m != nil {
 			assigns[m[1]] = append(assigns[m[1]], i)
 		}
@@ -243,6 +256,9 @@ func CommonSubexpressionEliminationStmt(stmts []Stmt) bool {
 	}
 
 	eligible := func(l *Line) (expr string, e cseEntry, ok bool) {
+		if !strings.HasPrefix(l.Text, "final t") {
+			return "", e, false
+		}
 		m := cseDeclRe.FindStringSubmatch(l.Text)
 		if m == nil {
 			return "", e, false

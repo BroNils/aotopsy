@@ -76,4 +76,23 @@ func TestResolveCodeRangesFromTextOffset(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("rejects out-of-uint32 text offsets and sizes shared tail", func(t *testing.T) {
+		codes := []CodeEntry{
+			{RefID: 1, ClusterIndex: 0, TextOffset: -16},
+			{RefID: 2, ClusterIndex: 1, TextOffset: 1<<32 + 100},
+			{RefID: 3, ClusterIndex: 2, TextOffset: 200},
+			{RefID: 4, ClusterIndex: 3, TextOffset: 200},
+		}
+		ranges := ResolveCodeRangesFromTextOffset(codes)
+		if len(ranges) != 2 {
+			t.Fatalf("got %d ranges, want 2 (out-of-range offsets must be rejected)", len(ranges))
+		}
+		SetLastRangeSize(ranges, 260)
+		for i, r := range ranges {
+			if r.Size != 60 {
+				t.Errorf("range[%d] size = %d, want 60", i, r.Size)
+			}
+		}
+	})
 }

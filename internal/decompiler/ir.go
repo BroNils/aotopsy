@@ -1,16 +1,12 @@
 // Package decompiler produces Dart-AOT-aware pseudocode directly from
 // disassembled ARM64/x86_64 machine code, without depending on Ghidra.
-// Ported from flutterdec's flutterdec-ir + flutterdec-decompiler crates
-// (Rust): the architecture is a deliberately minimal IR wrapping raw
-// per-instruction text plus a symbolic *string*-expression lifter (not an
-// expression tree) and a text-rewriting readability-pass pipeline over the
-// emitted pseudocode lines. See knowledge/SESSION_HANDOFF_2026-07-17_
-// AOTOPSY_UNIVERSAL_RE_PLATFORM.md and the flutterdec survey this port
-// is based on for the full rationale.
+// Instructions are lifted into a typed SSA expression AST (internal/decompiler/ir)
+// with explicit value-provenance metadata (ValType), simplified structurally,
+// propagated via CFG dataflow/phi placement, structured into Dart control flow,
+// and formatted by a precedence-aware Dart renderer and statement pass pipeline.
 package decompiler
 
 import (
-	"sort"
 	"strings"
 
 	"aotopsy/internal/cluster"
@@ -30,6 +26,13 @@ const (
 	OpLoadPool
 )
 
+// PoolLoad is one destination register of a paired pool load and the pool
+// index it receives.
+type PoolLoad struct {
+	Reg   string
+	Index int
+}
+
 // Instr is one lifted instruction. Src is the normalized, lowercased
 // "mnemonic operand1, operand2, ..." text for BOTH architectures -- ARM64
 // and x86_64 instructions are rendered into the same textual shape so a
@@ -40,19 +43,38 @@ type Instr struct {
 	Op     Op
 	Src    string
 	Target string // resolved target: "0x<hex>" VA, a register name (indirect), or "" if RET
-	// PoolIndex is set for OpLoadPool when the pool slot index is known
-	// (ARM64: MOV Xd, [x27/PP, #imm]; x86_64: MOV reg, [r15+imm]). For
-	// OpLoadPool, Target holds the destination register name.
+	// DefRegs is the canonical general-purpose register write-set for this
+	// instruction. Downstream dataflow consumers use it to invalidate facts on
+	// actual writes rather than guessing from mnemonic text. Names use the same
+	// lowercase 64-bit spelling as FuncIR.ArgRegs (xN / rax..r15).
+	DefRegs []string
+	// PoolIndex is set for OpLoadPool when the pool slot index is known.
+	// ARM64 uses the canonical SDK LoadWordFromPoolIndex shape extractor
+	// (direct and materialized-address forms); x86_64 uses static MOV loads from
+	// [r15+disp]. For OpLoadPool, Target holds the destination register name.
 	PoolIndex int
+	// PoolLoads lists the two pool words an ARM64 LDP loads (the IR has one
+	// Target per instruction, so a pair cannot be an OpLoadPool). Set only for
+	// an LDP the canonical pool-access extractor resolved, base and index.
+	PoolLoads []PoolLoad
+	// MemBytes is the width of the memory operand, 0 when the instruction has
+	// none or the width is carried by a register operand. Set on x86_64, whose
+	// instruction text does not spell it: `mov [rsi+0x17], 0x2a` is the same
+	// text for a byte, dword and qword store.
+	MemBytes int
 
 	// OpBranch condition classification -- the emitter builds the actual
 	// condition expression at walk time (against the live LiftState), so
 	// only the raw shape is captured here at lift time:
-	//   CondKind "cmp"      -> use the block's last cmp operands + CondOp
+	//   CondKind "cmp"      -> the flags of the last compare, read through CondCode
 	//   CondKind "eqz"/"nez" -> CondReg == 0 / != 0
-	//   CondKind "bittest0"/"bittest1" -> ((CondReg >> CondBit) & 1) == 0 / != 0
+	//   CondKind "bittest0"/"bittest1" -> bit CondBit of CondReg is 0 / 1
 	CondKind string
-	CondOp   string // Dart comparison operator, e.g. "==", "!=", "<", "<=", ">", ">="
+	// CondCode is the machine condition code normalized across architectures
+	// (see cond.go). It is kept raw rather than translated to an operator here
+	// because its meaning depends on the comparison that set the flags: `lt`
+	// after FCMP is also taken for NaN, `eq` after COMISD likewise.
+	CondCode string
 	CondReg  string
 	CondBit  int
 
@@ -82,30 +104,90 @@ type Block struct {
 	Preds   []int // predecessor block IDs (computed by ComputePreds)
 }
 
+// CalleeInfo is what a call site needs to know about the Function it calls to
+// tell its arguments apart: Function::MaxNumberOfParametersInRegisters is
+// num_fixed_parameters for a function that may use the register calling
+// convention and 0 for one that must not (object.cc, >= 3.4.3).
+type CalleeInfo struct {
+	// FixedParams is num_fixed_parameters: the fixed parameters including
+	// the implicit receiver.
+	FixedParams int
+	// OptionalParams is the number of optional (positional or named)
+	// parameters; they always travel on the stack.
+	OptionalParams int
+	// MustUseStackCC: closures, generics, dispatchers, forwarders, method
+	// extractors, FFI trampolines, field initialisers, irregexp.
+	MustUseStackCC bool
+	// Stub: the Code has no Function owner (a VM or isolate stub, an
+	// allocation stub). Its registers are its own ABI, not Dart arguments.
+	Stub bool
+	// ParamsUnknown: a Function whose parameter counts the snapshot does not
+	// carry. The call is a Dart call, but its arguments cannot be bound from
+	// FixedParams/OptionalParams.
+	ParamsUnknown bool
+	// ReturnsPair: the Function returns an unboxed two-field record, the
+	// second field in FuncIR.SecondReturnReg (sdk.PairReturnSecondReg), as
+	// proved by a call site of it (PairReturnCallTargets).
+	ReturnsPair bool
+	// ReturnsBool: the callee's exact serialized return type is `bool`, or it
+	// is a known SDK bool-returning stub (`InstanceOf`). Used by F-009.
+	ReturnsBool bool
+	// ReturnClassID is the proven Dart class ID returned by this callee (from
+	// exact serialized Function/FunctionType return type or typetrack
+	// CalleeExitTypes), or 0 when unknown.
+	ReturnClassID int
+}
+
 // FuncIR is one function's arch-neutral intermediate representation, the
 // direct input to the pseudocode emitter (emit.go).
 type FuncIR struct {
-	Name      string
-	EntryVA   uint64
-	Blocks    []Block
-	blockByVA map[uint64]int
-	ArgRegs   []string // arg0..argN register names in calling-convention order
-	FrameReg  string   // frame/stack-relative base register name (ARM64: x29; x86_64: rbp)
-	ReturnReg string   // register holding the return value (ARM64: x0; x86_64: rax)
-	LinkReg   string   // return-address register alias name, if any (ARM64: x30; x86_64: "" -- on the stack)
-	PoolReg   string   // object-pool base register (ARM64: x27; x86_64: r15)
-	ThreadReg string   // Dart Thread*-holding register (ARM64: x26/THR; x86_64: r14)
+	Name        string
+	DartVersion string
+	EntryVA     uint64
+	Blocks      []Block
+	blockByVA   map[uint64]int
+	ArgRegs     []string // arg0..argN register names in calling-convention order
+	// CallArgRegs are the registers the Dart register calling convention passes
+	// arguments in (DartCallingConvention::kCpuRegistersForArgs, >= 3.4.3), set
+	// from the SDK version alone: whether a CALL passes arguments in them is
+	// a property of the callee (CalleeAt), not of the function making the call.
+	// Empty before 3.4.3.
+	CallArgRegs []string
+	// CalleeAt describes the Function a direct call at this address enters,
+	// from snapshot metadata; nil or ok=false when unknown.
+	CalleeAt  func(va uint64) (CalleeInfo, bool) `json:"-"`
+	FrameReg  string                             // frame/stack-relative base register name (ARM64: x29; x86_64: rbp)
+	ReturnReg string                             // register holding the return value (ARM64: x0; x86_64: rax)
+	// SecondReturnReg holds the second field of an unboxed two-field record
+	// return (sdk.PairReturnSecondReg: x1 / rdx, >= 2.19.0); empty where no
+	// function returns one.
+	SecondReturnReg string
+	// ReturnsPair: this function returns such a record (set by the caller from
+	// the call sites that read SecondReturnReg after calling it).
+	ReturnsPair bool
+	LinkReg     string // return-address register alias name, if any (ARM64: x30; x86_64: "" -- on the stack)
+	PoolReg     string // object-pool base register (ARM64: x27; x86_64: r15)
+	ThreadReg   string // Dart Thread*-holding register (ARM64: x26/THR; x86_64: r14)
 	// NullReg is the register that permanently caches Object::null(), so
 	// every read of it is the literal `null`. ARM64 only (NULL_REG = R22);
 	// empty on x86_64, which has no such register and loads null from the
 	// object pool instead. See arm64NullReg for the SDK reference and the
 	// sample check behind it.
 	NullReg string
-	// HeapBitsReg is the register holding HEAP_BITS, whose left shift by 32
-	// yields heap_base and so marks a compressed-pointer decompression.
-	// ARM64 only; x86_64 adds Thread.heap_base instead. See
-	// isPointerDecompression.
-	HeapBitsReg string
+	// ARM64 heap/GC pinned registers changed at Dart 2.14. HeapBitsReg is R28
+	// in 2.14+; older releases use BarrierMaskReg=R28 and Dart 2.13 compressed
+	// builds additionally use HeapBaseReg=R23. x86_64 uses Thread fields instead.
+	HeapBitsReg    string
+	HeapBaseReg    string
+	BarrierMaskReg string
+
+	// CompressedPointers: object slots are 4 bytes (DART_COMPRESSED_POINTERS),
+	// from the snapshot's features string.
+	CompressedPointers bool
+	// SmiStoreReg is the assembler scratch a constant Smi is stored into a heap
+	// object through (sdk.SmiConstantStoreReg); the immediate it holds there is
+	// the tagged value. Empty for an unsupported version.
+	SmiStoreReg string
 
 	// CodeReg holds the current Code object pointer at function entry
 	// (CODE_REG: x24 on ARM64, r12 on x86_64). The prologue derives PP from it
@@ -119,12 +201,20 @@ type FuncIR struct {
 	// ARM64 -- which overlaps the x0..x7 arg display and so was already seeded --
 	// r10 on x86_64, where it was not and leaked). Seeded as "argsDesc".
 	ArgsDescReg string
+	// ICDataReg is IC_DATA_REG, which a switchable call loads with its
+	// UnlinkedCall (x5 / rbx). See switchable.go.
+	ICDataReg string
+	// RuntimeEntryReg and RuntimeArgcReg hold the runtime entry and its
+	// argument count at a call of the CallToRuntime stub (x5/x4, rbx/r10;
+	// sdk.ARM64RuntimeEntryStr). See runtimeEntryCall.
+	RuntimeEntryReg string
+	RuntimeArgcReg  string
 
-	// FpuArgRegs holds the FPU argument register names (ARM64: v0-v5;
-	// x86_64: xmm1-xmm6) in calling-convention order. Used by the lifter
-	// to recognize FPU argument patterns and by the emitter to display
-	// double/float parameters. Empty when the architecture has no FPU
-	// calling convention (not currently the case for either supported arch).
+	// FpuArgRegs holds the architecture's possible FPU argument registers
+	// (ARM64: v0-v5; x86_64: xmm1-xmm6) in calling-convention allocation order.
+	// It is ABI metadata, NOT proof that a particular source parameter occupies
+	// one of these slots: exact per-function Representation/unboxing is required
+	// for that mapping and is not always serialized in Full AOT.
 	FpuArgRegs []string
 	// FpuReturnReg holds the FPU return register name (ARM64: v0; x86_64:
 	// xmm0). Used to recognize double return values.
@@ -134,6 +224,18 @@ type FuncIR struct {
 	// from internal/sdk; consulted only for functions that ARE such stubs,
 	// since in any other function these are ordinary registers.
 	TypeTestABIRegs map[string]string
+	// SubtypeTestCacheReg and SubtypeTestCacheResultReg hold the canonical
+	// TypeTestABI registers for SubtypeTestCache calls (x3/x7 ARM64, r9/r8
+	// x64 on 2.12+; x3/x1, r9/r8 on 2.10), from sdk.SubtypeTestCacheRegs.
+	SubtypeTestCacheReg       string `json:"-"`
+	SubtypeTestCacheResultReg string `json:"-"`
+	// FieldIsBool reports whether the field at (classID, byteOffset) has
+	// declared non-nullable `dart:core.bool` type (F-009). Nullable `bool?`
+	// and legacy `bool*` return false because `null` shares bit 4 with `true`.
+	FieldIsBool func(classID int, byteOffset int64) bool `json:"-"`
+	// ParamIsBool, aligned with ParamTypeNames when non-nil, marks parameters
+	// whose serialized TypeInfo is non-nullable `dart:core.bool`.
+	ParamIsBool []bool `json:"-"`
 
 	// PoolIndexOf turns a byte displacement off PoolReg into an object-pool
 	// index. The arithmetic differs per architecture -- the ARM64 pool
@@ -150,6 +252,10 @@ type FuncIR struct {
 	// such shape -- it must load first -- which is why the placeholder was
 	// invisible there and showed up only on x64 samples.
 	PoolIndexOf func(disp int64) (int, bool)
+	// PoolCodeAt returns the resolved callee/stub name when object-pool slot
+	// poolIdx holds a Dart Code object (isolate or VM Code, used by
+	// Assembler::CallCodeThroughPool / Assembler::BranchLink).
+	PoolCodeAt func(poolIdx int) (string, bool) `json:"-"`
 
 	// StackReg is the Dart stack pointer -- SPREG in the SDK's terms:
 	// `const Register SPREG = R15;` on ARM64 (constants_arm64.h also spells
@@ -173,6 +279,44 @@ type FuncIR struct {
 	// The set is NOT assumed to start at index 0 -- a verified real sample
 	// had a single real argument in ArgRegs[1] with ArgRegs[0] unused.
 	ArgRegIndices []int
+
+	// Incoming stack-parameter layout (F-005), populated by BuildARM64IR /
+	// BuildX86IR from internal/sdk.FirstFramedParamByteOffset and
+	// sdk.FirstFramelessParamByteOffset:
+	//   framed:    [FP + 16], [FP + 24], ...  (both ARM64 and x86_64)
+	//   frameless: [SP + 0], [SP + 8], ... (ARM64); [RSP + 8], [RSP + 16], ... (x64)
+	FirstFramedParamOff    int64 `json:"-"`
+	HasFramedParamOff      bool  `json:"-"`
+	FirstFramelessParamOff int64 `json:"-"`
+	HasFramelessParamOff   bool  `json:"-"`
+
+	// Snapshot arity & calling-convention metadata for stack-parameter recovery
+	// (F-005). KnownFixedParams is num_fixed_parameters (including the implicit
+	// receiver/closure slot) when ParamCountKnown && OptionalParams == 0.
+	KnownFixedParams          int  `json:"-"`
+	HasOptionalParams         bool `json:"-"`
+	HasImplicitReceiver       bool `json:"-"`
+	ParamTypesDroppedImplicit bool `json:"-"`
+	IsStub                    bool `json:"-"`
+	IsFfiTrampoline           bool `json:"-"`
+	// Closure metadata (F-023): IsClosure marks a non-implicit closure
+	// (FunctionKindClosure), IsTearOff marks an implicit-closure tear-off
+	// (FunctionKindImplicitClosure), and ClosureContextOffset supplies the
+	// proven byte offset of the context/receiver element on Dart 3.13+
+	// variable-length Closure layouts (0 = unset / use fixed layout <=3.12).
+	IsClosure            bool  `json:"-"`
+	IsTearOff            bool  `json:"-"`
+	ClosureContextOffset int64 `json:"-"`
+
+	// Resolved stack-parameter slot mapping populated by EmitPseudocode via
+	// resolveStackParams (cleared on return so FuncIR remains reusable).
+	stackParamBase       string
+	stackParamSlots      map[int64]string
+	boolStackSlots       map[int64]bool
+	receiverStackSlot    int64
+	hasReceiverStackSlot bool
+	closureParamSlot     int64
+	hasClosureParamSlot  bool
 
 	// ThreadStubOffsets maps a THR-relative byte displacement to the
 	// resolved Dart runtime stub name it holds a cached entry point for
@@ -258,10 +402,21 @@ type FuncIR struct {
 	StackMaps []cluster.StackMapEntry `json:"-"`
 
 	// TryRegions holds recovered try blocks with their PC extents, populated by
-	// the caller from PcDescriptors before EmitPseudocode runs. Unlike
-	// ExceptionHandlers (entry points only) these carry ranges, so they are
-	// what any real try/catch structuring must be built on.
+	// the caller from PcDescriptors before EmitPseudocode runs.
 	TryRegions []TryRegionEntry `json:"-"`
+
+	// PcTryPoints holds exact per-call return-address PcDescriptors that carry
+	// a valid try_index (StackFrame::FindExceptionHandler truth). Used by
+	// buildBlockTryIndex to assign basic blocks to their exact innermost try
+	// without pulling catch handler blocks into their own try region (F-018).
+	PcTryPoints []PcTryPoint `json:"-"`
+
+	// ExceptionReg and StackTraceReg are the canonical registers holding the
+	// exception and stacktrace objects on entry to a CatchBlockEntryInstr
+	// (sdk.ExceptionObjectReg / sdk.StackTraceObjectReg: x0/x1 on ARM64,
+	// rax/rdx on x86_64).
+	ExceptionReg  string `json:"-"`
+	StackTraceReg string `json:"-"`
 
 	// TypeParamNames holds this function's declared GENERIC TYPE PARAMETER
 	// names in declaration order -- ["T"] for `runUnaryGuarded<T>` -- resolved
@@ -300,45 +455,79 @@ type FuncIR struct {
 	// EmitPseudocode runs.
 	FieldNameResolver func(classID int, byteOffset int64) string `json:"-"`
 
-	// IsAsync is set when the function is detected as async. Detection paths:
-	// 1. Direct BL to symbols containing "init_async"/"return_async" (pre-scan)
-	// 2. THR stub calls to suspend_state_*_entry_point (emitIndirectCall)
-	// 3. SuspendState CID in pool loads (decompile_native_cmd.go)
-	// 4. Call targets containing "_SuspendState" + "_await"/"_resume"/"_yield"/"_initAsync"/"_returnAsync"
-	// 5. Call targets containing "Future.delayed"/"Future._asyncComplete"/"Future._thenAwait"
-	// 6. Post-walk patch if any of the above set IsAsync during walking
+	// StaticFieldResolver resolves a (fieldID, shared) pair from
+	// Thread::field_table_values_ / shared_field_table_values_ (byte offset / 8)
+	// to its Dart static field name (e.g. `bwTable` or `BwRegistry.hits`).
+	// Nil disables static-field naming (F-026).
+	StaticFieldResolver func(fieldID int, shared bool) string `json:"-"`
+
+	// IsAsync is set from the serialized Function modifier when owner metadata is
+	// available, with SDK-classified suspendable stubs as a fallback while walking
+	// code. async* also sets it; sync* deliberately does not.
 	IsAsync bool `json:"-"`
+	// SuspendModifierKnown means IsAsync/IsSyncStar/IsAsyncStar came from the
+	// serialized Function modifier. When true, code-pattern/stub detection may
+	// corroborate the value but must not override it.
+	SuspendModifierKnown bool `json:"-"`
 
 	// IsSyncStar is set when the function is detected as a sync* generator.
-	// Detection: call targets containing "InitSyncStar" or "_initSyncStar".
+	// Prefer serialized Function modifier; SDK-classified stubs are a fallback.
 	IsSyncStar bool `json:"-"`
 
 	// IsAsyncStar is set when the function is detected as an async* generator.
-	// Detection: call targets containing "YieldAsyncStar" or "_yieldAsyncStar".
+	// Prefer serialized Function modifier; SDK-classified stubs are a fallback.
 	IsAsyncStar bool `json:"-"`
 
-	// SwitchCases holds recovered switch/case dispatch info for indirect
-	// branches (br xN from IndirectGotoInstr). Each entry maps a case index
-	// to the block ID that handles it. When non-empty, emitJump emits a real
-	// `switch (index) { case 0: ... }` instead of a comment.
-	// Populated by the caller from jump-table TypedData in the object pool.
-	SwitchCases []SwitchCase `json:"-"`
+	// Pre218ContinuationIR holds the FuncIR of the compiler-generated `:async_op`
+	// (for async/async*) or `:sync_op` (for sync*) closure body on Dart < 2.18.0
+	// (F-020). When non-nil and the outer function is the pre-2.18 continuation
+	// wrapper, EmitPseudocode emits the outer signature with the continuation
+	// body inlined and its helper calls folded to await/return/yield.
+	Pre218ContinuationIR *FuncIR `json:"-"`
 
-	// LocalTypeHints maps register/local names to inferred Dart type names.
-	// Populated by the caller from typetrack results (KnownClass → class name)
-	// or from ParamTypeNames. When non-nil, the emitter annotates local
-	// variable declarations with their inferred type.
-	// Key format: "arg0", "arg1", "local_8", "local_m16", "t1", "x0", etc.
-	// Value: Dart type name like "int", "String", "List", "MyClass".
-	LocalTypeHints map[string]string `json:"-"`
+	// Pre218ContinuationKind marks a pre-2.18 `:async_op` or `:sync_op`
+	// continuation closure ("async", "async*", or "sync*") so continuation.dart
+	// helper calls fold both when inlined and when decompiled standalone.
+	Pre218ContinuationKind string `json:"-"`
+
+	// AlsoNames lists the sorted display names of other functions whose machine
+	// code was deduplicated onto this same VA by Dart's precompiler (F-036).
+	AlsoNames []string `json:"-"`
+
+	// SwitchDispatches maps a dispatch block's ID (ending in IndirectGotoInstr's
+	// indirect branch) to its recovered jump-table metadata: the Smi-tagged index
+	// register, where jump-table address computation starts in that block, and
+	// the ordered case table. Populated via AddSwitchDispatch, which also wires
+	// the dispatch block -> case block CFG edges so dominators, SSA phis, and the
+	// reaching-definition fixpoint flow into every case body (F-017).
+	SwitchDispatches map[int]*SwitchDispatch `json:"-"`
+
+	// MaxSteps overrides the default emitter block-walk step budget for this
+	// function when > 0 (0 uses defaultMaxStepsPerEmitter).
+	MaxSteps int `json:"-"`
+
+	// PoolClassAt returns the exact snapshot ClassID of the object stored in
+	// object-pool slot poolIdx, or 0 when unknown/non-object.
+	PoolClassAt func(poolIdx int) int `json:"-"`
+
+	// IndirectTargetAt returns a typetrack-proven single callee/stub name for
+	// an indirect call instruction at pc, or ("", false) when unresolved or
+	// polymorphic.
+	IndirectTargetAt func(pc uint64) (string, bool) `json:"-"`
+
+	// FieldReceiverClassAt returns a typetrack-proven receiver ClassID for a
+	// field access instruction at pc, or 0 when unknown.
+	FieldReceiverClassAt func(pc uint64) int `json:"-"`
 
 	// ReceiverClassID is the KnownClass ID of the receiver (arg0/this) for
 	// instance methods, resolved from typetrack's FuncOwnerClass. When > 0,
 	// FieldNameResolver can use it for per-class field name resolution.
 	ReceiverClassID int `json:"-"`
 
-	// ReturnType holds the recovered or inferred return type name (e.g. "String", "int", "bool", "void").
-	// When non-empty, the signature emits `<ReturnType> funcName(...)` instead of `dynamic funcName(...)`.
+	// ReturnType holds an exact return type name recovered from serialized
+	// Function/FunctionType result_type metadata. It is intentionally empty when
+	// the complete type cannot be reconstructed; the emitter then uses dynamic
+	// rather than inferring a type from the function's spelling or body.
 	ReturnType string `json:"-"`
 
 	// ClassNameToID maps a class name to its class ID. It lets the emitter tag a
@@ -352,6 +541,49 @@ type FuncIR struct {
 	// of a known class yields an object of `a`'s type, so a following `.b`
 	// resolves. Nil disables chain typing.
 	FieldTypeResolver func(classID int, byteOffset int64) int `json:"-"`
+
+	// ClassNameForCID returns the name of the class with this cid, or "". It
+	// annotates class-id range/equality tests with the classes they cover.
+	// Nil disables the annotation.
+	ClassNameForCID func(cid int) string `json:"-"`
+
+	// ClassRangeTypeForCID resolves an exact CID range [lo, hi] to the unique
+	// most-specific Dart class/interface whose concrete subtypes match [lo, hi]
+	// (e.g. IndexError..RangeError -> "RangeError"), or "" if none/ambiguous.
+	ClassRangeTypeForCID func(lo, hi int) string `json:"-"`
+
+	// CallSiteAt resolves an object-pool index to the CallSiteData object
+	// (UnlinkedCall / MegamorphicCache) stored there, if that is what it is.
+	// It is what identifies a switchable call by the OBJECT it loads rather
+	// than by how the pool entry happens to print. Nil disables switchable-call
+	// recovery.
+	CallSiteAt func(poolIndex int) (CallSite, bool) `json:"-"`
+
+	// RecordFieldNames decodes an untagged Dart 3.0.5+ RecordShape integer
+	// (lower 16 bits = numFields, upper bits = index into
+	// ObjectStore.record_field_names) into total field count and ordered named
+	// field labels (trailing fields after positional fields). Nil disables
+	// named-record decoding.
+	RecordFieldNames func(shape int64) (numFields int, namedFields []string, ok bool) `json:"-"`
+}
+
+// CallSite is the resolved content of a CallSiteData pool object: the selector
+// the call names and the shape of its arguments (ArgumentsDescriptor).
+type CallSite struct {
+	// Selector is target_name as stored: `foo`, `get:foo`, `set:foo`, an
+	// operator such as `+` or `[]`, each optionally prefixed `dyn:` (the
+	// dynamic-invocation forwarder name, Symbols::DynamicPrefix).
+	Selector string
+	// Count is the number of passed arguments, receiver included and type
+	// arguments excluded; TypeArgsLen > 0 means a type-argument vector is passed
+	// as one more leading argument. Positional is the positional count
+	// (receiver included).
+	Count       int
+	TypeArgsLen int
+	Positional  int
+	// NamedArgs maps an argument's index among the Count passed arguments to the
+	// name it is passed under.
+	NamedArgs map[int]string
 }
 
 // AllocatedClassID returns the class ID a callee name allocates, or 0. A Dart
@@ -401,76 +633,6 @@ type TryRegionEntry struct {
 	HandlerVA uint64
 }
 
-// SnapTryRegionsToBlocks widens each try region outward to basic-block
-// boundaries and reports how many regions grew.
-//
-// This is sound, not a heuristic. A basic block is straight-line code with a
-// single entry, so control cannot enter it partway: if ANY pc in a block is
-// inside try N, every pc in that block is inside try N. Snapping therefore
-// cannot over-claim coverage.
-//
-// It matters because raw PcDescriptor ranges are severe lower bounds --
-// descriptors only exist at call sites and runtime calls, so a try whose body
-// contains one call yields a range of a single instruction. Snapping recovers
-// the enclosing straight-line code, which is what a reader actually wants and
-// what any future `try { }` structuring needs.
-//
-// It does NOT fix the other under-report: two nested trys can still merge when
-// descriptors are too sparse to separate them.
-func (f *FuncIR) SnapTryRegionsToBlocks() int {
-	if len(f.TryRegions) == 0 || len(f.Blocks) == 0 {
-		return 0
-	}
-	// Block extent: [StartVA, last instruction's Addr]. The end is inclusive of
-	// the final instruction's address; regions use an exclusive end, so callers
-	// get lastAddr+1 at minimum. Instruction width is unknown here (x86_64 is
-	// variable length), so the next block's StartVA is used where available.
-	type extent struct{ start, end uint64 }
-	extents := make([]extent, 0, len(f.Blocks))
-	for i := range f.Blocks {
-		b := &f.Blocks[i]
-		if len(b.Instrs) == 0 {
-			continue
-		}
-		e := b.Instrs[len(b.Instrs)-1].Addr + 1
-		extents = append(extents, extent{start: b.StartVA, end: e})
-	}
-	if len(extents) == 0 {
-		return 0
-	}
-	sort.Slice(extents, func(i, j int) bool { return extents[i].start < extents[j].start })
-	// A block's true end is the next block's start when they are contiguous,
-	// which recovers the final instruction's width.
-	for i := 0; i+1 < len(extents); i++ {
-		if extents[i+1].start > extents[i].end {
-			extents[i].end = extents[i+1].start
-		}
-	}
-
-	widened := 0
-	for i := range f.TryRegions {
-		r := &f.TryRegions[i]
-		newStart, newEnd := r.StartVA, r.EndVA
-		for _, e := range extents {
-			// Overlap test against the region's original extent.
-			if e.end <= r.StartVA || e.start >= r.EndVA {
-				continue
-			}
-			if e.start < newStart {
-				newStart = e.start
-			}
-			if e.end > newEnd {
-				newEnd = e.end
-			}
-		}
-		if newStart != r.StartVA || newEnd != r.EndVA {
-			widened++
-			r.StartVA, r.EndVA = newStart, newEnd
-		}
-	}
-	return widened
-}
-
 // CatchClause renders the Dart catch binding this handler actually has.
 //
 // Driven by needs_stacktrace: a source-level `catch (e)` sets it false and
@@ -488,17 +650,49 @@ func (r TryRegionEntry) CatchClause() string {
 // ExceptionHandlerEntry describes one exception handler in a function.
 // Populated from cluster.ExceptionHandlerInfo by the pipeline.
 type ExceptionHandlerEntry struct {
-	PCOffset        int32 `json:"pc_offset"`
-	OuterTryIndex   int16 `json:"outer_try_index,omitempty"`
-	NeedsStacktrace bool  `json:"needs_stacktrace,omitempty"`
-	HasCatchAll     bool  `json:"has_catch_all,omitempty"`
-	IsGenerated     bool  `json:"is_generated,omitempty"`
+	PCOffset        int32    `json:"pc_offset"`
+	OuterTryIndex   int16    `json:"outer_try_index,omitempty"`
+	NeedsStacktrace bool     `json:"needs_stacktrace,omitempty"`
+	HasCatchAll     bool     `json:"has_catch_all,omitempty"`
+	IsGenerated     bool     `json:"is_generated,omitempty"`
+	HandlerVA       uint64   `json:"-"`
+	HandledTypes    []string `json:"-"`
+}
+
+// PcTryPoint records one PcDescriptor return-address PC inside a try block
+// (StackFrame::FindExceptionHandler matches return PCs against PcDescriptors).
+type PcTryPoint struct {
+	ReturnVA uint64
+	TryIndex int
 }
 
 // BlockByVA resolves a block by its start address.
 func (f *FuncIR) BlockByVA(va uint64) (int, bool) {
-	id, ok := f.blockByVA[va]
-	return id, ok
+	if f.blockByVA != nil {
+		// The index is authoritative once newFuncIR built it: a miss is a branch
+		// target outside the function (tail call), not a reason to scan every block.
+		id, ok := f.blockByVA[va]
+		return id, ok && id >= 0 && id < len(f.Blocks)
+	}
+	// FuncIR is exported and a few callers/tests construct it directly rather
+	// than through addBlock, leaving blockByVA nil. Scan instead of silently
+	// treating EntryVA/branch targets as block 0/missing.
+	for i := range f.Blocks {
+		if f.Blocks[i].StartVA == va {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (f *FuncIR) entryBlockID() (int, bool) {
+	if len(f.Blocks) == 0 {
+		return 0, false
+	}
+	if id, ok := f.BlockByVA(f.EntryVA); ok {
+		return id, true
+	}
+	return 0, false
 }
 
 func newFuncIR(name string, entryVA uint64) *FuncIR {
@@ -535,6 +729,41 @@ func (f *FuncIR) ComputePreds() {
 			}
 		}
 	}
+}
+
+// SwitchDispatch describes one recovered IndirectGotoInstr jump-table switch
+// rooted at BlockID.
+type SwitchDispatch struct {
+	BlockID      int
+	IndexReg     string       // canonical register holding the Smi-tagged switch index ("" if unknown)
+	TableLoadIdx int          // instruction index in BlockID where jump-table address computation starts (-1 if unknown)
+	Cases        []SwitchCase // case index -> target BlockID (0..len-1)
+}
+
+// AddSwitchDispatch attaches a recovered jump-table switch to its dispatch
+// block and wires the dispatch -> case CFG edges (Succs + Preds) so dominators,
+// SSA join variables, and the reaching-definition fixpoint flow into every case.
+func (f *FuncIR) AddSwitchDispatch(sd *SwitchDispatch) {
+	if f == nil || sd == nil || sd.BlockID < 0 || sd.BlockID >= len(f.Blocks) || len(sd.Cases) == 0 {
+		return
+	}
+	if f.SwitchDispatches == nil {
+		f.SwitchDispatches = make(map[int]*SwitchDispatch)
+	}
+	f.SwitchDispatches[sd.BlockID] = sd
+	blk := &f.Blocks[sd.BlockID]
+	seen := make(map[int]bool, len(blk.Succs)+len(sd.Cases))
+	for _, s := range blk.Succs {
+		seen[s.BlockID] = true
+	}
+	for _, sc := range sd.Cases {
+		if sc.BlockID < 0 || sc.BlockID >= len(f.Blocks) || seen[sc.BlockID] {
+			continue
+		}
+		seen[sc.BlockID] = true
+		blk.Succs = append(blk.Succs, Succ{BlockID: sc.BlockID})
+	}
+	f.ComputePreds()
 }
 
 // SymbolLookup resolves an absolute VA to a symbol name, if known.

@@ -1,6 +1,11 @@
 package decompiler
 
-import "testing"
+import (
+	"strconv"
+	"testing"
+
+	"aotopsy/internal/decompiler/ir"
+)
 
 func TestCanonReg(t *testing.T) {
 	cases := map[string]string{
@@ -25,39 +30,72 @@ func TestCanonReg(t *testing.T) {
 	}
 }
 
-func TestCanonRegAliasingIsSymmetric(t *testing.T) {
-	// A write through one width view must be observable through every other:
-	// this is the single-slot invariant the value-graph relies on.
-	s := &LiftState{Regs: map[string]string{}}
-	s.setReg("w16", "pool[64]")
-	if got := s.lookupReg("x16"); got != "pool[64]" {
-		t.Fatalf("x16 after w16 write = %q, want pool[64]", got)
+func TestCanonRegViewsPreserveArchitecturalWidthSemantics(t *testing.T) {
+	// Aliases share one physical slot, but the value observed through a view is
+	// not necessarily identical. ARM64 W writes/read select 32 bits and writes
+	// zero-extend into X.
+	s := newLiftState("")
+	s.setReg("w16", ir.IntConst(-1))
+	if got := s.lookupReg("x16"); got != "4294967295" {
+		t.Fatalf("x16 after w16=-1 = %q, want zero-extended 4294967295", got)
 	}
-	s.setReg("x16", "THR.stack_limit")
-	if got := s.lookupReg("w16"); got != "THR.stack_limit" {
-		t.Fatalf("w16 after x16 write = %q, want THR.stack_limit", got)
+	s.setReg("x16", ir.IntConst(-1))
+	if got := s.lookupReg("w16"); got != "4294967295" {
+		t.Fatalf("w16 read of x16=-1 = %q, want low 32 bits", got)
+	}
+
+	// x86 E writes clear the upper half; byte/word writes do not. The SDK says so
+	// itself ("Clear upper part of the out register. We are going to use setcc on
+	// it which is a byte move") and copes in three ways, all in il_x64.cc: clear
+	// the register BEFORE the compare (IfThenElseInstr, ClearRegister(RDX) then
+	// setcc(.., DL)); clear it, setcc, then negl (Int32x4FromBools); or follow
+	// setcc with movzxb (EmitToBoolean). SDK @3.12.2 il_x64.cc:548-597 and
+	// 4453-4481, read in full; the same sites exist at 2.12.0 and 3.9.2 by grep
+	// only (not read).
+	s.setReg("rax", ir.IntConst(0x1122334455667788))
+	s.setReg("al", ir.IntConst(0xaa))
+	want := strconv.FormatUint(0x11223344556677aa, 10)
+	if got := s.lookupReg("rax"); got != want {
+		t.Fatalf("rax after al write = %q, want %s", got, want)
+	}
+	s.setReg("ah", ir.IntConst(0xbb))
+	want = strconv.FormatUint(0x112233445566bbaa, 10)
+	if got := s.lookupReg("rax"); got != want {
+		t.Fatalf("rax after ah write = %q, want %s", got, want)
+	}
+	s.setReg("ax", ir.IntConst(0xccdd))
+	want = strconv.FormatUint(0x112233445566ccdd, 10)
+	if got := s.lookupReg("rax"); got != want {
+		t.Fatalf("rax after ax write = %q, want %s", got, want)
+	}
+	s.setReg("eax", ir.IntConst(-1))
+	if got := s.lookupReg("rax"); got != "4294967295" {
+		t.Fatalf("rax after eax=-1 = %q, want zero-extended 4294967295", got)
 	}
 }
 
 func TestStackComputedSlot(t *testing.T) {
+	sp := ir.PinnedVar("SP", ir.ValType{})
+	x15 := ir.RawRegVar("x15", ir.ValType{})
+	arg1 := ir.ParamVar("arg1", ir.ValType{})
 	cases := []struct {
-		in  string
+		in  ir.Expr
 		out string
 		ok  bool
 	}{
-		{"SP", "stack_sp", true},
-		{"(SP - 8)", "stack_m8", true},
-		{"(SP + 16)", "stack_p16", true},
-		{"(SP - 128)", "stack_m128", true},
-		{"(x15 - 8)", "", false},
-		{"(SP * 8)", "", false},
-		{"arg1.f39", "", false},
-		{"(SP - )", "", false},
+		{sp, "stack_sp", true},
+		{&ir.Binary{Op: ir.BinSub, L: sp, R: ir.IntConst(8)}, "stack_m8", true},
+		{&ir.Binary{Op: ir.BinAdd, L: sp, R: ir.IntConst(16)}, "stack_p16", true},
+		{&ir.Binary{Op: ir.BinSub, L: sp, R: ir.IntConst(128)}, "stack_m128", true},
+		{&ir.Binary{Op: ir.BinSub, L: x15, R: ir.IntConst(8)}, "", false},
+		{&ir.Binary{Op: ir.BinMul, L: sp, R: ir.IntConst(8)}, "", false},
+		{&ir.Field{Base: arg1, Name: "f39", Offset: 39}, "", false},
+		{&ir.Binary{Op: ir.BinSub, L: sp, R: ir.TempVar("k", ir.ValType{})}, "", false},
 	}
 	for _, c := range cases {
 		got, ok := stackComputedSlot(c.in)
 		if ok != c.ok || (ok && got != c.out) {
-			t.Errorf("stackComputedSlot(%q) = (%q,%v), want (%q,%v)", c.in, got, ok, c.out, c.ok)
+			t.Errorf("stackComputedSlot(%q) = (%q,%v), want (%q,%v)", ir.Render(c.in), got, ok, c.out, c.ok)
 		}
 	}
 }

@@ -2,243 +2,306 @@ package decompiler
 
 import (
 	"fmt"
-	"regexp"
-	"sort"
-	"strings"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 )
 
-// This file implements a pre-emission reaching-definition FIXPOINT over the CFG
-// — the value-flow analysis the recursive, path-sensitive emitter walk cannot do
-// on its own. The emitter threads one LiftState along whichever path the
-// recursion took, so a register whose value is consistent at a join (or carried
-// around a loop back-edge) but was not on the taken path leaked as a raw token.
-//
-// runFixpoint runs the transfer function (applyBlockToState) over every
-// block to a fixpoint, joining predecessor exit states conservatively at each
-// block entry. The emitter then FILLS its live-in registers from the fixpoint
-// result (seedFromFixpoint) — additive: it only supplies values the walk left
-// unknown, never overwriting the emission's own path values (which carry call
-// temps the fixpoint cannot name). This supersedes the earlier
-// already-emitted-predecessor forward join with a complete all-predecessor,
-// back-edge-including fixpoint.
-//
-// §2-safety: the join keeps a register only when EVERY predecessor agrees on its
-// value; any disagreement (a divergent branch/loop-carried value) drops it to
-// unknown — honestly raw, never fabricated. Loop-carried divergent values that
-// need a phi variable stay unknown here (phi materialization is a separate,
-// gate-guarded step).
-
 const ssaMaxFixpointRounds = 24
 
-// applyBlockToState is the state-only transfer function: it mutates s exactly as
-// emitting the block's instructions would mutate the register state, but emits
-// nothing. It is the reusable "what does this instruction do to the value state"
-// core, separated from the "how do we print it" emission.
-func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, pool PoolLookup) {
+func applyBlockToState(fir *FuncIR, s *LiftState, blk *Block, symbols SymbolLookup, pool PoolLookup) {
+	swStart := switchMachineryStart(fir, blk)
 	for i := range blk.Instrs {
+		if i >= swStart && i < len(blk.Instrs)-1 {
+			continue
+		}
 		ins := blk.Instrs[i]
-		s.clearWrittenRegClasses(ins)
+		s.clearWrittenRegClasses(fir, ins)
 		switch ins.Op {
 		case OpCall:
-			// A call result is opaque to a pre-emission pass (its rendered value
-			// is an emission-time temp), so the return register becomes unknown.
-			s.clobberReg(fir.ReturnReg)
+			calleeName := ssaCallTargetName(fir, s, ins, symbols)
+			if calleeName == "OptimizedIdenticalWithNumberCheck" || calleeName == "UnoptimizedIdenticalWithNumberCheck" {
+				var idArgs []ir.CallArg
+				if n := len(s.Pushed); n >= 2 {
+					a, b := s.Pushed[n-2].val, s.Pushed[n-1].val
+					if a != nil && b != nil {
+						idArgs = []ir.CallArg{{Value: a}, {Value: b}}
+					}
+				}
+				s.clobberReg(fir.ReturnReg)
+				s.clobberReg(fir.SecondReturnReg)
+				s.Cmp = ir.CmpState{
+					Valid: true,
+					Kind:  ir.CmpInt,
+					BoolExpr: &ir.Call{
+						Kind:    ir.CallDirect,
+						Target:  "identical",
+						Args:    idArgs,
+						ValType: ir.ValType{Repr: ir.ReprBool, IsBool: true, NonNull: true},
+					},
+				}
+				continue
+			}
+			isSTC := isSubtypeTestCacheCall(fir, s, ins)
+			isNamedSTC := isSubtypeTestCacheStubName(calleeName) && fir.SubtypeTestCacheResultReg != ""
+			returnsBool := isBoolReturningCall(fir, ins) || isInstanceOfStubName(calleeName)
+			s.clearVolatileBoolRegs()
+			s.clearVolatileVMObjs()
+			if !isNamedSTC {
+				s.clobberReg(fir.ReturnReg)
+				if !isStubLikeCallee(calleeName) {
+					s.clobberReg(fir.FpuReturnReg)
+				}
+			}
+			if knownDartCall(fir, ins) {
+				s.clobberReg(fir.SecondReturnReg)
+			}
+			if returnsBool && !isNamedSTC {
+				s.setBoolReg(fir.ReturnReg)
+			}
+			if allocKind := callAllocVMObj(ins, symbols); allocKind != ir.VMObjNone && !isNamedSTC {
+				s.setVMObj(fir.ReturnReg, allocKind)
+			}
+			if isSTC || isNamedSTC {
+				delete(s.Regs, canonReg(fir.SubtypeTestCacheReg))
+				if fir.SubtypeTestCacheResultReg != "" {
+					s.clobberReg(fir.SubtypeTestCacheResultReg)
+					s.setBoolReg(fir.SubtypeTestCacheResultReg)
+				}
+			}
+			s.clearCmp()
 		case OpLoadPool:
-			applyLoadPoolState(s, ins, pool)
+			applyLoadPoolState(fir, s, ins, pool)
 		case OpBranch, OpJump, OpReturn:
-			// Control-flow ops carry no value definition of their own; the compare
-			// that feeds a branch is a preceding OpOther already applied above.
 		default:
 			ApplyOther(fir, s, ins)
 		}
 	}
 }
 
-// applyLoadPoolState mirrors emitLoadPool's effect on the register state.
-func applyLoadPoolState(s *LiftState, ins Instr, pool PoolLookup) {
+func ssaCallTargetName(fir *FuncIR, s *LiftState, ins Instr, symbols SymbolLookup) string {
+	if va, isDirect := parseHexVA(ins.Target); isDirect {
+		if symbols != nil {
+			if sym, ok := symbols(va); ok {
+				return cleanCalleeName(sym)
+			}
+		}
+		return ""
+	}
+	if tv := s.Regs[canonReg(ins.Target)]; tv != nil {
+		vt := tv.Type()
+		if vt.IsCodeEntry && vt.CodeTarget != "" {
+			return cleanCalleeName(vt.CodeTarget)
+		}
+	}
+	if op := parseOperand(ins.Target); op.isMem {
+		if _, hasIdx := parseMemIndex(ins.Target); !hasIdx && sdk.IsCodeEntryPointOffset(fir.DartVersion, op.memDisp+1) {
+			if base := s.Regs[canonReg(op.memBase)]; base != nil && base.Type().VMKind == ir.VMObjCode && base.Type().CodeTarget != "" {
+				return cleanCalleeName(base.Type().CodeTarget)
+			}
+		}
+	}
+	return ""
+}
+
+func applyLoadPoolState(fir *FuncIR, s *LiftState, ins Instr, pool PoolLookup) {
 	if ins.Target == "" {
 		return
 	}
 	dst := ins.Target
 	if pool != nil && ins.PoolIndex >= 0 {
 		if disp, ok := pool(ins.PoolIndex); ok {
-			s.setReg(dst, disp)
+			expr := poolExprWithMeta(fir, disp, ins.PoolIndex)
+			if fp, fp32 := isFPReg(dst); fp {
+				expr = reinterpretIntConstAsFloat(expr, fp32)
+			}
+			s.setRegFull(dst, expr)
 			return
 		}
 	}
 	if ins.PoolIndex >= 0 {
-		s.setReg(dst, fmt.Sprintf("pool[%d]", ins.PoolIndex))
+		s.setRegFull(dst, poolExprWithMeta(fir, fmt.Sprintf("pool[%d]", ins.PoolIndex), ins.PoolIndex))
 		return
 	}
-	s.setReg(dst, "pool[?]")
+	s.setRegFull(dst, ir.PoolObjConst("pool[?]", -1, ir.ValType{}))
 }
 
-// clobberReg drops the tracked value of reg (and its canonical alias).
 func (s *LiftState) clobberReg(reg string) {
 	if reg == "" {
 		return
 	}
 	delete(s.Regs, canonReg(reg))
-	s.clearRegClass(reg)
 }
 
-// seedEntryState builds the register state at the function's entry block: the
-// reserved registers with their fixed meanings and arg0..argN, matching what the
-// emitter seeds before the walk.
-func seedEntryState(fir *FuncIR) *LiftState {
+func seedPinnedState(fir *FuncIR) *LiftState {
 	s := newLiftState(fir.NullReg)
 	if fir.ThreadReg != "" {
-		s.setReg(fir.ThreadReg, sdk.SymTHR)
+		s.Regs[canonReg(fir.ThreadReg)] = ir.PinnedVar(sdk.SymTHR, ir.ValType{VMKind: ir.VMObjThread})
 	}
 	if fir.PoolReg != "" {
-		s.setReg(fir.PoolReg, sdk.SymPP)
+		s.Regs[canonReg(fir.PoolReg)] = ir.PinnedVar(sdk.SymPP, ir.ValType{})
 	}
 	if fir.StackReg != "" {
-		s.setReg(fir.StackReg, sdk.SymSP)
+		s.Regs[canonReg(fir.StackReg)] = ir.PinnedVar(sdk.SymSP, ir.ValType{})
 	}
 	if fir.HeapBitsReg != "" {
-		s.setReg(fir.HeapBitsReg, sdk.SymHeapBits)
+		s.Regs[canonReg(fir.HeapBitsReg)] = ir.PinnedVar(sdk.SymHeapBits, ir.ValType{})
 	}
+	if fir.HeapBaseReg != "" {
+		s.Regs[canonReg(fir.HeapBaseReg)] = ir.PinnedVar(sdk.SymHeapBase, ir.ValType{})
+	}
+	if fir.BarrierMaskReg != "" {
+		s.Regs[canonReg(fir.BarrierMaskReg)] = ir.PinnedVar(sdk.SymBarrierMask, ir.ValType{})
+	}
+	return s
+}
+
+func seedEntryState(fir *FuncIR, entryRegs map[string]ir.Expr) *LiftState {
+	s := seedPinnedState(fir)
 	if fir.CodeReg != "" {
-		s.setReg(fir.CodeReg, sdk.SymCode)
+		s.Regs[canonReg(fir.CodeReg)] = ir.PinnedVar(sdk.SymCode, ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjCode, NonNull: true})
 	}
 	if fir.ArgsDescReg != "" {
-		s.setReg(fir.ArgsDescReg, sdk.SymArgsDesc)
+		// SDK @3.9.2 runtime/vm/dart_entry.h: ArgumentsDescriptor wraps an UntaggedArray.
+		s.Regs[canonReg(fir.ArgsDescReg)] = ir.PinnedVar(sdk.SymArgsDesc, ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjArray, NonNull: true})
 	}
-	for ri := 0; ri < len(fir.ArgRegs); ri++ {
-		s.setReg(fir.ArgRegs[ri], fmt.Sprintf("arg%d", ri))
-	}
-	// Floating-point arguments, on the same footing as the integer ones.
-	//
-	// FpuArgRegs and FpuReturnReg were populated by both lifters and read
-	// by nothing at all -- ABI facts written down and never used. The
-	// consequence was visible in the output: a function reading a double
-	// parameter it never wrote printed the raw register, which is where
-	// the remaining v0/v1 (ARM64) and xmm0/xmm1 (x86_64) leaks came from.
-	//
-	// The index is the position in Dart's FP argument sequence, not the
-	// source parameter position: `foo(double a, int b)` passes a in V0 and
-	// b in R1, so a is fparg0 AND arg0. Naming it fparg0 states exactly
-	// what is known -- which FP argument slot this is -- without claiming
-	// a source-level position that would need the parameter types to
-	// establish.
-	for ri := 0; ri < len(fir.FpuArgRegs); ri++ {
-		s.setReg(fir.FpuArgRegs[ri], fmt.Sprintf("fparg%d", ri))
+	for key, expr := range entryRegs {
+		if expr != nil {
+			s.Regs[key] = expr
+		}
 	}
 	seedTypeTestABI(fir, s)
 	return s
 }
 
-// seedTypeTestABI names the operands a type-testing stub is entered with.
-//
-// These stubs receive their operands in TypeTestABI registers, which are
-// NOT the Dart argument registers: kInstanceReg is R0 on ARM64 and RAX on
-// x86_64, and neither appears in DartCallingConvention::kCpuRegistersForArgs.
-// Nothing seeded them, and since a stub never writes them either, every
-// read printed the bare register name. That single omission accounted for
-// 511 of 794 leaked tokens on ARM64 -- all x0, all inside
-// TypeTestingStub_* -- and 287 of 444 on x86_64, all rax.
-//
-// Applied only to functions that ARE such stubs. In any other function
-// these are ordinary registers, and naming R0 "instance" there would be a
-// confident wrong answer rather than a missing one.
 func seedTypeTestABI(fir *FuncIR, s *LiftState) {
 	if !fir.IsTypeTestStub() {
 		return
 	}
 	for reg, role := range fir.TypeTestABIRegs {
-		s.setReg(reg, role)
+		var vt ir.ValType
+		switch role {
+		case "dstType":
+			vt = ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjType, NonNull: true}
+		case "instantiatorTypeArgs", "functionTypeArgs":
+			vt = ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjTypeArguments}
+		case "subtypeTestCache":
+			vt = ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: ir.VMObjSubtypeTestCache}
+		}
+		s.Regs[canonReg(reg)] = ir.ParamVar(role, vt)
 	}
 }
 
-// joinStates conservatively merges predecessor exit states: a register survives
-// only when every state carries it with the same value. Disagreement (a
-// divergent or loop-carried value) drops it to unknown.
 func joinStates(states []*LiftState) *LiftState {
 	if len(states) == 0 {
-		return &LiftState{Regs: map[string]string{}, Locals: map[int64]string{}, RegClass: map[string]int{}}
+		return &LiftState{Regs: map[string]ir.Expr{}, Locals: map[int64]string{}}
 	}
-	out := &LiftState{Regs: make(map[string]string), Locals: states[0].Locals, RegClass: make(map[string]int)}
+	out := &LiftState{Regs: make(map[string]ir.Expr), Locals: states[0].Locals}
 	base := states[0]
-	for reg, val := range base.Regs {
-		agree := true
+	for reg, baseVal := range base.Regs {
+		if baseVal == nil {
+			continue
+		}
+		joinedVT := baseVal.Type()
+		allPresent := true
+		allSameVal := isTrackedValue(reg, baseVal)
 		for _, s := range states[1:] {
-			if v, ok := s.Regs[reg]; !ok || v != val {
-				agree = false
+			v, ok := s.Regs[reg]
+			if !ok || v == nil {
+				allPresent = false
+				break
+			}
+			joinedVT = joinedVT.Join(v.Type())
+			if allSameVal && (!isTrackedValue(reg, v) || !ir.EqualValue(baseVal, v)) {
+				allSameVal = false
+			}
+		}
+		if !allPresent {
+			continue
+		}
+		if allSameVal {
+			out.Regs[reg] = baseVal.WithType(joinedVT)
+		} else if joinedVT != (ir.ValType{}) {
+			out.Regs[reg] = ir.RawRegVar(reg, joinedVT)
+		}
+	}
+	if base.Cmp.Valid {
+		cmpOK := true
+		for _, s := range states[1:] {
+			if !s.Cmp.Valid || !s.Cmp.Equal(base.Cmp) {
+				cmpOK = false
 				break
 			}
 		}
-		if agree {
-			out.Regs[reg] = val
+		if cmpOK {
+			out.Cmp = base.Cmp
 		}
 	}
-	for reg, cid := range base.RegClass {
-		agree := true
+	if base.InFfiNative {
+		ffiOK := true
 		for _, s := range states[1:] {
-			if c, ok := s.RegClass[reg]; !ok || c != cid {
-				agree = false
+			if !s.InFfiNative {
+				ffiOK = false
 				break
 			}
 		}
-		if agree {
-			out.RegClass[reg] = cid
-		}
-	}
-	// The pending comparison, under the same all-predecessors-agree rule.
-	//
-	// It was simply not carried: joinStates built a fresh state with only
-	// Regs, Locals and RegClass, so a branch whose CMP sits in a
-	// predecessor block lost its operands and the emitter printed
-	// `if (/* cond */)`. LiftState.Clone and MergeJoin both already carry
-	// LastCmp/HasCmp, so this was an omission in one of three places that
-	// handle the same field, not a decision.
-	out.HasCmp = base.HasCmp
-	out.LastCmp = base.LastCmp
-	for _, s := range states[1:] {
-		if !s.HasCmp || s.LastCmp != out.LastCmp {
-			out.HasCmp = false
-			out.LastCmp = [2]string{}
-			break
-		}
+		out.InFfiNative = ffiOK
 	}
 	return out
 }
 
-// runFixpoint runs the reaching-definition fixpoint and returns, per block ID,
-// the register state that reaches its entry (entry) and the state after its
-// instructions (exit). Bounded iteration converges for loops (a back-edge that
-// keeps changing a register drops it to unknown, which is a stable fixpoint).
-//
-// entry feeds seedFromFixpoint (fill unknown live-ins); exit feeds
-// computeLoopPhis (detect loop-carried registers by comparing a header's entry
-// predecessors against its back-edge predecessors).
-func runFixpoint(fir *FuncIR, pool PoolLookup) (entry, exit []*LiftState) {
+func runFixpoint(fir *FuncIR, symbols SymbolLookup, pool PoolLookup, entryRegs map[string]ir.Expr, phis map[int][]string, idioms map[int]idiomPath, noReturn func(int) bool) (entry []*LiftState, converged bool) {
 	n := len(fir.Blocks)
+	if n == 0 {
+		return nil, true
+	}
+	elided := idiomSkipSet(idioms)
 	entry = make([]*LiftState, n)
-	exit = make([]*LiftState, n)
+	exit := make([]*LiftState, n)
+	entryID, hasEntry := fir.entryBlockID()
+	if !hasEntry {
+		return nil, false
+	}
 
+	order := fixpointVisitOrder(fir, entryID)
 	for round := 0; round < ssaMaxFixpointRounds; round++ {
 		changed := false
-		for bi := 0; bi < n; bi++ {
+		for _, bi := range order {
 			blk := &fir.Blocks[bi]
 			var in *LiftState
 			preds := blk.Preds
-			if bi == 0 || len(preds) == 0 {
-				in = seedEntryState(fir)
+			if bi == entryID {
+				in = seedEntryState(fir, entryRegs)
+			} else if len(preds) == 0 {
+				in = seedPinnedState(fir)
 			} else {
 				pe := make([]*LiftState, 0, len(preds))
 				for _, p := range preds {
-					if p >= 0 && p < n && exit[p] != nil {
+					if p >= 0 && p < n && exit[p] != nil && !elided[p] && (noReturn == nil || !noReturn(p)) {
 						pe = append(pe, exit[p])
 					}
 				}
 				in = joinStates(pe)
 			}
+			for _, r := range phis[bi] {
+				var phiVT ir.ValType
+				if existing := in.Regs[r]; existing != nil {
+					et := existing.Type()
+					phiVT.IsBool = et.IsBool
+					phiVT.VMKind = et.VMKind
+					if et.IsBool {
+						phiVT.Repr = ir.ReprBool
+					}
+				}
+				in.Regs[r] = ir.PhiVar(joinPhiName(bi, r), phiVT)
+			}
+			in.Pool = pool
 			out := in.Clone()
-			applyBlockToState(fir, out, blk, pool)
-			if exit[bi] == nil || !regsEqual(exit[bi].Regs, out.Regs) {
+			applyBlockToState(fir, out, blk, symbols, pool)
+			if p, ok := idioms[bi]; ok && p.reg != "" {
+				out.setRegFull(p.reg, idiomValue(fir, out, p))
+			}
+			if exit[bi] == nil || !liftStatesEqual(exit[bi], out) {
 				exit[bi] = out
 				entry[bi] = in
 				changed = true
@@ -247,234 +310,118 @@ func runFixpoint(fir *FuncIR, pool PoolLookup) (entry, exit []*LiftState) {
 			}
 		}
 		if !changed {
-			break
+			return entry, true
 		}
 	}
-	return entry, exit
+	return nil, false
 }
 
-// rawRegTokenRe matches a bare physical-register token (ARM64 w/x, x86 named +
-// r8-r15). A phi initial value that still contains one is not a resolved value,
-// so materializing it would only move the leak into the declaration -- such
-// candidates are rejected by isCleanPhiInit.
-var rawRegTokenRe = regexp.MustCompile(`\b([wx]\d{1,2}|r[a-d]x|rsi|rdi|rbp|r[89]|r1[0-5])\b`)
+func fixpointVisitOrder(fir *FuncIR, entryID int) []int {
+	n := len(fir.Blocks)
+	seen := make([]bool, n)
+	post := make([]int, 0, n)
+	type frame struct{ id, next int }
+	stack := []frame{{id: entryID}}
+	seen[entryID] = true
+	for len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		succs := fir.Blocks[top.id].Succs
+		if top.next < len(succs) {
+			s := succs[top.next].BlockID
+			top.next++
+			if s >= 0 && s < n && !seen[s] {
+				seen[s] = true
+				stack = append(stack, frame{id: s})
+			}
+			continue
+		}
+		post = append(post, top.id)
+		stack = stack[:len(stack)-1]
+	}
+	order := make([]int, 0, n)
+	for i := len(post) - 1; i >= 0; i-- {
+		order = append(order, post[i])
+	}
+	for i := 0; i < n; i++ {
+		if !seen[i] {
+			order = append(order, i)
+		}
+	}
+	return order
+}
 
-// isCleanPhiInit reports whether v is a sane initial value to declare a phi
-// induction local with: non-empty, free of raw register tokens, and free of the
-// emitter's "gave up" placeholders. A phi is only worth materializing when its
-// entry value is itself resolved; otherwise the raw token is merely relocated.
-func isCleanPhiInit(v string) bool {
-	if v == "" {
+func liftStatesEqual(a, b *LiftState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if len(a.Regs) != len(b.Regs) {
 		return false
 	}
-	if rawRegTokenRe.MatchString(v) {
-		return false
-	}
-	for _, bad := range []string{"pool[?]", "/* cond */", "/* void */", "/* pop */"} {
-		if strings.Contains(v, bad) {
+	for k, v := range a.Regs {
+		bv, ok := b.Regs[k]
+		if !ok || !ir.Equal(v, bv) {
 			return false
 		}
 	}
-	return true
+	return a.InFfiNative == b.InFfiNative && a.Cmp.Equal(b.Cmp)
 }
 
-// computeLoopPhis identifies, per loop-header block, the registers that are
-// genuinely loop-carried -- a value on the entry path that differs from the
-// value flowing back around the latch -- together with a clean entry-initial
-// value to declare the induction local with. These are exactly the registers the
-// conservative join drops to unknown at the header (entry and latch disagree),
-// which is why they leaked as raw tokens before phi materialization.
-//
-// Only registers whose entry value is resolved (isCleanPhiInit) are returned:
-// materializing a phi whose initial value is itself a raw token would relocate
-// the leak, not resolve it. §2-honest: the induction local names a value that
-// genuinely flows around the loop, and its in-loop update is emitted at the real
-// definition site (see the emitter's phi-update hook).
-func computeLoopPhis(fir *FuncIR, exit []*LiftState) map[int]map[string]string {
-	headers := identifyLoopHeaders(fir, dominators(fir))
-	if len(headers) == 0 {
-		return nil
+func mergeValType(primary, fallback ir.ValType) ir.ValType {
+	out := primary
+	if out.Repr == ir.ReprUnknown {
+		out.Repr = fallback.Repr
 	}
-	n := len(fir.Blocks)
-	out := map[int]map[string]string{}
-	for hid := range headers {
-		if hid < 0 || hid >= n {
-			continue
-		}
-		h := &fir.Blocks[hid]
-		var entryPreds, latchPreds []*LiftState
-		for _, p := range h.Preds {
-			if p < 0 || p >= n || exit[p] == nil {
-				continue
-			}
-			// A latch predecessor sits at or after the header (the back-edge
-			// source); an entry predecessor sits before it.
-			if fir.Blocks[p].StartVA >= h.StartVA {
-				latchPreds = append(latchPreds, exit[p])
-			} else {
-				entryPreds = append(entryPreds, exit[p])
-			}
-		}
-		if len(entryPreds) == 0 || len(latchPreds) == 0 {
-			continue
-		}
-		// Loop body address range: from the header up to the furthest latch. Used
-		// to distinguish a genuine loop-carried value from a scratch register that
-		// merely happens to hold a different value at the latch.
-		var latchMaxVA uint64
-		for _, p := range h.Preds {
-			if p >= 0 && p < n && fir.Blocks[p].StartVA >= h.StartVA {
-				if fir.Blocks[p].StartVA > latchMaxVA {
-					latchMaxVA = fir.Blocks[p].StartVA
-				}
-			}
-		}
-		entryJoin := joinStates(entryPreds)
-		latchJoin := joinStates(latchPreds)
-		for reg, ev := range entryJoin.Regs {
-			lv, ok := latchJoin.Regs[reg]
-			if !ok || lv == ev {
-				continue // not loop-carried (absent or unchanged around the loop)
-			}
-			if !isCleanPhiInit(ev) {
-				continue
-			}
-			// Induction discriminator: a true loop-carried value is written
-			// exactly once in the loop body AND that write reads the register
-			// itself (i * step, ptr = ptr.next, acc = acc + x). A scratch
-			// register reused for many unrelated temporaries is written many
-			// times and mostly not self-referentially -- materializing it as a
-			// phi would explode into dozens of misleading `phi = <unrelated>`
-			// assignments. Reject those.
-			if !isInductionRegister(fir, h.StartVA, latchMaxVA, reg) {
-				continue
-			}
-			if out[hid] == nil {
-				out[hid] = map[string]string{}
-			}
-			out[hid][reg] = ev
-		}
+	if out.ClassID == 0 {
+		out.ClassID = fallback.ClassID
+	}
+	if out.VMKind == ir.VMObjNone {
+		out.VMKind = fallback.VMKind
+	}
+	if !out.HasPoolIndex && fallback.HasPoolIndex {
+		out.PoolIndex = fallback.PoolIndex
+		out.HasPoolIndex = true
+	}
+	if !out.NonNull {
+		out.NonNull = fallback.NonNull
+	}
+	if !out.IsBool {
+		out.IsBool = fallback.IsBool
+	}
+	if !out.IsClassID {
+		out.IsClassID = fallback.IsClassID
+	}
+	if out.THRStub == "" {
+		out.THRStub = fallback.THRStub
+	}
+	if !out.NativeTransition {
+		out.NativeTransition = fallback.NativeTransition
+	}
+	if out.TTSTypeName == "" {
+		out.TTSTypeName = fallback.TTSTypeName
+	}
+	if !out.HasTTSPool && fallback.HasTTSPool {
+		out.TTSPoolIndex = fallback.TTSPoolIndex
+		out.HasTTSPool = true
+	}
+	if out.CodeTarget == "" {
+		out.CodeTarget = fallback.CodeTarget
+	}
+	if !out.IsCodeEntry {
+		out.IsCodeEntry = fallback.IsCodeEntry
+	}
+	if !out.IsTTSEntry {
+		out.IsTTSEntry = fallback.IsTTSEntry
+	}
+	if !out.IsClosureEntry {
+		out.IsClosureEntry = fallback.IsClosureEntry
+	}
+	if !out.HasRecordShape && fallback.HasRecordShape {
+		out.RecordShape = fallback.RecordShape
+		out.HasRecordShape = true
 	}
 	return out
 }
 
-func regsEqual(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
-}
-
-// isInductionRegister reports whether reg is a genuine loop-carried induction
-// value across the loop body in the address range [loVA, hiVA]: it is written
-// exactly once in that range, and the single writing instruction also reads reg
-// (the update is a function of the previous value -- `i + 1`, `ptr.next`,
-// `acc + x`). This rejects scratch registers reused for unrelated temporaries,
-// which are written many times and would otherwise bloat the output with
-// misleading phi assignments.
-func isInductionRegister(fir *FuncIR, loVA, hiVA uint64, reg string) bool {
-	canon := canonReg(reg)
-	writes := 0
-	selfRef := false
-	for bi := range fir.Blocks {
-		blk := &fir.Blocks[bi]
-		if blk.StartVA < loVA || blk.StartVA > hiVA {
-			continue
-		}
-		for i := range blk.Instrs {
-			reads, wrs := inspectInstrRegUsage(blk.Instrs[i], "")
-			wrote := false
-			for _, w := range wrs {
-				if canonReg(w) == canon {
-					wrote = true
-					break
-				}
-			}
-			if !wrote {
-				continue
-			}
-			writes++
-			for _, r := range reads {
-				if canonReg(r) == canon {
-					selfRef = true
-					break
-				}
-			}
-		}
-	}
-	return writes == 1 && selfRef
-}
-
-// phiName is the Dart identifier for the induction local materialized for a
-// loop-carried register at a given header block. Keyed by header id so two loops
-// in one function that both carry (say) x9 never collide.
-func phiName(headerID int, reg string) string {
-	return fmt.Sprintf("phi_b%d_%s", headerID, reg)
-}
-
-// declareLoopPhis emits, just before a loop's `while`, a `var phi_bH_<reg> = init;`
-// declaration for each loop-carried register at header id, pins the register to
-// that induction local, and seeds the register's value to the local name so its
-// header read (and every subsequent read until the register is redefined)
-// resolves to the local instead of a raw register token.
-func (e *emitter) declareLoopPhis(id, indent int) {
-	if e.loopPhis == nil || e.phiDeclared[id] {
-		return
-	}
-	phis := e.loopPhis[id]
-	if len(phis) == 0 {
-		return
-	}
-	e.phiDeclared[id] = true
-	regs := make([]string, 0, len(phis))
-	for r := range phis {
-		regs = append(regs, r)
-	}
-	sort.Strings(regs)
-	if e.pinnedPhi == nil {
-		e.pinnedPhi = make(map[string]string)
-	}
-	for _, reg := range regs {
-		name := phiName(id, reg)
-		e.emit(indent, "var %s = %s;", name, phis[reg])
-		e.state.Regs[reg] = name
-		e.pinnedPhi[reg] = name
-	}
-}
-
-// updatePinnedPhis is called after each instruction in the loop body. If an
-// instruction redefined a pinned register, its new value expression is emitted as
-// an explicit `phi_bH_<reg> = <update>;` statement and the register is re-pinned
-// to the stable local name -- so the next iteration's reads stay resolved and the
-// loop-carried update is visible at its real definition site (§2-honest: the
-// update is the genuine lifted expression, e.g. `phi_b3_x9 = phi_b3_x9 + 1`).
-func (e *emitter) updatePinnedPhis(indent int) {
-	if len(e.pinnedPhi) == 0 {
-		return
-	}
-	regs := make([]string, 0, len(e.pinnedPhi))
-	for r := range e.pinnedPhi {
-		regs = append(regs, r)
-	}
-	sort.Strings(regs)
-	for _, reg := range regs {
-		name := e.pinnedPhi[reg]
-		v, ok := e.state.Regs[reg]
-		if ok && v != name {
-			e.emit(indent, "%s = %s;", name, v)
-			e.state.Regs[reg] = name
-		}
-	}
-}
-
-// seedFromFixpoint fills e.state's UNKNOWN live-in registers from the fixpoint's
-// computed entry state for block id. Additive only: an emission-time value the
-// walk already established (e.g. a call temp) is never overwritten.
 func (e *emitter) seedFromFixpoint(id int) {
 	if e.blockEntryState == nil || id < 0 || id >= len(e.blockEntryState) {
 		return
@@ -484,19 +431,39 @@ func (e *emitter) seedFromFixpoint(id int) {
 		return
 	}
 	for reg, val := range st.Regs {
-		if _, known := e.state.Regs[reg]; !known {
-			e.state.Regs[reg] = val
+		if val == nil {
+			continue
+		}
+		cur := e.state.Regs[reg]
+		if !isTrackedValue(reg, cur) {
+			if isTrackedValue(reg, val) {
+				if cur != nil {
+					vt := mergeValType(val.Type(), cur.Type())
+					if vt != val.Type() {
+						e.state.Regs[reg] = val.WithType(vt)
+						continue
+					}
+				}
+				e.state.Regs[reg] = val
+			} else if cur == nil {
+				e.state.Regs[reg] = val
+			} else {
+				vt := mergeValType(cur.Type(), val.Type())
+				if vt != cur.Type() {
+					e.state.Regs[reg] = cur.WithType(vt)
+				}
+			}
+		} else {
+			vt := mergeValType(cur.Type(), val.Type())
+			if vt != cur.Type() {
+				e.state.Regs[reg] = cur.WithType(vt)
+			}
 		}
 	}
-	for reg, cid := range st.RegClass {
-		if _, known := e.state.RegClass[reg]; !known {
-			e.state.RegClass[reg] = cid
-		}
+	if !e.state.Cmp.Valid && st.Cmp.Valid {
+		e.state.Cmp = st.Cmp
 	}
-	// Additive here too: only supply a comparison the walk does not
-	// already have, so the emission's own path value always wins.
-	if !e.state.HasCmp && st.HasCmp {
-		e.state.HasCmp = true
-		e.state.LastCmp = st.LastCmp
+	if !e.state.InFfiNative && st.InFfiNative {
+		e.state.InFfiNative = true
 	}
 }

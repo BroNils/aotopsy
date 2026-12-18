@@ -6,10 +6,12 @@
 package analysis
 
 import (
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -47,17 +49,25 @@ func FindGhidra(explicitHome string) (launcher GhidraLauncher, ghidraHome string
 	}
 
 	// 3. analyzeHeadless in PATH.
-	if ah, err := exec.LookPath("analyzeHeadless"); err == nil {
-		home := filepath.Dir(filepath.Dir(ah))
-		return GhidraLauncher{Cmd: ah}, home, nil
+	for _, name := range launcherNames("analyzeHeadless") {
+		if ah, err := exec.LookPath(name); err == nil {
+			realAH := ah
+			if resolved, err := filepath.EvalSymlinks(ah); err == nil {
+				realAH = resolved
+			}
+			home := filepath.Dir(filepath.Dir(realAH))
+			return makeLauncher(home, realAH), home, nil
+		}
 	}
 
 	// 4. ghidraRun in PATH → parse to find install dir.
-	if gr, err := exec.LookPath("ghidraRun"); err == nil {
-		home := deriveGhidraHome(gr)
-		if home != "" {
-			if l, h, ok := probeGhidraHome(home); ok {
-				return l, h, nil
+	for _, name := range launcherNames("ghidraRun") {
+		if gr, err := exec.LookPath(name); err == nil {
+			home := deriveGhidraHome(gr)
+			if home != "" {
+				if l, h, ok := probeGhidraHome(home); ok {
+					return l, h, nil
+				}
 			}
 		}
 	}
@@ -83,7 +93,7 @@ Or set GHIDRA_HOME:
   export GHIDRA_HOME=/path/to/ghidra
 
 Or pass --ghidra-home:
-  aotopsy decompile --ghidra-home /path/to/ghidra --in <dir>`)
+  aotopsy ghidra <libapp.so> --ghidra-home /path/to/ghidra`)
 }
 
 // probeGhidraHome checks if a directory contains analyzeHeadless.
@@ -92,10 +102,12 @@ Or pass --ghidra-home:
 // For Ghidra 12+ with pyghidraRun, returns a launcher that uses it
 // so Python scripts work (PyGhidra replaces Jython).
 func probeGhidraHome(home string) (launcher GhidraLauncher, ghidraHome string, ok bool) {
-	// Direct: home/support/analyzeHeadless
-	ah := filepath.Join(home, "support", "analyzeHeadless")
-	if _, err := os.Stat(ah); err == nil {
-		return makeLauncher(home, ah), home, true
+	// Direct: home/support/analyzeHeadless[.bat]
+	for _, name := range launcherNames("analyzeHeadless") {
+		ah := filepath.Join(home, "support", name)
+		if regularExecutableFile(ah) {
+			return makeLauncher(home, ah), home, true
+		}
 	}
 	// Caskroom: home/ghidra_*_PUBLIC/support/analyzeHeadless
 	if subs, err := os.ReadDir(home); err == nil {
@@ -104,9 +116,11 @@ func probeGhidraHome(home string) (launcher GhidraLauncher, ghidraHome string, o
 				continue
 			}
 			subHome := filepath.Join(home, sub.Name())
-			ah = filepath.Join(subHome, "support", "analyzeHeadless")
-			if _, err := os.Stat(ah); err == nil {
-				return makeLauncher(subHome, ah), subHome, true
+			for _, name := range launcherNames("analyzeHeadless") {
+				ah := filepath.Join(subHome, "support", name)
+				if regularExecutableFile(ah) {
+					return makeLauncher(subHome, ah), subHome, true
+				}
 			}
 		}
 	}
@@ -117,11 +131,39 @@ func probeGhidraHome(home string) (launcher GhidraLauncher, ghidraHome string, o
 // If pyghidraRun exists (Ghidra 12+), uses it with -H flag so Python scripts work.
 // Otherwise falls back to analyzeHeadless directly.
 func makeLauncher(home, analyzeHeadless string) GhidraLauncher {
-	pyghidra := filepath.Join(home, "support", "pyghidraRun")
-	if _, err := os.Stat(pyghidra); err == nil {
-		return GhidraLauncher{Cmd: pyghidra, Prefix: []string{"-H"}}
+	for _, name := range launcherNames("pyghidraRun") {
+		pyghidra := filepath.Join(home, "support", name)
+		if regularExecutableFile(pyghidra) {
+			return GhidraLauncher{Cmd: pyghidra, Prefix: []string{"-H"}}
+		}
 	}
 	return GhidraLauncher{Cmd: analyzeHeadless}
+}
+
+func launcherNames(base string) []string {
+	if filepath.Ext(base) != "" {
+		return []string{base}
+	}
+	if runtime.GOOS == "windows" {
+		return []string{base + ".bat", base}
+	}
+	return []string{base, base + ".bat"}
+}
+
+func regularExecutableFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
+}
+
+// FindGhidraGUI locates the interactive launcher in a resolved Ghidra home.
+func FindGhidraGUI(home string) (string, error) {
+	for _, name := range launcherNames("ghidraRun") {
+		path := filepath.Join(home, name)
+		if regularExecutableFile(path) {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("ghidraRun launcher not found in %s", home)
 }
 
 // deriveGhidraHome reads the ghidraRun shell script to find the real install path.
@@ -160,36 +202,55 @@ func deriveGhidraHome(ghidraRunPath string) string {
 
 // FindScriptPath returns the path to the ghidra_scripts directory.
 // Validates that ALL required scripts exist, not just one.
-func FindScriptPath() (string, error) {
-	exe, _ := os.Executable()
-	exeDir := filepath.Dir(exe)
-
-	homeDir, _ := os.UserHomeDir()
-	candidates := []string{
-		filepath.Join(homeDir, ".aotopsy", "ghidra_scripts"),
-		filepath.Join(homeDir, ".aotopsy"),
-		filepath.Join(exeDir, "ghidra_scripts"),
-		"ghidra_scripts",
-		filepath.Join(exeDir, "..", "ghidra_scripts"),
-	}
-
+// If explicit is provided and non-empty, only that directory is checked;
+// otherwise trusted installation locations (~/.aotopsy and next to the
+// executable) are searched without falling back to an untrusted CWD.
+func FindScriptPath(explicit ...string) (string, error) {
 	required := []string{"aotopsy_apply.py", "aotopsy_prescript.py"}
 
-	for _, c := range candidates {
-		abs, _ := filepath.Abs(c)
-		allFound := true
+	hasAll := func(dir string) (string, bool) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return "", false
+		}
 		for _, req := range required {
-			if _, err := os.Stat(filepath.Join(abs, req)); err != nil {
-				allFound = false
-				break
+			st, err := os.Stat(filepath.Join(abs, req))
+			if err != nil || !st.Mode().IsRegular() {
+				return "", false
 			}
 		}
-		if allFound {
+		return abs, true
+	}
+
+	if len(explicit) > 0 && explicit[0] != "" {
+		if abs, ok := hasAll(explicit[0]); ok {
+			return abs, nil
+		}
+		return "", fmt.Errorf("explicit --scripts directory %q does not contain both aotopsy_apply.py and aotopsy_prescript.py", explicit[0])
+	}
+
+	var candidates []string
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		candidates = append(candidates,
+			filepath.Join(homeDir, ".aotopsy", "ghidra_scripts"),
+			filepath.Join(homeDir, ".aotopsy"),
+		)
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "ghidra_scripts"),
+			filepath.Join(exeDir, "..", "ghidra_scripts"),
+		)
+	}
+
+	for _, c := range candidates {
+		if abs, ok := hasAll(c); ok {
 			return abs, nil
 		}
 	}
 
-	return "", fmt.Errorf("cannot find ghidra_scripts/ with both aotopsy_apply.py and aotopsy_prescript.py\n  checked: %s\n  fix: run 'make install' or run from the aotopsy project root", strings.Join(candidates, ", "))
+	return "", fmt.Errorf("cannot find ghidra_scripts/ with both aotopsy_apply.py and aotopsy_prescript.py\n  checked: %s\n  fix: run 'make install' or pass --scripts /path/to/ghidra_scripts", strings.Join(candidates, ", "))
 }
 
 // FindJavaHome tries to locate a suitable JDK for Ghidra.
@@ -231,27 +292,71 @@ func FindJavaHome(ghidraHome string) string {
 }
 
 // SanitizeProjectName builds a Ghidra project name from a directory basename.
-// Strips characters that Java/Ghidra reject in project names (colon, etc.).
+// Restricts characters to [A-Za-z0-9_.-] so names cannot carry shell/batch
+// metacharacters, path separators, or control bytes.
 func SanitizeProjectName(base string) string {
-	if base == "" || base == "." {
+	clean := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+			return r
+		}
+		return '_'
+	}, base)
+	if clean == "" || strings.Trim(clean, "._") == "" {
 		return "aotopsy_decompile"
 	}
-	clean := strings.Map(func(r rune) rune {
-		if r == ':' || r == '\\' || r == '"' || r == '<' || r == '>' || r == '|' || r == '?' || r == '*' {
-			return '_'
-		}
-		return r
-	}, base)
 	return "aotopsy_" + clean
 }
 
-// SanitizeGhidraPath returns an absolute path safe for Java/Ghidra.
-// If the resolved path contains ':', relocates to ~/.aotopsy/ghidra-projects/.
-func SanitizeGhidraPath(projectDir string) string {
-	abs, _ := filepath.Abs(projectDir)
-	if !strings.Contains(abs, ":") {
-		return abs
+// GhidraProjectName derives a collision-resistant project identity from the
+// analysed binary rather than from the parent directory chosen for artifacts.
+func GhidraProjectName(sourceName, sha256 string) (string, error) {
+	if sourceName == "" {
+		return "", fmt.Errorf("empty source name")
 	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".aotopsy", "ghidra-projects")
+	if len(sha256) != 64 {
+		return "", fmt.Errorf("invalid source sha256 length %d", len(sha256))
+	}
+	if _, err := hex.DecodeString(sha256); err != nil {
+		return "", fmt.Errorf("invalid source sha256: %w", err)
+	}
+	base := strings.TrimSuffix(filepath.Base(sourceName), filepath.Ext(sourceName))
+	return SanitizeProjectName(base + "_" + strings.ToLower(sha256[:12])), nil
+}
+
+// SanitizeGhidraPath returns an absolute path safe for Java/Ghidra.
+// If the resolved path contains ':' (outside a Windows drive letter prefix),
+// relocates to ~/.aotopsy/ghidra-projects/.
+func SanitizeGhidraPath(projectDir string) (string, error) {
+	abs, err := filepath.Abs(projectDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve Ghidra project dir: %w", err)
+	}
+	check := abs
+	if runtime.GOOS == "windows" && len(abs) >= 2 && abs[1] == ':' {
+		check = abs[2:]
+	}
+	if !strings.Contains(check, ":") {
+		return abs, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", fmt.Errorf("ghidra project dir %q contains ':' and user home directory is unavailable", abs)
+	}
+	return filepath.Join(home, ".aotopsy", "ghidra-projects"), nil
+}
+
+// ValidateGhidraLauncherArgs rejects arguments containing cmd.exe batch
+// metacharacters when launching a .bat/.cmd Ghidra wrapper on Windows.
+func ValidateGhidraLauncherArgs(cmdPath string, args []string) error {
+	lower := strings.ToLower(cmdPath)
+	if !strings.HasSuffix(lower, ".bat") && !strings.HasSuffix(lower, ".cmd") {
+		return nil
+	}
+	const forbidden = "&|<>%!^\"\r\n;,=()"
+	for _, arg := range args {
+		if strings.ContainsAny(arg, forbidden) {
+			return fmt.Errorf("unsafe Windows batch metacharacter in Ghidra launcher argument %q", arg)
+		}
+	}
+	return nil
 }

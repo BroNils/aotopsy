@@ -15,9 +15,9 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
-      - -X main.version={{ .Version }}
-      - -X main.commit={{ .Commit }}
-      - -X main.date={{ .Date }}
+      - -X aotopsy/internal/cli.Version={{ .Version }}
+      - -X aotopsy/internal/cli.Commit={{ .Commit }}
+      - -X aotopsy/internal/cli.Date={{ .Date }}
 
 archives:
   - id: default
@@ -38,7 +38,6 @@ archives:
       # from a release download (issue #17).
       - ghidra_scripts/aotopsy_prescript.py
       - ghidra_scripts/aotopsy_apply.py
-      - ghidra_scripts/AARCH64_dart.cspec
       - ida_scripts/aotopsy_apply.py
 
 checksum:

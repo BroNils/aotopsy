@@ -347,7 +347,7 @@ func assemblerBody(sym string) (body string, allocStub, ok bool) {
 		return "new_" + rest, true, true
 	}
 	if rest, ok := strings.CutPrefix(s, "Stub_"); ok {
-		return rest, false, true
+		return foldIsolateStub(rest), false, true
 	}
 	return s, false, true
 }

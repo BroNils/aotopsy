@@ -1,4 +1,8 @@
 scratch/
+# Temporary output of every task: caches, logs, comparison binaries, helper
+# scripts, review notes. AGENTS.md sends all of it here, so a fresh clone must
+# ignore it too, not only the machine whose .git/info/exclude lists it.
+.tmp/
 out/
 samples/
 libapp.aotopsy/
@@ -8,6 +12,11 @@ docs/
 .graph/
 .devin/
 .handoff/
+.audit_golden/
+.audit_probe/
+.audit_runner/
+.audit_closure/
+internal/vmtables/.audit_closure/
 *.so
 *.o
 *.dylib
@@ -29,6 +38,7 @@ __pycache__/
 docs_internal/
 HANDOFF_REPORT.md
 GEMINI.md
+STEROIDS.md
 
 # Compiled Go binaries (root-level)
 /codealign

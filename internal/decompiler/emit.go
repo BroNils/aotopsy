@@ -3,9 +3,11 @@ package decompiler
 import (
 	"fmt"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
-	"aotopsy/internal/decompiler/compare"
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/decompiler/stmt"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/strutil"
@@ -35,49 +37,49 @@ type Artifact struct {
 	Source        string       `json:"source"`
 	Stats         Stats        `json:"stats"`
 	VisitedBlocks map[int]bool `json:"visited_blocks,omitempty"`
+	// EmittedEdges is the CFG edge set the emitter actually followed or
+	// represented. It is internal verification evidence, not a serialized output
+	// contract; VerifyCFG uses it to compare targets instead of merely comparing
+	// the number of `if` tokens in the rendered text.
+	EmittedEdges []CFGEdge `json:"-"`
+	// VerifiedIR overrides the FuncIR checked by VerifyCFG when the emitted body
+	// comes from an inlined pre-2.18 continuation closure rather than the outer
+	// scaffolding wrapper.
+	VerifiedIR *FuncIR `json:"-"`
+	// Pre218Linearized marks artifacts whose pre-2.18 continuation return
+	// plumbing (`return null;` / `return true;` / `return false;`) was rewritten
+	// into `await` / `yield` / `yield*` / `throw`, so raw OpReturn counts no
+	// longer equal emitted `return` statement counts.
+	Pre218Linearized bool `json:"-"`
+	// DuplicatedReturns counts intentional tiny tail-return duplications performed
+	// by the CFG structurer to avoid `goto` jumps to shared return epilogues.
+	DuplicatedReturns int `json:"-"`
+}
+
+type CFGEdge struct {
+	From int
+	To   int
 }
 
 const (
-	maxDepth = 20 // Fase 7: increased from 12 to reach loop headers in deep CFGs
-	// Re-emission cap. Lowered from 24: coverage is set by each block's FIRST
-	// emission (unaffected here), so anything above this only DUPLICATES already-
-	// emitted code. On dense 100+ block state machines (chunked-JSON parser) the
-	// old cap re-inlined blocks up to ~42x, inflating both line count and the
-	// raw-register census by the same factor. At 4, average CFG coverage is
-	// unchanged (verified 87.9% on dart-3.9.2-gt-arm64, identical to 24) while
-	// emitted lines and duplicated raw-register leaks drop ~60-68%.
-	maxVisitCount = 4
+	maxDepth = 64
+	// Single-visit emission: the post-dominator structurer emits every join
+	// block once after its owning construct closes rather than combinatorially
+	// re-inlining subtrees across reaching paths.
+	maxVisitCount = 1
 	maxHelpers    = 64
 	// maxStepsPerEmitter caps total emitBlock invocations for one
 	// emitter instance (the main function body, or one helper
-	// sub-emitter) -- a hard backstop against combinatorial blowup.
-	// maxDepth/maxVisitCount bound any SINGLE recursive path, but a
-	// pathological CFG with many blocks each independently reachable
-	// via many different paths can still multiply out to an enormous
-	// total amount of work across a whole function; found necessary
-	// after this exact command crashed the host running unbounded
-	// against a real full Flutter framework build (not just a
-	// hypothetical -- a genuine incident during this porting session).
+	// sub-emitter) -- a hard backstop against runaway walks.
 	// Configurable via --max-steps flag (0 = use default).
 	defaultMaxStepsPerEmitter = 20000
 )
 
-// maxStepsPerEmitter returns the configured step budget, or the default
-// if no override is set. This allows adaptive budgets based on function
-// complexity without changing the constant.
-var maxStepsPerEmitterOverride int
-
-func maxStepsPerEmitter() int {
-	if maxStepsPerEmitterOverride > 0 {
-		return maxStepsPerEmitterOverride
+func (e *emitter) maxSteps() int {
+	if e != nil && e.fir != nil && e.fir.MaxSteps > 0 {
+		return e.fir.MaxSteps
 	}
 	return defaultMaxStepsPerEmitter
-}
-
-// SetMaxStepsPerEmitter sets the configurable step budget override.
-// 0 means use the default (20000).
-func SetMaxStepsPerEmitter(n int) {
-	maxStepsPerEmitterOverride = n
 }
 
 type emitter struct {
@@ -98,60 +100,95 @@ type emitter struct {
 	// block's unknown live-ins from it. Supersedes the already-emitted-predecessor
 	// forward join.
 	blockEntryState []*LiftState
-	// loopPhis maps a loop-header block id to its loop-carried registers and each
-	// one's clean entry-initial value (computeLoopPhis). At the loop's entry the
-	// emitter declares an induction local `phi_bH_<reg>` initialized to that value
-	// and pins the register to it; the register's in-loop redefinitions are then
-	// emitted as explicit `phi_bH_<reg> = <update>;` statements instead of leaking
-	// the raw register token at the header read.
-	loopPhis map[int]map[string]string
-	// pinnedPhi maps a currently-pinned canonical register to its phi induction
-	// local name. While pinned, a redefinition of the register emits an update to
-	// the local and re-pins, rather than forwarding the raw value expression.
-	pinnedPhi map[string]string
-	// phiDeclared guards against re-declaring a header's induction locals if the
-	// loop-entry path is reached more than once.
-	phiDeclared map[int]bool
+	// joinPhis maps a block id to the registers that need a join variable there
+	// (computeJoinPhis, phi.go). Every edge into the block assigns them; the
+	// block reads them.
+	joinPhis map[int][]string
+	// phiUsed records the join variables this emitter assigned or read, which
+	// are the ones it declares at the top of the function it writes.
+	phiUsed map[string]bool
+	// phiParams are join variables that are parameters of this emitter's
+	// function (a `_block_N(...)` helper entered at a join), not locals.
+	phiParams map[string]bool
+	// idioms maps a branching block to the compiler-generated path the walk
+	// does not print (idiompath.go); idiomSkip is the union of their skipped
+	// blocks.
+	idioms    map[int]idiomPath
+	idiomSkip map[int]bool
+	// entryParams maps a parameter register to the parameter name it was
+	// seeded with: a register still holding it at a call was never given
+	// anything by this function (callArgs).
+	entryParams map[string]string
 	callIdx     int
 	steps       int
 	budgetHit   bool
 	stats       Stats
-	loopHeaders map[int]bool // Fase 7 TASK 2: blocks that are loop entry points
-	// idom is the dominator tree, computed once per function. Every question
-	// of the form "is this edge a back edge?" goes through it -- see dom.go
-	// for why block addresses cannot answer that.
-	idom []int
+	loopHeaders map[int]bool
+	// lcfg and loopTree drive post-dominator stop-boundary and natural-loop structuring.
+	lcfg              *logicalCFG
+	loopTree          *LoopTree
+	stopStack         []*stopFrame
+	loopStack         []*activeLoop
+	switchDepth       int
+	duplicatedReturns int
 
-	// blockTryRegion maps a block ID to the index in fir.TryRegions whose PC
-	// range covers it, for per-block try annotation. See annotateBlockTry.
+	// blockTryRegion maps a block ID to its innermost try index (key into tryInfos).
 	blockTryRegion map[int]int
+	// tryInfos maps each try index to its handler metadata and OuterTryIndex.
+	tryInfos map[int]*tryInfo
 	// tryMarked records which blocks already carry a try marker, so the
 	// repeated visits of the CFG walk do not repeat it.
 	tryMarked map[int]bool
 	// inlineMarked does the same for inlined-frame markers, keyed by VA.
 	inlineMarked map[uint64]bool
-	// curTryRegion is the try region currently open, stored as index+1 so the
-	// zero value means "none". Prevents a region re-opening inside itself.
+	// curTryRegion is the try index currently open, stored as index+1 so the
+	// zero value means "none". Prevents a try re-opening inside itself.
 	curTryRegion int
 
-	// tryOpened records regions already structured with real try/catch, so the
-	// many recursion paths into a region do not each emit their own.
+	// tryOpened records try indices already structured with real try/catch, so the
+	// many recursion paths into a try do not each emit their own.
 	tryOpened map[int]bool
 	// handlerBlocks records block IDs that were already emitted inside a
 	// catch clause, so they are not repeated at their natural CFG position.
 	handlerBlocks map[int]bool
+	// tryExitStack tracks target blocks that leave each currently-open try
+	// region so they are emitted after the try/catch closes (or forwarded to
+	// an enclosing try) rather than swallowed inside a catch clause or orphaned.
+	tryExitStack []*tryExitFrame
+	// catchStopBlocks maps post-try exit blocks to their owning tryExitFrame
+	// while emitting catch clauses, stopping catch arms at the post-try join.
+	catchStopBlocks map[int]*tryExitFrame
 
 	// emittedAnywhere records every block already written out by this
 	// emitter OR by any helper sub-emitter, and is SHARED with them.
-	//
-	// visits is deliberately not shared: it drives canInline's recursion
-	// budget, which is per-emitter. This map answers a different question
-	// -- "is this block's text already somewhere in the output?" -- and
-	// that question is global, because a `goto block_N;` refers to a label
-	// wherever it was emitted. Without it every helper re-walked its whole
-	// subtree from a fresh visit map and re-emitted join blocks the main
-	// body had already shown.
 	emittedAnywhere map[int]bool
+	// elidedSlowPaths holds the successor blocks of stack-overflow and
+	// write-barrier checks that the emitter deliberately drops (runtime/GC
+	// bookkeeping with no source meaning). They are unreached by design, so they
+	// must not be reported as orphans. Shared with helper sub-emitters.
+	elidedSlowPaths map[int]bool
+	// emittedEdges is shared with helper sub-emitters, like emittedAnywhere.
+	// Key packs source/target block ids into one uint64.
+	emittedEdges map[uint64]bool
+	currentBlock int
+	// blockLineStart is the index in lines where the block being emitted begins;
+	// outgoing-argument slot stores are only dropped from there on (outargs.go).
+	blockLineStart int
+	// dropAfterCall is the byte count released by the stack-pointer adjustment
+	// that immediately follows the call being emitted (0 if none); it carries
+	// the argument count of a <= 2.19.0 push-model call (outargs.go).
+	dropAfterCall int64
+	// callReturnsPair says the call being emitted returns an unboxed record
+	// in ReturnReg and SecondReturnReg (pairreturn.go).
+	callReturnsPair bool
+	// callNoReturn says the call being emitted is followed by a trap (BRK /
+	// int3): it does not return.
+	callNoReturn bool
+	// orphanBlocks records predecessorless/unreached blocks emitted after the
+	// main structured walk. Their labels are semantic control-flow boundaries for
+	// the compactor even when no goto references them; pruning those labels would
+	// let dead-code elimination delete the orphan body after an earlier return.
+	orphanBlocks map[int]bool
 
 	// spillSeq numbers the `_tN` temporaries setReg materializes for
 	// expressions too large to keep inlining. Shared with helper sub-emitters
@@ -166,38 +203,6 @@ type emitter struct {
 func (e *emitter) drainSpills(indent int) {
 	for _, line := range e.state.TakeSpills() {
 		e.emit(indent, "%s", line)
-	}
-}
-
-// buildBlockTryIndex assigns each block to the try region covering its start.
-//
-// Regions are block-aligned by SnapTryRegionsToBlocks, so a block is either
-// wholly inside a region or wholly outside it; testing StartVA is enough. When
-// regions overlap (nested trys that descriptors could not separate) the
-// innermost — smallest — one wins, which matches Dart semantics where the
-// nearest enclosing handler runs first.
-func (e *emitter) buildBlockTryIndex() {
-	if len(e.fir.TryRegions) == 0 {
-		return
-	}
-	e.blockTryRegion = make(map[int]int, len(e.fir.Blocks))
-	for bi := range e.fir.Blocks {
-		va := e.fir.Blocks[bi].StartVA
-		best := -1
-		var bestSize uint64
-		for ri := range e.fir.TryRegions {
-			r := &e.fir.TryRegions[ri]
-			if va < r.StartVA || va >= r.EndVA {
-				continue
-			}
-			size := r.EndVA - r.StartVA
-			if best < 0 || size < bestSize {
-				best, bestSize = ri, size
-			}
-		}
-		if best >= 0 {
-			e.blockTryRegion[bi] = best
-		}
 	}
 }
 
@@ -223,16 +228,6 @@ func (e *emitter) annotateInlineFrames(va uint64, indent int) {
 	e.emit(indent, "// [inlined: %s]", strings.Join(frames, " -> "))
 }
 
-// annotateBlockTry emits a marker for a block that sits inside a try region.
-//
-// Why a marker and not real `try { … }` syntax: emitBlock is a recursive walk
-// that FOLLOWS CONTROL FLOW, not address order. A block can be emitted more
-// than once (maxVisitCount), nested inside if/else produced by the traversal,
-// or omitted entirely. Opening a brace at a region's first block and closing it
-// at the last would therefore produce unbalanced, malformed Dart in the general
-// case. Marking each protected block is correct regardless of traversal order
-// and repetition, and still tells the reader exactly which code the handler
-// covers. Real syntax needs the emitter restructured to emit regions as units.
 // EmitPseudocode is the top-level entry point: lifts+walks fir's CFG into
 // readable pseudocode text, matching flutterdec's emit_pseudocode /
 // FuncEmitter::emit pipeline (signature -> recursive block walk ->
@@ -243,20 +238,23 @@ func (e *emitter) annotateInlineFrames(va uint64, indent int) {
 // loop headers (blocks that are targets of back-edges) and wraps loop
 // bodies in `while (true) { ... break; }` instead of bare `continue;`.
 func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact {
+	fir = wireX64SuspendResumeEdges(fir, symbols)
 	fir.ComputePreds()         // A3: compute predecessors for if/else inlining
 	annotateDispatchCalls(fir) // mark DispatchTable calls and recover their selector
 	e := &emitter{
-		fir:         fir,
-		symbols:     symbols,
-		pool:        pool,
-		state:       newLiftState(fir.NullReg),
-		active:      make(map[int]bool),
-		visits:      make(map[int]int),
-		omittedSet:  make(map[int]bool),
-		pinnedPhi:   make(map[string]string),
-		phiDeclared: make(map[int]bool),
+		fir:        fir,
+		symbols:    symbols,
+		pool:       pool,
+		state:      newLiftState(fir.NullReg),
+		active:     make(map[int]bool),
+		visits:     make(map[int]int),
+		omittedSet: make(map[int]bool),
+		phiUsed:    make(map[string]bool),
 
 		emittedAnywhere: make(map[int]bool),
+		elidedSlowPaths: make(map[int]bool),
+		emittedEdges:    make(map[uint64]bool),
+		currentBlock:    -1,
 		spillSeq:        new(int),
 	}
 	// One sequence per function, shared with every clone and helper
@@ -276,27 +274,9 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	}
 
 	// Fase 7 TASK 2: identify loop headers (blocks targeted by back-edges).
-	e.idom = dominators(fir)
-	e.loopHeaders = identifyLoopHeaders(fir, e.idom)
-	// Pre-emission reaching-definition fixpoint: correct value state at each
-	// block entry regardless of the recursive walk's path (ssa.go). The same
-	// fixpoint's exit states drive loop-carried phi detection.
-	entryStates, exitStates := runFixpoint(fir, pool)
-	e.blockEntryState = entryStates
-	e.loopPhis = computeLoopPhis(fir, exitStates)
-	// Map blocks to the try region covering them, for per-block annotation.
-	e.buildBlockTryIndex()
-	// Allocate up front so sub-emitters for helper functions share the same
-	// set rather than each starting with a nil map of their own.
-	if e.blockTryRegion != nil {
-		e.tryMarked = make(map[int]bool, len(e.blockTryRegion))
-	}
+	e.loopHeaders = identifyLoopHeaders(fir, dominators(fir))
 	if len(fir.InlineFrames) > 0 {
 		e.inlineMarked = make(map[uint64]bool, len(fir.InlineFrames))
-	}
-	if len(fir.TryRegions) > 0 {
-		e.tryOpened = make(map[int]bool, len(fir.TryRegions))
-		e.handlerBlocks = make(map[int]bool)
 	}
 	// fir.StackMaps is deliberately NOT consumed here. The emitter has no
 	// sound use for it: naming the object slots is a no-op because localName
@@ -309,15 +289,15 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// aggregating cross-function call-site evidence -- NOT a positional
 	// arg0..argN-1 run necessarily starting at ArgRegs[0].
 	// When cross-site evidence is empty, we deduce arity from intraprocedural
-	// liveness (inferLiveInArgIndices) rather than blindly declaring 8 fake arguments (D2).
+	// liveness (LiveInArgIndices) rather than blindly declaring 8 fake arguments (D2).
 	argRegIdx := fir.ArgRegIndices
 	if len(argRegIdx) == 0 {
-		argRegIdx = inferLiveInArgIndices(fir)
+		argRegIdx = LiveInArgIndices(fir)
 	}
 	// Real per-parameter type names are only trusted when their count EXACTLY
 	// matches arity that was CONFIDENTLY resolved from cross-call-site evidence
 	// (fir.ArgRegIndices) -- NOT the intraprocedural-liveness heuristic
-	// (inferLiveInArgIndices) that fills argRegIdx when cross-site evidence is
+	// (LiveInArgIndices) that fills argRegIdx when cross-site evidence is
 	// empty. Trusting types on a heuristic arity (audit C1) leaks confident-wrong
 	// parameter types; the liveness count is good enough to stop declaring 8 fake
 	// args, but not to vouch for per-parameter TYPES. Gate stays on ArgRegIndices.
@@ -351,30 +331,143 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		}
 		argList[i] = fmt.Sprintf("%s %s", typeName, paramName)
 		if ri >= 0 && ri < len(fir.ArgRegs) {
-			e.state.setReg(fir.ArgRegs[ri], paramName)
+			var vt ir.ValType
+			if cid := e.state.regClassAt(fir.ArgRegs[ri]); cid > 0 {
+				vt.ClassID = cid
+				vt.Repr = ir.ReprTaggedPtr
+			} else if effectiveParamTypes[i] != "" && fir.ClassNameToID != nil {
+				baseType := effectiveParamTypes[i]
+				if lt := strings.IndexByte(baseType, '<'); lt >= 0 {
+					baseType = baseType[:lt]
+				}
+				baseType = strings.TrimSuffix(baseType, "?")
+				if cid := fir.ClassNameToID[baseType]; cid > 0 {
+					vt.ClassID = cid
+					vt.Repr = ir.ReprTaggedPtr
+				}
+			}
+			if paramIsNonNullBool(fir, i, effectiveParamTypes[i]) {
+				vt.IsBool = true
+				vt.Repr = ir.ReprBool
+				vt.NonNull = true
+			}
+			e.state.setRegFull(fir.ArgRegs[ri], ir.ParamVar(paramName, vt))
+			if e.entryParams == nil {
+				e.entryParams = map[string]string{}
+			}
+			e.entryParams[canonReg(fir.ArgRegs[ri])] = paramName
 		}
 	}
-	// FP argument registers, matching the fixpoint's entry seed (ssa.go).
-	// Arity recovery is integer-register based, so there is no per-slot
-	// parameter name to use here; fpargN names the ABI slot, which is what
-	// is actually known.
-	for i, reg := range fir.FpuArgRegs {
-		e.state.setReg(reg, fmt.Sprintf("fparg%d", i))
+	prevStackBase, prevStackSlots := fir.stackParamBase, fir.stackParamSlots
+	prevBoolStackSlots := fir.boolStackSlots
+	prevRecvSlot, prevHasRecvSlot := fir.receiverStackSlot, fir.hasReceiverStackSlot
+	prevCloSlot, prevHasCloSlot := fir.closureParamSlot, fir.hasClosureParamSlot
+	defer func() {
+		fir.stackParamBase, fir.stackParamSlots = prevStackBase, prevStackSlots
+		fir.boolStackSlots = prevBoolStackSlots
+		fir.receiverStackSlot, fir.hasReceiverStackSlot = prevRecvSlot, prevHasRecvSlot
+		fir.closureParamSlot, fir.hasClosureParamSlot = prevCloSlot, prevHasCloSlot
+	}()
+	if spBase, spSlots, spParams, recvSlot, hasRecv := resolveStackParams(fir, len(argRegIdx)); len(spParams) > 0 {
+		fir.stackParamBase = spBase
+		fir.stackParamSlots = spSlots
+		fir.boolStackSlots = nil
+		fir.receiverStackSlot = recvSlot
+		fir.hasReceiverStackSlot = hasRecv
+		fir.closureParamSlot = 0
+		fir.hasClosureParamSlot = false
+		if (fir.IsClosure || fir.IsTearOff) && len(argRegIdx) == 0 &&
+			fir.KnownFixedParams > 0 && len(spParams) == fir.KnownFixedParams {
+			cloKind := ir.VMObjSelfClosure
+			if fir.IsTearOff {
+				cloKind = ir.VMObjTearOff
+			}
+			if spBase == fir.FrameReg {
+				e.state.setRegFull(localName(spParams[0].Off), ir.ParamVar(spParams[0].Name, ir.ValType{Repr: ir.ReprTaggedPtr, VMKind: cloKind, NonNull: true}))
+			} else {
+				fir.closureParamSlot = spParams[0].Off
+				fir.hasClosureParamSlot = true
+			}
+		}
+		for _, sp := range spParams {
+			tName := "dynamic"
+			if sp.TypeName != "" {
+				tName = sp.TypeName
+			}
+			if sp.IsBool {
+				if spBase == fir.FrameReg {
+					slotKey := localName(sp.Off)
+					if cur := e.state.Regs[slotKey]; cur != nil {
+						e.state.setBoolReg(slotKey)
+					} else {
+						e.state.setRegFull(slotKey, ir.ParamVar(sp.Name, ir.ValType{Repr: ir.ReprBool, IsBool: true, NonNull: true}))
+					}
+				} else {
+					if fir.boolStackSlots == nil {
+						fir.boolStackSlots = make(map[int64]bool)
+					}
+					fir.boolStackSlots[sp.Off] = true
+				}
+			}
+			argList = append(argList, fmt.Sprintf("%s %s", tName, sp.Name))
+			effectiveParamTypes = append(effectiveParamTypes, sp.TypeName)
+		}
 	}
-	// Type-testing stubs are entered with the TypeTestABI registers already
-	// holding their operands; see seedTypeTestABI.
+	if !fir.IsStub && len(fir.FpuArgRegs) > 0 {
+		for _, fi := range LiveInFpuArgIndices(fir) {
+			if fi < 0 || fi >= len(fir.FpuArgRegs) {
+				continue
+			}
+			reg := fir.FpuArgRegs[fi]
+			fpuName := fmt.Sprintf("farg%d", fi)
+			argList = append(argList, fmt.Sprintf("double %s", fpuName))
+			effectiveParamTypes = append(effectiveParamTypes, "double")
+			e.state.setRegFull(reg, ir.ParamVar(fpuName, ir.ValType{Repr: ir.ReprDouble, NonNull: true}))
+			if e.entryParams == nil {
+				e.entryParams = map[string]string{}
+			}
+			e.entryParams[canonReg(reg)] = fpuName
+		}
+	}
+	e.state.LastReturnIsFpu = false
 	seedTypeTestABI(fir, e.state)
-	// P7: Pre-scan for async stub calls to set IsAsync before the signature
-	// is emitted. The signature needs `async` prefix, but IsAsync is set
-	// during block walking which happens after the signature. A pre-scan
-	// of call targets is the clean solution.
+
+	e.idioms = e.idiomPaths()
+	e.idiomSkip = idiomSkipSet(e.idioms)
+	e.buildBlockTryIndex()
+	if e.blockTryRegion != nil {
+		e.tryMarked = make(map[int]bool, len(e.blockTryRegion))
+	}
+	if len(e.tryInfos) > 0 {
+		e.tryOpened = make(map[int]bool, len(e.tryInfos))
+		e.handlerBlocks = make(map[int]bool)
+	}
+	var handlerRoots []int
+	var handlerEntrySet map[int]bool
+	for _, ti := range e.tryInfos {
+		if ti != nil && ti.HandlerBlockID >= 0 {
+			handlerRoots = append(handlerRoots, ti.HandlerBlockID)
+			if handlerEntrySet == nil {
+				handlerEntrySet = make(map[int]bool)
+			}
+			handlerEntrySet[ti.HandlerBlockID] = true
+		}
+	}
+	e.lcfg = buildLogicalCFG(fir, e.idioms, e.isRuntimeSlowPathBlock, e.isNoReturnBlock, handlerRoots)
+	e.loopTree = buildLoopTree(e.lcfg, e.blockTryIndex, handlerEntrySet)
+	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, e.isNoReturnBlock, e.idiomSkip)
+	entryStates, fixpointConverged := runFixpoint(fir, e.symbols, pool, e.state.Regs, e.joinPhis, e.idioms, e.isNoReturnBlock)
+	if fixpointConverged {
+		e.blockEntryState = entryStates
+	}
+	// Pre-scan direct suspendable-function stub calls before emitting the
+	// signature. The shared SDK classifier distinguishes async, async*, and
+	// sync*; the block walk repeats the same classification for indirect THR
+	// calls discovered later.
 	//
-	// Two sources of async detection:
-	// 1. Direct BL calls to symbols containing "init_async"/"return_async"
-	// 2. THR stub calls (indirect BLR) — detected during walking, but
-	//    those set IsAsync AFTER the signature is emitted. To handle both,
-	//    we record the signature line index and patch it post-walk.
-	if !fir.IsAsync && e.symbols != nil {
+	// Direct calls can therefore select the right modifier up front; indirect
+	// calls still use the post-walk signature patch below.
+	if e.symbols != nil {
 		for bi := range fir.Blocks {
 			for _, ins := range fir.Blocks[bi].Instrs {
 				if ins.Op != OpCall {
@@ -382,56 +475,9 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 				}
 				if va, ok := parseHexVA(ins.Target); ok {
 					if name, ok2 := e.symbols(va); ok2 && name != "" {
-						// P7: Async detection via call targets.
-						// Direct BL to async stubs (rare in AOT — usually inlined).
-						//
-						// This carried the same loose `Contains(name,
-						// "init_async")` that was flagged in call.go, and was
-						// left untouched when that one was changed -- so the
-						// "fix" hardened the path that never fires and left
-						// the one that does. Both now share asyncStubRole.
-						if sdk.IsAsyncStubName(name) {
-							fir.IsAsync = true
-							break
-						}
-						// P7: Async detection via SuspendState runtime helpers.
-						// Functions that call _SuspendState._await, _SuspendState._resume,
-						// or _SuspendState._yieldAsyncStar are async/async* functions.
-						if strings.Contains(name, "_SuspendState") &&
-							(strings.Contains(name, "_await") ||
-								strings.Contains(name, "_resume") ||
-								strings.Contains(name, "_yield") ||
-								strings.Contains(name, "_handleException") ||
-								strings.Contains(name, "_initAsync") ||
-								strings.Contains(name, "_returnAsync")) {
-							fir.IsAsync = true
-							break
-						}
-						// P7: Async detection via Future method calls.
-						if strings.Contains(name, "Future.delayed") ||
-							strings.Contains(name, "Future._asyncComplete") ||
-							strings.Contains(name, "Future._thenAwait") {
-							fir.IsAsync = true
-							break
-						}
-						// Generator detection: sync* and async*
-						if strings.Contains(name, "InitSyncStar") || strings.Contains(name, "_initSyncStar") {
-							fir.IsSyncStar = true
-						}
-						if strings.Contains(name, "YieldAsyncStar") || strings.Contains(name, "_yieldAsyncStar") ||
-							strings.Contains(name, "SuspendSyncStarAtStart") || strings.Contains(name, "_suspendSyncStarAtStart") ||
-							strings.Contains(name, "SuspendSyncStarAtYield") || strings.Contains(name, "_suspendSyncStarAtYield") {
-							if strings.Contains(name, "Async") {
-								fir.IsAsyncStar = true
-							} else {
-								fir.IsSyncStar = true
-							}
-						}
+						markSuspendableStubRole(fir, sdk.ClassifyStubRole(fir.DartVersion, name))
 					}
 				}
-			}
-			if fir.IsAsync {
-				break
 			}
 		}
 	}
@@ -440,7 +486,7 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// recovered: `dynamic foo<T>(...)`. These are type PARAMETERS from
 	// FunctionType.type_parameters, not type arguments -- see
 	// FuncIR.TypeParamNames.
-	sig := safeFuncName(fir.Name)
+	sig := strutil.SanitizeDartIdent(fir.Name)
 	if len(fir.TypeParamNames) > 0 {
 		sig += "<" + strings.Join(fir.TypeParamNames, ", ") + ">"
 	}
@@ -449,58 +495,74 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	if fir.EnclosingFunction != "" {
 		e.lines = append(e.lines, fmt.Sprintf("// closure declared in: %s", fir.EnclosingFunction))
 	}
-	// Most specific modifier wins. An async* body calls
-	// _SuspendState._yieldAsyncStar, which also matches the "_SuspendState +
-	// _yield" rule that sets IsAsync -- so testing IsAsync first labelled
-	// every async* function `async`. Same for sync*, whose Resume stub use
-	// matches the `_resume` rule.
-	asyncPrefix := ""
-	if fir.IsAsyncStar {
-		asyncPrefix = "async* "
-	} else if fir.IsSyncStar {
-		asyncPrefix = "sync* "
-	} else if fir.IsAsync {
-		asyncPrefix = "async "
-	}
-	sigLineIdx := len(e.lines) // P7: record signature line index for post-walk patching
-	// A1: Use LocalTypeHints for typed return when available, otherwise
-	// infer from function name heuristic.
-	returnType := "dynamic"
-	if fir.LocalTypeHints != nil {
-		if hint, ok := fir.LocalTypeHints["return"]; ok && hint != "" {
-			returnType = hint
+	// Deduplicated code owners (F-036): surface other functions sharing this
+	// exact instructions payload right above the signature.
+	if len(fir.AlsoNames) > 0 {
+		const maxDisplayAlso = 12
+		if len(fir.AlsoNames) <= maxDisplayAlso {
+			e.lines = append(e.lines, "// also: "+strings.Join(fir.AlsoNames, ", "))
+		} else {
+			e.lines = append(e.lines, fmt.Sprintf("// also: %s (+%d more)",
+				strings.Join(fir.AlsoNames[:maxDisplayAlso], ", "), len(fir.AlsoNames)-maxDisplayAlso))
 		}
 	}
-	if returnType == "dynamic" && fir.ReturnType != "" && fir.ReturnType != "?" {
+	// Most specific modifier wins. async* intentionally also sets IsAsync for
+	// shared state-machine handling, while sync* remains a distinct non-async
+	// generator kind.
+	modifier := ""
+	if fir.IsAsyncStar {
+		modifier = "async*"
+	} else if fir.IsSyncStar {
+		modifier = "sync*"
+	} else if fir.IsAsync {
+		modifier = "async"
+	}
+	sigLineIdx := len(e.lines) // P7: record signature line index for post-walk patching
+	// A declared return type is emitted only when enrichment recovered an exact
+	// serialized AbstractType. Function names do not constrain return types in
+	// Dart (an application is free to declare `int clear()` or `String isReady()`),
+	// so unresolved metadata must stay dynamic rather than being guessed from a
+	// familiar SDK method spelling.
+	returnType := "dynamic"
+	if fir.ReturnType != "" && fir.ReturnType != "?" {
 		returnType = fir.ReturnType
 	}
-	if returnType == "dynamic" {
-		returnType = inferReturnTypeFromName(fir.Name)
+	baseSignature := fmt.Sprintf("%s %s(%s)", returnType, sig, strings.Join(argList, ", "))
+	modifierSuffix := ""
+	if modifier != "" {
+		modifierSuffix = " " + modifier
 	}
-	e.lines = append(e.lines, fmt.Sprintf("%s%s %s(%s) {", asyncPrefix, returnType, sig, strings.Join(argList, ", ")))
-	e.state.setReg(fir.ThreadReg, sdk.SymTHR)
-	e.state.setReg(fir.PoolReg, sdk.SymPP)
-	// SPREG (ARM64 x15 / x86 rsp) and HEAP_BITS (ARM64 x28) are reserved
-	// registers with fixed meanings, verified against constants_arm64.h
-	// (SPREG=R15, HEAP_BITS=R28). Seeding them by name keeps computed
-	// stack addresses and write-barrier-mask math from leaking raw register
-	// tokens into the pseudocode.
+	e.lines = append(e.lines, baseSignature+modifierSuffix+" {")
+	if !fixpointConverged {
+		e.lines = append(e.lines, "  // reaching-definition fixpoint did not converge; SSA enrichment disabled")
+		e.stats.UnresolvedCF++
+	}
+	if fir.ThreadReg != "" {
+		e.state.setRegFull(fir.ThreadReg, ir.PinnedVar(sdk.SymTHR, ir.ValType{VMKind: ir.VMObjThread}))
+	}
+	if fir.PoolReg != "" {
+		e.state.setRegFull(fir.PoolReg, ir.PinnedVar(sdk.SymPP, ir.ValType{}))
+	}
 	if fir.StackReg != "" {
-		e.state.setReg(fir.StackReg, sdk.SymSP)
+		e.state.setRegFull(fir.StackReg, ir.PinnedVar(sdk.SymSP, ir.ValType{}))
 	}
 	if fir.HeapBitsReg != "" {
-		e.state.setReg(fir.HeapBitsReg, sdk.SymHeapBits)
+		e.state.setRegFull(fir.HeapBitsReg, ir.PinnedVar(sdk.SymHeapBits, ir.ValType{}))
+	}
+	if fir.HeapBaseReg != "" {
+		e.state.setRegFull(fir.HeapBaseReg, ir.PinnedVar(sdk.SymHeapBase, ir.ValType{}))
+	}
+	if fir.BarrierMaskReg != "" {
+		e.state.setRegFull(fir.BarrierMaskReg, ir.PinnedVar(sdk.SymBarrierMask, ir.ValType{}))
 	}
 
-	// P7: Async state machine annotation. Dart compiles async functions
-	// into state machines: the function body is split at each await point,
-	// and a switch on the SuspendState's state index selects which
-	// continuation to run on resume. The if/switch chain the compiler
-	// generates is visible in the CFG as branches on a loaded state index.
-	// Annotate it so the reader knows the if/else chain is the async
-	// state machine dispatch, not application logic.
+	// Async/async* is a source-level modifier recovered from suspendable runtime
+	// calls/metadata. Do not claim a numeric state-index dispatcher here:
+	// SuspendState stores a resume PC in supported AOT releases (2.18+), and
+	// ordinary application comparisons inside an async function are still just
+	// ordinary branches. Await sites are annotated only where the call lowering
+	// itself proves them.
 	if fir.IsAsync {
-		e.lines = append(e.lines, "  // async state machine: branches on SuspendState state index")
 		e.lines = append(e.lines, "  // await points are marked with `await` below")
 	}
 
@@ -581,6 +643,9 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	}
 
 	if entryID, ok := fir.BlockByVA(fir.EntryVA); ok {
+		// The function entry is an edge into the entry block like any other:
+		// when a back-edge makes that block a join, its variables start here.
+		e.emitEdgeMoves(entryID, 1)
 		e.emitBlock(entryID, 1, 0)
 	}
 	// Anything the walk above could not reach is still code in the
@@ -600,58 +665,40 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		modifier := ""
 		switch {
 		case fir.IsAsyncStar:
-			modifier = "async* "
+			modifier = "async*"
 		case fir.IsSyncStar:
-			modifier = "sync* "
+			modifier = "sync*"
 		case fir.IsAsync:
-			modifier = "async "
+			modifier = "async"
 		}
 		if modifier != "" {
-			line := e.lines[sigLineIdx]
-			if !strings.HasPrefix(line, "async ") && !strings.HasPrefix(line, "async* ") &&
-				!strings.HasPrefix(line, "sync* ") {
-				e.lines[sigLineIdx] = modifier + line
-			}
+			e.lines[sigLineIdx] = baseSignature + " " + modifier + " {"
 		}
 	}
 
 	e.lines = append(e.lines, "}") // close the main function body
 
+	// Declare the join variables at the top of the body: they are assigned on
+	// every incoming edge, which can be anywhere in the structured output.
+	if decls := e.phiDeclarations(1); len(decls) > 0 && sigLineIdx >= 0 && sigLineIdx < len(e.lines) {
+		e.lines = append(e.lines[:sigLineIdx+1], append(decls, e.lines[sigLineIdx+1:]...)...)
+	}
+
 	e.appendHelperFunctions() // appends sibling "_block_N()" top-level functions, if any
 
+	e.lines = stripRedundantFallthroughGotos(e.lines)
 	source := strings.Join(e.lines, "\n")
-	source = dropUnusedLabels(source)
+	source = dropUnusedLabels(source, e.orphanBlocks)
 	// Structural compaction, dataflow and expression cleanup all run inside
 	// compactLines, on the statement/expression trees, to a shared fixed
 	// point -- the expression passes used to be four separate regex sweeps
 	// over the text here (constant folding, negated comparisons, wrapped
 	// member access, outer parens).
-	source = compactLines(source)
-	// Hoist long, repeated string literals to function-local consts. The
-	// control-flow walk re-emits blocks, so a compiler-generated character table
-	// can appear dozens of times in one function; naming it once is a large, safe
-	// size reduction (constants have no CSE-invariance hazard).
+	source = compactLines(source, fir.Pre218ContinuationKind, fir.CompressedPointers)
+	// Hoist long, repeated string literals to function-local consts.
 	source = hoistStringLiterals(source)
-	// Expression simplification (algebraic identities)
-	source = simplifyExpressions(source)
-	// Null-safety annotation (detect null-check patterns)
-	source = nullSafetyAnnotation(source)
-	// A1: Local variable type inference — consolidated pass that combines
-	// IR-level hints (from typetrack KnownClass) with heuristic text-based
-	// inference from ParamTypeNames. One split + one join instead of two.
-	source = localTypeInference(source, effectiveParamTypes, fir.LocalTypeHints)
-	// For-loop recovery, guard merging and null-check annotation now run
-	// inside compactLines, on the statement tree -- see stmt_loops.go, which
-	// records what each of them used to get wrong as a text pass.
-	// Arg renaming with type hints (from flutterdec naming.rs). Uses the
-	// types the signature actually displayed, so a name never implies a type
-	// the trust gate rejected.
-	source = applyArgRenaming(source, effectiveParamTypes)
+	source = localTypeInference(source, effectiveParamTypes, nil)
 	source = applyNamingPass(source, fir)
-	// Item 17: IdentStats-based re-classification pass from flutterdec.
-	// Renames generic temps (t0, t1) to semantic names (result, flag,
-	// counter, accumulator) based on usage patterns.
-	source = compare.ApplyIdentReclassification(source)
 
 	visited := make(map[int]bool, len(e.visits))
 	for id, count := range e.visits {
@@ -659,13 +706,37 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 			visited[id] = true
 		}
 	}
-
-	return Artifact{
-		FunctionName:  fir.Name,
-		Source:        source,
-		Stats:         e.stats,
-		VisitedBlocks: visited,
+	// A deliberately elided runtime stub block (stack-overflow / write-barrier
+	// slow path) is accounted for, not lost.
+	for id, elided := range e.elidedSlowPaths {
+		if elided && e.visits[id] == 0 {
+			visited[id] = true
+		}
 	}
+	emittedEdges := make([]CFGEdge, 0, len(e.emittedEdges))
+	for key := range e.emittedEdges {
+		emittedEdges = append(emittedEdges, CFGEdge{From: int(uint32(key >> 32)), To: int(uint32(key))})
+	}
+	sort.Slice(emittedEdges, func(i, j int) bool {
+		if emittedEdges[i].From != emittedEdges[j].From {
+			return emittedEdges[i].From < emittedEdges[j].From
+		}
+		return emittedEdges[i].To < emittedEdges[j].To
+	})
+
+	art := Artifact{
+		FunctionName:      fir.Name,
+		Source:            source,
+		Stats:             e.stats,
+		VisitedBlocks:     visited,
+		EmittedEdges:      emittedEdges,
+		Pre218Linearized:  fir.Pre218ContinuationKind != "",
+		DuplicatedReturns: e.duplicatedReturns,
+	}
+	if fir.Pre218ContinuationIR != nil {
+		art = inlinePre218Continuation(fir, art, symbols, pool)
+	}
+	return art
 }
 
 // gotoRefRe matches a `goto block_N;` reference.
@@ -680,43 +751,54 @@ var gotoRefRe = regexp.MustCompile(`goto block_(\d+);`)
 //   - a `goto block_N;` whose target block was never emitted -- it can be
 //     unreachable from the walk, or dropped by the step budget -- becomes a
 //     comment, rather than naming a label that does not exist.
-func dropUnusedLabels(source string) string {
+func dropUnusedLabels(source string, preserve map[int]bool) string {
+	if !strings.Contains(source, "block_") {
+		return source
+	}
 	lines := strings.Split(source, "\n")
 	used := map[string]bool{}
 	declared := map[string]bool{}
 	for _, line := range lines {
-		for _, m := range gotoRefRe.FindAllStringSubmatch(line, -1) {
-			used[m[1]] = true
+		if !strings.Contains(line, "block_") {
+			continue
 		}
-		if m := stmt.LabelDeclRe.FindStringSubmatch(line); m != nil {
-			declared[m[1]] = true
+		if strings.Contains(line, "goto ") {
+			for _, m := range gotoRefRe.FindAllStringSubmatch(line, -1) {
+				used[m[1]] = true
+			}
+		}
+		if strings.Contains(line, ":") {
+			if m := stmt.LabelDeclRe.FindStringSubmatch(line); m != nil {
+				declared[m[1]] = true
+			}
 		}
 	}
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
-		if m := stmt.LabelDeclRe.FindStringSubmatch(line); m != nil {
-			if !used[m[1]] {
-				continue
+		if strings.Contains(line, "block_") {
+			if strings.Contains(line, ":") {
+				if m := stmt.LabelDeclRe.FindStringSubmatch(line); m != nil {
+					id, _ := strconv.Atoi(m[1])
+					if !used[m[1]] && !preserve[id] {
+						continue
+					}
+					out = append(out, line)
+					continue
+				}
 			}
-			out = append(out, line)
-			continue
+			if strings.Contains(line, "goto ") {
+				line = gotoRefRe.ReplaceAllStringFunc(line, func(g string) string {
+					m := gotoRefRe.FindStringSubmatch(g)
+					if declared[m[1]] {
+						return g
+					}
+					return "/* goto block_" + m[1] + ": block not emitted */"
+				})
+			}
 		}
-		line = gotoRefRe.ReplaceAllStringFunc(line, func(g string) string {
-			m := gotoRefRe.FindStringSubmatch(g)
-			if declared[m[1]] {
-				return g
-			}
-			return "/* goto block_" + m[1] + ": block not emitted */"
-		})
 		out = append(out, line)
 	}
 	return strings.Join(out, "\n")
-}
-
-func safeFuncName(name string) string {
-	// P4-5: Use shared strutil.SanitizeIdentifier for consistent
-	// identifier sanitization across all packages.
-	return strutil.SanitizeIdentifier(name)
 }
 
 func indentStr(n int) string { return strings.Repeat("  ", n) }
@@ -736,20 +818,37 @@ func indentStr(n int) string { return strings.Repeat("  ", n) }
 // so that case is rejected explicitly -- otherwise this would trade a
 // missing return for `return v0;`, which is a leak, not a fix.
 func (e *emitter) returnValue(intVal string) string {
-	if usableReturnValue(intVal) {
-		return intVal
+	if e.fir.ReturnType == "void" {
+		return ""
 	}
-	if e.fir.FpuReturnReg != "" {
-		fp := e.state.lookupReg(e.fir.FpuReturnReg)
+	fpuVal := func() string {
+		if e.fir.FpuReturnReg == "" || e.state.FpuRetSpeculative {
+			return ""
+		}
+		fpuKey := canonReg(e.fir.FpuReturnReg)
+		full, tracked := e.state.Regs[fpuKey]
+		if !tracked || !isTrackedValue(fpuKey, full) || isInternalSentinel(full) {
+			return ""
+		}
+		fp := ir.Render(readRegViewExpr(e.fir.FpuReturnReg, full))
 		if usableReturnValue(fp) && fp != e.fir.FpuReturnReg {
 			return fp
 		}
+		return ""
 	}
-	return ""
+	if e.state.LastReturnIsFpu {
+		if fp := fpuVal(); fp != "" {
+			return fp
+		}
+	}
+	if usableReturnValue(intVal) {
+		return intVal
+	}
+	return fpuVal()
 }
 
 func usableReturnValue(v string) bool {
-	return v != "" && v != "/* void */" && v != "/* pop */"
+	return v != "" && v != "/* void */"
 }
 
 // emit appends one indented output line -- or several, when the formatted
@@ -773,8 +872,3 @@ func (e *emitter) emit(indent int, format string, args ...interface{}) {
 		e.lines = append(e.lines, pad+l)
 	}
 }
-
-// identifyLoopHeaders finds blocks that are targets of back-edges (loops).
-// Fase 7 TASK 2: used to wrap loop bodies in `while (true) { ... }`.
-// Uses address-based heuristic: a back-edge is a successor whose StartVA
-// is <= the current block's StartVA (backward branch in the code layout).

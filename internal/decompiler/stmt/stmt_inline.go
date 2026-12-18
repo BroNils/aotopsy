@@ -30,10 +30,21 @@ func InlineSingleUseTempsStmt(stmts []Stmt) ([]Stmt, bool) {
 	}
 
 	// Count total whole-word occurrences of each identifier across the function.
-	identCounts := map[string]int{}
+	identCounts := make(map[string]int, len(flat)*2)
 	for _, r := range flat {
-		for _, id := range identRe.FindAllString(r.line.Text, -1) {
-			identCounts[id]++
+		code := CodeOutsideStrings(r.line.Text)
+		for i := 0; i < len(code); {
+			c := code[i]
+			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+				j := i + 1
+				for j < len(code) && isWordChar(code[j]) {
+					j++
+				}
+				identCounts[code[i:j]]++
+				i = j
+			} else {
+				i++
+			}
 		}
 	}
 
@@ -55,8 +66,11 @@ func InlineSingleUseTempsStmt(stmts []Stmt) ([]Stmt, bool) {
 				continue
 			}
 
+			if !strings.HasPrefix(line.Text, "final ") {
+				continue
+			}
 			m := singleUseDeclRe.FindStringSubmatch(line.Text)
-			if m == nil || !strings.HasPrefix(line.Text, "final ") {
+			if m == nil {
 				continue
 			}
 			temp, rhs := m[1], strings.TrimSpace(m[2])
@@ -75,9 +89,7 @@ func InlineSingleUseTempsStmt(stmts []Stmt) ([]Stmt, bool) {
 			if i+1 < len(body) {
 				nextLine := asLine(body[i+1])
 				if nextLine != nil && !nextLine.isLabel() && ReferencesIdent(nextLine.Text, temp) {
-					re := identBoundaryRe(temp)
-					inlinedText := re.ReplaceAllString(nextLine.Text, rhs)
-					nextLine.Text = inlinedText
+					nextLine.Text = ReplaceIdent(nextLine.Text, temp, rhs)
 
 					// Drop statement i (the declaration).
 					body = append(body[:i], body[i+1:]...)
@@ -96,8 +108,7 @@ func InlineSingleUseTempsStmt(stmts []Stmt) ([]Stmt, bool) {
 						break // do not cross construct boundaries or labels
 					}
 					if ReferencesIdent(targetLine.Text, temp) {
-						re := identBoundaryRe(temp)
-						targetLine.Text = re.ReplaceAllString(targetLine.Text, rhs)
+						targetLine.Text = ReplaceIdent(targetLine.Text, temp, rhs)
 
 						// Drop statement i.
 						body = append(body[:i], body[i+1:]...)

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"aotopsy/internal/cli"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
 	"aotopsy/internal/frida"
@@ -37,6 +38,7 @@ type DecompLoopDeps struct {
 	Ranges               []cluster.CodeRange
 	CodeOff, CodeVA      uint64
 	SymbolNames          map[uint64]string
+	SymbolAliases        map[uint64][]string
 	FilterSubstr         string
 	SkipFuncs            int
 	MaxFuncs             int
@@ -52,8 +54,10 @@ type DecompLoopDeps struct {
 	OutDir               string
 	Libapp               string
 	IsARM64              bool
-	GenFridaStalker      bool
-	GenFridaStalkerMin   int
+	FridaOpts            frida.FridaOptions
+	// Strict aborts on the first function that cannot be decompiled instead of
+	// recording it in DecompileFailuresFile and continuing.
+	Strict bool
 }
 
 // RunDecompileLoop implements --all: iterate every matching
@@ -77,34 +81,68 @@ func RunDecompileLoop(d DecompLoopDeps) error {
 		if d.FilterSubstr == "" {
 			return true
 		}
-		return strings.Contains(d.SymbolNames[funcVA], d.FilterSubstr)
+		return strings.Contains(d.SymbolNames[funcVA], d.FilterSubstr) ||
+			anyAliasContains(d.SymbolAliases[funcVA], d.FilterSubstr)
 	}
 
-	totalMatching := 0
-	for _, r := range d.Ranges {
-		if rangeMatchesFilter(r) {
-			totalMatching++
+	var matchedRanges []OwnerRange
+	if d.FilterSubstr == "" {
+		for _, r := range d.Ranges {
+			if !rangeMatchesFilter(r) {
+				continue
+			}
+			owner := ""
+			if r.RefID >= 0 {
+				if ci, ok := d.Pl.CodeNames[r.RefID]; ok && ci.OwnerName != "" {
+					owner = ci.OwnerName
+				}
+			}
+			matchedRanges = append(matchedRanges, OwnerRange{R: r, Owner: owner})
+		}
+	} else {
+		// On Dart <=2.15 multiple CodeRange entries can share one deduplicated
+		// funcVA (ResolveCodeRangesFromTextOffset). Deduplicate by funcVA so
+		// `--all --filter <alias>` emits the shared body once rather than
+		// repeating it across every unrelated owner sharing that payload,
+		// preferring a CodeRange whose own display name matches FilterSubstr.
+		idxByVA := make(map[uint64]int)
+		ownMatchByVA := make(map[uint64]bool)
+		for _, r := range d.Ranges {
+			if !rangeMatchesFilter(r) {
+				continue
+			}
+			funcVA, ok := im.FuncVA(r)
+			if !ok {
+				continue
+			}
+			owner := ""
+			ownMatch := false
+			if r.RefID >= 0 && d.Pl != nil {
+				if ci, ok := d.Pl.CodeNames[r.RefID]; ok {
+					owner = ci.OwnerName
+					if strings.Contains(ci.DisplayName(), d.FilterSubstr) {
+						ownMatch = true
+					}
+				}
+			}
+			if prevIdx, seen := idxByVA[funcVA]; seen {
+				if ownMatch && !ownMatchByVA[funcVA] {
+					matchedRanges[prevIdx] = OwnerRange{R: r, Owner: owner}
+					ownMatchByVA[funcVA] = true
+				}
+				continue
+			}
+			idxByVA[funcVA] = len(matchedRanges)
+			ownMatchByVA[funcVA] = ownMatch
+			matchedRanges = append(matchedRanges, OwnerRange{R: r, Owner: owner})
 		}
 	}
+	totalMatching := len(matchedRanges)
 	if d.SkipFuncs >= totalMatching {
-		fmt.Fprintf(os.Stderr, "--skip %d >= %d total matching functions -- nothing to do, this shard is past the end\n", d.SkipFuncs, totalMatching)
+		cli.Errf("--skip %d >= %d total matching functions -- nothing to do, this shard is past the end\n", d.SkipFuncs, totalMatching)
 		return nil
 	}
-
 	matched := 0
-	var matchedRanges []OwnerRange
-	for _, r := range d.Ranges {
-		if !rangeMatchesFilter(r) {
-			continue
-		}
-		owner := ""
-		if r.RefID >= 0 {
-			if ci, ok := d.Pl.CodeNames[r.RefID]; ok && ci.OwnerName != "" {
-				owner = ci.OwnerName
-			}
-		}
-		matchedRanges = append(matchedRanges, OwnerRange{R: r, Owner: owner})
-	}
 	sort.SliceStable(matchedRanges, func(i, j int) bool {
 		return matchedRanges[i].Owner < matchedRanges[j].Owner
 	})
@@ -125,7 +163,7 @@ func RunDecompileLoop(d DecompLoopDeps) error {
 	}
 
 	emitted := 0
-	skipped := 0
+	failures := FailureLog{Strict: d.Strict}
 	var agg decompiler.Stats
 	var fridaHooks []frida.FridaHook
 	var fridaProbes []frida.FridaProbe
@@ -143,22 +181,20 @@ func RunDecompileLoop(d DecompLoopDeps) error {
 
 		if d.DebugTrace {
 			if funcVA, ok := im.FuncVA(r); ok {
-				fmt.Fprintf(os.Stderr, "trace: about to decompile 0x%x size=%d %s\n", funcVA, r.Size, d.SymbolNames[funcVA])
+				cli.Errf("trace: about to decompile 0x%x size=%d %s\n", funcVA, r.Size, d.SymbolNames[funcVA])
 			}
 		}
 
-		func() {
+		if err := func() (err error) {
 			defer func() {
 				if rec := recover(); rec != nil {
-					skipped++
-					fmt.Fprintf(os.Stderr, "warning: recovered panic decompiling range (PCOffset=0x%x): %v\n", r.PCOffset, rec)
+					err = fmt.Errorf("panic: %v", rec)
 				}
 			}()
 
 			fir, art, err := d.DecompileRangeWithIR(r)
 			if err != nil {
-				skipped++
-				return
+				return err
 			}
 			ownerName := mr.Owner
 			if ownerName != "" {
@@ -189,7 +225,14 @@ func RunDecompileLoop(d DecompLoopDeps) error {
 					fridaProbes = append(fridaProbes, p)
 				}
 			}
-		}()
+			return nil
+		}(); err != nil {
+			funcVA, _ := im.FuncVA(r)
+			if ferr := failures.Record(funcVA, r.RefID, d.SymbolNames[funcVA], err); ferr != nil {
+				return ferr
+			}
+			continue
+		}
 
 		if emitted > 0 && d.GcEveryN > 0 && emitted%d.GcEveryN == 0 {
 			if err := d.W.Flush(); err != nil {
@@ -199,20 +242,22 @@ func RunDecompileLoop(d DecompLoopDeps) error {
 			debug.FreeOSMemory()
 			var m runtime.MemStats
 			runtime.ReadMemStats(&m)
-			fmt.Fprintf(os.Stderr, "progress: %d emitted, %d skipped, heap=%dMiB, elapsed=%s\n",
-				emitted, skipped, m.HeapAlloc/1024/1024, time.Since(d.StartTime).Round(time.Second))
+			cli.Errf("progress: %d emitted, heap=%dMiB, elapsed=%s\n",
+				emitted, m.HeapAlloc/1024/1024, time.Since(d.StartTime).Round(time.Second))
 		}
 	}
 	flushClass()
 	if err := d.W.Flush(); err != nil {
 		return fmt.Errorf("final flush %s: %w", d.CombinedPath, err)
 	}
-	fmt.Fprintf(os.Stderr, "emitted %d functions (skipped %d) to %s in %s -- shard covered matched-index [%d, %d) of %d total matching functions in this binary\n",
-		emitted, skipped, d.CombinedPath, time.Since(d.StartTime).Round(time.Second), d.SkipFuncs, d.SkipFuncs+emitted+skipped, totalMatching)
+	cli.Errf("emitted %d functions to %s in %s -- shard covered matched-index [%d, %d) of %d total matching functions in this binary\n",
+		emitted, d.CombinedPath, time.Since(d.StartTime).Round(time.Second), d.SkipFuncs, d.SkipFuncs+emitted, totalMatching)
 	PrintAggregateStats(agg)
+	if err := failures.Finish(d.OutDir, os.Stderr); err != nil {
+		return err
+	}
 	if d.GenFrida {
-		if err := FinalizeFridaOutput(d.GenFridaOut, d.OutDir, d.Libapp, d.IsARM64, fridaHooks, fridaProbes, fridaProbesDropped,
-			frida.FridaOptions{Stalker: d.GenFridaStalker, StalkerMinCalls: d.GenFridaStalkerMin}); err != nil {
+		if err := FinalizeFridaOutput(d.GenFridaOut, d.OutDir, d.Libapp, d.IsARM64, fridaHooks, fridaProbes, fridaProbesDropped, d.FridaOpts); err != nil {
 			return err
 		}
 	}

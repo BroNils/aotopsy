@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/sdk"
 )
@@ -39,14 +40,28 @@ func TestPoolOperandResolvesWithoutALoad(t *testing.T) {
 		PoolIndexOf: disasm.X64PoolIndex}
 	s := newLiftState("")
 	s.Pool = stubPool
-	s.Regs["eax"] = "eax"
+	s.Regs["rax"] = ir.RawRegVar("rax", ir.ValType{})
 
 	ApplyOther(x64, s, Instr{Src: "cmp eax, [r15+0x3f]"})
-	if !s.HasCmp {
+	if !s.Cmp.Valid {
 		t.Fatal("compare against a pool operand was not recorded")
 	}
-	if got := s.LastCmp[1]; got != `"sentinel"` {
+	if got := ir.Render(s.Cmp.RHS); got != `"sentinel"` {
 		t.Errorf("pool operand should resolve to its contents, got %q", got)
+	}
+}
+
+func TestDartPoolDisplayEscapesLiteralDollars(t *testing.T) {
+	tests := map[string]string{
+		`"price $5"`:       `"price \$5"`,
+		`"path \\$HOME"`:   `"path \\\$HOME"`,
+		`"already \$HOME"`: `"already \$HOME"`,
+		`SomeClass.method`: `SomeClass.method`,
+	}
+	for in, want := range tests {
+		if got := dartPoolDisplay(in); got != want {
+			t.Errorf("dartPoolDisplay(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -86,9 +101,9 @@ func TestPoolOperandRefusesToGuess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newLiftState("")
 			s.Pool = stubPool
-			s.Regs["eax"] = "eax"
+			s.Regs["rax"] = ir.RawRegVar("rax", ir.ValType{})
 			ApplyOther(x64, s, Instr{Src: tc.src})
-			if got := s.LastCmp[1]; got != "pool[?]" {
+			if got := ir.Render(s.Cmp.RHS); got != "pool[?]" {
 				t.Errorf("want the placeholder, got %q", got)
 			}
 		})
@@ -104,17 +119,17 @@ func TestPoolOperandKeepsIndexWhenContentsAreUnknown(t *testing.T) {
 	// 0x1637 -> index 709, which stubPool does not know.
 	s := newLiftState("")
 	s.Pool = stubPool
-	s.Regs["eax"] = "eax"
+	s.Regs["rax"] = ir.RawRegVar("rax", ir.ValType{})
 	ApplyOther(x64, s, Instr{Src: "cmp eax, [r15+0x1637]"})
-	if got, want := s.LastCmp[1], fmt.Sprintf("pool[%d]", 709); got != want {
+	if got, want := ir.Render(s.Cmp.RHS), fmt.Sprintf("pool[%d]", 709); got != want {
 		t.Errorf("want %q, got %q", want, got)
 	}
 
 	// And with no pool at all.
 	s2 := newLiftState("")
-	s2.Regs["eax"] = "eax"
+	s2.Regs["rax"] = ir.RawRegVar("rax", ir.ValType{})
 	ApplyOther(x64, s2, Instr{Src: "cmp eax, [r15+0x1637]"})
-	if got, want := s2.LastCmp[1], "pool[709]"; got != want {
+	if got, want := ir.Render(s2.Cmp.RHS), "pool[709]"; got != want {
 		t.Errorf("no pool: want %q, got %q", want, got)
 	}
 }
@@ -131,11 +146,11 @@ func TestARM64PoolOperandUnaffected(t *testing.T) {
 		}}
 	s := newLiftState(arm.NullReg)
 	s.Pool = stubPool
-	s.Regs["x0"] = "x0"
+	s.Regs["x0"] = ir.RawRegVar("x0", ir.ValType{})
 	// A compare on ARM64 takes registers, never memory -- there is no shape
 	// here that reads the pool inline.
 	ApplyOther(arm, s, Instr{Src: "cmp x0, x1"})
-	if s.LastCmp[1] == `"sentinel"` {
+	if ir.Render(s.Cmp.RHS) == `"sentinel"` {
 		t.Error("an ARM64 register compare must not resolve through the pool")
 	}
 }

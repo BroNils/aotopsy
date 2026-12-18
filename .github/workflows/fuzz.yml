@@ -22,10 +22,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { pkg: internal/cluster, target: FuzzDecodeCodeSourceMap }
-          - { pkg: internal/cluster, target: FuzzDecodePcDescriptors }
+          - { pkg: internal/elfx, target: FuzzELFOpen }
+          - { pkg: internal/snapshot, target: FuzzExtract }
           - { pkg: internal/snapshot, target: FuzzParseImageHeader }
           - { pkg: internal/snapshot, target: FuzzParseInstructionsSection }
+          - { pkg: internal/cluster, target: FuzzDecodeCodeSourceMap }
+          - { pkg: internal/cluster, target: FuzzDecodePcDescriptors }
+          - { pkg: internal/cluster, target: FuzzDecodeCompressedStackMaps }
+          - { pkg: internal/cluster, target: FuzzScanClusters }
+          - { pkg: internal/dartfmt, target: FuzzReadStream }
+          - { pkg: internal/decompiler, target: FuzzBuildARM64IR }
+          - { pkg: internal/artifactfs, target: FuzzValidateRelativePath }
+          - { pkg: internal/analysis, target: FuzzFindLibappInZip }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -33,10 +41,14 @@ jobs:
           go-version: stable
           cache: true
       - name: Fuzz ${{ matrix.target }}
+        env:
+          FUZZTIME: ${{ github.event.inputs.fuzztime || '3m' }}
+          PKG: ${{ matrix.pkg }}
+          TARGET: ${{ matrix.target }}
         run: |
-          go test ./${{ matrix.pkg }}/ -run '^$' \
-            -fuzz='^${{ matrix.target }}$' \
-            -fuzztime='${{ github.event.inputs.fuzztime || '3m' }}'
+          go test "./${PKG}/" -run '^$' \
+            -fuzz="^${TARGET}\$" \
+            -fuzztime="${FUZZTIME}"
       - name: Upload reproducers on failure
         if: failure()
         uses: actions/upload-artifact@v4

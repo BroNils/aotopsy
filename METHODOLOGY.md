@@ -32,8 +32,8 @@ numbers come only from builds where an independent ground truth exists.
   know"* markers, not name claims, and are **excluded** from the comparison.
   Counting them as disagreements would punish honesty; counting them as agreements
   would reward guessing. Both are wrong, so they are removed.
-- **Gate floor:** 0.81 (`minAgreementRate`). Current: 90.2% overall across 44
-  ground-truth builds, 81.3% worst band, up to Dart 3.13.0 (92.8%).
+- **Gate floor:** 0.81 (`minAgreementRate`). Current: 96.2% overall across 40
+  ground-truth builds, 95.0% worst band, up to Dart 3.13.0 (95.8%).
 - **Reproduce:** `make bench`.
 
 ### 2. Decompiler syntactic validity
@@ -63,7 +63,7 @@ numbers come only from builds where an independent ground truth exists.
 - **Computed by:** `TestCoverageCensus` parses every corpus sample present locally,
   end-to-end (ELF → snapshot → cluster alloc+fill → instructions → disasm). A
   format AOTopsy did not model would raise `unknown CID` and fail.
-- Current: 93 sample builds across 23 Dart versions, both architectures, 0 failures,
+- Current: 95 sample builds across 23 Dart versions, both architectures, 0 failures,
   up to Dart 3.13.0. The Dart 3.13 49-cluster set is verified handled against
   `runtime/vm/app_snapshot.cc@3.13.2`.
 - **Reproduce:** `make coverage`.
@@ -72,7 +72,7 @@ numbers come only from builds where an independent ground truth exists.
 - **Computed by:** every registered sample is run through the emitter and its
   average CFG coverage measured (`VerifyCFG`: blocks emitted / blocks in the
   lifted CFG). Below 95% fails.
-- Current: 93/93 samples, Dart 2.10.0–3.13.0 on both architectures, all at
+- Current: 95/95 samples, Dart 2.10.0–3.13.0 on both architectures, all at
   99.9%–100%.
 - **Why it exists:** the golden gate covers pipeline *artifacts*, and pseudocode
   is not one of them — it is written only under `--decompile`. The emitter
@@ -83,7 +83,12 @@ numbers come only from builds where an independent ground truth exists.
 
 ## Gates vs measurement harnesses
 
-**Permanent gates** (must stay green; run in the normal suite / CI):
+**Permanent gates** (must stay green; all run in the normal `go test` suite).
+Where they actually execute differs: the sample-driven ones — the differentials,
+golden, the corpus-wide decompiler gates, the BLR regression — need the local
+`samples/` corpus and skip in public CI, which has none. The SDK drift gates run
+in CI's dedicated `SDK drift gates` job (opt-in via `AOTOPSY_TEST_SDK=1`), and
+the fuzz seed corpus runs everywhere.
 - `TestSymtabDifferential` — the external ground-truth gate (floor 0.81).
 - `TestDecompileQualityCorpus` — Dart validity + fabrication (F1).
 - `TestGoldenPipelineOutput`, `TestCrossVersionDifferential`, `funckind_sdk_test.go`,
@@ -106,8 +111,9 @@ numbers come only from builds where an independent ground truth exists.
 - The `BENCHROW` rows in `TestSymtabDifferential` — `BENCHMARK.md`.
 
 Ground-truth SDK facts (register roles, offsets, cluster layouts) are verified the
-same way throughout: Grep MCP to locate, then `gh api repos/dart-lang/sdk/…@<tag>`
-to read the exact version — never from memory.
+same way throughout: grep and read the local `~/dev/dartsdk-research/<version>/`
+tree for the exact version — never from memory. Grep MCP + `gh api …@<tag>` are a
+fallback for versions the local trees lack.
 
 ## Limits of this method (honestly)
 - Ground-truth twins are real builds we **cannot redistribute**, so the accuracy

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/sdk"
 )
 
@@ -31,8 +32,8 @@ func TestNoDisplacementStoreIsADereference(t *testing.T) {
 	s := newLiftState(fir.NullReg)
 	// x0 holds a value the emitter would have named -- a call temp is the case
 	// that produced invalid Dart.
-	s.setReg("x0", "t35")
-	s.setReg("x1", "7")
+	s.setReg("x0", ir.TempVar("t35", ir.ValType{}))
+	s.setReg("x1", ir.IntConst(7))
 
 	line, ok := ApplyOther(fir, s, Instr{Src: "str x1, [x0]"})
 	if !ok {
@@ -59,8 +60,8 @@ func TestNoDisplacementMatchesExplicitZero(t *testing.T) {
 			StackReg:  sdk.ARM64StackRegStr,
 		}
 		s := newLiftState(fir.NullReg)
-		s.setReg("x0", "obj")
-		s.setReg("x1", "7")
+		s.setReg("x0", ir.TempVar("obj", ir.ValType{}))
+		s.setReg("x1", ir.IntConst(7))
 		return fir, s
 	}
 

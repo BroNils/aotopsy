@@ -12,34 +12,69 @@ import (
 )
 
 // gzipBase64 gzip-compresses data and returns the base64-encoded result.
-// If gzip fails (theoretically unreachable: gzip.NewWriterLevel with
-// BestCompression never fails, and bytes.Buffer never fails on Write/Close),
-// returns empty string rather than uncompressed base64 — the JS client
-// always uses DecompressionStream("gzip"), so uncompressed data would
-// fail to decompress client-side, causing silent data loss.
-func gzipBase64(data []byte) string {
+// Failures propagate because an empty/partial blob makes the self-contained
+// report look successfully written while the browser silently cannot load it.
+func gzipBase64(data []byte) (string, error) {
 	var buf bytes.Buffer
 	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("create gzip writer: %w", err)
 	}
 	if _, err := gz.Write(data); err != nil {
-		return ""
+		_ = gz.Close()
+		return "", fmt.Errorf("compress payload: %w", err)
 	}
 	if err := gz.Close(); err != nil {
-		return ""
+		return "", fmt.Errorf("finish compressed payload: %w", err)
 	}
-	return base64.StdEncoding.EncodeToString(buf.Bytes())
+	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
 }
 
 // WriteSignalHTML writes a self-contained HTML page for the signal graph.
 // asmSnippets maps function name → first N lines of annotated disasm.
-func WriteSignalHTML(w io.Writer, g *signal.SignalGraph, title, filename, digest string, asmSnippets map[string]string) {
-	graphJSON, err := json.Marshal(g)
+// asmLinks maps the same function name to the exact report-relative file that
+// supplied that snippet; this keeps nested owner directories and legacy flat
+// fallback files in sync with the link the browser opens.
+func WriteSignalHTML(w io.Writer, g *signal.SignalGraph, title, filename, digest string, asmSnippets, asmLinks map[string]string) error {
+	graph := signalGraphHTMLPayload(g)
+	graphJSON, err := json.Marshal(graph)
 	if err != nil {
-		_, _ = fmt.Fprintf(w, "<html><body>error marshaling signal graph: %v</body></html>", err)
-		return
+		return fmt.Errorf("marshal signal graph: %w", err)
 	}
+	if asmSnippets == nil {
+		asmSnippets = map[string]string{}
+	}
+	if asmLinks == nil {
+		asmLinks = map[string]string{}
+	}
+	safeAsmLinks := make(map[string]string, len(asmLinks))
+	for name, rel := range asmLinks {
+		if href, ok := safeRelativeArtifactLink(rel); ok {
+			safeAsmLinks[name] = href
+		}
+	}
+	asmJSON, err := json.Marshal(asmSnippets)
+	if err != nil {
+		return fmt.Errorf("marshal asm snippets: %w", err)
+	}
+	asmLinksJSON, err := json.Marshal(safeAsmLinks)
+	if err != nil {
+		return fmt.Errorf("marshal asm links: %w", err)
+	}
+	gzGraph, err := gzipBase64(graphJSON)
+	if err != nil {
+		return fmt.Errorf("compress signal graph: %w", err)
+	}
+	gzAsm, err := gzipBase64(asmJSON)
+	if err != nil {
+		return fmt.Errorf("compress asm snippets: %w", err)
+	}
+	gzAsmLinks, err := gzipBase64(asmLinksJSON)
+	if err != nil {
+		return fmt.Errorf("compress asm links: %w", err)
+	}
+	ew := &errorWriter{w: w}
+	w = ew
 
 	_, _ = fmt.Fprintf(w, `<!DOCTYPE html>
 <html lang="en">
@@ -183,6 +218,8 @@ h1 { font-size: var(--fs); font-weight: 600; color: var(--bright); margin-bottom
 .a-thr { color: var(--pink); }
 .a-name { color: var(--gold); }
 .a-arrows { user-select: none; }
+.asm-line { white-space: pre-wrap; }
+.asm-line.asm-hl { background: rgba(255,200,0,0.18); }
 .hidden { display: none; }
 
 /* --- Signals table (inside cards) --- */
@@ -218,14 +255,23 @@ h1 { font-size: var(--fs); font-weight: 600; color: var(--bright); margin-bottom
 	// Stats bar.
 	_, _ = fmt.Fprintf(w, `<div class="stats">
 <span><b>%d</b> signal</span>
-<span><b>%d</b> context</span>
-<span><b>%d</b> total</span>
-<span><b>%d</b> strings</span>
-<span><b>%d</b> edges</span>
+	<span><b>%d</b> context</span>
+	<span><b>%d</b> total</span>
+	<span><b>%d</b> strings</span>
+	<span><b>%d</b> call sites</span>
+	<span><b>%d</b> static relations</span>
+	<span><b>%d</b> incomplete poly</span>
+	<span><b>%d</b> unknown candidate count</span>
+		<span><b>%d</b> unresolved indirect</span>
+		<span><b>%d</b> unsupported call kind</span>
+		<span><b>%d</b> unclassified THR</span>
+		<span><b>%d</b> runtime-observed sites</span>
 </div>
-`, g.Stats.SignalFuncs, g.Stats.ContextFuncs,
-		g.Stats.TotalFuncs,
-		g.Stats.StringRefCount, g.Stats.TotalEdges)
+			`, graph.Stats.SignalFuncs, graph.Stats.ContextFuncs,
+		graph.Stats.TotalFuncs,
+		graph.Stats.StringRefCount, graph.Stats.CallSites, graph.Stats.StaticRelations,
+		graph.Stats.IncompletePolymorphicSites, graph.Stats.UnknownCandidateCountSites, graph.Stats.UnresolvedIndirectSites,
+		graph.Stats.UnsupportedCallSites, graph.Stats.UnclassifiedTHRSites, graph.Stats.RuntimeObservedSites)
 
 	// Toolbar.
 	_, _ = fmt.Fprint(w, `<div class="toolbar">
@@ -256,14 +302,14 @@ h1 { font-size: var(--fs); font-weight: 600; color: var(--bright); margin-bottom
 	_, _ = fmt.Fprint(w, `<div id="cards"></div>
 `)
 
-	// Embed gzip+base64 data blobs.
-	asmJSON, _ := json.Marshal(asmSnippets)
-	gzGraph := gzipBase64(graphJSON)
-	gzAsm := gzipBase64(asmJSON)
+	// Embed gzip+base64 data blobs. Base64's alphabet cannot terminate the
+	// script element, so the serialized attacker-controlled data never enters an
+	// HTML/JavaScript source context before the runtime escaping layer sees it.
 	_, _ = fmt.Fprintf(w, `<script>
-const _GZ_G = "%s";
-const _GZ_ASM = "%s";
-`, gzGraph, gzAsm)
+	const _GZ_G = "%s";
+	const _GZ_ASM = "%s";
+	const _GZ_ASM_LINKS = "%s";
+	`, gzGraph, gzAsm, gzAsmLinks)
 
 	// JS logic: decompress blobs with progress, then run app.
 	_, _ = fmt.Fprint(w, `
@@ -291,53 +337,123 @@ async function _decompress(b64) {
   return JSON.parse(await blob.text());
 }
 
-let G, ASM;
+let G, ASM, ASM_LINKS;
 (async () => {
   const _frame = () => new Promise(r => requestAnimationFrame(r));
   _emit("decompressing graph data (" + (_GZ_G.length / 1024 | 0) + " KB)..."); await _frame();
   G = await _decompress(_GZ_G);
   _emit("decompressing asm data (" + (_GZ_ASM.length / 1024 | 0) + " KB)..."); await _frame();
-  ASM = await _decompress(_GZ_ASM);
+  ASM = Object.assign(Object.create(null), await _decompress(_GZ_ASM));
+	ASM_LINKS = Object.assign(Object.create(null), await _decompress(_GZ_ASM_LINKS));
   _emit("loaded " + G.funcs.length + " functions, " + G.edges.length + " edges, " + Object.keys(ASM).length + " asm snippets"); await _frame();
   _emit("building indices..."); await _frame();
   _boot();
 })();
 
 function _boot() {
-// Build neighbor index from ALL edges.
-const callers = {}, callees = {};
+// Build name→index map before edge projection so external/runtime targets can
+// be kept as evidence without becoming navigable static function relations.
+const nameIdx = Object.create(null);
+G.funcs.forEach((f, i) => { nameIdx[f.name] = i; });
+
+// Build neighbor index from the known-endpoint STATIC projection. Sets avoid
+// duplicate caller/callee rows when multiple call sites express one relation.
+const callers = Object.create(null), callees = Object.create(null);
+function staticResolution(r) {
+  return r === "direct" || r === "monomorphic" || r === "polymorphic_candidate";
+}
 G.edges.forEach(e => {
-  if ((e.kind === "bl" || e.kind === "call") && e.to) {
-    if (!callees[e.from]) callees[e.from] = [];
-    callees[e.from].push(e.to);
-    if (!callers[e.to]) callers[e.to] = [];
-    callers[e.to].push(e.from);
+  if (e.to && staticResolution(e.resolution) && nameIdx[e.to] !== undefined) {
+    if (!callees[e.from]) callees[e.from] = new Set();
+    callees[e.from].add(e.to);
+    if (!callers[e.to]) callers[e.to] = new Set();
+    callers[e.to].add(e.from);
   }
 });
+Object.keys(callers).forEach(k => { callers[k] = Array.from(callers[k]).sort(); });
+Object.keys(callees).forEach(k => { callees[k] = Array.from(callees[k]).sort(); });
 
-// Build name→index map for fast lookup.
-const nameIdx = {};
-G.funcs.forEach((f, i) => { nameIdx[f.name] = i; });
+// Preserve non-traversable call-site semantics for each function card.
+const callEvidence = Object.create(null);
+const polyListed = Object.create(null);
+G.edges.forEach(e => {
+  if (e.resolution !== "polymorphic_candidate") return;
+  const key = [e.from, e.from_pc || "", e.kind || "", e.via || ""].join("\u0000");
+  polyListed[key] = (polyListed[key] || 0) + (e.to ? 1 : 0);
+});
+const evidenceSeen = Object.create(null);
+function addEvidence(from, key, text) {
+  const full = from + "\u0000" + key;
+  if (evidenceSeen[full]) return;
+  evidenceSeen[full] = true;
+  if (!callEvidence[from]) callEvidence[from] = [];
+  callEvidence[from].push(text);
+}
+G.edges.forEach(e => {
+  const pc = e.from_pc || "unknown pc";
+  const siteKey = [e.from, e.from_pc || "", e.kind || "", e.via || ""].join("\u0000");
+  if (!staticResolution(e.resolution) && e.resolution !== "runtime_observed" &&
+      e.resolution !== "unresolved" && e.resolution !== "address_only" &&
+      e.resolution !== "unsupported") {
+    addEvidence(e.from, "schema\u0000" + siteKey + "\u0000" + (e.to || ""),
+      "invalid/missing resolution @ " + pc);
+    return;
+  }
+  if (e.resolution === "unsupported") {
+    addEvidence(e.from, "unsupported\u0000" + siteKey,
+      "unsupported call kind " + (e.kind || "unknown") + " @ " + pc);
+    return;
+  }
+  if (e.resolution === "runtime_observed") {
+    let text = "runtime observed: " + (e.to || "unknown target");
+    if (e.runtime_observations) text += " ×" + e.runtime_observations;
+    if (e.runtime_agreement) text += " (" + e.runtime_agreement + ")";
+    addEvidence(e.from, "runtime\u0000" + siteKey + "\u0000" + (e.to || ""), text);
+    return;
+  }
+  if (e.resolution === "unresolved") {
+    addEvidence(e.from, "unresolved\u0000" + siteKey,
+      "unresolved indirect @ " + pc + (e.via ? " via " + e.via : ""));
+  } else if (e.resolution === "address_only") {
+    addEvidence(e.from, "address\u0000" + siteKey,
+      "direct address " + (e.target_address || "unknown") + " @ " + pc);
+  } else if (e.to && nameIdx[e.to] === undefined) {
+    addEvidence(e.from, "external\u0000" + siteKey + "\u0000" + e.to,
+      "external static target: " + e.to + " @ " + pc);
+  }
+  if (e.resolution === "polymorphic_candidate" && !e.targets_complete) {
+    const listed = polyListed[siteKey] || 0;
+    if (e.candidate_count_known) {
+      addEvidence(e.from, "poly\u0000" + siteKey,
+        "candidate set incomplete @ " + pc + ": " + listed + " listed of " + e.candidate_count);
+    } else {
+      addEvidence(e.from, "poly\u0000" + siteKey,
+        "candidate count unknown @ " + pc + ": " + listed + " listed");
+    }
+  }
+});
+Object.keys(callEvidence).forEach(k => callEvidence[k].sort());
 
 let activeCat = null;
 let scope = "signal"; // "signal", "context", "all"
 let viewMode = "class";
 const revealed = new Set(); // manually revealed function names
 
-function catClass(c) { return "cat-tag cat-" + c; }
+function catToken(c) { return String(c || "").replace(/[^a-zA-Z0-9_-]/g, "_"); }
+function catClass(c) { return "cat-tag cat-" + catToken(c); }
 
 function renderCatBar() {
   const bar = document.getElementById("catbar");
   const cats = Object.entries(G.stats.categories || {}).sort((a,b) => b[1]-a[1]);
   bar.innerHTML = cats.map(([c, n]) =>
-    '<span class="' + catClass(c) + '" data-cat="' + c + '" onclick="toggleCat(\'' + c + '\')">' + c + '</span>'
+    '<span class="' + esc(catClass(c)) + '" data-cat-action="' + esc(c) + '">' + esc(c) + '</span>'
   ).join("");
 }
 
 function toggleCat(c) {
   activeCat = activeCat === c ? null : c;
   document.querySelectorAll("#catbar .cat-tag").forEach(el => {
-    el.classList.toggle("active", el.dataset.cat === activeCat);
+    el.classList.toggle("active", el.dataset.catAction === activeCat);
   });
   filterAll();
 }
@@ -369,13 +485,22 @@ function fmtName(name) {
   return name.replace(/_([0-9a-f]{4,})$/i, function(m, h) { return "_" + h.toUpperCase(); });
 }
 
+function effectiveSeverity(impact, confidence) {
+  impact = String(impact || "").toLowerCase();
+  confidence = String(confidence || "").toLowerCase();
+  if (confidence === "high" || confidence === "exact") return impact;
+  if (confidence === "medium") return impact === "high" ? "medium" : impact;
+  return "low";
+}
+
 function neighborClass(name) {
   const idx = nameIdx[name];
   if (idx === undefined) return "";
   const f = G.funcs[idx];
   if (!f) return "";
-  if (f.severity === "high") return " nb-high";
-  if (f.severity === "medium") return " nb-med";
+	const sev = effectiveSeverity(f.severity, f.confidence);
+	if (sev === "high") return " nb-high";
+	if (sev === "medium") return " nb-med";
   if (f.role === "signal") return " nb-sig";
   return "";
 }
@@ -383,8 +508,15 @@ function neighborClass(name) {
 function renderNeighborList(names) {
   if (names.length === 0) return "";
   return names.map(n =>
-    '<a class="' + neighborClass(n) + '" href="#" onclick="revealAndScroll(\'' + esc(n) + '\');return false">' + esc(fmtName(n)) + '</a>'
+    '<a class="' + esc(neighborClass(n)) + '" href="#" data-reveal="' + esc(n) + '">' + esc(fmtName(n)) + '</a>'
   ).join("");
+}
+
+function renderTraceNode(n) {
+  if (n.startsWith("...") || n.startsWith("[cycle] ")) {
+    return '<span class="bt-arrow">' + esc(n) + '</span>';
+  }
+  return '<a class="' + esc(neighborClass(n)) + '" href="#" data-reveal="' + esc(n) + '">' + esc(fmtName(n)) + '</a>';
 }
 
 // Walk callers backwards up to maxDepth, return array of chains (each is an array of names, root first).
@@ -401,7 +533,7 @@ function getBacktraces(name, maxDepth) {
     for (let i = 0; i < limit; i++) {
       const c = cls[i];
       if (visited.has(c)) {
-        traces.push([c + " (cycle)", ...chain]);
+        traces.push(["[cycle] " + c, ...chain]);
         continue;
       }
       visited.add(c);
@@ -415,11 +547,14 @@ function getBacktraces(name, maxDepth) {
   const cls = callers[name] || [];
   if (cls.length === 0) return [];
   const visited = new Set([name]);
-  cls.forEach(c => {
+  const initialLimit = Math.min(cls.length, 3);
+  for (let i = 0; i < initialLimit; i++) {
+    const c = cls[i];
     visited.add(c);
     walk(c, [c], visited);
     visited.delete(c);
-  });
+  }
+  if (cls.length > initialLimit) traces.push(["... +" + (cls.length - initialLimit) + " more"]);
   return traces;
 }
 
@@ -437,18 +572,13 @@ function renderBacktraces(name) {
   // Render singles as a compact inline list.
   if (singles.length > 0) {
     html += '<div class="backtrace-line">';
-    html += singles.map(n => {
-      return '<a class="' + neighborClass(n) + '" href="#" onclick="revealAndScroll(\'' + esc(n) + '\');return false">' + esc(fmtName(n)) + '</a>';
-    }).join(', ');
+    html += singles.map(renderTraceNode).join(', ');
     html += '</div>';
   }
   // Render chains as before, one per line.
   chains.forEach(chain => {
     html += '<div class="backtrace-line">';
-    html += chain.map(n => {
-      if (n.startsWith("...")) return '<span class="bt-arrow">' + esc(n) + '</span>';
-      return '<a class="' + neighborClass(n) + '" href="#" onclick="revealAndScroll(\'' + esc(n) + '\');return false">' + esc(fmtName(n)) + '</a>';
-    }).join('<span class="bt-arrow"> \u2192 </span>');
+    html += chain.map(renderTraceNode).join('<span class="bt-arrow"> \u2192 </span>');
     html += '</div>';
   });
   html += '</div>';
@@ -456,20 +586,23 @@ function renderBacktraces(name) {
 }
 
 function renderCard(f, i) {
-  const cats = (f.categories || []).map(c => '<span class="' + catClass(c) + '">' + c + '</span>').join("");
+  const cats = (f.categories || []).map(c => '<span class="' + esc(catClass(c)) + '">' + esc(c) + '</span>').join("");
   const role = f.role || "";
   const isSignal = role === "signal";
   let cls = "card";
   if (isSignal) cls += " open"; // signal cards expanded by default
   if (role === "context") cls += " context";
   if (role === "") cls += " other";
-  let html = '<div class="' + cls + '" id="card-' + i + '" data-name="' + esc(f.name) + '" data-role="' + role + '" data-sev="' + (f.severity||"") + '" data-cats="' + (f.categories||[]).join(",") + '" data-strings="' + esc((f.string_refs||[]).map(r=>r.value).join("|")) + '" data-owner="' + esc(f.owner||"") + '">';
-  html += '<div class="card-header" onclick="toggle(' + i + ')">';
-  if (f.is_entry_point) html += '<span class="sev-badge ep">EP</span>';
-  if (f.severity === "high") html += '<span class="sev-badge high">HIGH</span>';
-  else if (f.severity === "medium") html += '<span class="sev-badge medium">MED</span>';
+	const alertSeverity = effectiveSeverity(f.severity, f.confidence);
+	let html = '<div class="' + cls + '" id="card-' + i + '" data-name="' + esc(f.name) + '" data-role="' + esc(role) + '" data-sev="' + esc(alertSeverity) + '" data-cats="' + esc((f.categories||[]).join(",")) + '" data-strings="' + esc((f.string_refs||[]).map(r=>r.value).join("|")) + '" data-owner="' + esc(f.owner||"") + '">';
+	html += '<div class="card-header" onclick="toggle(' + i + ')">';
+	if (f.is_root_candidate) html += '<span class="sev-badge ep">ROOT</span>';
+	if (alertSeverity === "high") html += '<span class="sev-badge high">HIGH</span>';
+	else if (alertSeverity === "medium") html += '<span class="sev-badge medium">MED</span>';
+	if (f.severity) html += '<span class="owner-name">impact: ' + esc(f.severity) + '</span>';
+	if (f.confidence) html += '<span class="owner-name">confidence: ' + esc(f.confidence) + '</span>';
   html += '<span class="func-name">' + esc(fmtName(f.name)) + '</span>';
-  if (ASM[f.name]) html += '<a class="asm-link" href="asm/' + encodeURIComponent(f.name) + '.txt" target="_blank" onclick="event.stopPropagation()">asm</a>';
+  if (ASM[f.name] && ASM_LINKS[f.name]) html += '<a class="asm-link" href="' + esc(ASM_LINKS[f.name]) + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">asm</a>';
   if (f.owner) html += ' <span class="owner-name">' + esc(fmtName(f.owner)) + '</span>';
   html += '<div class="card-tags">' + cats + '</div>';
   html += '</div>';
@@ -477,7 +610,7 @@ function renderCard(f, i) {
 
   // 1. Signals (no title, before asm).
   if (f.string_refs && f.string_refs.length > 0) {
-    const seen = {};
+    const seen = Object.create(null);
     f.string_refs.forEach(r => {
       if (seen[r.value]) { seen[r.value].count++; return; }
       seen[r.value] = {r: r, count: 1};
@@ -487,11 +620,12 @@ function renderCard(f, i) {
     rows.forEach(({r, count}) => {
       const strCats = r.categories || [];
       const primary = strCats[0] || "";
-      const colorCls = primary ? "cat-" + primary : "";
+      const colorCls = primary ? "cat-" + catToken(primary) : "";
       const pcDisp = r.pc.startsWith("0x") ? r.pc.substring(2).toUpperCase() : r.pc;
       html += '<tr>';
-      html += '<td class="sig-pc"><a href="#" onclick="scrollAsm(' + i + ',\'' + r.pc + '\');return false">' + pcDisp + '</a>';
-      if (primary) html += '<span class="sig-cat ' + colorCls + '">' + primary + '</span>';
+      html += '<td class="sig-pc"><a href="#" data-scroll-card="' + i + '" data-scroll-pc="' + esc(r.pc) + '">' + esc(pcDisp) + '</a>';
+      if (primary) html += '<span class="sig-cat ' + esc(colorCls) + '">' + esc(primary) + '</span>';
+	  if (r.confidence) html += '<span class="owner-name">' + esc(r.confidence) + '</span>';
       html += '</td>';
       html += '<td class="sig-val">"' + esc(r.value) + '"';
       if (count > 1) html += ' <span class="owner-name">\u00d7' + count + '</span>';
@@ -525,6 +659,13 @@ function renderCard(f, i) {
     html += '</div>';
   }
 
+  const evidence = callEvidence[f.name] || [];
+  if (evidence.length > 0) {
+    html += '<div class="cbox"><div class="section-label">Call-site evidence</div>';
+    html += '<div class="neighbor-list">' + evidence.map(x => '<span>' + esc(x) + '</span>').join('') + '</div>';
+    html += '</div>';
+  }
+
   html += '</div></div>';
   return html;
 }
@@ -544,6 +685,7 @@ G.funcs.forEach((f, i) => {
       owner: f.owner || "",
       role: f.role || "",
       severity: f.severity || "",
+	  confidence: r.confidence || "",
       categories: strCats
     });
   });
@@ -566,19 +708,23 @@ function renderStrings() {
   });
 
   // Group by category.
-  const catGroups = {};
+  const catGroups = Object.create(null);
   const catOrder = [];
   filtered.forEach(s => {
     const cat = (s.categories && s.categories.length > 0) ? s.categories[0] : "(uncategorized)";
     if (!catGroups[cat]) { catGroups[cat] = []; catOrder.push(cat); }
     catGroups[cat].push(s);
   });
-  const sevOrder = {"high": 0, "medium": 1, "low": 2, "": 3};
+	const sevOrder = {"high": 0, "medium": 1, "low": 2, "": 3};
+		const groupSeverity = items => items.reduce((best, item) => {
+		  const rank = sevOrder[effectiveSeverity(item.severity, item.confidence)] ?? 3;
+	  return Math.min(best, rank);
+	}, 3);
   catOrder.sort((a, b) => {
-    const sa = catGroups[a][0] ? (sevOrder[catGroups[a][0].severity] || 3) : 3;
-    const sb = catGroups[b][0] ? (sevOrder[catGroups[b][0].severity] || 3) : 3;
+	const sa = groupSeverity(catGroups[a]);
+	const sb = groupSeverity(catGroups[b]);
     if (sa !== sb) return sa - sb;
-    return a < b ? -1 : 1;
+	return a === b ? 0 : (a < b ? -1 : 1);
   });
 
   // Sort within each group.
@@ -603,19 +749,21 @@ function renderStrings() {
   // Single table, category headers as spanning rows.
   let html = '<table class="str-table"><thead><tr>';
   html += '<th onclick="sortStrings(\'pc\')" style="width:10%">Address' + sortArrow("pc") + '</th>';
-  html += '<th onclick="sortStrings(\'value\')" style="width:52%">Value' + sortArrow("value") + '</th>';
-  html += '<th onclick="sortStrings(\'func\')" style="width:38%">Function' + sortArrow("func") + '</th>';
+	  html += '<th onclick="sortStrings(\'value\')" style="width:45%">Value' + sortArrow("value") + '</th>';
+	  html += '<th style="width:10%">Confidence</th>';
+	  html += '<th onclick="sortStrings(\'func\')" style="width:35%">Function' + sortArrow("func") + '</th>';
   html += '</tr></thead><tbody>';
 
   catOrder.forEach(cat => {
     const items = catGroups[cat];
-    html += '<tr class="str-cat-row"><td colspan="3"><span class="' + catClass(cat) + '">' + cat + '</span> <span class="owner-name">' + items.length + '</span></td></tr>';
+		html += '<tr class="str-cat-row"><td colspan="4"><span class="' + esc(catClass(cat)) + '">' + esc(cat) + '</span> <span class="owner-name">' + items.length + '</span></td></tr>';
     items.forEach(s => {
       const addr = s.pc.startsWith("0x") ? s.pc.substring(2).toUpperCase() : s.pc;
       html += '<tr>';
-      html += '<td class="str-pc-cell">' + addr + '</td>';
+	  html += '<td class="str-pc-cell">' + esc(addr) + '</td>';
       html += '<td class="str-val-cell">"' + esc(s.value) + '"</td>';
-      html += '<td class="str-func-cell"><a href="#" onclick="setView(\'class\');revealAndScroll(\'' + esc(s.funcName) + '\');return false">' + esc(fmtName(s.funcName)) + '</a></td>';
+	  html += '<td class="owner-name">' + esc(s.confidence || "") + '</td>';
+	  html += '<td class="str-func-cell"><a href="#" data-view-reveal="' + esc(s.funcName) + '">' + esc(fmtName(s.funcName)) + '</a></td>';
       html += '</tr>';
     });
   });
@@ -647,7 +795,7 @@ function renderCards() {
     G.funcs.forEach((f, i) => { html += renderCard(f, i); });
     container.innerHTML = html;
   } else {
-    const groups = {};
+	const groups = Object.create(null);
     const order = [];
     G.funcs.forEach((f, i) => {
       const owner = f.owner || "(no class)";
@@ -681,6 +829,15 @@ function toggle(i) {
   document.getElementById("card-" + i).classList.toggle("open");
 }
 
+function normalizePc(pc) {
+  const s = String(pc || "").trim().toLowerCase();
+  if (/^0x[0-9a-f]+$/.test(s)) {
+    const n = parseInt(s, 16);
+    if (Number.isFinite(n)) return "0x" + n.toString(16);
+  }
+  return s;
+}
+
 function scrollAsm(cardIdx, pc) {
   const card = document.getElementById("card-" + cardIdx);
   if (!card) return;
@@ -688,16 +845,15 @@ function scrollAsm(cardIdx, pc) {
   const asm = card.querySelector(".cbox.asm");
   if (!asm) return;
   asm.classList.add("expanded");
-  const text = asm.textContent;
-  const lines = text.split("\n");
-  const lineHeight = 15;
-  for (let li = 0; li < lines.length; li++) {
-    if (lines[li].includes(pc)) {
-      asm.scrollTop = Math.max(0, li * lineHeight - 60);
-      const pre = asm.innerHTML;
-      const escaped = esc(lines[li]);
-      asm.innerHTML = pre.replace(escaped, '<span style="background:rgba(255,200,0,0.15)">' + escaped + '</span>');
-      setTimeout(() => { asm.innerHTML = pre; }, 2000);
+  const targetPc = normalizePc(pc);
+  if (!targetPc) return;
+  const lines = asm.querySelectorAll(".asm-line");
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].dataset.pc === targetPc) {
+      lines[i].scrollIntoView({behavior: "smooth", block: "center"});
+      lines[i].classList.add("asm-hl");
+      const el = lines[i];
+      setTimeout(() => el.classList.remove("asm-hl"), 2000);
       return;
     }
   }
@@ -725,7 +881,8 @@ function matchesFilter(c) {
   const q = document.getElementById("search").value.toLowerCase();
   const name = c.dataset.name.toLowerCase();
   const strings = (c.dataset.strings || "").toLowerCase();
-  const cats = c.dataset.cats || "";
+  const idx = nameIdx[c.dataset.name];
+  const categories = idx === undefined ? [] : (G.funcs[idx].categories || []);
   const role = c.dataset.role || "";
 
   // Scope filter: signal = signal only, context = signal+context, all = everything.
@@ -739,7 +896,7 @@ function matchesFilter(c) {
   if (q && !name.includes(q) && !strings.includes(q)) return false;
 
   // Category filter.
-  if (activeCat && !cats.includes(activeCat)) return false;
+  if (activeCat && !categories.includes(activeCat)) return false;
 
   return true;
 }
@@ -771,31 +928,87 @@ function esc(s) {
   return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
 }
 
-function colorizeLine(s) {
-  const m = s.match(/^(0x[0-9a-fA-F]+)(  )([0-9a-f]{2} [0-9a-f]{2} [0-9a-f]{2} [0-9a-f]{2})(  )(.*)$/);
-  if (!m) return s;
-  const addr = '<span class="a-addr">' + m[1].substring(2).replace(/^0+/, "").toUpperCase() + '</span>';
-  const bytes = '<span class="a-bytes">' + m[3].replace(/ /g, "").toUpperCase() + '</span>';
-  let rest = m[5];
-  // Split instruction from comment at first ";"
-  let instr = rest, comment = "";
-  const ci = rest.indexOf(";");
-  if (ci >= 0) { instr = rest.substring(0, ci); comment = rest.substring(ci); }
-  // Pad instruction to fixed column so annotations align.
-  const instrPlain = instr.replace(/&amp;/g,"&").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"');
-  const padLen = 32;
-  const pad = instrPlain.length < padLen ? " ".repeat(padLen - instrPlain.length) : " ";
-  instr = instr.replace(/\b(X[0-9]{1,2}|W[0-9]{1,2}|SP|X30|XZR|WZR|X29|X28|X27|X26|X15)\b/g, '<span class="a-reg">$1</span>');
-  instr = instr.replace(/(#-?0x[0-9a-fA-F]+|#-?[0-9]+)\b/g, '<span class="a-imm">$1</span>');
-  instr = '<span class="a-instr">' + instr + '</span>';
-  if (comment) {
-    comment = comment.replace(/(&quot;[^&]*?&quot;)/g, '<span class="a-str">$1</span>');
-    comment = comment.replace(/(PP\[\d+\])/g, '<span class="a-pp">$1</span>');
-    comment = comment.replace(/(THR\.[a-zA-Z_]+)/g, '<span class="a-thr">$1</span>');
-    comment = comment.replace(/(&lt;[^&]+?&gt;)/g, '<span class="a-name">$1</span>');
-    comment = '<span class="a-comment">' + comment + '</span>';
+document.addEventListener("click", ev => {
+  const target = ev.target instanceof Element ? ev.target : null;
+  if (!target) return;
+  const cat = target.closest("[data-cat-action]");
+  if (cat) {
+    ev.preventDefault();
+    toggleCat(cat.dataset.catAction || "");
+    return;
   }
-  return addr + m[2] + bytes + m[4] + instr + (comment ? pad + comment : "");
+  const viewReveal = target.closest("[data-view-reveal]");
+  if (viewReveal) {
+    ev.preventDefault();
+    const name = viewReveal.dataset.viewReveal || "";
+    setView("class");
+    revealAndScroll(name);
+    return;
+  }
+  const reveal = target.closest("[data-reveal]");
+  if (reveal) {
+    ev.preventDefault();
+    revealAndScroll(reveal.dataset.reveal || "");
+    return;
+  }
+  const asmPC = target.closest("[data-scroll-card][data-scroll-pc]");
+  if (asmPC) {
+    ev.preventDefault();
+    const idx = Number.parseInt(asmPC.dataset.scrollCard || "", 10);
+    if (Number.isInteger(idx)) scrollAsm(idx, asmPC.dataset.scrollPc || "");
+  }
+});
+
+function renderTokens(raw, re, classFn) {
+  let out = "";
+  let last = 0;
+  let m;
+  re.lastIndex = 0;
+  while ((m = re.exec(raw)) !== null) {
+    if (m.index > last) out += esc(raw.slice(last, m.index));
+    const cls = classFn(m);
+    out += cls ? '<span class="' + cls + '">' + esc(m[0]) + '</span>' : esc(m[0]);
+    last = m.index + m[0].length;
+  }
+  if (last < raw.length) out += esc(raw.slice(last));
+  return out;
+}
+
+const _instrTokenRe = /\b(?:X[0-9]{1,2}|W[0-9]{1,2}|SP|X30|XZR|WZR|X29|X28|X27|X26|X15)\b|#-?0x[0-9a-fA-F]+\b|#-?[0-9]+\b/g;
+const _commentTokenRe = /"(?:\\.|[^"\\])*"|PP\[\d+\]|THR\.[a-zA-Z0-9_]+|<[^<>\n]+>/g;
+
+function colorizeLine(rawLine) {
+  const m = rawLine.match(/^(0x[0-9a-fA-F]+)(  )([0-9a-f]{2} [0-9a-f]{2} [0-9a-f]{2} [0-9a-f]{2})(  )(.*)$/);
+  if (!m) return esc(rawLine);
+  const addrHex = m[1].substring(2).replace(/^0+/, "").toUpperCase() || "0";
+  const addr = '<span class="a-addr">' + esc(addrHex) + '</span>';
+  const bytes = '<span class="a-bytes">' + esc(m[3].replace(/ /g, "").toUpperCase()) + '</span>';
+  const rest = m[5];
+  // Split raw instruction from raw comment at first ";" BEFORE HTML-escaping so
+  // HTML entities like &quot; or &lt; never split the line.
+  let instrRaw = rest, commentRaw = "";
+  const ci = rest.indexOf(";");
+  if (ci >= 0) { instrRaw = rest.substring(0, ci); commentRaw = rest.substring(ci); }
+  const padLen = 32;
+  const pad = instrRaw.length < padLen ? " ".repeat(padLen - instrRaw.length) : " ";
+  const instrHtml = '<span class="a-instr">' + renderTokens(instrRaw, _instrTokenRe, tok => tok[0].startsWith("#") ? "a-imm" : "a-reg") + '</span>';
+  let commentHtml = "";
+  if (commentRaw) {
+    commentHtml = '<span class="a-comment">' + renderTokens(commentRaw, _commentTokenRe, tok => {
+      const s = tok[0];
+      if (s.startsWith('"')) return "a-str";
+      if (s.startsWith("PP[")) return "a-pp";
+      if (s.startsWith("THR.")) return "a-thr";
+      if (s.startsWith("<")) return "a-name";
+      return "";
+    }) + '</span>';
+  }
+  return addr + m[2] + bytes + m[4] + instrHtml + (commentHtml ? pad + commentHtml : "");
+}
+
+function wrapAsmLine(addr, content) {
+  const pcAttr = addr !== null ? ' data-pc="' + esc("0x" + addr.toString(16)) + '"' : "";
+  return '<div class="asm-line"' + pcAttr + '>' + content + '</div>';
 }
 
 const arrowColors = ["#444", "#555", "#666", "#777"];
@@ -804,7 +1017,7 @@ function colorizeAsm(raw) {
   const lines = raw.split("\n");
   // Pass 1: parse addresses.
   const addrs = [];
-  const addrToIdx = {};
+	const addrToIdx = Object.create(null);
   lines.forEach((line, i) => {
     const m = line.match(/^(0x[0-9a-fA-F]+)/);
     const a = m ? parseInt(m[1], 16) : null;
@@ -833,7 +1046,7 @@ function colorizeAsm(raw) {
     }
   });
   if (branches.length === 0) {
-    return lines.map(l => colorizeLine(esc(l))).join("\n");
+    return lines.map((l, i) => wrapAsmLine(addrs[i], colorizeLine(l))).join("");
   }
   // Assign columns (greedy non-overlapping, shorter spans first).
   branches.sort((a, b) => Math.abs(a.to - a.from) - Math.abs(b.to - b.from));
@@ -870,8 +1083,8 @@ function colorizeAsm(raw) {
       if (ch !== " ") margin += '<span style="color:' + color + '">' + ch + '</span>';
       else margin += " ";
     }
-    return '<span class="a-arrows">' + margin + '</span>' + colorizeLine(esc(line));
-  }).join("\n");
+    return wrapAsmLine(addrs[i], '<span class="a-arrows">' + margin + '</span>' + colorizeLine(line));
+  }).join("");
 }
 
 // Expose handlers for inline onclick attributes.
@@ -897,4 +1110,23 @@ setTimeout(() => { _log.style.opacity = "0"; setTimeout(() => _log.remove(), 200
 </body>
 </html>
 `)
+	return ew.err
+}
+
+func signalGraphHTMLPayload(g *signal.SignalGraph) signal.SignalGraph {
+	var graph signal.SignalGraph
+	if g != nil {
+		graph = *g
+	}
+	if graph.Funcs == nil {
+		graph.Funcs = []signal.SignalFunc{}
+	}
+	graph.Edges = signalRenderableEdges(&graph)
+	if graph.Edges == nil {
+		graph.Edges = []signal.SignalEdge{}
+	}
+	if graph.Stats.Categories == nil {
+		graph.Stats.Categories = map[string]int{}
+	}
+	return graph
 }

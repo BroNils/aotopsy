@@ -169,8 +169,81 @@ func rewriteBrackets(s string, fn func(Expr) Expr) string {
 	return out.String()
 }
 
-// splitArgList splits an argument list on commas that are not inside a nested bracket
-// or a string literal. An empty input yields no parts, so `f()` stays `f()`.
+// matchGenericAngles matches a Dart generic type-argument list `<...>` attached
+// directly to a Dart type identifier (e.g. `List<int>`, `Map<String, dynamic>`,
+// `_GrowableList<int>`). Returns (closeIndex, true) when balanced and
+// containing only valid type syntax, never matching comparisons like `a<b, c>d`
+// or shift expressions like `x<1>>2`.
+func matchGenericAngles(s string, start int) (int, bool) {
+	if start <= 0 || start >= len(s) || s[start] != '<' || !IsIdentChar(s[start-1]) {
+		return -1, false
+	}
+	// Walk back to the start of the identifier immediately preceding `<`.
+	idStart := start - 1
+	for idStart > 0 && IsIdentChar(s[idStart-1]) {
+		idStart--
+	}
+	// Dart generic type names begin with an uppercase letter (or `_` + uppercase).
+	// Lowercase variables (`a<b`) and numeric literals (`0<1`) are comparisons.
+	first := s[idStart]
+	if first == '_' {
+		if idStart+1 >= start || s[idStart+1] < 'A' || s[idStart+1] > 'Z' {
+			return -1, false
+		}
+	} else if first < 'A' || first > 'Z' {
+		return -1, false
+	}
+	if start+1 < len(s) && (s[start+1] == '<' || s[start+1] == '=' || s[start+1] == '>') {
+		return -1, false
+	}
+	depth, parenDepth, braceDepth := 0, 0, 0
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '<':
+			if i+1 < len(s) && (s[i+1] == '<' || s[i+1] == '=' || s[i+1] == '>') {
+				return -1, false
+			}
+			depth++
+		case c == '>':
+			if i+1 < len(s) && s[i+1] == '=' {
+				return -1, false
+			}
+			depth--
+			if depth == 0 {
+				if parenDepth != 0 || braceDepth != 0 {
+					return -1, false
+				}
+				if i+1 < len(s) && (IsIdentChar(s[i+1]) || s[i+1] == '>') {
+					return -1, false
+				}
+				return i, true
+			}
+		case c == '(':
+			parenDepth++
+		case c == ')':
+			parenDepth--
+			if parenDepth < 0 {
+				return -1, false
+			}
+		case c == '{':
+			braceDepth++
+		case c == '}':
+			braceDepth--
+			if braceDepth < 0 {
+				return -1, false
+			}
+		case IsIdentChar(c) || c == ',' || c == ' ' || c == '?' || c == '.':
+			// valid inside Dart generic / record / function type arguments
+		default:
+			return -1, false
+		}
+	}
+	return -1, false
+}
+
+// splitArgList splits an argument list on commas that are not inside a nested bracket,
+// generic type-argument list, or string literal. An empty input yields no parts.
 func splitArgList(s string) []string {
 	if strings.TrimSpace(s) == "" {
 		return nil
@@ -185,6 +258,12 @@ func splitArgList(s string) []string {
 			depth++
 		case ')', ']', '}':
 			depth--
+		case '<':
+			if depth == 0 {
+				if end, ok := matchGenericAngles(s, i); ok {
+					i = end
+				}
+			}
 		case ',':
 			if depth == 0 {
 				parts = append(parts, s[start:i])
@@ -283,6 +362,11 @@ func constantFoldExpr(e Expr) Expr {
 				return l
 			}
 		}
+		if n.Op == "||" {
+			if simplified := simplifyLogicalOr(l, r); simplified != nil {
+				return simplified
+			}
+		}
 		a, aok := intLiteral(l)
 		b, bok := intLiteral(r)
 		if aok && bok {
@@ -312,6 +396,158 @@ func constantFoldExpr(e Expr) Expr {
 	return e
 }
 
+func isNumericConstExpr(e Expr) bool {
+	switch n := e.(type) {
+	case *Paren:
+		return isNumericConstExpr(n.X)
+	case *Unary:
+		if n.Op == "-" {
+			return isNumericConstExpr(n.X)
+		}
+		return false
+	case *Atom:
+		if _, ok := intLiteral(n); ok {
+			return true
+		}
+		if _, err := strconv.ParseFloat(n.Text, 64); err == nil {
+			// Guard against NaN text just in case.
+			return !strings.EqualFold(n.Text, "nan")
+		}
+	}
+	return false
+}
+
+func flattenLogicalOr(e Expr, out *[]Expr) {
+	if b, ok := e.(*Binary); ok && b.Op == "||" {
+		flattenLogicalOr(b.L, out)
+		flattenLogicalOr(b.R, out)
+		return
+	}
+	*out = append(*out, e)
+}
+
+func simplifyLogicalOr(l, r Expr) Expr {
+	var raw []Expr
+	flattenLogicalOr(l, &raw)
+	flattenLogicalOr(r, &raw)
+
+	changed := false
+	seen := make(map[string]bool, len(raw))
+	terms := make([]Expr, 0, len(raw))
+	for _, t := range raw {
+		txt := printExpr(t)
+		if txt == "false" {
+			changed = true
+			continue
+		}
+		if HasSideEffect(txt) {
+			// A side-effecting disjunct may mutate fields/globals read by
+			// earlier pure-looking terms; never deduplicate across it.
+			clear(seen)
+		} else {
+			if seen[txt] {
+				changed = true
+				continue
+			}
+			seen[txt] = true
+		}
+		terms = append(terms, t)
+	}
+	if len(terms) == 0 {
+		return &Atom{Text: "false", P: precSelector}
+	}
+
+	// Fold IEEE-754 x64 `ucomisd; jp; jne` disjunction:
+	//   `a.isNaN || [b.isNaN ||] a < b || a > b`  -->  `a != b`
+	// Sound only when the matched disjuncts are contiguous (never reordering or
+	// short-circuiting across any intervening disjunct) and both operands are pure.
+	nanIdx := make(map[string]int)
+	for i, t := range terms {
+		if a, ok := t.(*Atom); ok && strings.HasSuffix(a.Text, ".isNaN") {
+			base := strings.TrimSuffix(a.Text, ".isNaN")
+			if strings.HasPrefix(base, "(") && strings.HasSuffix(base, ")") {
+				base = base[1 : len(base)-1]
+			}
+			nanIdx[base] = i
+		}
+	}
+	for i := 0; i < len(terms); i++ {
+		lt, ok := terms[i].(*Binary)
+		if !ok || lt.Op != "<" {
+			continue
+		}
+		lTxt, rTxt := printExpr(lt.L), printExpr(lt.R)
+		if HasSideEffect(lTxt) || HasSideEffect(rTxt) {
+			continue
+		}
+		gtIdx := -1
+		for j, t := range terms {
+			if j == i {
+				continue
+			}
+			if gt, ok2 := t.(*Binary); ok2 && gt.Op == ">" && printExpr(gt.L) == lTxt && printExpr(gt.R) == rTxt {
+				gtIdx = j
+				break
+			}
+		}
+		if gtIdx < 0 {
+			continue
+		}
+		lNan, hasLNan := nanIdx[lTxt]
+		rNan, hasRNan := nanIdx[rTxt]
+		lOk := hasLNan || isNumericConstExpr(lt.L)
+		rOk := hasRNan || isNumericConstExpr(lt.R)
+		if !lOk || !rOk || (!hasLNan && !hasRNan) {
+			continue
+		}
+		drop := map[int]bool{i: true, gtIdx: true}
+		first, last := min(i, gtIdx), max(i, gtIdx)
+		if hasLNan {
+			drop[lNan] = true
+			if lNan < first {
+				first = lNan
+			}
+			if lNan > last {
+				last = lNan
+			}
+		}
+		if hasRNan {
+			drop[rNan] = true
+			if rNan < first {
+				first = rNan
+			}
+			if rNan > last {
+				last = rNan
+			}
+		}
+		// Require strict contiguity so no intervening disjunct is reordered.
+		if last-first+1 != len(drop) {
+			continue
+		}
+		neq := &Binary{Op: "!=", L: lt.L, R: lt.R}
+		next := make([]Expr, 0, len(terms)-len(drop)+1)
+		for k, t := range terms {
+			if k == first {
+				next = append(next, neq)
+			} else if !drop[k] {
+				next = append(next, t)
+			}
+		}
+		terms = next
+		changed = true
+		break
+	}
+
+	if !changed {
+		return nil
+	}
+	res := terms[0]
+	for _, t := range terms[1:] {
+		res = &Binary{Op: "||", L: res, R: t}
+	}
+	return res
+}
+
 func foldInt(op string, a, b int64) (int64, bool) {
 	switch op {
 	case "+":
@@ -336,12 +572,29 @@ func foldInt(op string, a, b int64) (int64, bool) {
 			return 0, false
 		}
 		return a >> uint(b), true
+	case ">>>":
+		if b < 0 || b >= 63 {
+			return 0, false
+		}
+		return int64(uint64(a) >> uint(b)), true
 	case "%", "~/":
 		if b == 0 {
 			return 0, false // a runtime error, not a constant
 		}
 		if op == "%" {
-			return a % b, true
+			// Dart's `%` is Euclidean: the result is never negative
+			// (int.operator% in sdk/lib/core/int.dart; the VM's BinarySmiOp/
+			// BinaryInt64Op add |b| back when the remainder is negative). Go's
+			// `%` truncates, so -7 % 3 is -1 in Go and 2 in Dart.
+			r := a % b
+			if r < 0 {
+				if b < 0 {
+					r -= b
+				} else {
+					r += b
+				}
+			}
+			return r, true
 		}
 		return a / b, true
 	}

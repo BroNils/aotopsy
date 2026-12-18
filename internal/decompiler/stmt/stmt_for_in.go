@@ -13,8 +13,17 @@ var (
 	moveNextCondRe = regexp.MustCompile(`^(?:([A-Za-z_]\w*)\.moveNext\(\)(?:\s*==\s*true)?|_?iterator_moveNext\(([A-Za-z_]\w*)\))$`)
 
 	// currentAssignRe matches `final item = it.current;`, `item = it.current;`, `final item = it.getCurrent();`.
-	currentAssignRe = regexp.MustCompile(`^(?:final\s+)?([A-Za-z_]\w*)\s*=\s*(?:([A-Za-z_]\w*)\.current|[A-Za-z_]\w*\.getCurrent\(\)|_?iterator_current\(([A-Za-z_]\w*)\));?$`)
+	currentAssignRe = regexp.MustCompile(`^(?:final\s+)?([A-Za-z_]\w*)\s*=\s*(?:([A-Za-z_]\w*)\.current|([A-Za-z_]\w*)\.getCurrent\(\)|_?iterator_current\(([A-Za-z_]\w*)\));?$`)
 )
+
+func currentAssignIterVar(m []string) string {
+	for _, g := range m[2:] {
+		if g != "" {
+			return g
+		}
+	}
+	return ""
+}
 
 // forInLoopRecoveryStmt rewrites lowered iterator loops into clean `for (final x in iterable)` syntax:
 //
@@ -104,11 +113,8 @@ func ForInLoopRecoveryStmt(stmts []Stmt) ([]Stmt, bool) {
 			if mCurr == nil {
 				continue
 			}
-			currIterVar := mCurr[2]
-			if currIterVar == "" {
-				currIterVar = mCurr[3]
-			}
-			if currIterVar != "" && currIterVar != iterVar {
+			currIterVar := currentAssignIterVar(mCurr)
+			if currIterVar != iterVar {
 				continue
 			}
 

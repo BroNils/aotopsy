@@ -317,7 +317,10 @@ func (l *Line) isTerminator() bool { return IsTerminatorStmt(l.Text) }
 // before one is not necessarily defined at it.
 func (l *Line) isLabel() bool {
 	t := l.Text
-	if t == "default:" || strings.HasPrefix(t, "case ") && strings.HasSuffix(t, ":") {
+	if !strings.HasSuffix(t, ":") && !strings.HasSuffix(t, ":;") {
+		return false
+	}
+	if t == "default:" || (strings.HasPrefix(t, "case ") && strings.HasSuffix(t, ":")) {
 		return true
 	}
 	return LabelDeclRe.MatchString(t)

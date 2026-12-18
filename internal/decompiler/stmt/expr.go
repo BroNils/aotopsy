@@ -322,6 +322,12 @@ func (p *exprParser) parsePrimary() (Expr, bool) {
 			p.i = end + 1
 			continue
 		}
+		if c == '<' && p.i > start {
+			if end, ok := matchGenericAngles(p.s, p.i); ok {
+				p.i = end + 1
+				continue
+			}
+		}
 		if c == '"' || c == '\'' {
 			p.i = skipStringLiteral(p.s, p.i) + 1
 			continue

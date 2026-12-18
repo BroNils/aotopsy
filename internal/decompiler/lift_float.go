@@ -1,149 +1,221 @@
 package decompiler
 
-import "strings"
+import (
+	"math"
+	"strings"
 
-// applyFloat lifts SIMD&FP instructions for both architectures.
-//
-// This replaces two near-identical implementations, one in
-// applyOtherARM64 and one in applyOtherX86, which between them spent
-// ~130 lines saying the same things twice: the same four arithmetic
-// operators, the same flag-setting compare, the same toDouble/toInt
-// conversions, differing only in mnemonic spelling and operand count.
-// The semantics are identical -- `fmul d0, d1, d2` and `mulsd xmm0,
-// xmm1` differ in form, not in meaning -- so the expression building,
-// which is the part worth getting right, is now written once.
-//
-// Consolidating also exposed what neither copy covered: FP MOVES. On the
-// 3.12.2 x64 sample the three most common FP instructions are
-// MOVSD_XMM (11,875), MOVUPS (2,483) and MOVAPS (1,106), and not one of
-// them was lifted. An unlifted instruction leaves its destination
-// register holding nothing, so every later read printed the register
-// name -- which is exactly where the d0/d1/q0/q1 and xmm tokens in the
-// pseudocode came from.
-//
-// Operand-count convention, and why it matters here:
-//
-//	ARM64  three-operand, non-destructive:  fmul d0, d1, d2   -> d0 = d1 * d2
-//	x86_64 two-operand, destructive:        mulsd xmm0, xmm1  -> xmm0 = xmm0 * xmm1
-//
-// Reading the x86 form as if it were the ARM64 form (dst = op0 * op1)
-// would drop the accumulator and state an arithmetic the binary does not
-// perform.
+	"aotopsy/internal/decompiler/ir"
+)
+
+// isFPReg reports whether reg is an ARM64 or x86_64 floating-point/SIMD
+// register, and whether it is a 32-bit single-precision view (`s0..s31`).
+func isFPReg(reg string) (isFP bool, is32 bool) {
+	r := strings.ToLower(strings.TrimSpace(reg))
+	if len(r) < 2 {
+		return false, false
+	}
+	if strings.HasPrefix(r, "xmm") && isAllDigits(r[3:]) {
+		return true, false
+	}
+	switch r[0] {
+	case 's':
+		if isAllDigits(r[1:]) {
+			return true, true
+		}
+	case 'd', 'v', 'q':
+		if isAllDigits(r[1:]) {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+// reinterpretIntConstAsFloat reinterprets a raw 64-bit (or 32-bit) integer
+// constant as an IEEE-754 floating-point constant when loaded or moved into an
+// FP register (e.g. pool immediate `0x400921fb54442d18` -> `3.141592653589793`).
+// Non-constant expressions and already-typed ConstDouble values pass through unchanged.
+func reinterpretIntConstAsFloat(expr ir.Expr, is32 bool) ir.Expr {
+	c, ok := expr.(*ir.Const)
+	if !ok {
+		return expr
+	}
+	var bits uint64
+	switch c.Kind {
+	case ir.ConstInt:
+		bits = uint64(c.IntVal)
+	case ir.ConstUint:
+		bits = c.UintVal
+	default:
+		return expr
+	}
+	var f float64
+	if is32 {
+		f = float64(math.Float32frombits(uint32(bits)))
+	} else {
+		f = math.Float64frombits(bits)
+	}
+	dc := ir.DoubleConst(f)
+	vt := dc.ValType
+	vt.HasPoolIndex = c.ValType.HasPoolIndex
+	vt.PoolIndex = c.ValType.PoolIndex
+	return dc.WithType(vt)
+}
+
+// isTHRFieldNamed reports whether expr is `THR.<name>`, `*(THR.<name>)`, or
+// `THR.<name>.f0` (used to detect `THR.double_nan_address`,
+// `THR.double_negate_address`, and `THR.double_abs_address`).
+func isTHRFieldNamed(e ir.Expr, fieldName string) bool {
+	for e != nil {
+		switch n := e.(type) {
+		case *ir.Field:
+			if n.Name == fieldName {
+				if v, ok := n.Base.(*ir.Var); ok && v.Name == "THR" {
+					return true
+				}
+			}
+			if n.Offset == 0 && n.Name == "" {
+				e = n.Base
+				continue
+			}
+			return false
+		case *ir.Deref:
+			e = n.Addr
+			continue
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// applyFloat lifts SIMD&FP instructions for both ARM64 and x86_64 into typed
+// ir.Expr nodes.
 func applyFloat(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line string, hasLine, handled bool) {
+	dblVT := ir.ValType{Repr: ir.ReprDouble, NonNull: true}
+	intVT := ir.ValType{Repr: ir.ReprInt64, NonNull: true}
+
 	if op, ok := floatBinOp(mnemonic); ok {
 		switch {
 		case isARM64FloatMnemonic(mnemonic) && len(ops) >= 3:
 			dst := strings.ToLower(ops[0])
-			s.setReg(dst, "("+operandExpr(fir, s, ops[1])+" "+op+" "+operandExpr(fir, s, ops[2])+")")
+			s.setReg(dst, ir.Simplify(&ir.Binary{Op: op, L: operandExpr(fir, s, ops[1]), R: operandExpr(fir, s, ops[2]), ValType: dblVT}))
 			return "", false, true
 		case len(ops) >= 2:
 			dst := strings.ToLower(ops[0])
-			s.setReg(dst, "("+s.lookupReg(dst)+" "+op+" "+operandExpr(fir, s, ops[1])+")")
+			dstExpr := s.lookupRegExpr(dst)
+			rhs := operandExpr(fir, s, ops[1])
+			if mnemonic == "andps" || mnemonic == "andpd" || mnemonic == "pand" {
+				if isTHRFieldNamed(rhs, "double_abs_address") {
+					s.setReg(dst, &ir.Unary{Op: ir.UnAbs, X: dstExpr, ValType: dblVT})
+					return "", false, true
+				}
+				if isTHRFieldNamed(dstExpr, "double_abs_address") {
+					s.setReg(dst, &ir.Unary{Op: ir.UnAbs, X: rhs, ValType: dblVT})
+					return "", false, true
+				}
+			}
+			s.setReg(dst, ir.Simplify(&ir.Binary{Op: op, L: dstExpr, R: rhs, ValType: dblVT}))
 			return "", false, true
 		}
 		return "", false, true
 	}
 
 	switch mnemonic {
-	// --- moves -------------------------------------------------------
-	//
-	// fmov also transfers between a GPR and an FP register in both
-	// directions, and takes an immediate form (`fmov d1, #2.0`). All of
-	// them are a plain value copy at this level; operandExpr already
-	// renders an immediate as a literal and a register as its tracked
-	// value.
-	// Mnemonic spellings are x86asm's, verified against its tables.go and
-	// against the corpus: the SSE double move is MOVSD_XMM (bare MOVSD is
-	// the string instruction and is deliberately NOT matched here), while
-	// the single-precision move is plain MOVSS, which has no string-
-	// instruction namesake to disambiguate against.
 	case "fmov", "movsd_xmm", "movss", "movapd", "movaps", "movupd", "movups", "movq", "movd":
 		if len(ops) >= 2 {
-			// x86 uses the same mnemonic for stores to memory, exactly as
-			// the integer `mov` case does; route those through applyStore
-			// rather than inventing a register named "[rbp-0x30]".
 			if strings.HasPrefix(strings.TrimSpace(ops[0]), "[") {
-				l, h := applyStore(fir, s, ops[0], ops[1])
+				l, h := applyStore(fir, s, ops[0], ops[1], 0)
 				return l, h, true
 			}
-			s.setReg(strings.ToLower(ops[0]), operandExpr(fir, s, ops[1]))
+			dst := strings.ToLower(ops[0])
+			val := operandExpr(fir, s, ops[1])
+			if fp, fp32 := isFPReg(dst); fp {
+				val = reinterpretIntConstAsFloat(val, fp32 || mnemonic == "movss" || mnemonic == "movd")
+			}
+			s.setReg(dst, val)
 		}
 		return "", false, true
 
-	// --- unary -------------------------------------------------------
+	case "xorps", "xorpd", "pxor":
+		if len(ops) >= 2 {
+			dst := strings.ToLower(ops[0])
+			dstExpr := s.lookupRegExpr(dst)
+			if canonReg(dst) == canonReg(ops[1]) {
+				s.setReg(dst, ir.DoubleConst(0.0))
+			} else if rhs := operandExpr(fir, s, ops[1]); isTHRFieldNamed(rhs, "double_negate_address") {
+				s.setReg(dst, &ir.Unary{Op: ir.UnNeg, X: dstExpr, ValType: dblVT})
+			} else if isTHRFieldNamed(dstExpr, "double_negate_address") {
+				s.setReg(dst, &ir.Unary{Op: ir.UnNeg, X: rhs, ValType: dblVT})
+			} else {
+				s.clobberReg(dst)
+			}
+		}
+		return "", false, true
+
 	case "fneg":
 		if len(ops) >= 2 {
-			s.setReg(strings.ToLower(ops[0]), "-("+operandExpr(fir, s, ops[1])+")")
+			s.setReg(strings.ToLower(ops[0]), &ir.Unary{Op: ir.UnNeg, X: operandExpr(fir, s, ops[1]), ValType: dblVT})
 		}
 		return "", false, true
 	case "fsqrt", "sqrtsd", "sqrtss":
 		if len(ops) >= 2 {
-			s.setReg(strings.ToLower(ops[0]), "sqrt("+operandExpr(fir, s, ops[1])+")")
+			s.setReg(strings.ToLower(ops[0]), &ir.Unary{Op: ir.UnSqrt, X: operandExpr(fir, s, ops[1]), ValType: dblVT})
 		}
 		return "", false, true
 	case "fabs":
-		// `.abs()`, not the `abs(x)` the ARM64 copy emitted: abs() is not
-		// a Dart function, so that line did not name anything real.
 		if len(ops) >= 2 {
-			s.setReg(strings.ToLower(ops[0]), "("+operandExpr(fir, s, ops[1])+").abs()")
+			s.setReg(strings.ToLower(ops[0]), &ir.Unary{Op: ir.UnAbs, X: operandExpr(fir, s, ops[1]), ValType: dblVT})
 		}
 		return "", false, true
 
-	// --- min/max -----------------------------------------------------
-	case "fmax", "fmin", "maxsd", "minsd", "maxss", "minss":
-		fn := "max"
+	case "fmax", "fmin", "fmaxnm", "fminnm", "maxsd", "minsd", "maxss", "minss", "maxps", "minps", "maxpd", "minpd":
+		op := ir.BinMax
 		if strings.Contains(mnemonic, "min") {
-			fn = "min"
+			op = ir.BinMin
 		}
 		switch {
 		case len(ops) >= 3:
-			s.setReg(strings.ToLower(ops[0]), fn+"("+operandExpr(fir, s, ops[1])+", "+operandExpr(fir, s, ops[2])+")")
+			s.setReg(strings.ToLower(ops[0]), &ir.Binary{Op: op, L: operandExpr(fir, s, ops[1]), R: operandExpr(fir, s, ops[2]), ValType: dblVT})
 		case len(ops) >= 2:
 			dst := strings.ToLower(ops[0])
-			s.setReg(dst, fn+"("+s.lookupReg(dst)+", "+operandExpr(fir, s, ops[1])+")")
+			s.setReg(dst, &ir.Binary{Op: op, L: s.lookupRegExpr(dst), R: operandExpr(fir, s, ops[1]), ValType: dblVT})
 		}
 		return "", false, true
 
-	// --- comparison --------------------------------------------------
-	//
-	// These set the flags a following B.cc / Jcc reads, so they feed
-	// LastCmp exactly like the integer cmp case in lift.go. Without this
-	// an FP comparison produced `if (/* cond */)` -- the placeholder seen
-	// throughout x86_64 pseudocode for Rect/Offset geometry code.
 	case "fcmp", "fcmpe", "comisd", "comiss", "ucomisd", "ucomiss":
+		kind := ir.CmpFloatX64
+		if strings.HasPrefix(mnemonic, "fcmp") {
+			kind = ir.CmpFloatA64
+		}
 		if len(ops) >= 2 {
-			s.LastCmp = [2]string{operandExpr(fir, s, ops[0]), operandExpr(fir, s, ops[1])}
-			s.HasCmp = true
+			rhs := operandExpr(fir, s, ops[1])
+			if v, ok := parseImm(strings.TrimSpace(ops[1])); ok && v == 0 {
+				rhs = ir.DoubleConst(0.0)
+			} else if strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ops[1]), "#")) == "0.0" {
+				rhs = ir.DoubleConst(0.0)
+			}
+			s.setCmp(operandExpr(fir, s, ops[0]), rhs, true, 0, kind)
 		} else if len(ops) == 1 {
-			// ARM64 `fcmp d0, #0.0` renders with the zero folded away.
-			s.LastCmp = [2]string{operandExpr(fir, s, ops[0]), "0.0"}
-			s.HasCmp = true
+			s.setCmp(operandExpr(fir, s, ops[0]), ir.DoubleConst(0.0), true, 0, kind)
 		}
 		return "", false, true
 
-	// --- conversions -------------------------------------------------
-	//
-	// Named rather than silently dropped: `cvttsd2si` truncates toward
-	// zero and `scvtf` reinterprets a signed integer as a double, and an
-	// analyst reading a rounding bug needs to see which one ran.
 	case "scvtf", "ucvtf", "cvtsi2sd", "cvtsi2ss":
 		if len(ops) >= 2 {
-			s.setReg(strings.ToLower(ops[0]), "("+operandExpr(fir, s, ops[1])+").toDouble()")
+			s.setReg(strings.ToLower(ops[0]), &ir.Unary{Op: ir.UnToDouble, X: operandExpr(fir, s, ops[1]), ValType: dblVT})
 		}
 		return "", false, true
 	case "fcvtzs", "fcvtzu", "cvttsd2si", "cvttss2si":
 		if len(ops) >= 2 {
-			s.setReg(strings.ToLower(ops[0]), "("+operandExpr(fir, s, ops[1])+").toInt()")
+			s.setReg(strings.ToLower(ops[0]), &ir.Unary{Op: ir.UnToInt, X: operandExpr(fir, s, ops[1]), ValType: intVT})
 		}
 		return "", false, true
 	case "cvtsd2si", "cvtss2si", "frinti", "frintn":
 		if len(ops) >= 2 {
-			s.setReg(strings.ToLower(ops[0]), "("+operandExpr(fir, s, ops[1])+").round()")
+			s.setReg(strings.ToLower(ops[0]), &ir.Unary{Op: ir.UnRound, X: operandExpr(fir, s, ops[1]), ValType: intVT})
 		}
 		return "", false, true
 	case "fcvt", "cvtsd2ss", "cvtss2sd":
-		// A width change between float formats; the VALUE is unchanged, so
-		// carrying it through is more useful than naming the conversion.
 		if len(ops) >= 2 {
 			s.setReg(strings.ToLower(ops[0]), operandExpr(fir, s, ops[1]))
 		}
@@ -152,23 +224,24 @@ func applyFloat(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line 
 	return "", false, false
 }
 
-// floatBinOp maps an FP arithmetic mnemonic to its Dart operator.
-func floatBinOp(mnemonic string) (string, bool) {
+func floatBinOp(mnemonic string) (ir.BinOp, bool) {
 	switch mnemonic {
-	case "fadd", "addsd", "addss":
-		return "+", true
-	case "fsub", "subsd", "subss":
-		return "-", true
-	case "fmul", "mulsd", "mulss":
-		return "*", true
-	case "fdiv", "divsd", "divss":
-		return "/", true
+	case "fadd", "addsd", "addss", "addps", "addpd", "paddd":
+		return ir.BinAdd, true
+	case "fsub", "subsd", "subss", "subps", "subpd", "psubd":
+		return ir.BinSub, true
+	case "fmul", "mulsd", "mulss", "mulps", "mulpd":
+		return ir.BinMul, true
+	case "fdiv", "divsd", "divss", "divps", "divpd":
+		return ir.BinDiv, true
+	case "andps", "andpd", "pand":
+		return ir.BinBitAnd, true
+	case "orps", "orpd", "por":
+		return ir.BinBitOr, true
 	}
-	return "", false
+	return 0, false
 }
 
-// isARM64FloatMnemonic reports whether the mnemonic uses ARM64's
-// three-operand non-destructive form.
 func isARM64FloatMnemonic(mnemonic string) bool {
 	switch mnemonic {
 	case "fadd", "fsub", "fmul", "fdiv":

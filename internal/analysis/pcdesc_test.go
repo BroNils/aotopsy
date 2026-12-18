@@ -1,9 +1,11 @@
 package analysis
 
 import (
+	"strings"
 	"testing"
 
 	"aotopsy/internal/cluster"
+	"aotopsy/internal/decompiler"
 )
 
 // TestPcDescriptorsDecodedFromBinary checks that PcDescriptors payloads are
@@ -93,7 +95,7 @@ func TestTryRegionsForKnownTryCatchFunctions(t *testing.T) {
 	libPath := sampleARM64(t)
 	res := clusterOnly(t, libPath)
 	if len(res.PcDescriptors) == 0 {
-		t.Skip("no PcDescriptors decoded")
+		t.Fatal("canonical compare_sample produced no PcDescriptors")
 	}
 
 	strByRef := map[int]string{}
@@ -176,7 +178,7 @@ func TestTryRegionsForKnownTryCatchFunctions(t *testing.T) {
 		}
 	}
 	if found == 0 {
-		t.Skip("none of the try/catch fixtures are in this sample")
+		t.Fatal("none of the canonical try/catch fixtures were recovered from compare_sample")
 	}
 }
 
@@ -217,16 +219,16 @@ func TestExpandOuterTryRegions_NestedTryCatch(t *testing.T) {
 		}
 	}
 	if fnRef < 0 {
-		t.Skip("nestedTryCatch not in this sample (stale binary? see AGENTS.md)")
+		t.Fatal("nestedTryCatch not found in canonical compare_sample corpus binary")
 	}
 	code, ok := codeByOwner[fnRef]
 	if !ok {
-		t.Skip("no Code for nestedTryCatch")
+		t.Fatal("canonical nestedTryCatch fixture has no Code object")
 	}
 	pd, ok1 := pdByRef[code.PcDescriptorsRef]
 	eh, ok2 := ehByRef[code.ExceptionHandlersRef]
 	if !ok1 || !ok2 {
-		t.Skip("nestedTryCatch has no PcDescriptors/ExceptionHandlers")
+		t.Fatal("canonical nestedTryCatch fixture has no PcDescriptors/ExceptionHandlers")
 	}
 	if len(eh.Handlers) != 2 {
 		t.Fatalf("nestedTryCatch has %d handlers, want 2 (source nests two trys)", len(eh.Handlers))
@@ -348,5 +350,63 @@ func TestExpandOuterTryRegionsCorpusEffect(t *testing.T) {
 
 	if nestedHandlers == 0 {
 		t.Skip("no nested handlers in this snapshot; expansion has nothing to do")
+	}
+}
+
+// TestTryCatchDecompileF018 verifies end-to-end F-018 recovery on real corpus
+// binaries: tryCatchWithType must wrap int.parse() in try { ... }, emit typed
+// `on FormatException` and `on IntegerDivisionByZeroException` plus bare
+// `catch (e)` clauses with their real return bodies, and leave 0 orphan blocks.
+func TestTryCatchDecompileF018(t *testing.T) {
+	for _, name := range []string{"dart-3.9.2-arm64.so", "dart-3.9.2-x64.so"} {
+		path := corpusSample(t, name)
+		t.Run(name, func(t *testing.T) {
+			ctx, err := LoadContext(path)
+			if err != nil {
+				t.Fatalf("LoadContext: %v", err)
+			}
+			defer func() { _ = ctx.Close() }()
+
+			var art decompiler.Artifact
+			found := false
+			for _, r := range ctx.Ranges {
+				if r.Size == 0 || r.RefID < 0 {
+					continue
+				}
+				va, ok := ctx.Image().FuncVA(r)
+				if !ok || !strings.Contains(ctx.SymbolNames[va], "tryCatchWithType") {
+					continue
+				}
+				fir, err := ctx.FuncIRFor(r)
+				if err != nil {
+					t.Fatalf("FuncIRFor(tryCatchWithType): %v", err)
+				}
+				art = decompiler.EmitPseudocode(fir,
+					func(va uint64) (string, bool) { s, ok := ctx.SymbolNames[va]; return s, ok && s != "" },
+					func(i int) (string, bool) { s, ok := ctx.PoolDisplay[i]; return s, ok })
+				found = true
+				break
+			}
+			if !found {
+				t.Fatalf("tryCatchWithType not found in %s", name)
+			}
+			for _, want := range []string{
+				"try {",
+				"int.parse(",
+				"} on FormatException catch (e) {",
+				"return -2;",
+				"} on IntegerDivisionByZeroException catch (e) {",
+				"return -3;",
+				"} catch (e) {",
+				"return -4;",
+			} {
+				if !strings.Contains(art.Source, want) {
+					t.Errorf("missing %q in:\n%s", want, art.Source)
+				}
+			}
+			if art.Stats.OrphanBlocks != 0 {
+				t.Errorf("expected 0 orphan blocks, got %d:\n%s", art.Stats.OrphanBlocks, art.Source)
+			}
+		})
 	}
 }

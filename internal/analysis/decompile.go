@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"aotopsy/internal/cluster"
@@ -15,7 +16,9 @@ type DecompileNativeDeps struct {
 	Ctx                  *AnalysisContext
 	Libapp               string
 	IsARM64              bool
+	MaxSteps             int
 	SymbolNames          map[uint64]string
+	SymbolAliases        map[uint64][]string
 	SymbolSizes          map[uint64]uint32
 	PoolDisplay          map[int]string
 	BuildFuncIR          func(cluster.CodeRange) (*decompiler.FuncIR, error)
@@ -38,7 +41,7 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		return nil, err
 	}
 
-	ctx.BuildArgRegMasks()
+	ctx.BuildCallSiteEvidence()
 
 	info := ctx.Info
 	result := ctx.Result
@@ -47,10 +50,11 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 	codeVA := ctx.CodeVA
 	pl := ctx.Pool
 	symbolNames := ctx.SymbolNames
+	symbolAliases := ctx.SymbolAliases
 	symbolSizes := ctx.SymbolSizes
 
 	symbolLookup := func(va uint64) (string, bool) {
-		if n, ok := symbolNames[va]; ok && n != "" {
+		if n, ok := ctx.SymbolLookup(va); ok && n != "" {
 			return n, true
 		}
 		return "", false
@@ -83,8 +87,30 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		poolByIndex[pe.Index] = pe
 	}
 
-	decompileRangeWithIR := func(r cluster.CodeRange) (*decompiler.FuncIR, decompiler.Artifact, error) {
+	deps := &DecompileNativeDeps{
+		Ctx:           ctx,
+		Libapp:        libapp,
+		IsARM64:       ctx.IsARM64,
+		SymbolNames:   symbolNames,
+		SymbolAliases: symbolAliases,
+		SymbolSizes:   symbolSizes,
+		PoolDisplay:   ctx.PoolDisplay,
+		SymbolLookup:  symbolLookup,
+		PoolLookup:    poolLookup,
+	}
+	deps.BuildFuncIR = func(r cluster.CodeRange) (*decompiler.FuncIR, error) {
 		fir, err := buildFuncIR(r)
+		if err != nil {
+			return nil, err
+		}
+		if deps.MaxSteps > 0 {
+			fir.MaxSteps = deps.MaxSteps
+		}
+		return fir, nil
+	}
+
+	decompileRangeWithIR := func(r cluster.CodeRange) (*decompiler.FuncIR, decompiler.Artifact, error) {
+		fir, err := deps.BuildFuncIR(r)
 		if err != nil {
 			return nil, decompiler.Artifact{}, err
 		}
@@ -95,13 +121,18 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		}
 		return fir, artifact, nil
 	}
+	deps.DecompileRangeWithIR = decompileRangeWithIR
 
 	// Library classification for --from-main.
 	ct := info.Version.CIDs
-	byCodeIndex := naming.CodeIndexToFunc(result, ct, info.Version.CodeIndexOneBased)
+	firstEntryWithCode := -1
+	if ctx.InstrTable != nil {
+		firstEntryWithCode = int(ctx.InstrTable.FirstEntryWithCode)
+	}
+	byCodeIndex := naming.CodeIndexToFunc(result, ct, info.Version.CodeIndexOneBased, firstEntryWithCode)
 	codeOwnerFunc := make(map[int]int, len(result.Codes))
 	for _, ce := range result.Codes {
-		if owner, ok := naming.ResolveCodeOwner(ce, pl.RefToNamed, byCodeIndex); ok {
+		if owner, ok := naming.ResolveCodeOwner(ce, pl.RefToNamed, byCodeIndex, ct); ok {
 			codeOwnerFunc[ce.RefID] = owner.RefID
 		}
 	}
@@ -110,14 +141,7 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		if !ok || classInfo.LibraryRefID < 0 {
 			return ""
 		}
-		libObj, ok := pl.RefToNamed[classInfo.LibraryRefID]
-		if !ok {
-			return ""
-		}
-		if url := pl.ResolveName(libObj); url != "" {
-			return url
-		}
-		return pl.ResolveVMName(libObj)
+		return pl.ResolveObjectName(classInfo.LibraryRefID)
 	}
 	libraryURLForCodeRef := func(codeRef int) string {
 		funcRef, ok := codeOwnerFunc[codeRef]
@@ -175,34 +199,61 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		return classRef
 	}
 
-	return &DecompileNativeDeps{
-		Ctx:                       ctx,
-		Libapp:                    libapp,
-		IsARM64:                   ctx.IsARM64,
-		SymbolNames:               symbolNames,
-		SymbolSizes:               symbolSizes,
-		PoolDisplay:               ctx.PoolDisplay,
-		BuildFuncIR:               buildFuncIR,
-		SymbolLookup:              symbolLookup,
-		PoolLookup:                poolLookup,
-		DecompileRangeWithIR:      decompileRangeWithIR,
-		LibraryURLForCodeRef:      libraryURLForCodeRef,
-		LibraryURLForClassRef:     libraryURLForClassRef,
-		IsFrameworkLibraryURL:     IsFrameworkLibraryURL,
-		FunctionsByOwnerClassRef:  functionsByOwnerClassRef,
-		ClassRefTouchedByPoolLoad: classRefTouchedByPoolLoad,
-	}, nil
+	deps.LibraryURLForCodeRef = libraryURLForCodeRef
+	deps.LibraryURLForClassRef = libraryURLForClassRef
+	deps.IsFrameworkLibraryURL = IsFrameworkLibraryURL
+	deps.FunctionsByOwnerClassRef = functionsByOwnerClassRef
+	deps.ClassRefTouchedByPoolLoad = classRefTouchedByPoolLoad
+	return deps, nil
 }
 
-// FindFunctionsByName searches symbolNames for entries containing substr,
-// printing VA + name + size for each match.
-func FindFunctionsByName(symbolNames map[uint64]string, symbolSizes map[uint64]uint32, substr string) int {
-	hits := 0
+// FindFunctionsByName searches symbolNames and deduplicated symbolAliases for
+// entries containing substr, printing VA + size + canonical name (plus any
+// deduplicated aliases) in ascending VA order for each match.
+func FindFunctionsByName(symbolNames map[uint64]string, symbolAliases map[uint64][]string, symbolSizes map[uint64]uint32, substr string) int {
+	var matchedVAs []uint64
 	for va, name := range symbolNames {
-		if strings.Contains(name, substr) {
-			fmt.Printf("0x%x  size=%d  %s\n", va, symbolSizes[va], name)
-			hits++
+		if strings.Contains(name, substr) || anyAliasContains(symbolAliases[va], substr) {
+			matchedVAs = append(matchedVAs, va)
 		}
 	}
-	return hits
+	sort.Slice(matchedVAs, func(i, j int) bool { return matchedVAs[i] < matchedVAs[j] })
+	for _, va := range matchedVAs {
+		aliases := symbolAliases[va]
+		if len(aliases) == 0 {
+			fmt.Printf("0x%x  size=%d  %s\n", va, symbolSizes[va], symbolNames[va])
+			continue
+		}
+		fmt.Printf("0x%x  size=%d  %s  (also: %s)\n", va, symbolSizes[va], symbolNames[va], formatFindAliases(aliases, substr))
+	}
+	return len(matchedVAs)
+}
+
+func anyAliasContains(aliases []string, substr string) bool {
+	for _, a := range aliases {
+		if strings.Contains(a, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// formatFindAliases places aliases matching substr first and caps long
+// deduplication groups cleanly so the searched name is always visible.
+func formatFindAliases(aliases []string, substr string) string {
+	const maxShow = 8
+	ordered := make([]string, 0, len(aliases))
+	var rest []string
+	for _, a := range aliases {
+		if substr != "" && strings.Contains(a, substr) {
+			ordered = append(ordered, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	ordered = append(ordered, rest...)
+	if len(ordered) <= maxShow {
+		return strings.Join(ordered, ", ")
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(ordered[:maxShow], ", "), len(ordered)-maxShow)
 }

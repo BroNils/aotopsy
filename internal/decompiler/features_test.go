@@ -31,20 +31,21 @@ func featureFuncIR(name string, instrs []Instr) *FuncIR {
 	return fir
 }
 
-// TestFeatureFFICallIsNamed covers the FFI native-call shape.
+// TestFeatureNativeTransitionCallIsNamed covers the generated-to-native
+// transition shape.
 //
-// Dart AOT's TransitionGeneratedToNative stores the call target into
-// Thread::vm_tag_ before dispatching it, and no other calling convention
-// writes the target into Thread state that way -- so a BLR through a register
-// last stored to vm_tag is a confirmed FFI leaf call, not a guess. The emitter
-// must name it rather than fall back to dynamicCall on a raw register.
+// Dart AOT's TransitionGeneratedToNative stores the destination into
+// Thread::vm_tag_ before dispatching it. That proves a native transition, but
+// not direction: NativeReturn in a callback also uses it when returning from
+// Dart to native. The emitter must preserve the structural fact without
+// claiming an outbound application FFI call.
 //
 // The vm_tag offset is deliberately NOT hardcoded here: it is looked up
 // through fir.ThreadFieldNames, the same SDK-derived table
 // (runtime_offsets_extracted.h) the real pipeline supplies. An earlier version
 // fired on ANY Thread store and mislabelled 43528 write-barrier and
 // stack-overflow stores as FFI calls, which is why the table lookup exists.
-func TestFeatureFFICallIsNamed(t *testing.T) {
+func TestFeatureNativeTransitionCallIsNamed(t *testing.T) {
 	const vmTagOff = 0x1a0
 	fir := featureFuncIR("ffi_caller", []Instr{
 		{Addr: 0x1000, Op: OpOther, Src: "ldr x1, [x27, #0x100]"},
@@ -55,9 +56,9 @@ func TestFeatureFFICallIsNamed(t *testing.T) {
 	fir.ThreadFieldNames = map[int64]string{vmTagOff: "vm_tag"}
 
 	art := EmitPseudocode(fir, nil, nil)
-	if !strings.Contains(art.Source, FFICallMarker) {
+	if !strings.Contains(art.Source, nativeTransitionCallMarker) {
 		t.Errorf("a BLR through a register stored to Thread.vm_tag must emit %q, got:\n%s",
-			FFICallMarker, art.Source)
+			nativeTransitionCallMarker, art.Source)
 	}
 	// The store itself is bookkeeping, not application logic, so it must be
 	// suppressed rather than emitted as an assignment. (The emitter does name
@@ -84,7 +85,7 @@ func TestFeatureNonVMTagThreadStoreIsNotFFI(t *testing.T) {
 	}
 
 	art := EmitPseudocode(fir, nil, nil)
-	if strings.Contains(art.Source, FFICallMarker) {
+	if strings.Contains(art.Source, nativeTransitionCallMarker) {
 		t.Errorf("a store to write_barrier_mask must not make the next BLR an FFI call:\n%s",
 			art.Source)
 	}
@@ -97,8 +98,8 @@ func TestFeatureFieldNamesResolve(t *testing.T) {
 	fir := featureFuncIR("field_reader", []Instr{
 		// Access disp is the TAGGED-pointer offset (field byte offset 0x10
 		// minus kHeapObjectTag=1 = 0xf); the resolver is keyed by the real
-		// field offset 0x10.
-		{Addr: 0x1000, Op: OpOther, Src: "ldr x2, [x0, #0xf]"},
+		// field offset 0x10. Receiver arrives in ARM64 ArgRegs[0] (x1).
+		{Addr: 0x1000, Op: OpOther, Src: "ldr x2, [x1, #0xf]"},
 		// The load lands in x2, which nothing reads; move it into the
 		// return register so the expression actually reaches the output.
 		{Addr: 0x1004, Op: OpOther, Src: "mov x0, x2"},
@@ -115,6 +116,28 @@ func TestFeatureFieldNamesResolve(t *testing.T) {
 	art := EmitPseudocode(fir, nil, nil)
 	if !strings.Contains(art.Source, "itemCount") {
 		t.Errorf("a field load must render with its resolved name, got:\n%s", art.Source)
+	}
+}
+
+func TestFeatureFieldNamesDoNotPolluteUntypedRegister(t *testing.T) {
+	fir := featureFuncIR("other_arg_reader", []Instr{
+		// x3 is arg2, NOT the receiver (x1). Its class is unknown so it must
+		// NOT inherit fir.ReceiverClassID (77) and fabricate `.itemCount`.
+		{Addr: 0x1000, Op: OpOther, Src: "ldr x2, [x3, #0xf]"},
+		{Addr: 0x1004, Op: OpOther, Src: "mov x0, x2"},
+		{Addr: 0x1008, Op: OpReturn, Src: "ret"},
+	})
+	fir.ReceiverClassID = 77
+	fir.FieldNameResolver = func(classID int, byteOffset int64) string {
+		if classID == 77 && byteOffset == 0x10 {
+			return "itemCount"
+		}
+		return ""
+	}
+
+	art := EmitPseudocode(fir, nil, nil)
+	if strings.Contains(art.Source, "itemCount") {
+		t.Errorf("untyped register x3 inherited ReceiverClassID field name:\n%s", art.Source)
 	}
 }
 
@@ -145,5 +168,22 @@ func TestFeatureFieldNamesSkipThreadPoolAndStack(t *testing.T) {
 					tc.name, art.Source)
 			}
 		})
+	}
+}
+
+func TestFutureDelayedCallDoesNotImplyAsyncFunction(t *testing.T) {
+	fir := featureFuncIR("schedulesSomething", []Instr{
+		{Addr: 0x1000, Op: OpCall, Target: "0x2000"},
+		{Addr: 0x1004, Op: OpReturn, Src: "ret"},
+	})
+	art := EmitPseudocode(fir, func(va uint64) (string, bool) {
+		if va == 0x2000 {
+			return "Future.delayed", true
+		}
+		return "", false
+	}, nil)
+	first := strings.SplitN(art.Source, "\n", 2)[0]
+	if strings.Contains(first, " async") {
+		t.Fatalf("ordinary Future.delayed use falsely marked function async: %q", first)
 	}
 }

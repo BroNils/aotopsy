@@ -20,10 +20,7 @@ func ClassNameByCID(cid int32, result *cluster.Result, pl *naming.PoolLookups, c
 		}
 		ci := result.Classes[i]
 		if no, ok := pl.RefToNamed[ci.RefID]; ok {
-			if s := pl.ResolveName(no); s != "" {
-				return s
-			}
-			if s := pl.ResolveVMName(no); s != "" {
+			if s := pl.ResolveIsolateName(no); s != "" {
 				return s
 			}
 		}
@@ -73,7 +70,7 @@ func FindFieldsOfInstanceCID(targetCID int, result *cluster.Result, pl *naming.P
 		count++
 		name := ""
 		if no, ok := pl.RefToNamed[f.RefID]; ok {
-			name = pl.ResolveName(no)
+			name = pl.ResolveIsolateName(no)
 		}
 		fmt.Printf("  field ref=%d name=%q hostOffset=0x%x kindBits=0x%x initializerRefID=%d\n",
 			f.RefID, name, f.HostOffset, f.KindBits, f.InitializerRefID)
@@ -140,10 +137,7 @@ func ListToplevelFunctions(result *cluster.Result, pl *naming.PoolLookups, ct *s
 			}
 		}
 		if classObj, ok := pl.RefToNamed[effectiveClass]; ok {
-			ownerName = pl.ResolveName(classObj)
-			if ownerName == "" {
-				ownerName = pl.ResolveVMName(classObj)
-			}
+			ownerName = pl.ResolveIsolateName(classObj)
 		}
 		if ownerName != "::" {
 			continue
@@ -155,7 +149,7 @@ func ListToplevelFunctions(result *cluster.Result, pl *naming.PoolLookups, ct *s
 			paramFixed, paramOptional = ft.NumFixed, ft.NumOptional
 			paramTypes = typeParams.ParamTypeNames(*ft)
 		}
-		name := pl.ResolveName(&no)
+		name := pl.ResolveIsolateName(&no)
 		if paramTypes != nil {
 			fmt.Printf("toplevel-fn ref=%d name=%q codeIndex=%d paramFixed=%d paramOptional=%d paramTypes=%v\n",
 				no.RefID, name, no.CodeIndex, paramFixed, paramOptional, paramTypes)
@@ -183,7 +177,7 @@ func FindSiblingsByOwner(classRef int, result *cluster.Result, pl *naming.PoolLo
 			continue
 		}
 		count++
-		name := pl.ResolveName(&no)
+		name := pl.ResolveIsolateName(&no)
 		kind := "Field"
 		if no.CID == ct.Function {
 			kind = "Function"
@@ -196,7 +190,7 @@ func FindSiblingsByOwner(classRef int, result *cluster.Result, pl *naming.PoolLo
 // FindOwnerViaCodeIndex looks up the CodeEntry for codeRef, then searches
 // all Function NamedObjects for one whose CodeIndex matches the code's
 // ClusterIndex — bypasses Code.OwnerRef entirely.
-func FindOwnerViaCodeIndex(codeRef int, result *cluster.Result, pl *naming.PoolLookups, ct *snapshot.CIDTable, walk bool, codeIndexOneBased bool) error {
+func FindOwnerViaCodeIndex(codeRef int, result *cluster.Result, pl *naming.PoolLookups, ct *snapshot.CIDTable, walk bool, codeIndexOneBased bool, firstEntryWithCode int) error {
 	var target *cluster.CodeEntry
 	for i := range result.Codes {
 		if result.Codes[i].RefID == codeRef {
@@ -209,36 +203,43 @@ func FindOwnerViaCodeIndex(codeRef int, result *cluster.Result, pl *naming.PoolL
 	}
 	fmt.Printf("code ref %d: ClusterIndex=%d (buggy OwnerRef=%d)\n", codeRef, target.ClusterIndex, target.OwnerRef)
 
+	// SDK @3.9.2 runtime/vm/app_snapshot.cc:1861-1870:
+	// CodeIndexToClusterIndex(code_index) = code_index - 1 - first_entry_with_code.
+	codeIndexOffset := 0
+	if codeIndexOneBased {
+		codeIndexOffset = 1
+		if firstEntryWithCode > 0 {
+			codeIndexOffset += firstEntryWithCode
+		}
+	}
+
 	var matches []cluster.NamedObject
 	for _, no := range result.Named {
 		if no.CID != ct.Function {
 			continue
 		}
-		clusterIdx := no.CodeIndex
-		if codeIndexOneBased {
-			clusterIdx = no.CodeIndex - 1
-		}
+		clusterIdx := no.CodeIndex - codeIndexOffset
 		if clusterIdx == target.ClusterIndex {
 			matches = append(matches, no)
 		}
 	}
-	fmt.Printf("Function(s) with CodeIndex==%d: %d match(es)\n", target.ClusterIndex, len(matches))
+	fmt.Printf("Function(s) with CodeIndex==%d (offset=%d): %d match(es)\n", target.ClusterIndex, codeIndexOffset, len(matches))
 	if len(matches) == 0 {
 		const window = 5
-		fmt.Printf("no exact match; scanning CodeIndex in [%d, %d]:\n", target.ClusterIndex-window, target.ClusterIndex+window)
+		fmt.Printf("no exact match; scanning ClusterIndex in [%d, %d]:\n", target.ClusterIndex-window, target.ClusterIndex+window)
 		for _, no := range result.Named {
 			if no.CID != ct.Function {
 				continue
 			}
-			d := no.CodeIndex - target.ClusterIndex
+			d := (no.CodeIndex - codeIndexOffset) - target.ClusterIndex
 			if d >= -window && d <= window {
 				fmt.Printf("  candidate ref=%d name=%q codeIndex=%d (delta=%d) ownerRefID=%d\n",
-					no.RefID, pl.ResolveName(&no), no.CodeIndex, d, no.OwnerRefID)
+					no.RefID, pl.FunctionDisplayName(no.RefID), no.CodeIndex, d, no.OwnerRefID)
 			}
 		}
 	}
 	for _, no := range matches {
-		fmt.Printf("  Function ref=%d name=%q ownerRefID=%d\n", no.RefID, pl.ResolveName(&no), no.OwnerRefID)
+		fmt.Printf("  Function ref=%d name=%q ownerRefID=%d\n", no.RefID, pl.FunctionDisplayName(no.RefID), no.OwnerRefID)
 		if walk && no.OwnerRefID >= 0 {
 			PrintRefChain(no.OwnerRefID, pl, ct, walk, make(map[int]bool))
 		}
@@ -254,16 +255,16 @@ func PrintRefChain(ref int, pl *naming.PoolLookups, ct *snapshot.CIDTable, walk 
 	}
 	seen[ref] = true
 
-	cid, hasCID := pl.RefCID[ref]
+	cid, hasCID := pl.CIDForRef(ref)
 	cidName := cluster.CidNameV(cid, ct)
-	no, hasNamed := pl.RefToNamed[ref]
+	no, hasNamed := pl.NamedObjectForRef(ref)
 
 	fmt.Printf("ref %d: cid=%d(%s) hasCID=%v hasNamedObject=%v\n", ref, cid, cidName, hasCID, hasNamed)
 	if !hasNamed {
 		fmt.Printf("  (not in RefToNamed -- this ref's cluster type doesn't carry a resolvable name/owner)\n")
 		return
 	}
-	name := pl.ResolveName(no)
+	name := pl.ResolveObjectName(ref)
 	rawStr, hasRawStr := pl.RefToStr[no.NameRefID]
 	vmStr, hasVmStr := pl.VmRefToStr[no.NameRefID]
 	fmt.Printf("  name=%q nameRefID=%d (isolateStr hit=%v val=%q) (vmStr hit=%v val=%q) ownerRefID=%d signatureRefID=%d objCID=%d baseObjLimit=%d\n",

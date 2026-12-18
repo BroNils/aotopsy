@@ -1,6 +1,10 @@
 package analysis
 
-import "aotopsy/internal/cluster"
+import (
+	"aotopsy/internal/cluster"
+	"aotopsy/internal/naming"
+	"aotopsy/internal/sdk"
+)
 
 // BuildFieldTypeByClassOffset maps (ownerClassID, field byte offset) -> the
 // field's declared type's class ID. This types field-load chains (`this.a.b`):
@@ -11,7 +15,11 @@ import "aotopsy/internal/cluster"
 // Shared by Context.ensureDecompileMaps and the cmd funcIRBuilder so both the
 // pipeline and cmd decompile paths type field chains identically instead of one
 // silently lacking it.
-func BuildFieldTypeByClassOffset(result *cluster.Result) map[int]map[int64]int {
+func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups, compressedPtrs bool) map[int]map[int64]int {
+	wordSize := int64(8)
+	if compressedPtrs {
+		wordSize = 4
+	}
 	classByRef := make(map[int]*cluster.ClassInfo, len(result.Classes))
 	for i := range result.Classes {
 		classByRef[result.Classes[i].RefID] = &result.Classes[i]
@@ -23,16 +31,25 @@ func BuildFieldTypeByClassOffset(result *cluster.Result) map[int]map[int64]int {
 		}
 	}
 	out := map[int]map[int64]int{}
+	owners := NewLibraryResolver(result, pl)
 	for i := range result.Fields {
 		f := &result.Fields[i]
 		if f.HostOffset < 0 || f.TypeRefID < 0 {
+			continue
+		}
+		// Field.host_offset_or_field_id is serialized as a reference. For an
+		// instance field that ref resolves to a Smi/Mint containing the WORD
+		// offset; it is not itself the byte offset. Keep this coordinate system
+		// identical to BuildClassLayouts and typetrack.FieldByOwnerOffset.
+		wordOff, ok := result.MintValues[int(f.HostOffset)]
+		if !ok || wordOff < 0 {
 			continue
 		}
 		tc, ok := typeClassByRef[f.TypeRefID]
 		if !ok || tc <= 0 {
 			continue
 		}
-		ownerClass, ok := classByRef[f.OwnerRefID]
+		ownerClass, ok := classByRef[owners.EffectiveClassRef(f.OwnerRefID)]
 		if !ok || ownerClass.ClassID <= 0 {
 			continue
 		}
@@ -40,7 +57,57 @@ func BuildFieldTypeByClassOffset(result *cluster.Result) map[int]map[int64]int {
 		if out[ocid] == nil {
 			out[ocid] = map[int64]int{}
 		}
-		out[ocid][int64(f.HostOffset)] = int(tc)
+		out[ocid][wordOff*wordSize] = int(tc)
+	}
+	return out
+}
+
+// BuildBoolFieldOffsets maps (ownerClassID, field byte offset) -> true ONLY for
+// instance fields whose declared type is non-nullable `dart:core.bool`
+// (TypeNullabilityNonNullable). Nullable `bool?` and legacy `bool*` are
+// excluded because `null` shares bit 4 == 0 with `true`.
+func BuildBoolFieldOffsets(result *cluster.Result, pl *naming.PoolLookups, compressedPtrs bool, boolClassID int) map[int]map[int64]bool {
+	if boolClassID <= 0 {
+		return nil
+	}
+	wordSize := int64(8)
+	if compressedPtrs {
+		wordSize = 4
+	}
+	classByRef := make(map[int]*cluster.ClassInfo, len(result.Classes))
+	for i := range result.Classes {
+		classByRef[result.Classes[i].RefID] = &result.Classes[i]
+	}
+	nonNullBoolTypeRef := make(map[int]bool)
+	for i := range result.Types {
+		t := &result.Types[i]
+		if int(t.ClassID) == boolClassID && t.Nullability == cluster.TypeNullabilityNonNullable {
+			nonNullBoolTypeRef[t.RefID] = true
+		}
+	}
+	if len(nonNullBoolTypeRef) == 0 {
+		return nil
+	}
+	out := map[int]map[int64]bool{}
+	owners := NewLibraryResolver(result, pl)
+	for i := range result.Fields {
+		f := &result.Fields[i]
+		if f.HostOffset < 0 || !nonNullBoolTypeRef[f.TypeRefID] {
+			continue
+		}
+		wordOff, ok := result.MintValues[int(f.HostOffset)]
+		if !ok || wordOff < 0 {
+			continue
+		}
+		ownerClass, ok := classByRef[owners.EffectiveClassRef(f.OwnerRefID)]
+		if !ok || ownerClass.ClassID <= 0 {
+			continue
+		}
+		ocid := int(ownerClass.ClassID)
+		if out[ocid] == nil {
+			out[ocid] = map[int64]bool{}
+		}
+		out[ocid][wordOff*wordSize] = true
 	}
 	return out
 }
@@ -50,61 +117,94 @@ func BuildFieldTypeByClassOffset(result *cluster.Result) map[int]map[int64]int {
 // injection (which resolves a class name to an ID) works identically.
 func BuildClassNameToID(layouts []DartClassLayout) map[string]int {
 	m := make(map[string]int, len(layouts))
+	ambiguous := make(map[string]bool)
 	for _, cl := range layouts {
-		if cl.ClassName != "" && cl.ClassID > 0 {
-			m[cl.ClassName] = int(cl.ClassID)
+		if cl.ClassName == "" || cl.ClassID <= 0 || ambiguous[cl.ClassName] {
+			continue
 		}
+		if existing, ok := m[cl.ClassName]; ok && existing != int(cl.ClassID) {
+			delete(m, cl.ClassName)
+			ambiguous[cl.ClassName] = true
+			continue
+		}
+		m[cl.ClassName] = int(cl.ClassID)
 	}
 	return m
 }
 
-// ResolveArgRegIndices decides a confident real arity from a callee's aggregated
-// per-call-site ArgRegMask values (one mask per direct call site targeting it):
-// a bit that is set in a majority of call sites (falling back to the bitwise-AND
-// intersection) is a real argument register. Fewer than two call sites is
-// unresolvable -- a single mask is documented-unreliable noise. Returns the
-// argument register indices and whether they are trustworthy. Shared by both
-// FuncIR-building paths.
-//
-// Two sites are required because a single mask is call-site-specific noise: on a
-// real sample _CompareHomePageState._runAll (one call site) gave a DIFFERENT arg
-// count on ARM64 vs x86_64 for the SAME Dart function -- real arity cannot differ
-// by architecture, so one single-sample answer was wrong. The AND-intersection
-// fallback recovers the consistent signal when sites disagree on noise bits
-// (MathTools.factorial: recursion mask 0b11 & the _runAll mask 0b10 = 0b10, the
-// real X1-only argument).
-func ResolveArgRegIndices(masks []uint8) ([]int, bool) {
-	if len(masks) < 2 {
-		return nil, false
+// BuildClosureContextOffsets computes, for Dart 3.13+ variable-length Closure
+// layouts (where ContextOff < 0), the exact byte offset of the context/receiver
+// element (`ElementsStart + ContextIndex * ElementSize`) for each closure
+// Function ref whose three UntaggedClosure::ContextIndex booleans
+// (HasDelayedTypeArgumentsField, HasInstantiatorTypeArgumentsField,
+// HasFunctionTypeArgumentsField) are all provable from snapshot metadata.
+// Functions where any flag is uncertain (e.g. generic owner class or dropped
+// signature) are omitted (fail-closed).
+func BuildClosureContextOffsets(
+	result *cluster.Result,
+	pl *naming.PoolLookups,
+	funcTypes map[int]*cluster.FuncTypeInfo,
+	dartVersion string,
+	compressed bool,
+) map[int]int64 {
+	cloLayout, ok := sdk.ClosureObjectLayout(dartVersion, compressed)
+	if !ok || cloLayout.ContextOff >= 0 || cloLayout.ElementsStart < 0 || cloLayout.ElementSize <= 0 {
+		return nil
 	}
-	counts := make([]int, 8)
-	for _, m := range masks {
-		for i := 0; i < 8; i++ {
-			if m&(1<<uint(i)) != 0 {
-				counts[i]++
+	classByRef := make(map[int]*cluster.ClassInfo, len(result.Classes))
+	for i := range result.Classes {
+		classByRef[result.Classes[i].RefID] = &result.Classes[i]
+	}
+	owners := NewLibraryResolver(result, pl)
+	out := make(map[int]int64)
+	for refID, no := range pl.RefToNamed {
+		if no == nil || (no.FuncKind != cluster.FunctionKindClosure && no.FuncKind != cluster.FunctionKindImplicitClosure) {
+			continue
+		}
+		// 1. HasDelayedTypeArgumentsField = function.IsGeneric()
+		if no.SignatureRefID <= cluster.RefNull {
+			continue
+		}
+		ft, okFT := funcTypes[no.SignatureRefID]
+		if !okFT {
+			continue
+		}
+		hasDelayed := ft.TypeParamsRefID > cluster.RefNull
+
+		// 2. HasInstantiatorTypeArgumentsField = !function.HasInstantiatedSignature(kCurrentClass)
+		// When the enclosing class has no type parameters, the signature is
+		// guaranteed instantiated with respect to the class (false).
+		ownerClass, okCls := classByRef[owners.EffectiveClassRef(no.OwnerRefID)]
+		if !okCls || ownerClass.TypeParamsRefID > cluster.RefNull {
+			continue
+		}
+		hasInst := false
+
+		// 3. HasFunctionTypeArgumentsField = function.HasGenericParent()
+		// = FunctionType::NumParentTypeArguments() > 0 (raw_object.h:3060,
+		// object.h:3113,10043). Unlike ClosureData.parent_function (which
+		// Precompiler wraps in a WeakSerializationReference under
+		// --dwarf-stack-traces), packed_type_parameter_counts_ is serialized
+		// unconditionally on FunctionType. Fail closed if not captured.
+		hasFuncTA := false
+		if no.FuncKind == cluster.FunctionKindClosure {
+			if !ft.HasTypeParamCounts {
+				continue
 			}
+			hasFuncTA = ft.NumParentTypeArguments > 0
 		}
-	}
-	threshold := (len(masks) + 1) / 2
-	var idx []int
-	for i := 0; i < 8; i++ {
-		if counts[i] >= threshold {
-			idx = append(idx, i)
+
+		ctxIdx := int64(0)
+		if hasDelayed {
+			ctxIdx++
 		}
-	}
-	if len(idx) == 0 {
-		core := masks[0]
-		for _, m := range masks[1:] {
-			core &= m
+		if hasInst {
+			ctxIdx++
 		}
-		for i := 0; i < 8; i++ {
-			if core&(1<<uint(i)) != 0 {
-				idx = append(idx, i)
-			}
+		if hasFuncTA {
+			ctxIdx++
 		}
+		out[refID] = cloLayout.ElementsStart + ctxIdx*cloLayout.ElementSize
 	}
-	if len(idx) == 0 {
-		return nil, false
-	}
-	return idx, true
+	return out
 }

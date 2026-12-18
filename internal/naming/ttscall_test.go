@@ -7,9 +7,10 @@ import (
 )
 
 func ttsFixture() (*PoolLookups, []cluster.PoolEntry) {
-	// TypeNames holds the BARE type name; the stub spelling is derived.
-	pl := &PoolLookups{TypeNames: map[int]string{
-		4242: "RenderBox",
+	// Exact indirect-call targets come only from TypeTestingStubNames. TypeNames
+	// is deliberately approximate and must never be promoted into a call target.
+	pl := &PoolLookups{TypeTestingStubNames: map[int]string{
+		4242: "TypeTestingStub_RenderBox",
 	}}
 	pool := []cluster.PoolEntry{
 		{Index: 6963, Kind: cluster.PoolTagged, RefID: 4242}, // the Type
@@ -27,12 +28,15 @@ func TestTTSCallResolvesAPoolTypeToItsStub(t *testing.T) {
 	pl, pool := ttsFixture()
 	byIdx := BuildTTSCallTargets(pool, pl)
 
-	if got, want := TtsCallTarget("pp[6963] <Type>", byIdx), "TypeTestingStub_RenderBox"; got != want {
+	if got, want := PoolCallTarget("pp[6963] <Type>", byIdx), "TypeTestingStub_RenderBox"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	// The annotation is not always carrying a display suffix.
-	if got := TtsCallTarget("pp[6963]", byIdx); got != "TypeTestingStub_RenderBox" {
+	if got := PoolCallTarget("pp[6963]", byIdx); got != "TypeTestingStub_RenderBox" {
 		t.Errorf("bare pool annotation should resolve too, got %q", got)
+	}
+	if got := PoolCallTarget("PP[6963] <Type>", byIdx); got != "TypeTestingStub_RenderBox" {
+		t.Errorf("ARM64 uppercase PP annotation should resolve too, got %q", got)
 	}
 }
 
@@ -53,7 +57,7 @@ func TestTTSCallIgnoresPoolSlotsThatAreNotTypes(t *testing.T) {
 		"THR.write_barrier_entry_point",
 		"",
 	} {
-		if got := TtsCallTarget(via, byIdx); got != "" {
+		if got := PoolCallTarget(via, byIdx); got != "" {
 			t.Errorf("via %q resolved to %q; it is not a type-testing stub call", via, got)
 		}
 	}
@@ -66,7 +70,20 @@ func TestTTSCallResolvesNothingWithoutStubNames(t *testing.T) {
 	if got := BuildTTSCallTargets(pool, &PoolLookups{}); got != nil {
 		t.Errorf("expected no targets without stub names, got %v", got)
 	}
-	if got := TtsCallTarget("pp[6963] <Type>", nil); got != "" {
+	if got := PoolCallTarget("pp[6963] <Type>", nil); got != "" {
 		t.Errorf("expected no resolution, got %q", got)
+	}
+}
+
+func TestPoolCallTargetIgnoresDisplaySuffix(t *testing.T) {
+	exact := map[int]string{75: "ExactCodeTarget"}
+	if got := PoolCallTarget("PP[75] Widget.build", exact); got != "ExactCodeTarget" {
+		t.Fatalf("PoolCallTarget = %q, want exact map target", got)
+	}
+	if got := PoolCallTarget("PP[76] ExactCodeTarget", exact); got != "" {
+		t.Fatalf("display-only target was promoted: %q", got)
+	}
+	if idx, ok := PoolIndexFromVia("pp[75] anything"); !ok || idx != 75 {
+		t.Fatalf("PoolIndexFromVia = (%d,%v), want (75,true)", idx, ok)
 	}
 }

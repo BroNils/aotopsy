@@ -7,8 +7,10 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"time"
 
+	"aotopsy/internal/cli"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
 	"aotopsy/internal/frida"
@@ -20,6 +22,7 @@ type FromMainDeps struct {
 	Ranges                    []cluster.CodeRange
 	CodeOff, CodeVA           uint64
 	SymbolNames               map[uint64]string
+	EntryAliases              map[uint64]uint64
 	BuildFuncIR               func(cluster.CodeRange) (*decompiler.FuncIR, error)
 	CallTargetsOf             func(*decompiler.FuncIR) []uint64
 	LibraryURLForCodeRef      func(int) string
@@ -41,6 +44,42 @@ type FromMainDeps struct {
 	FridaOpts                 frida.FridaOptions
 	LibPath                   string
 	OutDir                    string
+	// Strict aborts on the first function that cannot be decompiled instead of
+	// recording it in DecompileFailuresFile and continuing.
+	Strict bool
+}
+
+// canonicalVA normalizes an entry or unchecked-entry alias back to its
+// canonical payload start VA when EntryAliases is available.
+func canonicalVA(va uint64, aliases map[uint64]uint64) uint64 {
+	if len(aliases) > 0 {
+		if start, ok := aliases[va]; ok {
+			return start
+		}
+	}
+	return va
+}
+
+// matchesTopLevelSym reports whether sym is either exact want (e.g. "main") or
+// a PC-disambiguated top-level form want_<hex> (e.g. "main_1a2b3c").
+func matchesTopLevelSym(sym, want string) bool {
+	if sym == want {
+		return true
+	}
+	if !strings.HasPrefix(sym, want+"_") {
+		return false
+	}
+	suffix := sym[len(want)+1:]
+	if len(suffix) == 0 {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 // RunFromMain implements --from-main: a BFS over the real call graph
@@ -54,29 +93,53 @@ func RunFromMain(d FromMainDeps) error {
 	im := cluster.CodeImage{CodeVA: d.CodeVA, CodeOff: d.CodeOff}
 	rangeByVA := make(map[uint64]cluster.CodeRange, len(d.Ranges))
 	for _, r := range d.Ranges {
-		if r.RefID < 0 {
+		if r.Size == 0 {
 			continue
 		}
 		funcVA, ok := im.FuncVA(r)
 		if !ok {
 			continue
 		}
+		// Keep a named (RefID >= 0) range if one already occupies funcVA.
+		if prev, exists := rangeByVA[funcVA]; exists && prev.RefID >= 0 && r.RefID < 0 {
+			continue
+		}
 		rangeByVA[funcVA] = r
 	}
 
-	var candidates []uint64
+	libURL := func(refID int) string {
+		if refID < 0 || d.LibraryURLForCodeRef == nil {
+			return ""
+		}
+		return d.LibraryURLForCodeRef(refID)
+	}
+	isFramework := func(url string) bool {
+		if d.IsFrameworkLibraryURL == nil {
+			return false
+		}
+		return d.IsFrameworkLibraryURL(url)
+	}
+
+	var exactCandidates, suffixedCandidates []uint64
 	for va, name := range d.SymbolNames {
 		if name == "main" {
-			candidates = append(candidates, va)
+			exactCandidates = append(exactCandidates, va)
+		} else if matchesTopLevelSym(name, "main") {
+			suffixedCandidates = append(suffixedCandidates, va)
 		}
 	}
-	slices.Sort(candidates)
+	slices.Sort(exactCandidates)
+	slices.Sort(suffixedCandidates)
+	candidates := exactCandidates
+	if len(candidates) == 0 {
+		candidates = suffixedCandidates
+	}
 	if len(candidates) == 0 {
 		runAppVA, ok := FindRunAppVA(d.SymbolNames)
 		if !ok {
 			return fmt.Errorf("--from-main: no top-level \"main\", no \"runApp\" symbol, and no pool-string fallback found -- not a recognizable Flutter entry point; locate it manually (e.g. --find runApp) and use --func instead")
 		}
-		found, err := FindCallerOfAmongAppCode(runAppVA, rangeByVA, d.BuildFuncIR, d.CallTargetsOf, d.LibraryURLForCodeRef, d.IsFrameworkLibraryURL)
+		found, err := findCallerOfAmongAppCode(runAppVA, d.EntryAliases, rangeByVA, d.BuildFuncIR, d.CallTargetsOf, libURL, isFramework)
 		if err != nil {
 			return fmt.Errorf("--from-main: no top-level \"main\" found, and could not locate the caller of runApp() either (%w) -- locate the entry point manually and use --func instead", err)
 		}
@@ -89,7 +152,7 @@ func RunFromMain(d FromMainDeps) error {
 		var nonFramework []uint64
 		for _, va := range candidates {
 			r := rangeByVA[va]
-			if !d.IsFrameworkLibraryURL(d.LibraryURLForCodeRef(r.RefID)) {
+			if !isFramework(libURL(r.RefID)) {
 				nonFramework = append(nonFramework, va)
 			}
 		}
@@ -103,22 +166,21 @@ func RunFromMain(d FromMainDeps) error {
 			msg := fmt.Sprintf("--from-main: %d candidate \"main\" functions found, could not pick one unambiguously:\n", len(candidates))
 			for _, va := range list {
 				r := rangeByVA[va]
-				msg += fmt.Sprintf("  0x%x  library=%q\n", va, d.LibraryURLForCodeRef(r.RefID))
+				msg += fmt.Sprintf("  0x%x  library=%q\n", va, libURL(r.RefID))
 			}
 			msg += "use --func with the correct address instead"
 			return fmt.Errorf("%s", msg)
 		}
 	}
-	fmt.Fprintf(os.Stderr, "--from-main: entry point at 0x%x\n", mainVA)
-
-	runtime.GOMAXPROCS(2)
-	debug.SetMemoryLimit(1536 << 20)
+	mainVA = canonicalVA(mainVA, d.EntryAliases)
+	cli.Errf("--from-main: entry point at 0x%x\n", mainVA)
 
 	visited := make(map[uint64]bool)
 	touchedClasses := make(map[int]bool)
 	classTouched := 0
 	queue := []uint64{mainVA}
-	emitted, skipped, frameworkSkipped, unknownLibrary := 0, 0, 0, 0
+	emitted, frameworkSkipped, unknownLibrary := 0, 0, 0
+	failures := FailureLog{Strict: d.Strict}
 	var agg decompiler.Stats
 	var fridaHooks []frida.FridaHook
 	var fridaProbes []frida.FridaProbe
@@ -126,10 +188,10 @@ func RunFromMain(d FromMainDeps) error {
 
 	for len(queue) > 0 {
 		if d.MaxFuncs > 0 && emitted >= d.MaxFuncs {
-			fmt.Fprintf(os.Stderr, "--from-main: reached --max %d before the reachability walk was exhausted (%d functions still queued) -- output is a valid but incomplete prefix\n", d.MaxFuncs, len(queue))
+			cli.Errf("--from-main: reached --max %d before the reachability walk was exhausted (%d functions still queued) -- output is a valid but incomplete prefix\n", d.MaxFuncs, len(queue))
 			break
 		}
-		va := queue[0]
+		va := canonicalVA(queue[0], d.EntryAliases)
 		queue = queue[1:]
 		if visited[va] {
 			continue
@@ -141,8 +203,8 @@ func RunFromMain(d FromMainDeps) error {
 			continue
 		}
 
-		url := d.LibraryURLForCodeRef(r.RefID)
-		if d.IsFrameworkLibraryURL(url) {
+		url := libURL(r.RefID)
+		if isFramework(url) {
 			frameworkSkipped++
 			continue
 		}
@@ -151,21 +213,19 @@ func RunFromMain(d FromMainDeps) error {
 		}
 
 		if d.DebugTrace {
-			fmt.Fprintf(os.Stderr, "trace: about to decompile 0x%x size=%d %s (library=%q)\n", va, r.Size, d.SymbolNames[va], url)
+			cli.Errf("trace: about to decompile 0x%x size=%d %s (library=%q)\n", va, r.Size, d.SymbolNames[va], url)
 		}
 
-		func() {
+		if err := func() (err error) {
 			defer func() {
 				if rec := recover(); rec != nil {
-					skipped++
-					fmt.Fprintf(os.Stderr, "warning: recovered panic decompiling 0x%x: %v\n", va, rec)
+					err = fmt.Errorf("panic: %v", rec)
 				}
 			}()
 
 			fir, err := d.BuildFuncIR(r)
 			if err != nil {
-				skipped++
-				return
+				return err
 			}
 			art := decompiler.EmitPseudocode(fir, d.SymbolLookup, d.PoolLookup)
 			_, _ = fmt.Fprintf(d.W, "// === %s (PCOffset=0x%x) ===\n%s\n\n", art.FunctionName, r.PCOffset, art.Source)
@@ -183,33 +243,43 @@ func RunFromMain(d FromMainDeps) error {
 			}
 
 			for _, target := range d.CallTargetsOf(fir) {
+				target = canonicalVA(target, d.EntryAliases)
 				if !visited[target] {
 					queue = append(queue, target)
 				}
 			}
 
-			for _, blk := range fir.Blocks {
-				for _, ins := range blk.Instrs {
-					if ins.Op != decompiler.OpLoadPool {
-						continue
-					}
-					classRef := d.ClassRefTouchedByPoolLoad(ins.PoolIndex)
-					if classRef < 0 || touchedClasses[classRef] {
-						continue
-					}
-					touchedClasses[classRef] = true
-					if d.IsFrameworkLibraryURL(d.LibraryURLForClassRef(classRef)) {
-						continue
-					}
-					classTouched++
-					for _, methodVA := range d.FunctionsByOwnerClassRef[classRef] {
-						if !visited[methodVA] {
-							queue = append(queue, methodVA)
+			if d.ClassRefTouchedByPoolLoad != nil {
+				for _, blk := range fir.Blocks {
+					for _, ins := range blk.Instrs {
+						if ins.Op != decompiler.OpLoadPool {
+							continue
+						}
+						classRef := d.ClassRefTouchedByPoolLoad(ins.PoolIndex)
+						if classRef < 0 || touchedClasses[classRef] {
+							continue
+						}
+						touchedClasses[classRef] = true
+						if d.LibraryURLForClassRef != nil && isFramework(d.LibraryURLForClassRef(classRef)) {
+							continue
+						}
+						classTouched++
+						for _, methodVA := range d.FunctionsByOwnerClassRef[classRef] {
+							methodVA = canonicalVA(methodVA, d.EntryAliases)
+							if !visited[methodVA] {
+								queue = append(queue, methodVA)
+							}
 						}
 					}
 				}
 			}
-		}()
+			return nil
+		}(); err != nil {
+			if ferr := failures.Record(va, r.RefID, d.SymbolNames[va], err); ferr != nil {
+				return fmt.Errorf("--from-main: %w", ferr)
+			}
+			continue
+		}
 
 		if emitted > 0 && d.GcEveryN > 0 && emitted%d.GcEveryN == 0 {
 			if err := d.W.Flush(); err != nil {
@@ -219,34 +289,47 @@ func RunFromMain(d FromMainDeps) error {
 			debug.FreeOSMemory()
 			var m runtime.MemStats
 			runtime.ReadMemStats(&m)
-			fmt.Fprintf(os.Stderr, "progress: %d emitted, %d skipped, %d framework-skipped, heap=%dMiB, elapsed=%s\n",
-				emitted, skipped, frameworkSkipped, m.HeapAlloc/1024/1024, time.Since(d.StartTime).Round(time.Second))
+			cli.Errf("progress: %d emitted, %d framework-skipped, heap=%dMiB, elapsed=%s\n",
+				emitted, frameworkSkipped, m.HeapAlloc/1024/1024, time.Since(d.StartTime).Round(time.Second))
 		}
 	}
 	if err := d.W.Flush(); err != nil {
 		return fmt.Errorf("final flush %s: %w", d.CombinedPath, err)
 	}
 
-	fmt.Fprintf(os.Stderr, "emitted %d functions (skipped %d, %d framework-excluded, %d unknown-library-but-included, %d app-code classes touched via object-pool references) to %s in %s\n",
-		emitted, skipped, frameworkSkipped, unknownLibrary, classTouched, d.CombinedPath, time.Since(d.StartTime).Round(time.Second))
+	cli.Errf("emitted %d functions (%d framework-excluded, %d unknown-library-but-included, %d app-code classes touched via object-pool references) to %s in %s\n",
+		emitted, frameworkSkipped, unknownLibrary, classTouched, d.CombinedPath, time.Since(d.StartTime).Round(time.Second))
 	PrintAggregateStats(agg)
+	if err := failures.Finish(d.OutDir, os.Stderr); err != nil {
+		return err
+	}
 	if d.GenFrida {
-		if fridaProbesDropped > 0 {
-			fmt.Fprintf(os.Stderr, "--gen-frida: %d indirect-call probe(s) dropped past the %d cap (maxFridaProbes)\n", fridaProbesDropped, frida.MaxFridaProbes)
-		}
-		if err := frida.WriteFridaScript(d.GenFridaOut, d.OutDir, d.LibPath, d.IsARM64, fridaHooks, fridaProbes, d.FridaOpts); err != nil {
+		if err := FinalizeFridaOutput(d.GenFridaOut, d.OutDir, d.LibPath, d.IsARM64, fridaHooks, fridaProbes, fridaProbesDropped, d.FridaOpts); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// FindRunAppVA finds the bare top-level "runApp" symbol.
+// FindRunAppVA deterministically finds the top-level "runApp" symbol (or its
+// PC-disambiguated "runApp_<hex>" form if exact "runApp" is absent), choosing
+// the lowest VA when multiple matches exist.
 func FindRunAppVA(symbolNames map[uint64]string) (uint64, bool) {
+	var exact, suffixed []uint64
 	for va, name := range symbolNames {
 		if name == "runApp" {
-			return va, true
+			exact = append(exact, va)
+		} else if matchesTopLevelSym(name, "runApp") {
+			suffixed = append(suffixed, va)
 		}
+	}
+	if len(exact) > 0 {
+		slices.Sort(exact)
+		return exact[0], true
+	}
+	if len(suffixed) > 0 {
+		slices.Sort(suffixed)
+		return suffixed[0], true
 	}
 	return 0, false
 }
@@ -261,6 +344,19 @@ func FindCallerOfAmongAppCode(
 	libraryURLForCodeRef func(int) string,
 	isFrameworkLibraryURL func(string) bool,
 ) (uint64, error) {
+	return findCallerOfAmongAppCode(targetVA, nil, rangeByVA, buildFuncIR, callTargetsOf, libraryURLForCodeRef, isFrameworkLibraryURL)
+}
+
+func findCallerOfAmongAppCode(
+	targetVA uint64,
+	entryAliases map[uint64]uint64,
+	rangeByVA map[uint64]cluster.CodeRange,
+	buildFuncIR func(cluster.CodeRange) (*decompiler.FuncIR, error),
+	callTargetsOf func(*decompiler.FuncIR) []uint64,
+	libraryURLForCodeRef func(int) string,
+	isFrameworkLibraryURL func(string) bool,
+) (uint64, error) {
+	want := canonicalVA(targetVA, entryAliases)
 	vas := make([]uint64, 0, len(rangeByVA))
 	for va := range rangeByVA {
 		vas = append(vas, va)
@@ -274,10 +370,10 @@ func FindCallerOfAmongAppCode(
 		}
 		fir, err := buildFuncIR(r)
 		if err != nil {
-			continue
+			return 0, fmt.Errorf("build IR for caller candidate 0x%x: %w", va, err)
 		}
 		for _, callee := range callTargetsOf(fir) {
-			if callee == targetVA {
+			if canonicalVA(callee, entryAliases) == want {
 				return va, nil
 			}
 		}

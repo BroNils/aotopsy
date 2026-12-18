@@ -4,7 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/decompiler/stmt"
+	"aotopsy/internal/sdk"
 )
 
 // --- countArgs tests ---
@@ -35,52 +37,36 @@ func TestCountArgs(t *testing.T) {
 // --- Expression simplification tests ---
 
 func TestSimplifyExpressions(t *testing.T) {
+	a := ir.TempVar("a", ir.ValType{})
+	b := ir.TempVar("b", ir.ValType{})
 	tests := []struct {
-		input string
+		input ir.Expr
 		want  string
 	}{
-		{"a * 1", "a"},
-		{"1 * a", "a"},
-		{"a * 0", "0"},
-		{"0 * a", "0"},
-		{"a + 0", "a"},
-		{"0 + a", "a"},
-		{"a - 0", "a"},
-		{"a >> 0", "a"},
-		{"a << 0", "a"},
-		{"a | 0", "a"},
-		{"(a | 0)", "(a)"}, // regex replaces inner "a | 0" → "a", but parens remain
-		{"!!a", "a"},
+		{&ir.Binary{Op: ir.BinMul, L: a, R: ir.IntConst(1)}, "a"},
+		{&ir.Binary{Op: ir.BinMul, L: ir.IntConst(1), R: a}, "a"},
+		{&ir.Binary{Op: ir.BinMul, L: a, R: ir.IntConst(0)}, "0"},
+		{&ir.Binary{Op: ir.BinMul, L: ir.IntConst(0), R: a}, "0"},
+		{&ir.Binary{Op: ir.BinAdd, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Binary{Op: ir.BinAdd, L: ir.IntConst(0), R: a}, "a"},
+		{&ir.Binary{Op: ir.BinSub, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Binary{Op: ir.BinShr, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Binary{Op: ir.BinShl, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Binary{Op: ir.BinBitOr, L: a, R: ir.IntConst(0)}, "a"},
+		{&ir.Unary{Op: ir.UnLogNot, X: &ir.Unary{Op: ir.UnLogNot, X: a}}, "a"},
 		// Non-matching patterns should be unchanged
-		{"a + b", "a + b"},
-		{"a * 2", "a * 2"},
+		{&ir.Binary{Op: ir.BinAdd, L: a, R: b}, "a + b"},
+		{&ir.Binary{Op: ir.BinMul, L: a, R: ir.IntConst(2)}, "a * 2"},
 	}
 	for _, tt := range tests {
-		got := simplifyExpressions(tt.input)
+		got := ir.Render(ir.Simplify(tt.input))
 		if got != tt.want {
-			t.Errorf("simplifyExpressions(%q) = %q, want %q", tt.input, got, tt.want)
+			t.Errorf("Simplify(%q) = %q, want %q", ir.Render(tt.input), got, tt.want)
 		}
 	}
 }
 
 // --- CSE tests ---
-
-// --- Null-safety annotation tests ---
-
-func TestNullSafetyAnnotation(t *testing.T) {
-	source := `dynamic foo(int x) {
-  if (x == null) { return 0; }
-  if (x != null) { return x; }
-  return null;
-}`
-	result := nullSafetyAnnotation(source)
-	if !strings.Contains(result, "null-safety") {
-		t.Error("null-safety annotation should detect null checks")
-	}
-	if !strings.Contains(result, "x") {
-		t.Error("null-safety annotation should list 'x' as nullable")
-	}
-}
 
 // --- Local type inference tests ---
 
@@ -99,8 +85,8 @@ func TestLocalTypeInference(t *testing.T) {
 	if !strings.Contains(result, "local_8: int") {
 		t.Error("local type inference should infer local_8 as int from arg0")
 	}
-	if !strings.Contains(result, "t1: int") {
-		t.Error("local type inference should infer t1 as int from literal 42")
+	if strings.Contains(result, "t1:") {
+		t.Error("a bare integer literal may be a raw immediate and must not be typed as int")
 	}
 	if !strings.Contains(result, "t2: String") {
 		t.Error("local type inference should infer t2 as String from literal 'hello'")
@@ -113,23 +99,16 @@ func TestLocalTypeInference(t *testing.T) {
 // --- maxStepsPerEmitter tests ---
 
 func TestSetMaxStepsPerEmitter(t *testing.T) {
-	// Save original
-	orig := maxStepsPerEmitterOverride
-	defer func() { maxStepsPerEmitterOverride = orig }()
-
-	SetMaxStepsPerEmitter(0)
-	if maxStepsPerEmitter() != defaultMaxStepsPerEmitter {
-		t.Error("maxStepsPerEmitter() should return default when override is 0")
+	if got := (&emitter{fir: &FuncIR{MaxSteps: 0}}).maxSteps(); got != defaultMaxStepsPerEmitter {
+		t.Errorf("maxSteps(0) = %d, want default %d", got, defaultMaxStepsPerEmitter)
 	}
 
-	SetMaxStepsPerEmitter(50000)
-	if maxStepsPerEmitter() != 50000 {
-		t.Errorf("maxStepsPerEmitter() = %d, want 50000", maxStepsPerEmitter())
+	if got := (&emitter{fir: &FuncIR{MaxSteps: 50000}}).maxSteps(); got != 50000 {
+		t.Errorf("maxSteps(50000) = %d, want 50000", got)
 	}
 
-	SetMaxStepsPerEmitter(100)
-	if maxStepsPerEmitter() != 100 {
-		t.Errorf("maxStepsPerEmitter() = %d, want 100", maxStepsPerEmitter())
+	if got := (&emitter{fir: &FuncIR{MaxSteps: 100}}).maxSteps(); got != 100 {
+		t.Errorf("maxSteps(100) = %d, want 100", got)
 	}
 }
 
@@ -199,87 +178,34 @@ func TestApplyLocalTypeHints(t *testing.T) {
 	}
 }
 
-// --- A1: inferReturnTypeFromName tests ---
-
-func TestInferReturnTypeFromName(t *testing.T) {
-	tests := []struct {
-		name string
-		want string
-	}{
-		{"toString", "String"},
-		{"toStringDeep", "String"},
-		{"hashCode", "int"},
-		{"length", "int"},
-		{"isEmpty", "bool"},
-		{"isNotEmpty", "bool"},
-		{"contains", "bool"},
-		{"startsWith", "bool"},
-		{"endsWith", "bool"},
-		{"forEach", "void"},
-		{"add", "void"},
-		{"clear", "void"},
-		{"sort", "void"},
-		{"map", "Iterable"},
-		{"where", "Iterable"},
-		{"join", "String"},
-		{"any", "bool"},
-		{"every", "bool"},
-		{"indexOf", "int"},
-		{"compareTo", "int"},
-		{"sublist", "List"},
-		{"toList", "List"},
-		{"runtimeType", "Type"},
-		{"set:foo", "void"},
-		{"get:foo", "dynamic"},
-		{"isFinite", "bool"},
-		{"isEven", "bool"},
-		{"hasNext", "bool"},
-		{"canFly", "bool"},
-		{"toList", "List"},
-		{"toSet", "Set"},
-		{"toInt", "int"},
-		{"toDouble", "double"},
-		{"toBool", "bool"},
-		{"asString", "String"},
-		{"asInt", "int"},
-		{"operator ==", "bool"},
-		{"operator !=", "bool"},
-		{"operator <", "bool"},
-		{"operator >=", "bool"},
-		{"operator ~/", "int"},
-		{"operator ~", "int"},
-		{"sub_b0", "dynamic"},
-		{"_throwNew@0150898", "dynamic"},
-		{"Foo.bar@3099033", "dynamic"},
-	}
-	for _, tt := range tests {
-		got := inferReturnTypeFromName(tt.name)
-		if got != tt.want {
-			t.Errorf("inferReturnTypeFromName(%q) = %q, want %q", tt.name, got, tt.want)
-		}
+// A local the IR hints annotate inline is not listed again in the heuristic
+// header: `// local types: local_m8: int` and `// local_m8: int` said the same
+// thing twice.
+func TestLocalTypeAnnotatedOnce(t *testing.T) {
+	source := "int f(int arg0) {\n  local_m8 = arg0;\n  return local_m8;\n}"
+	result := localTypeInference(source, []string{"int"}, map[string]string{"arg0": "int"})
+	if n := strings.Count(result, "local_m8: int"); n != 1 {
+		t.Errorf("local_m8 annotated %d times:\n%s", n, result)
 	}
 }
 
-// --- A4: invertCondition tests ---
-
-func TestInvertCondition(t *testing.T) {
-	tests := []struct {
-		cond string
-		want string
-	}{
-		{"x == 0", "x != 0"},
-		{"x != 0", "x == 0"},
-		{"x < 10", "x >= 10"},
-		{"x >= 10", "x < 10"},
-		{"x > 10", "x <= 10"},
-		{"x <= 10", "x > 10"},
-		{"complex expr", "!(complex expr)"},
-	}
-	for _, tt := range tests {
-		got := invertCondition(tt.cond)
-		if got != tt.want {
-			t.Errorf("invertCondition(%q) = %q, want %q", tt.cond, got, tt.want)
+// A function name is not type metadata. Application code can legally declare
+// `int clear()` or `String isReady()`, so familiar SDK spellings must stay
+// dynamic unless serialized signature enrichment supplied an exact type.
+func TestReturnTypeIsNeverInferredFromName(t *testing.T) {
+	for _, name := range []string{"toString", "hashCode", "isEmpty", "clear", "operator =="} {
+		fir := simpleRetFir(nil, nil)
+		fir.Name = name
+		got := EmitPseudocode(fir, nil, nil).Source
+		if !strings.HasPrefix(got, "dynamic ") {
+			t.Errorf("%q fabricated a return type:\n%s", name, got)
 		}
+	}
+	fir := simpleRetFir(nil, nil)
+	fir.Name = "clear"
+	fir.ReturnType = "String"
+	if got := EmitPseudocode(fir, nil, nil).Source; !strings.HasPrefix(got, "String clear(") {
+		t.Errorf("serialized return type was not honored:\n%s", got)
 	}
 }
 
@@ -302,7 +228,7 @@ func TestConstantFoldDoesNotEatCallParens(t *testing.T) {
 	for _, tt := range tests {
 		src := "void f() {\n" + tt.in + "\n}"
 		want := "void f() {\n" + tt.want + "\n}"
-		if got := compactLines(src); got != want {
+		if got := compactLines(src, "", false); got != want {
 			t.Errorf("constant folding %q gave %q, want %q", tt.in, got, want)
 		}
 	}
@@ -312,48 +238,40 @@ func TestConstantFoldDoesNotEatCallParens(t *testing.T) {
 // the connective too, so `!(a == b || c == d)` is not `a != b || c == d`.
 func TestRewriteNegatedComparisonsSkipsCompound(t *testing.T) {
 	compound := "void f() {\n  if (!(a == b || c == d)) {\n    p();\n  }\n}"
-	if got := compactLines(compound); got != compound {
+	if got := compactLines(compound, "", false); got != compound {
 		t.Errorf("compound condition must be left alone, got:\n%s", got)
 	}
 	simple := "void f() {\n  if (!(a > b)) {\n    p();\n  }\n}"
 	want := "void f() {\n  if (a <= b) {\n    p();\n  }\n}"
-	if got := compactLines(simple); got != want {
+	if got := compactLines(simple, "", false); got != want {
 		t.Errorf("simple negation gave:\n%s\nwant:\n%s", got, want)
 	}
 }
 
 // `x & 0xFFFFFFFF` is a 32-bit truncation on 64-bit Dart ints, not identity.
 func TestSimplifyExpressionsKeepsMask(t *testing.T) {
-	in := "  final t1 = x & 0xFFFFFFFF;"
-	if got := simplifyExpressions(in); got != in {
+	in := &ir.Binary{Op: ir.BinBitAnd, L: ir.TempVar("x", ir.ValType{}), R: ir.HexConst(0xffffffff)}
+	if got := ir.Render(ir.Simplify(in)); got != "x & 0xffffffff" {
 		t.Errorf("mask must be preserved, got %q", got)
 	}
 }
 
 // A dead store may only be dropped when the value it computes has no effect,
 // and when the reassignment does not read the variable.
-// Two parameters of the same type must not collapse onto one name.
-func TestApplyArgRenamingIsCollisionFree(t *testing.T) {
-	src := "dynamic foo(String arg0, String arg1) {\n  return arg0 + arg1;\n}"
-	got := applyArgRenaming(src, []string{"String", "String"})
-	if strings.Contains(got, "str + str") {
-		t.Errorf("two params collapsed onto one name:\n%s", got)
-	}
-	if strings.Contains(got, "arg0") || strings.Contains(got, "arg1") {
-		t.Errorf("signature and body disagree on parameter names:\n%s", got)
-	}
-}
-
-// invertCondition must be deterministic and must not flip one operator of a
-// compound condition.
-func TestInvertConditionCompound(t *testing.T) {
-	got := invertCondition("a == b || c != d")
-	if got != "!(a == b || c != d)" {
-		t.Errorf("compound negation = %q", got)
-	}
-	for i := 0; i < 20; i++ {
-		if invertCondition("x <= 10") != "x > 10" {
-			t.Fatal("invertCondition is not deterministic")
+// Parameters are never given invented role names: positional parameter names
+// are absent from every Full-AOT snapshot, so the emitted signature keeps the
+// declared type and the neutral `argN` name.
+func TestParametersKeepNeutralNames(t *testing.T) {
+	fir := newFuncIR("foo", 0x4000)
+	fir.ArgRegs = arm64ArgRegs
+	fir.FrameReg = sdk.ARM64FrameRegStr
+	fir.ReturnReg = sdk.ARM64ReturnRegStr
+	fir.ParamTypeNames = []string{"String", "bool"}
+	fir.addBlock(Block{ID: 0, StartVA: 0x4000, Instrs: []Instr{{Addr: 0x4000, Op: OpReturn, Src: "ret"}}})
+	got := EmitPseudocode(fir, nil, nil).Source
+	for _, bad := range []string{"str0", "flag1"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("invented parameter name %q in:\n%s", bad, got)
 		}
 	}
 }

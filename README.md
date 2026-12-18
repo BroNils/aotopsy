@@ -8,6 +8,19 @@ A Dart AOT snapshot analyzer. Turns `libapp.so` — the compiled Dart code insid
 
 > **Fork notice:** AOTopsy is a fork of **unflutter**, originally by **Anthony Zboralski**. The original `zboralski/unflutter` repository is no longer available (removed by the author); a community continuation exists at [`KristijanZic/unflutter`](https://github.com/KristijanZic/unflutter). All credit for the original snapshot parser, cluster deserializer, ARM64 disassembly pipeline, and Ghidra/IDA integration belongs to the original author. AOTopsy extends it with x86_64 support, a native decompiler, whole-program type inference, Frida script generation, and comprehensive documentation.
 
+## Intended Use
+
+AOTopsy is a static analysis tool for defensive and educational work:
+
+- security research and vulnerability analysis of apps you own, or are authorized to test (for example under a bug bounty program or a vulnerability disclosure policy);
+- malware and threat analysis, where the sample is the subject of the investigation;
+- privacy and compliance audits of your own Flutter apps, and recovering the source of your own app when it is lost;
+- interoperability work, teaching, and research on the Dart AOT snapshot format.
+
+It reads a binary offline and writes reports. It does not patch, repackage, or attack anything.
+
+It is not intended for, and the maintainers do not support: analyzing software you have no right to analyze, circumventing licensing, DRM, or anti-cheat, extracting credentials or secrets from other people's apps, or any other unauthorized access. Whether a given analysis is lawful depends on your jurisdiction and on the license terms of the software you analyze; that responsibility is yours. See [SECURITY.md](SECURITY.md#responsible-use).
+
 ## What It Recovers
 
 | Output | What it is |
@@ -20,7 +33,7 @@ A Dart AOT snapshot analyzer. Turns `libapp.so` — the compiled Dart code insid
 | Pseudocode | Architecture-neutral decompiled output from ARM64 or x86_64 machine code |
 | Dart Source Export | Whole-project modular `.dart` files reconstructed with classes, fields, and methods |
 
-Supports **ARM64** and **x86_64**. Covers **Dart 2.10 through 3.13** (3.13.2 is the current stable frontier) — every modeled version parses cleanly on both architectures, see [COVERAGE.md](COVERAGE.md) (93 sample builds, 0 failures).
+Supports **ARM64** and **x86_64**. Covers **Dart 2.10 through 3.13** (3.13.2 is the current stable frontier) — every modeled version parses cleanly on both architectures, see [COVERAGE.md](COVERAGE.md) (95 sample builds, 0 failures).
 
 ## Accuracy & Honesty
 
@@ -29,7 +42,7 @@ the test suite on every change:
 
 | Metric | Value | What it means |
 |--------|-------|---------------|
-| **Name-recovery agreement** | **90.2%** overall (81.3% worst band, ≥ 0.81 gate floor) across 44 ground-truth builds | Recovered function names compared against each build's own ELF `.symtab`, the external ground truth — `TestSymtabDifferential`. Full per-build scoreboard: [BENCHMARK.md](BENCHMARK.md) (`make bench`). |
+| **Name-recovery agreement** | **96.2%** overall (95.0% worst band, ≥ 0.81 gate floor) across 40 ground-truth builds | Recovered function names compared against each build's own ELF `.symtab`, the external ground truth — `TestSymtabDifferential`. Full per-build scoreboard: [BENCHMARK.md](BENCHMARK.md) (`make bench`). |
 | **Decompiler syntax validity** | **100%** valid Dart | Every emitted pseudocode function parses as Dart — `TestDecompileQualityCorpus`. |
 | **Fabrication rate** | **0%** | The §2 rule: never emit a guessed name, type, or call target as fact. Unknowns render honestly (`indirectCall`, `<unknown>`, `dynamic`). |
 
@@ -49,7 +62,7 @@ make build
 ./aotopsy libapp.so                    # full pipeline
 ./aotopsy doctor libapp.so             # quick diagnostic
 ./aotopsy export-dart --lib libapp.so --out ./lib  # reconstruct entire Dart source project
-./aotopsy _debug decompile-native --lib libapp.so --find MyClass  # find and decompile a function
+./aotopsy inspect libapp.so --find MyClass --disasm --decompile --xrefs  # unified per-function view
 ```
 
 See [DEMO.md](DEMO.md) for a five-minute walkthrough on a real snapshot, or `WORKFLOW.md` for the step-by-step methodology when you have a raw APK and don't know where to start.
@@ -151,46 +164,51 @@ aotopsy find-libapp --apk app.apk  # locate libapp.so inside an APK
 
 ### Whole-Project Dart Source Export
 
-Reconstructs all classes, fields, methods, getters, setters, and constructors into modular `.dart` files mapped by original library URIs:
+Reconstructs classes (with inheritance and field byte offsets), methods, getters, setters, constructors, async/generator modifiers, and `@va` annotations into modular `.dart` files mapped by original library URIs:
 
 ```bash
-aotopsy export-dart --lib libapp.so --out ./reconstructed_lib/   # full project export
-aotopsy export-dart --lib libapp.so --out ./lib/ --app-only      # filter out core/flutter framework
-aotopsy export-dart --lib libapp.so --out ./lib/ --filter Auth   # targeted export by name
+aotopsy export-dart --lib libapp.so --out ./reconstructed_lib/             # full project export (parallel across CPUs)
+aotopsy export-dart --lib libapp.so --out ./lib/ --app-only              # filter out core/flutter framework
+aotopsy export-dart --lib libapp.so --out ./lib/ --filter Auth           # targeted export by name
+aotopsy export-dart --lib libapp.so --out ./lib/ --workers 4 --fast      # tune worker pool or skip call-site evidence
 ```
+
+Flags: `--out <dir>`, `--app-only`, `--filter <substr>`, `--max <n>`, `--workers <n>` (default `GOMAXPROCS`, output is byte-identical regardless of worker count), `--fast` (skip whole-binary call-site arity/pair-return scan).
 
 ### High-Level Native Decompiler (ARM64 + x86_64)
 
-Produces clean, idiomatic Dart code directly from binary machine instructions:
-- **Structural Control Flow**: `for-in` iterators, `while`, `for`, `try-catch-finally` with exact PC bounding.
-- **Async/Await Linearization**: Unwraps `_SuspendState` state machines into linear `await future` and `await for`.
-- **Lambda Inlining**: Synthesizes arrow callbacks `(item) => process(item)` directly at call sites.
-- **Type Lattice**: Propagates concrete Dart types (`String`, `int`, `UserModel`) across SSA values without running a live VM.
-- **Dart Idioms**: Null-aware (`?.`, `??`, `??=`), cascade (`..`), Set/List/Map literals, string interpolation (`"${a}${b}"`).
+Produces clean, idiomatic Dart code directly from binary machine instructions via a typed SSA expression IR (`internal/decompiler/ir`) and post-dominator/natural-loop CFG structurer:
+- **Structural Control Flow**: Post-dominator `if`/`else`/`else if`, short-circuit `&&`/`||`, ternary `?:`, `while`/`do-while`/labeled loops, `switch`, `for-in`, and `try-catch-finally` bounded by `ExceptionHandlerTable` and `PcDescriptors`.
+- **Inverse-Compiler Semantics**: Resolves `AssertAssignable` / `TypeTestingStub` (`x as T`), `ObjectPool` code targets, closure `.call`, `FfiCallInstr`, Thread-cached stubs, SDK drift-gated core VM object layouts (`Untagged*`, obfuscate-safe), x64 `SuspendInstr` resume epilogues, and FP/SIMD (`fminnm`/`fmaxnm`, `Float32x4`/`Float64x2`/`Int32x4`).
+- **Async/Await Linearization**: Rewrites `_SuspendState._await` helper calls, x64 `SuspendInstr` fallthrough edges, `ReturnAsync*` tail-jumps, and `_StreamIterator` loops into `await` / `await for`.
+- **Lambda Inlining & Dart Idioms**: Arrow callbacks, null-aware (`?.`, `??`, `??=`), cascades (`..`), Set/List/Map literals, and string interpolation (`"${a}${b}"`).
+- **Typed Value Lattice**: Propagates concrete Dart types, VM object kinds, and class IDs across SSA values without running a live VM, while staying honest about hard AOT floors (`Precompiler::DropFields` / `DropFunctions`).
 
 ```bash
-aotopsy _debug decompile-native --lib libapp.so --find MyClass         # locate by name
-aotopsy _debug decompile-native --lib libapp.so --func 0x1a92728       # one function at a VA
-aotopsy _debug decompile-native --lib libapp.so --from-main --out out/ # reachability from app entry
-aotopsy _debug decompile-native --lib libapp.so --all --filter MyClass # bulk, filtered
+aotopsy inspect libapp.so --find MyClass                                 # locate by name/alias
+aotopsy inspect libapp.so --func 0x1a92728 --disasm --decompile --xrefs  # unified ARM64/x64 view
+aotopsy inspect libapp.so --func 0x1a92728 --gen-frida --gen-frida-out hooks.js
+aotopsy _debug decompile-native --lib libapp.so --from-main --out out/   # reachability from app entry
+aotopsy _debug decompile-native --lib libapp.so --all --filter MyClass   # bulk, filtered
 ```
 
-Warning: `--all` without a small `--max` can require ~64GB RAM on a real app. Prefer `--find`/`--func`/`--from-main`.
+Warning: `--all` without a small `--max` can require ~64GB RAM on a real app. Prefer `inspect` or `--from-main`.
 
 ### Ghidra / IDA (ARM64 only)
 
 ```bash
-aotopsy ghidra libapp.so        # headless Ghidra with metadata injection
-aotopsy ida libapp.so           # headless IDA via idalib
+aotopsy ghidra libapp.so        # headless Ghidra with metadata injection (supports --scripts <dir>)
+aotopsy ida libapp.so           # headless IDA via idalib (supports --scripts <dir>)
 ```
 
-Both reject x86_64 input. Use `decompile-native` for x86_64 pseudocode.
+Both reject x86_64 input. Use `inspect` / `export-dart` for x86_64 pseudocode and disassembly.
 
 ### Frida script generation
 
 ```bash
-aotopsy _debug decompile-native --lib libapp.so --func 0x1a92728 --gen-frida --gen-frida-out hooks.js
-frida -U -f com.example.app -l hooks.js --no-pause
+aotopsy inspect libapp.so --func 0x1a92728 --gen-frida --gen-frida-out hooks.js
+aotopsy frida-export --lib libapp.so --gen-script --module-name libapp.so
+frida -U -f com.example.app -l hooks.js
 ```
 
 See `FRIDA.md` for the full guide.
@@ -201,8 +219,8 @@ See `FRIDA.md` for the full guide.
 aotopsy _debug strings --lib libapp.so --find "X-Signature" --xref   # which function loads this string?
 aotopsy _debug ffi-trace --lib libapp.so --filter MyClass            # dart:ffi call sites
 aotopsy _debug dispatch-table --lib libapp.so --filter MyClass       # dispatch table entries
-aotopsy _debug fingerprint --lib libapp.so                           # build-id and version markers
-aotopsy _debug funcdiff --old old.so --new new.so                    # function set diff
+aotopsy _debug fingerprint --lib libapp.so                           # ELF/snapshot identity + Dart version evidence
+aotopsy _debug funcdiff --old old.so --new new.so                    # function identity + instruction-byte diff
 aotopsy _debug symbolmap --stripped lib.so --unstripped debug.so     # resolve stripped targets
 ```
 
@@ -256,8 +274,8 @@ internal/
   output/             JSONL and SARIF 2.1.0 serialization
   decompiler/         Dart-AOT pseudocode decompiler (both architectures)
   typetrack/          Whole-program type inference and receiver recovery
-  fingerprint/        Build-id and version marker identification
-  funcdiff/           Function-set diffing between builds
+  fingerprint/        ELF/snapshot identity and bounded version evidence
+  funcdiff/           Function identity + instruction-byte diffing between builds
   symbolmap/          Stripped-vs-unstripped symbol resolution
   ffitrace/           Static dart:ffi call-site tracing
   strxref/            String-to-function cross-referencing
@@ -320,6 +338,12 @@ fabricating over them.
   names only under `#if !defined(PRODUCT)`; a real app has ~233 named `Field` objects vs
   ~16k synthetic. Accessor-based recovery (`get:`/`set:` still carry the name) pierces
   this partially (−11–22%, deterministic, never guessed); the rest is genuinely gone.
+- **Function parameter and return types are dropped from Dart 2.14.0 onward.**
+  `Precompiler::DropFunctions` (`precompiler.cc`) replaces a function's serialized
+  signature with a `WeakSerializationReference` to `null_function_type` unless it is
+  a closure, FFI trampoline, native, has required named parameters, is called
+  dynamically, or carries an entry-point pragma. Affected functions render `dynamic`
+  in their signature (pre-2.14 snapshots retain declared types).
 - **Local and captured variable names are gone.** Rendered as `local_*` / `tN`.
 - **Truly polymorphic dispatch targets are not statically resolvable.** BLR through a
   dispatch table / dynamic `Closure` object is an AOT limit, not an analysis gap; these

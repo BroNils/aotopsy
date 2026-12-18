@@ -20,13 +20,16 @@ func CompactTree(stmts []Stmt) ([]Stmt, bool) {
 		for _, fn := range []func([]Stmt) ([]Stmt, bool){
 			removeDeadCodeAfterTerminatorStmt,
 			removeSelfAssignStmt,
+			collapseSmiTestRejoinStmt,
 			removeEmptyElseStmt,
+			removeEmptyIfStmt,
 			collapseElseIfStmt,
 			collapseRedundantGuardedReturnStmt,
 			collapseDuplicateReturnsStmt,
 			unwrapDeadWhileTrueStmt,
 			collapseIfElseReturnStmt,
 			mergeGuardsStmt,
+			normalizeWhileTrueBreakStmt,
 			forLoopRecoveryStmt,
 			deadStoreEliminationStmt,
 		} {
@@ -173,6 +176,70 @@ func removeEmptyElseStmt(body []Stmt) ([]Stmt, bool) {
 		changed = true
 	}
 	return body, changed
+}
+
+// removeEmptyIfStmt drops a single-clause `if (cond) {}` whose body is
+// completely empty (not even a comment) and whose condition has no side effects.
+// These arise when the CFG structurer elides a runtime slow-path block (such as
+// a write-barrier Smi check) inside a diamond branch.
+func removeEmptyIfStmt(body []Stmt) ([]Stmt, bool) {
+	for i, s := range body {
+		c := asConstruct(s)
+		if c == nil || !c.isIf() || len(c.Clauses) != 1 || len(c.Clauses[0].Body) != 0 {
+			continue
+		}
+		cond := c.cond()
+		if cond == "" || !isPureCondition(cond) {
+			continue
+		}
+		return append(append([]Stmt{}, body[:i]...), body[i+1:]...), true
+	}
+	return body, false
+}
+
+// isPureCondition reports whether a branch condition expression cannot have
+// side effects: it contains no function/method/indirect calls (except pure
+// top-level `classId(...)`), no assignment/inc/dec operators, and no `as`,
+// `await`, or `throw` keywords (which may trap or suspend).
+func isPureCondition(cond string) bool {
+	code := CodeOutsideStrings(cond)
+	if strings.Contains(code, "++") || strings.Contains(code, "--") {
+		return false
+	}
+	for _, kw := range []string{"as", "await", "throw"} {
+		if ReferencesIdent(code, kw) {
+			return false
+		}
+	}
+	for i := 0; i < len(code); i++ {
+		switch code[i] {
+		case '(':
+			// A `(` immediately after an identifier char, `]`, or `)` is a call
+			// (including `(fn)(x)`), except the pure top-level `classId(...)`
+			// (not `obj.classId(...)`).
+			if i > 0 && (IsIdentChar(code[i-1]) || code[i-1] == ']' || code[i-1] == ')') {
+				isPureClassID := i >= len("classId") && code[i-len("classId"):i] == "classId" &&
+					(i == len("classId") || (!IsIdentChar(code[i-len("classId")-1]) && code[i-len("classId")-1] != '.'))
+				if !isPureClassID {
+					return false
+				}
+			}
+		case '=':
+			prev := byte(0)
+			if i > 0 {
+				prev = code[i-1]
+			}
+			next := byte(0)
+			if i+1 < len(code) {
+				next = code[i+1]
+			}
+			if prev == '=' || prev == '!' || prev == '<' || prev == '>' || next == '=' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
 }
 
 // singleReturn returns the body's only statement when it is a `return ...;`,
@@ -392,6 +459,9 @@ func deadStoreEliminationStmt(body []Stmt) ([]Stmt, bool) {
 // splitSimpleAssign splits `name = expr;` into its parts. It rejects
 // declarations, compound assignments and comparisons.
 func splitSimpleAssign(text string) (lhs, rhs string, ok bool) {
+	if !strings.HasSuffix(text, ";") || !strings.Contains(text, "=") {
+		return "", "", false
+	}
 	m := SimpleAssignRe.FindStringSubmatch(text)
 	if m == nil {
 		return "", "", false

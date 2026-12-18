@@ -8,19 +8,13 @@ import (
 
 	"golang.org/x/arch/x86/x86asm"
 
+	"aotopsy/internal/decompiler/ir"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/sdk"
 )
 
 // x86_64 Dart AOT reserved-register roles are now defined in internal/sdk,
 // verified against runtime/vm/constants_x64.h @3.12.2.
-
-// x86ArgRegs is the SDK-verified Dart calling-convention argument register
-// set (constants_x64.h DartCallingConvention::kCpuRegistersForArgs =
-// {RDI, RSI, RDX, RBX, R8, R9}), NOT the C ABI {RDI, RSI, RDX, RCX, R8, R9}.
-// The previous list had RCX instead of RBX — RCX is kClassIdReg, not an
-// argument register.
-var x86ArgRegs = sdk.DartArgRegNames(sdk.ArchX86)
 
 // DecodeX86Range decodes every instruction in the ENTIRE given byte range
 // starting at baseVA, stopping only at a decode error or end of data --
@@ -37,8 +31,18 @@ var x86ArgRegs = sdk.DartArgRegNames(sdk.ArchX86)
 // first return to be silently missing, making the recursive call/branch
 // resolve as "unresolved branch target" even though the bytes were right
 // there in the CodeRange the caller already sized correctly.
-func DecodeX86Range(data []byte, baseVA uint64) []x86.Decoded {
-	return x86.DecodeUntilBad(data, baseVA)
+func DecodeX86Range(data []byte, baseVA uint64) ([]x86.Decoded, error) {
+	var out []x86.Decoded
+	var decodeErr error
+	x86.Walk(data, baseVA, func(d x86.Decoded) bool {
+		if d.Bad {
+			decodeErr = fmt.Errorf("x86 decode failed at 0x%x inside declared CodeRange", d.VA)
+			return false
+		}
+		out = append(out, d)
+		return true
+	})
+	return out, decodeErr
 }
 
 // BuildX86IR lifts a decoded x86_64 instruction range into FuncIR, using
@@ -46,14 +50,23 @@ func DecodeX86Range(data []byte, baseVA uint64) []x86.Decoded {
 // internal/disasm.BuildCFG (kept as a local, simpler implementation since
 // x86 instructions are variable-length and carry structured Args, unlike
 // ARM64's fixed 4-byte raw-encoding approach).
-func BuildX86IR(name string, insts []x86.Decoded) *FuncIR {
+func BuildX86IR(name, dartVersion string, compressedPointers bool, insts []x86.Decoded, cc sdk.RegisterCallingConvention) *FuncIR {
 	if len(insts) == 0 {
-		return newFuncIR(name, 0)
+		fir := newFuncIR(name, 0)
+		fir.DartVersion = dartVersion
+		return fir
 	}
 	fir := newFuncIR(name, insts[0].VA)
-	fir.ArgRegs = x86ArgRegs
+	fir.DartVersion = dartVersion
+	fir.CompressedPointers = compressedPointers
+	fir.SmiStoreReg, _ = sdk.SmiConstantStoreReg(dartVersion, sdk.ArchX86)
+	fir.ArgRegs = append([]string(nil), cc.GPRNames...)
+	if callCC, ok := sdk.DartRegisterCallingConvention(dartVersion, false); ok {
+		fir.CallArgRegs = callCC.GPRNames
+	}
 	fir.FrameReg = sdk.X86FrameRegStr
 	fir.ReturnReg = sdk.X86ReturnRegStr
+	fir.SecondReturnReg, _ = sdk.PairReturnSecondReg(dartVersion, sdk.ArchX86)
 	fir.PoolReg = sdk.X86PoolRegStr
 	// PP is tagged on x86_64, so FieldAddress has already subtracted the
 	// heap-object tag and the displacement is 16+8*index-1.
@@ -62,12 +75,15 @@ func BuildX86IR(name string, insts []x86.Decoded) *FuncIR {
 	fir.StackReg = sdk.X86StackRegStr
 	fir.CodeReg = sdk.X86CodeRegStr
 	fir.ArgsDescReg = sdk.X86ArgsDescStr
-	fir.FpuArgRegs = sdk.X86FpuArgRegNames()
-	fir.FpuReturnReg = sdk.X86FpuReturnRegName
-	fir.TypeTestABIRegs = sdk.TypeTestRegNames(false)
-
-	funcStart := insts[0].VA
-	funcEnd := insts[len(insts)-1].VA + uint64(insts[len(insts)-1].Len) //nolint:gosec // instruction length is always non-negative
+	fir.ICDataReg = sdk.X86ICDataStr
+	fir.RuntimeEntryReg = sdk.X86RuntimeEntryStr
+	fir.RuntimeArgcReg = sdk.X86RuntimeArgcStr
+	fir.FpuArgRegs = append([]string(nil), cc.FPUName...)
+	fir.FpuReturnReg = sdk.X86FpuReturnRegStr
+	fir.TypeTestABIRegs = sdk.TypeTestRegNames(dartVersion, false)
+	fir.SubtypeTestCacheReg, fir.SubtypeTestCacheResultReg, _ = sdk.SubtypeTestCacheRegs(dartVersion, false)
+	fir.FirstFramedParamOff, fir.HasFramedParamOff = sdk.FirstFramedParamByteOffset(dartVersion, sdk.ArchX86)
+	fir.FirstFramelessParamOff, fir.HasFramelessParamOff = sdk.FirstFramelessParamByteOffset(dartVersion, sdk.ArchX86)
 
 	addrToIdx := make(map[uint64]int, len(insts))
 	for i, in := range insts {
@@ -92,7 +108,7 @@ func BuildX86IR(name string, insts []x86.Decoded) *FuncIR {
 		if i+1 < len(insts) {
 			leaders[i+1] = true
 		}
-		if ok && tgt >= funcStart && tgt < funcEnd {
+		if ok {
 			if idx, exists := addrToIdx[tgt]; exists {
 				leaders[idx] = true
 			}
@@ -114,10 +130,7 @@ func BuildX86IR(name string, insts []x86.Decoded) *FuncIR {
 		}
 		blocks[i] = Block{ID: i, StartVA: insts[start].VA}
 		for j := start; j < end; j++ {
-			var prev *x86.Decoded
-			if j > start {
-				prev = &insts[j-1]
-			}
+			prev := prevX86FlagSetter(insts, start, j)
 			blocks[i].Instrs = append(blocks[i].Instrs, liftX86Instr(insts[j], kind[j], target[j], hasTarget[j], prev))
 		}
 		leaderToBlock[start] = i
@@ -150,7 +163,7 @@ func BuildX86IR(name string, insts []x86.Decoded) *FuncIR {
 				}
 			}
 			blocks[i].IsTerm = true
-		case branchJmpIndirect:
+		case branchJmpIndirect, branchTrap:
 			blocks[i].IsTerm = true
 		case branchCond:
 			if hasTarget[lastIdx] {
@@ -180,10 +193,17 @@ const (
 	branchJmpDirect
 	branchJmpIndirect
 	branchCond
+	// branchTrap ends the block with no successor: `int3` after a call that
+	// does not return (a throw), or undecodable bytes. The same barrier the
+	// disassembler's CFG uses (x86.IsSemanticBarrier); arm64's is BRK.
+	branchTrap
 )
 
 func classifyX86Branch(in x86.Decoded) (branchKind, uint64, bool) {
 	op := in.Inst.Op
+	if in.Bad || x86.IsSemanticBarrier(in.Inst) {
+		return branchTrap, 0, false
+	}
 	if op == x86asm.RET {
 		return branchRet, 0, false
 	}
@@ -202,32 +222,38 @@ func classifyX86Branch(in x86.Decoded) (branchKind, uint64, bool) {
 	return branchNone, 0, false
 }
 
-// x86CondOp maps a Jcc opcode to a Dart comparison operator, applied
-// against the block's last CMP/TEST operands (same lastCmp mechanism as
-// ARM64's B.cc). Unsigned variants (A/AE/B/BE) map to the same operators
-// as their signed counterparts (G/GE/L/LE), the same known simplification
-// flutterdec's own cond_from_cmp makes.
-func x86CondOp(op x86asm.Op) string {
-	switch op {
-	case x86asm.JE:
-		return "=="
-	case x86asm.JNE:
-		return "!="
-	case x86asm.JL, x86asm.JB:
-		return "<"
-	case x86asm.JLE, x86asm.JBE:
-		return "<="
-	case x86asm.JG, x86asm.JA:
-		return ">"
-	case x86asm.JGE, x86asm.JAE:
-		return ">="
+// x86JccCondCode normalizes a Jcc opcode to the shared condition code
+// (cond.go); JCXZ/JECXZ/JRCXZ test a register, not the flags, and have none.
+func x86JccCondCode(op x86asm.Op) string {
+	name := strings.ToLower(op.String())
+	if !strings.HasPrefix(name, "j") || strings.HasSuffix(name, "cxz") {
+		return ""
 	}
-	return "?"
+	return x86CondCodeFromSuffix(name[1:])
 }
 
 func liftX86Instr(in x86.Decoded, k branchKind, tgt uint64, hasTgt bool, prev *x86.Decoded) Instr {
 	src := strings.ToLower(x86.InstText(in.Inst))
+	// The operand text of MOVZX/MOVSX does not carry the source width
+	// (`movzx eax, [rdi+0x1]` is both the byte and the halfword form), so the
+	// width is folded into the mnemonic the way ARM64 spells LDRB/LDRH.
+	if w := x86ExtendSourceWidth(in.Inst); w != "" {
+		if mn, rest, ok := strings.Cut(src, " "); ok {
+			src = mn + w + " " + rest
+		}
+	}
 	ir := Instr{Addr: in.VA, Src: src, PoolIndex: -1}
+	for _, arg := range in.Inst.Args {
+		if _, isMem := arg.(x86asm.Mem); isMem {
+			ir.MemBytes = in.Inst.MemBytes
+			break
+		}
+	}
+	for _, reg := range x86.DstRegsOfInst(in.Inst) {
+		if name := sdk.X86RegName(reg); name != "" {
+			ir.DefRegs = append(ir.DefRegs, name)
+		}
+	}
 
 	switch {
 	case k == branchRet:
@@ -247,7 +273,7 @@ func liftX86Instr(in x86.Decoded, k branchKind, tgt uint64, hasTgt bool, prev *x
 		ir.Target = x86IndirectTargetText(in)
 	case k == branchCond:
 		ir.Op = OpBranch
-		ir.CondOp = x86CondOp(in.Inst.Op)
+		ir.CondCode = x86JccCondCode(in.Inst.Op)
 		if hasTgt {
 			ir.Target = fmt.Sprintf("0x%x", tgt)
 		}
@@ -285,6 +311,33 @@ func liftX86Instr(in x86.Decoded, k branchKind, tgt uint64, hasTgt bool, prev *x
 	return ir
 }
 
+// x86ExtendSourceWidth returns "b" or "w" for a MOVZX/MOVSX whose source is
+// 8 or 16 bits wide, "" for anything else.
+func x86ExtendSourceWidth(inst x86asm.Inst) string {
+	if inst.Op != x86asm.MOVZX && inst.Op != x86asm.MOVSX {
+		return ""
+	}
+	if len(inst.Args) < 2 || inst.Args[1] == nil {
+		return ""
+	}
+	bytes := 0
+	switch a := inst.Args[1].(type) {
+	case x86asm.Mem:
+		bytes = inst.MemBytes
+	case x86asm.Reg:
+		if v, ok := gprView(strings.ToLower(a.String())); ok {
+			bytes = int(v.width / 8)
+		}
+	}
+	switch bytes {
+	case 1:
+		return "b"
+	case 2:
+		return "w"
+	}
+	return ""
+}
+
 // x86IndirectTargetText renders an indirect call/jump target operand as
 // readable text (register name, or a "[base+disp]" memory description)
 // for the emitter's call-intent resolution to inspect.
@@ -311,24 +364,23 @@ func isX86PoolLoad(in x86.Decoded) bool {
 		if !ok {
 			continue
 		}
-		if strings.ToLower(mem.Base.String()) == sdk.X86PoolRegStr {
+		if _, static := x86.StaticBaseDisp(mem, sdk.X86PP); static {
 			return true
 		}
 	}
 	return false
 }
 
-// x86PoolIndex converts a "[r15+disp]" displacement to a pool slot index
-// using this project's own already-established x86_64 convention
-// (disp/8 - 2, confirmed identical in cmd/aotopsy/x64refs.go and
-// gdtcall.go's poolIdx computation -- x86_64's PP register points 2
-// slots further into the pool array than ARM64's does, unlike ARM64
-// where idx is a plain byteOff/8 with no adjustment, per
-// internal/disasm/annotate.go's PPAnnotator).
+// x86PoolIndex converts a static "[r15+disp]" displacement to a pool slot
+// using disasm.X64PoolIndex, the SDK-derived tagged-PP arithmetic shared by all
+// consumers. Indexed addressing is not a constant pool slot and is rejected.
 func x86PoolIndex(in x86.Decoded) int {
 	for _, arg := range in.Inst.Args {
 		mem, ok := arg.(x86asm.Mem)
-		if !ok || strings.ToLower(mem.Base.String()) != sdk.X86PoolRegStr {
+		if !ok {
+			continue
+		}
+		if _, static := x86.StaticBaseDisp(mem, sdk.X86PP); !static {
 			continue
 		}
 		idx, idxOK := disasm.X64PoolIndex(mem.Disp)
@@ -427,6 +479,9 @@ func x86TestPowerOfTwoBit(inst x86asm.Inst) int {
 	if inst.Op != x86asm.TEST || len(inst.Args) < 2 {
 		return -1
 	}
+	if _, isReg := inst.Args[0].(x86asm.Reg); !isReg {
+		return -1
+	}
 	imm, ok := inst.Args[1].(x86asm.Imm)
 	if !ok {
 		return -1
@@ -495,61 +550,112 @@ func x86CondRegBitFromTest(prev *x86.Decoded, jccOp x86asm.Op) (string, int) {
 // Returns (line, hasLine, handled=true) if the mnemonic was consumed,
 // (handled=false) if it should fall through to the shared/ARM64 cases.
 func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (line string, hasLine, handled bool) {
+	intVT := ir.ValType{Repr: ir.ReprInt64, NonNull: true}
 	switch mnemonic {
-	case "movzx":
+	case "movzxb", "movzxw":
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
+			if v, ok := gprView(dst); ok && v.zeroExtendWrite {
+				dst = canonReg(dst)
+			}
+			if mnemonic == "movzxw" {
+				if obj, ok := halfwordClassIDLoad(fir, s, ops[1]); ok {
+					s.setRegFull(dst, ir.NewClassID(obj))
+					return "", false, true
+				}
+			}
 			s.setReg(dst, operandExpr(fir, s, ops[1]))
 		}
 		return "", false, true
-	case "movsxd":
-		// movsxd sign-extends a 32-bit value to 64-bit — needs a cast
-		// to preserve sign-extension semantics in the pseudocode.
+	case "movsxd", "movsxb", "movsxw":
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
-			s.setReg(dst, fmt.Sprintf("(int64)(%s)", operandExpr(fir, s, ops[1])))
+			src := operandExpr(fir, s, ops[1])
+			if parseOperand(ops[1]).isMem {
+				s.setReg(dst, src)
+				return "", false, true
+			}
+			bits := map[string]int64{"movsxd": 32, "movsxb": 8, "movsxw": 16}[mnemonic]
+			s.setReg(dst, signExtendExpr(src, bits))
 		}
 		return "", false, true
-	case "movsx":
-		if len(ops) >= 2 {
+	case "imul", "mul":
+		if len(ops) != 1 {
+			return "", false, false
+		}
+		x := operandExpr(fir, s, ops[0])
+		if m, ok := ir.IntValOf(s.lookupRegExpr("rax")); ok && mnemonic == "imul" && regBits(ops[0]) == 64 {
+			s.setReg("rdx", &ir.Binary{Op: ir.BinMulHigh64, L: x, R: ir.IntConst(m), ValType: intVT})
+			s.setReg("rax", ir.Simplify(&ir.Binary{Op: ir.BinMul, L: x, R: ir.IntConst(m), ValType: intVT}))
+			return "", false, true
+		}
+		s.clobberReg("rax")
+		s.clobberReg("rdx")
+		return "", false, true
+	case "cqo", "cdq":
+		ax, dx, bits := "rax", "rdx", int64(64)
+		if mnemonic == "cdq" {
+			ax, dx, bits = "eax", "edx", 32
+		}
+		v := s.lookupRegExpr(ax)
+		sign := ir.Simplify(&ir.Binary{Op: ir.BinShr, L: signExtendExpr(v, bits), R: ir.IntConst(bits - 1), ValType: intVT})
+		s.setReg(dx, sign)
+		s.DivDividend = [2]ir.Expr{v, s.lookupRegExpr(dx)}
+		return "", false, true
+	case "idiv":
+		if len(ops) == 1 {
+			src := operandExpr(fir, s, ops[0])
+			ax, dx, bits := "rax", "rdx", int64(64)
+			if regBits(ops[0]) == 32 {
+				ax, dx, bits = "eax", "edx", 32
+			}
+			v := s.lookupRegExpr(ax)
+			if !ir.EqualValue(s.DivDividend[0], v) || !ir.EqualValue(s.DivDividend[1], s.lookupRegExpr(dx)) {
+				s.clobberReg(ax)
+				s.clobberReg(dx)
+				return "", false, true
+			}
+			a, d := signExtendExpr(v, bits), signExtendExpr(src, bits)
+			s.setReg(ax, &ir.Binary{Op: ir.BinTruncDiv, L: a, R: d, ValType: intVT})
+			s.setReg(dx, &ir.Binary{Op: ir.BinRem, L: a, R: d, ValType: intVT})
+			s.DivDividend = [2]ir.Expr{}
+		}
+		return "", false, true
+	case "inc", "dec":
+		if len(ops) >= 1 && !parseOperand(ops[0]).isMem {
 			dst := strings.ToLower(ops[0])
-			s.setReg(dst, fmt.Sprintf("(int)(%s)", operandExpr(fir, s, ops[1])))
+			delta := int64(1)
+			if mnemonic == "dec" {
+				delta = -1
+			}
+			res := addConstExpr(s.lookupRegExpr(dst), delta)
+			s.setReg(dst, res)
+			s.setCmp(res, ir.IntConst(0), true, cmpBitWidthFromOperand(ops[0]), ir.CmpZFSF)
 		}
 		return "", false, true
-	case "push":
-		if len(ops) >= 1 {
-			return fmt.Sprintf("push(%s);", operandExpr(fir, s, ops[0])), true, true
+	case "xchg":
+		if len(ops) == 2 && !parseOperand(ops[0]).isMem && !parseOperand(ops[1]).isMem {
+			a, b := strings.ToLower(ops[0]), strings.ToLower(ops[1])
+			va, vb := s.lookupRegExpr(a), s.lookupRegExpr(b)
+			s.setReg(a, vb)
+			s.setReg(b, va)
+			return "", false, true
+		}
+		for _, op := range ops {
+			if !parseOperand(op).isMem {
+				s.clobberReg(strings.ToLower(op))
+			}
 		}
 		return "", false, true
-	case "pop":
-		if len(ops) >= 1 {
-			dst := strings.ToLower(ops[0])
-			s.setReg(dst, "/* pop */")
-		}
-		return "", false, true
-		// SIMD&FP mnemonics are handled by applyFloat, shared with ARM64.
-		//
-		// The `movsd`/`movss` case that used to live here never fired:
-		// x86asm spells the SSE form MOVSD_XMM (bare MOVSD is the string
-		// instruction), so 11,875 of them on the 3.12.2 x64 sample fell
-		// through to raw text with a handler sitting right there.
 	}
 
 	if strings.HasPrefix(mnemonic, "cmov") {
 		if len(ops) >= 2 {
 			dst := strings.ToLower(ops[0])
 			src := operandExpr(fir, s, ops[1])
+			dstVal := s.lookupRegExpr(dst)
 			suf := strings.TrimPrefix(mnemonic, "cmov")
-			condOp := x86CondOpFromSuffix(suf)
-			condStr := fmt.Sprintf("/* %s */", suf)
-			if s.HasCmp && condOp != "?" {
-				condStr = fmt.Sprintf("%s %s %s", s.LastCmp[0], condOp, s.LastCmp[1])
-			}
-			old := s.lookupReg(dst)
-			if old == "" {
-				old = dst
-			}
-			s.setReg(dst, fmt.Sprintf("(%s ? %s : %s)", condStr, src, old))
+			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, x86CondCodeFromSuffix(suf), suf, src, dstVal))
 		}
 		return "", false, true
 	}
@@ -558,12 +664,7 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 		if len(ops) >= 1 {
 			dst := strings.ToLower(ops[0])
 			suf := strings.TrimPrefix(mnemonic, "set")
-			condOp := x86CondOpFromSuffix(suf)
-			condStr := fmt.Sprintf("/* %s */", suf)
-			if s.HasCmp && condOp != "?" {
-				condStr = fmt.Sprintf("%s %s %s", s.LastCmp[0], condOp, s.LastCmp[1])
-			}
-			s.setReg(dst, fmt.Sprintf("(%s ? 1 : 0)", condStr))
+			s.setReg(dst, conditionalSelect(fir != nil && fir.CompressedPointers, s, x86CondCodeFromSuffix(suf), suf, ir.IntConst(1), ir.IntConst(0)))
 		}
 		return "", false, true
 	}
@@ -571,20 +672,28 @@ func applyOtherX86(fir *FuncIR, s *LiftState, mnemonic string, ops []string) (li
 	return "", false, false
 }
 
-func x86CondOpFromSuffix(suf string) string {
-	switch suf {
-	case "e", "z":
-		return "=="
-	case "ne", "nz":
-		return "!="
-	case "l", "b", "c", "nae", "nge":
-		return "<"
-	case "le", "be", "na", "ng":
-		return "<="
-	case "g", "a", "nbe", "nle":
-		return ">"
-	case "ge", "ae", "nb", "nc", "nl":
-		return ">="
+// prevX86FlagSetter returns the nearest instruction before j within [start, j)
+// that modifies EFLAGS, skipping flag-preserving instructions (MOV/MOVZX/MOVSX/
+// LEA/PUSH/POP/NOP/XCHG/CMOVcc/SETcc and SSE moves/arithmetic).
+func prevX86FlagSetter(insts []x86.Decoded, start, j int) *x86.Decoded {
+	for k := j - 1; k >= start; k-- {
+		if isX86FlagPreserving(insts[k].Inst.Op) {
+			continue
+		}
+		return &insts[k]
 	}
-	return "?"
+	return nil
+}
+
+func isX86FlagPreserving(op x86asm.Op) bool {
+	switch op {
+	case x86asm.MOV, x86asm.MOVZX, x86asm.MOVSX, x86asm.MOVSXD,
+		x86asm.LEA, x86asm.PUSH, x86asm.POP, x86asm.NOP, x86asm.XCHG,
+		x86asm.MOVSD, x86asm.MOVSS, x86asm.MOVAPD, x86asm.MOVAPS,
+		x86asm.MOVUPD, x86asm.MOVUPS, x86asm.MOVDQA, x86asm.MOVDQU,
+		x86asm.MOVQ, x86asm.MOVD, x86asm.CDQ, x86asm.CQO, x86asm.NOT:
+		return true
+	}
+	name := strings.ToLower(op.String())
+	return strings.HasPrefix(name, "cmov") || strings.HasPrefix(name, "set") || strings.HasPrefix(name, "cvt")
 }

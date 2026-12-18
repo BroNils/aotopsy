@@ -1,0 +1,99 @@
+package decompiler
+
+import (
+	"strings"
+	"testing"
+)
+
+// Real code: the ground-truth build of
+//
+//	int bwSmiConstStore(List<int> l) { l[0] = 21; l[1] = -5; return l.length; }
+//
+// Each constant reaches the backing Array through the assembler scratch the SDK
+// stores constant Smis with (sdk.SmiConstantStoreReg), as its tagged bits:
+// 42 and -10, the latter through a 32-bit view on compressed builds.
+var (
+	smiStore392A64 = []uint32{ // TMP = x16 (>= 3.5.0)
+		0xA9BF79FD, 0xAA0F03FD, 0xAA0103E2, 0xB840B043, 0x93417C64, 0xAA0403E0, 0xD2800001, 0xEB00003F,
+		0x540001E2, 0xB840F043, 0x8B1C8063, 0xD2800550, 0xB800F070, 0xAA0403E0, 0xD2800021, 0xEB00003F,
+		0x54000102, 0x92800130, 0xB8013070, 0xAA0403E0, 0xAA1D03EF, 0xA8C179FD, 0xD65F03C0, 0x97FF8278,
+		0x97FF8277,
+	}
+	smiStore343A64 = []uint32{ // TMP2 = x17 (<= 3.4.3)
+		0xA9BF79FD, 0xAA0F03FD, 0xAA0103E2, 0xB840B043, 0x8B1C8063, 0x93417C64, 0xAA0403E0, 0xD2800001,
+		0xEB00003F, 0x540001E2, 0xB840F043, 0x8B1C8063, 0xD2800551, 0xB800F071, 0xAA0403E0, 0xD2800021,
+		0xEB00003F, 0x54000102, 0x92800131, 0xB8013071, 0xAA0403E0, 0xAA1D03EF, 0xA8C179FD, 0xD65F03C0,
+		0x97FF8181, 0x97FF8180,
+	}
+	smiStore392X64 = []byte{ // mov r11d, imm; mov [rcx+d], r11d
+		0x55, 0x48, 0x89, 0xE5, 0x8B, 0x4F, 0x0B, 0x48, 0x63, 0xD1, 0x48, 0xD1, 0xFA, 0x48, 0x89, 0xD0,
+		0x33, 0xDB, 0x48, 0x3B, 0xD8, 0x0F, 0x83, 0x36, 0x00, 0x00, 0x00, 0x8B, 0x4F, 0x0F, 0x49, 0x03,
+		0x4E, 0x48, 0x41, 0xC7, 0xC3, 0x2A, 0x00, 0x00, 0x00, 0x44, 0x89, 0x59, 0x0F, 0x48, 0x89, 0xD0,
+		0xBB, 0x01, 0x00, 0x00, 0x00, 0x48, 0x3B, 0xD8, 0x0F, 0x83, 0x18, 0x00, 0x00, 0x00, 0x41, 0xC7,
+		0xC3, 0xF6, 0xFF, 0xFF, 0xFF, 0x44, 0x89, 0x59, 0x13, 0x48, 0x89, 0xD0, 0x48, 0x89, 0xEC, 0x5D,
+		0xC3, 0xE8, 0x86, 0xE3, 0xFD, 0xFF, 0xE8, 0x81, 0xE3, 0xFD, 0xFF, 0xCC,
+	}
+	smiStore212X64 = []byte{ // uncompressed: movq [rsi+d], imm32
+		0x55, 0x48, 0x89, 0xE5, 0x48, 0x8B, 0x4D, 0x10, 0x48, 0x8B, 0x51, 0x0F, 0x48, 0xD1, 0xFA, 0x48,
+		0x89, 0xD0, 0x33, 0xDB, 0x48, 0x3B, 0xD8, 0x0F, 0x83, 0x2D, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x71,
+		0x17, 0x48, 0xC7, 0x46, 0x17, 0x2A, 0x00, 0x00, 0x00, 0x48, 0x89, 0xD0, 0xBB, 0x01, 0x00, 0x00,
+		0x00, 0x48, 0x3B, 0xD8, 0x0F, 0x83, 0x15, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x46, 0x1F, 0xF6, 0xFF,
+		0xFF, 0xFF, 0x48, 0x89, 0xD0, 0x48, 0x89, 0xEC, 0x5D, 0xC3, 0xE8, 0x55, 0x41, 0x00, 0x00, 0xE8,
+		0x50, 0x41, 0x00, 0x00,
+	}
+)
+
+var compressedFacts = binaryFacts{compressed: true}
+
+// F-003. A constant Smi stored into an object is its value, not its tagged bits.
+func TestSmiConstantStoreIsTheSmi(t *testing.T) {
+	compressedSlots := []string{".f15 = 21;", ".f19 = -5;"}
+	for _, c := range []struct {
+		name, got string
+		want      []string
+	}{
+		{"3.9.2 arm64 (x16)", emitA64With(t, "3.9.2", 0x2c887c, compressedFacts, smiStore392A64...), compressedSlots},
+		{"3.4.3 arm64 (x17)", emitA64With(t, "3.4.3", 0x2b1324, compressedFacts, smiStore343A64...), compressedSlots},
+		{"3.9.2 x64 (r11d)", emitX64With(t, "3.9.2", 0x2d4858, compressedFacts, smiStore392X64), compressedSlots},
+		{"2.12.0 x64 (movq imm)", emitX64With(t, "2.12.0", 0x17b574, binaryFacts{}, smiStore212X64), []string{".f23 = 21;", ".f31 = -5;"}},
+	} {
+		wantIn(t, c.name, c.got, c.want...)
+		for _, raw := range []string{"= 42;", "= -10;", "= 4294967286;"} {
+			if strings.Contains(c.got, raw) {
+				t.Errorf("%s: tagged bits %q printed:\n%s", c.name, raw, c.got)
+			}
+		}
+	}
+}
+
+// The scratch register is a per-version fact: x17 holds an ordinary value on
+// 3.5.0+ and x16 one on <= 3.4.3, so the same code read as the other version
+// keeps the raw immediate.
+func TestSmiConstantStoreNeedsTheVersionsScratch(t *testing.T) {
+	for _, c := range []struct{ name, got string }{
+		{"x16 code as 3.4.3", emitA64With(t, "3.4.3", 0x2c887c, compressedFacts, smiStore392A64...)},
+		{"x17 code as 3.9.2", emitA64With(t, "3.9.2", 0x2b1324, compressedFacts, smiStore343A64...)},
+	} {
+		if strings.Contains(c.got, "= 21;") {
+			t.Errorf("%s: a store through a non-scratch register read as a Smi:\n%s", c.name, c.got)
+		}
+	}
+}
+
+// The store must be slot-wide and into an object slot: a 32-bit store on an
+// uncompressed build, an immediate store on a compressed one, a byte store
+// (a clamped Uint8 element) and a header-word store are raw.
+func TestSmiConstantStoreOnlySlotWideObjectStores(t *testing.T) {
+	for _, c := range []struct{ name, got string }{
+		{"32-bit store, uncompressed", emitX64With(t, "3.9.2", 0x2d4858, binaryFacts{}, smiStore392X64)},
+		{"movq imm, compressed", emitX64With(t, "2.12.0", 0x17b574, compressedFacts, smiStore212X64)},
+		// mov byte [rsi+0x17], 0x2a; ret
+		{"byte store", emitX64With(t, "2.12.0", 0x1000, binaryFacts{}, []byte{0xC6, 0x46, 0x17, 0x2A, 0xC3})},
+		// mov x16, #0x2a; stur w16, [x3, #3]; ret
+		{"header word", emitA64With(t, "3.9.2", 0x1000, compressedFacts, 0xD2800550, 0xB8003070, 0xD65F03C0)},
+	} {
+		if strings.Contains(c.got, "= 21;") {
+			t.Errorf("%s: read as a Smi:\n%s", c.name, c.got)
+		}
+	}
+}

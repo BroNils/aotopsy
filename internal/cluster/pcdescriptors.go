@@ -3,8 +3,10 @@ package cluster
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sort"
 
+	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/snapshot"
 )
 
@@ -78,43 +80,6 @@ type PcDescriptorsInfo struct {
 	Entries []PcDescriptorEntry
 }
 
-// readSLEB128 decodes one signed LEB128 value starting at buf[pos].
-//
-// Dart writes these with ReadStream::ReadSLEB128 (runtime/vm/datastream.h):
-// 7 payload bits per byte, low byte first, high bit set means "more bytes
-// follow", and the final byte's bit 6 is the sign bit which must be extended.
-func readSLEB128(buf []byte, pos int) (val int64, next int, err error) {
-	const (
-		moreBit = 0x80
-		signBit = 0x40
-		maskLow = 0x7f
-	)
-	var shift uint
-	var b byte
-	for {
-		if pos >= len(buf) {
-			return 0, pos, fmt.Errorf("sleb128: truncated at %d", pos)
-		}
-		b = buf[pos]
-		pos++
-		if shift < 64 {
-			val |= int64(b&maskLow) << shift
-		}
-		shift += 7
-		if b&moreBit == 0 {
-			break
-		}
-		if shift > 70 {
-			return 0, pos, fmt.Errorf("sleb128: value too long at %d", pos)
-		}
-	}
-	// Sign-extend from the last byte's sign bit.
-	if shift < 64 && b&signBit != 0 {
-		val |= -1 << shift
-	}
-	return val, pos, nil
-}
-
 // decodeKindAndMetadata splits the packed first field of a descriptor.
 //
 // Bit layout from UntaggedPcDescriptors::KindAndMetadata. kLastKind == kOther
@@ -144,21 +109,24 @@ func decodeKindAndMetadata(kam int64) (kind PcDescriptorKind, tryIndex, yieldInd
 // there would desync the whole stream.
 func DecodePcDescriptors(payload []byte) ([]PcDescriptorEntry, error) {
 	var entries []PcDescriptorEntry
-	pos := 0
+	s := dartfmt.NewStream(payload)
 	var pc int64
-	for pos < len(payload) {
-		kam, next, err := readSLEB128(payload, pos)
+	for s.Remaining() > 0 {
+		kamPos := s.Position()
+		kam, err := s.ReadSLEB128(32)
 		if err != nil {
-			return entries, fmt.Errorf("pc_descriptors: kind_and_metadata: %w", err)
+			return entries, fmt.Errorf("pc_descriptors: kind_and_metadata at %d: %w", kamPos, err)
 		}
-		pos = next
-		delta, next, err := readSLEB128(payload, pos)
+		deltaPos := s.Position()
+		delta, err := s.ReadSLEB128(64)
 		if err != nil {
-			return entries, fmt.Errorf("pc_descriptors: pc_offset delta: %w", err)
+			return entries, fmt.Errorf("pc_descriptors: pc_offset delta at %d: %w", deltaPos, err)
 		}
-		pos = next
+		if (delta > 0 && pc > math.MaxInt64-delta) || (delta < 0 && pc < math.MinInt64-delta) {
+			return entries, fmt.Errorf("pc_descriptors: pc_offset arithmetic overflow")
+		}
 		pc += delta
-		if pc < 0 {
+		if pc < 0 || pc > math.MaxUint32 {
 			return entries, fmt.Errorf("pc_descriptors: negative pc_offset %d", pc)
 		}
 		kind, tryIdx, yieldIdx := decodeKindAndMetadata(kam)
@@ -204,40 +172,42 @@ func DecodePcDescriptors(payload []byte) ([]PcDescriptorEntry, error) {
 //     stale. PcDescriptors::UnroundedSize(len) == HeaderSize() + len and
 //     PcDescriptors::New(data, size) takes the encoded size, and the identical
 //     field on UntaggedCodeSourceMap is documented "Length in bytes".
-func extractRODataPcDescriptors(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, isVM bool) []PcDescriptorsInfo {
+func extractRODataPcDescriptors(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]PcDescriptorsInfo, error) {
 	if profile.CIDs == nil {
-		return nil
+		return nil, nil
+	}
+	payloads, err := extractRODataPayloads(data, cm, profile.CIDs.PcDescriptors, dataImageObjStart, profile, budget)
+	if err != nil {
+		return nil, err
 	}
 	var out []PcDescriptorsInfo
-	for _, p := range extractRODataPayloads(data, cm, profile.CIDs.PcDescriptors, dataImageObjStart, profile) {
+	for _, p := range payloads {
 		entries, err := DecodePcDescriptors(p.Payload)
 		if len(entries) > 0 || err == nil {
 			out = append(out, PcDescriptorsInfo{RefID: p.RefID, Entries: entries})
 		}
 	}
-	return out
+	return out, nil
 }
 
 // extractRODataCodeSourceMaps is the CodeSourceMap sibling of
 // extractRODataPcDescriptors.
-//
-// It exists because CodeSourceMap follows the same compression-dependent split:
-// FillInlineBytes on compressed-pointer builds (2.18+), ROData otherwise. An
-// earlier revision wired CSM capture into the inline-bytes path ONLY, so Dart
-// < 2.18 decoded PcDescriptors but zero CodeSourceMaps -- an asymmetry with no
-// justification, since the ROData mechanism was already working next to it.
-func extractRODataCodeSourceMaps(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, isVM bool) []CodeSourceMapInfo {
+func extractRODataCodeSourceMaps(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]CodeSourceMapInfo, error) {
 	if profile.CIDs == nil {
-		return nil
+		return nil, nil
+	}
+	payloads, err := extractRODataPayloads(data, cm, profile.CIDs.CodeSourceMap, dataImageObjStart, profile, budget)
+	if err != nil {
+		return nil, err
 	}
 	var out []CodeSourceMapInfo
-	for _, p := range extractRODataPayloads(data, cm, profile.CIDs.CodeSourceMap, dataImageObjStart, profile) {
+	for _, p := range payloads {
 		entries, err := DecodeCodeSourceMap(p.Payload)
 		if len(entries) > 0 || err == nil {
 			out = append(out, CodeSourceMapInfo{RefID: p.RefID, Entries: entries})
 		}
 	}
-	return out
+	return out, nil
 }
 
 // rodataPayload is one variable-length ROData object's bytes plus its ref ID.
@@ -251,33 +221,19 @@ type rodataPayload struct {
 //
 // Shared by PcDescriptors and CodeSourceMap because their in-image layout is
 // identical: both are UntaggedObject + a uword length_ + that many bytes.
-func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageObjStart int64, profile *snapshot.VersionProfile) []rodataPayload {
+func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]rodataPayload, error) {
+	if cm == nil || profile == nil || profile.CIDs == nil {
+		return nil, nil
+	}
+	classIDTagPos, classIDTagSize, ok := snapshot.ClassIdTagLayout(profile.DartVersion)
+	if !ok {
+		return nil, nil
+	}
 	if len(cm.Lengths) == 0 || dataImageObjStart <= 0 || wantCID == 0 {
-		return nil
+		return nil, nil
 	}
 
-	// ROData running_offset delta is encoded in units of kObjectAlignment
-	// (RODataDeserializationCluster::ReadAlloc: running_offset += ReadUnsigned()
-	// << kObjectAlignmentLog2). kObjectAlignmentLog2 = 4 (kObjectAlignment = 16).
-	// This is the SAME delta stride used by extractRODataStrings in fill.go;
-	// the two functions must agree (they share the same ROData image layout).
-	// Previously this used dataImageAlignment(profile) (16 or 64), which is the
-	// IMAGE BASE alignment, not the delta stride — a conflation that only
-	// happened to work when dataImageAlignment == 16 (i.e. Dart <= 2.18).
 	alignShift := uint(4)
-
-	// No per-snapshot header adjustment: with the correct image-base alignment
-	// (kObjectStartAlignment, applied in dataImageObjStart) and the correct delta
-	// stride (kObjectAlignment=16, alignShift=4 above), the cumulative
-	// running_offset lands exactly on each object header for BOTH the VM and the
-	// isolate data images. Verified against real cid=94 OneByteString headers in
-	// both (same fix as extractRODataStrings in fill.go).
-	// Both images -- VM and isolate -- land on their object headers with no
-	// per-snapshot fudge, which is why there is no isVM parameter here any
-	// more. It survived the alignment fix as `_ = isVM` "for API
-	// compatibility"; nothing outside this file calls the function, so the
-	// only thing that compatibility preserved was the illusion that the
-	// distinction still mattered.
 	headerAdjust := int64(0)
 
 	runningOffset := int64(0)
@@ -285,40 +241,110 @@ func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageO
 	var out []rodataPayload
 
 	for i := 0; i < len(cm.Lengths); i++ {
-		runningOffset += cm.Lengths[i] << alignShift
-		objPos := dataImageObjStart + runningOffset + headerAdjust
+		nextOffset, ok := advanceRODataOffset(runningOffset, cm.Lengths[i], alignShift)
+		if !ok {
+			break
+		}
+		runningOffset = nextOffset
+		objPos, ok := checkedAddNonnegativeInt64(dataImageObjStart, runningOffset)
+		if !ok {
+			break
+		}
+		objPos, ok = checkedAddNonnegativeInt64(objPos, headerAdjust)
+		if !ok {
+			break
+		}
 
-		if objPos < 0 || objPos+16 > int64(len(data)) {
+		if len(data) < 16 || objPos < 0 || objPos > int64(len(data))-16 {
 			ref++
 			continue
 		}
 
-		// Confirm the object really is what we want before trusting the length
-		// word: an ROData cluster can hold other object kinds.
 		tags := binary.LittleEndian.Uint64(data[objPos : objPos+8])
-		var cid int
-		if profile.PreV32Format {
-			cid = int((uint32(tags) >> 16) & 0xFFFF)
-		} else {
-			cid = int((uint32(tags) >> 12) & ((1 << 20) - 1))
-		}
+		cid := int((uint32(tags) >> classIDTagPos) & ((1 << classIDTagSize) - 1))
 		if cid != wantCID {
 			ref++
 			continue
 		}
 
 		length := int64(binary.LittleEndian.Uint64(data[objPos+8 : objPos+16]))
-		// These streams are at least a couple of bytes and realistically far
-		// under 1 MiB; anything else means we are not looking at what we think.
-		if length <= 0 || length > 1<<20 || objPos+16+length > int64(len(data)) {
+		dataStart := objPos + 16 // safe because the header bound above proved it fits
+		if length <= 0 || length > 1<<20 || length > int64(len(data))-dataStart {
+			ref++
+			continue
+		}
+		if err := budget.charge(48 + length); err != nil {
+			return nil, err
+		}
+
+		out = append(out, rodataPayload{RefID: ref, Payload: data[dataStart : dataStart+length]})
+		ref++
+	}
+	return out, nil
+}
+
+// extractRODataCompressedStackMaps extracts CSM objects from the read-only data
+// image used by non-compressed-pointer Full AOT snapshots.
+func extractRODataCompressedStackMaps(data []byte, cm *ClusterMeta, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]CompressedStackMapsInfo, error) {
+	if profile == nil || profile.CIDs == nil || profile.CompressedPointers ||
+		len(cm.Lengths) == 0 || dataImageObjStart <= 0 || profile.CIDs.CompressedStackMaps == 0 {
+		return nil, nil
+	}
+	classIDTagPos, classIDTagSize, ok := snapshot.ClassIdTagLayout(profile.DartVersion)
+	if !ok {
+		return nil, nil
+	}
+
+	const (
+		alignShift  = uint(4) // ROData running-offset units are 16 bytes.
+		flagsOffset = int64(8)
+	)
+	headerSize := int64(16)
+	if !snapshot.VersionAtLeast(profile.DartVersion, "2.12.0") {
+		headerSize = 12
+	}
+	runningOffset := int64(0)
+	ref := cm.StartRef
+	out := make([]CompressedStackMapsInfo, 0, initialCaptureCap(int64(len(cm.Lengths)), len(data)))
+	for i := 0; i < len(cm.Lengths); i++ {
+		nextOffset, ok := advanceRODataOffset(runningOffset, cm.Lengths[i], alignShift)
+		if !ok {
+			break
+		}
+		runningOffset = nextOffset
+		objPos, ok := checkedAddNonnegativeInt64(dataImageObjStart, runningOffset)
+		if !ok {
+			break
+		}
+		if objPos < 0 || objPos > int64(len(data))-headerSize {
 			ref++
 			continue
 		}
 
-		out = append(out, rodataPayload{RefID: ref, Payload: data[objPos+16 : objPos+16+length]})
+		tags := binary.LittleEndian.Uint64(data[objPos : objPos+8])
+		cid := int((uint32(tags) >> classIDTagPos) & ((1 << classIDTagSize) - 1))
+		if cid != profile.CIDs.CompressedStackMaps {
+			ref++
+			continue
+		}
+
+		flagsAndSize := binary.LittleEndian.Uint32(data[objPos+flagsOffset : objPos+flagsOffset+4])
+		length := int64(flagsAndSize >> 2)
+		dataStart := objPos + headerSize
+		if length > 1<<30 || length > int64(len(data))-dataStart {
+			ref++
+			continue
+		}
+		if err := budget.charge(48 + 4 + length); err != nil {
+			return nil, err
+		}
+		payload := make([]byte, 4+int(length))
+		binary.LittleEndian.PutUint32(payload[:4], flagsAndSize)
+		copy(payload[4:], data[dataStart:dataStart+length])
+		out = append(out, CompressedStackMapsInfo{RefID: ref, Payload: payload})
 		ref++
 	}
-	return out
+	return out, nil
 }
 
 // ExpandOuterTryRegions adds the enclosing try blocks implied by nesting.
@@ -378,7 +404,23 @@ func ExpandOuterTryRegions(regions []TryRegion, handlers []ExceptionHandlerEntry
 			idx = outer
 		}
 	}
-	// Innermost (smallest) first, then by address, for deterministic output.
+	// Compute nesting depth per handler so equal-extent regions sort innermost
+	// first (larger OuterTryIndex chain depth precedes its enclosing outer try).
+	tryDepth := func(idx int) int {
+		d := 0
+		seenDepth := map[int]bool{idx: true}
+		for idx >= 0 && idx < len(handlers) {
+			outer := int(handlers[idx].OuterTryIndex)
+			if outer < 0 || outer >= len(handlers) || seenDepth[outer] {
+				break
+			}
+			seenDepth[outer] = true
+			d++
+			idx = outer
+		}
+		return d
+	}
+	// Innermost (smallest, then deepest nesting) first, then by address.
 	sort.Slice(out, func(i, j int) bool {
 		si := out[i].EndPC - out[i].StartPC
 		sj := out[j].EndPC - out[j].StartPC
@@ -387,6 +429,10 @@ func ExpandOuterTryRegions(regions []TryRegion, handlers []ExceptionHandlerEntry
 		}
 		if out[i].StartPC != out[j].StartPC {
 			return out[i].StartPC < out[j].StartPC
+		}
+		di, dj := tryDepth(out[i].TryIndex), tryDepth(out[j].TryIndex)
+		if di != dj {
+			return di > dj
 		}
 		return out[i].TryIndex < out[j].TryIndex
 	})
