@@ -3,9 +3,9 @@ package analysis
 import (
 	"fmt"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
-	"aotopsy/internal/elfx"
 	"aotopsy/internal/naming"
 	"aotopsy/internal/snapshot"
 )
@@ -19,21 +19,16 @@ func dartfmtOptionsDefault() dartfmt.Options {
 
 // SnapshotContext bundles everything that every snapshot-aware caller
 // (pipeline.Run, LoadContext, cmd/aotopsy commands, funcdiff) needs from
-// a single libapp.so parse: the ELF file, the snapshot info, the isolate
-// and VM cluster results, the instructions table, code ranges, pool
-// lookups, and the raw code bytes.
-//
-// This struct exists because the 10-step setup sequence (ELF → snapshot →
-// cluster scan → fill → instructions table → code ranges → code region →
-// VM snapshot → pool lookups → pool display) was copy-pasted across 8
-// files. One fix to the sequence (e.g. adding VM snapshot parsing) had to
-// be repeated 8 times, and one missed copy was a real, previously-
-// unnoticed gap that left pool entries as opaque "<vm:NNN>" placeholders.
+// a single binary/container parse: the binary handle (ELF or Mach-O),
+// optional container metadata (APK/AAB/IPA/XAPK/dir), snapshot info,
+// isolate and VM cluster results, instructions table, code ranges, pool
+// lookups, and raw code bytes.
 type SnapshotContext struct {
-	EF       *elfx.File
-	Info     *snapshot.Info
-	Result   *cluster.Result // isolate snapshot cluster result
-	VMResult *cluster.Result // VM snapshot cluster result (nil if no VM snapshot)
+	Bin       binfmt.Binary
+	Container *ContainerMetadata
+	Info      *snapshot.Info
+	Result    *cluster.Result // isolate snapshot cluster result
+	VMResult  *cluster.Result // VM snapshot cluster result (nil if no VM snapshot)
 	// VMError records why a present legacy VM snapshot could not be parsed in
 	// best-effort mode. Callers whose semantic identity depends on VM base
 	// objects (funcdiff, evidence-quality gates) must fail closed instead of
@@ -88,18 +83,16 @@ func (sc *SnapshotContext) Slice(r cluster.CodeRange) (FuncSlice, bool) {
 	return sc.Image().Slice(r)
 }
 
-// LoadSnapshot opens libPath and runs the full snapshot parse pipeline:
-// ELF → snapshot extract → isolate cluster scan+fill → instructions table
-// → code ranges → code region → VM snapshot parse → pool lookups → pool
-// display. Returns a SnapshotContext with all fields populated.
-//
-// Callers that need additional ELF-derived data (FuncSymbols, logging,
-// output directory creation) can access ctx.EF and ctx.Info directly.
+// LoadSnapshot opens libPath (bare ELF/Mach-O, APK/AAB/IPA/XAPK, or directory)
+// and runs the full snapshot parse pipeline:
+// OpenInput → OpenBinary → snapshot extract → isolate cluster scan+fill →
+// instructions table → code ranges → code region → VM snapshot parse → pool
+// lookups → pool display. Returns a SnapshotContext with all fields populated.
 //
 // opts controls the dartfmt.Options used for cluster scanning. Pass
 // dartfmt.Options{Mode: dartfmt.ModeBestEffort} for the default.
 func LoadSnapshot(libPath string, opts dartfmt.Options) (*SnapshotContext, error) {
-	ef, err := elfx.Open(libPath)
+	ef, container, err := openSnapshotBinary(libPath)
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
@@ -259,7 +252,8 @@ func LoadSnapshot(libPath string, opts dartfmt.Options) (*SnapshotContext, error
 	poolDisplay := naming.ResolvePoolDisplay(result.Pool, pl)
 
 	return &SnapshotContext{
-		EF:          ef,
+		Bin:         ef,
+		Container:   container,
 		Info:        info,
 		Result:      result,
 		VMResult:    vmResult,
@@ -282,20 +276,20 @@ func checkedCodeVA(base, off uint64) (uint64, bool) {
 	return base + off, true
 }
 
-// Close releases the underlying ELF file. Callers must call this when done.
+// Close releases the underlying binary handle and any extracted temporary file.
 func (c *SnapshotContext) Close() error {
-	if c.EF != nil {
-		return c.EF.Close()
+	if c.Bin != nil {
+		return c.Bin.Close()
 	}
 	return nil
 }
 
 // LoadSnapshotRaw opens libPath and extracts snapshot info only
-// (ELF → snapshot extract), without cluster scan/fill. For diagnostic
-// commands that only need snapshot regions (dump, strings).
-// Caller must close the returned ELF file.
-func LoadSnapshotRaw(libPath string, opts dartfmt.Options) (*elfx.File, *snapshot.Info, error) {
-	ef, err := elfx.Open(libPath)
+// (OpenInput → OpenBinary → snapshot extract), without cluster scan/fill.
+// For diagnostic commands that only need snapshot regions (dump, strings).
+// Caller must close the returned Binary.
+func LoadSnapshotRaw(libPath string, opts dartfmt.Options) (binfmt.Binary, *snapshot.Info, error) {
+	ef, _, err := openSnapshotBinary(libPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open: %w", err)
 	}
@@ -307,12 +301,12 @@ func LoadSnapshotRaw(libPath string, opts dartfmt.Options) (*elfx.File, *snapsho
 	return ef, info, nil
 }
 
-// LoadSnapshotIsolate opens libPath and runs ELF → snapshot → cluster
-// scan + fill for the ISOLATE snapshot only (no VM, no pool, no ranges).
-// For diagnostic commands that need cluster data but not the full
+// LoadSnapshotIsolate opens libPath and runs OpenInput → OpenBinary → snapshot
+// → cluster scan + fill for the ISOLATE snapshot only (no VM, no pool, no
+// ranges). For diagnostic commands that need cluster data but not the full
 // pipeline (thr_audit, parity).
-// Caller must close the returned ELF file.
-func LoadSnapshotIsolate(libPath string, opts dartfmt.Options) (*elfx.File, *snapshot.Info, *cluster.Result, error) {
+// Caller must close the returned Binary.
+func LoadSnapshotIsolate(libPath string, opts dartfmt.Options) (binfmt.Binary, *snapshot.Info, *cluster.Result, error) {
 	ef, info, err := LoadSnapshotRaw(libPath, opts)
 	if err != nil {
 		return nil, nil, nil, err

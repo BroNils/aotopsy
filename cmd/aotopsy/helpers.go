@@ -72,6 +72,20 @@ func resolvePositionalLib(arg string) string {
 	return ""
 }
 
+// resolveInputPath resolves an explicit command input path that may be either a
+// regular file (bare ELF/Mach-O, APK, AAB, IPA, XAPK) or an unpacked app directory.
+func resolveInputPath(arg string) string {
+	info, err := os.Stat(arg)
+	if err != nil || (!info.Mode().IsRegular() && !info.IsDir()) {
+		return ""
+	}
+	abs, err := filepath.Abs(arg)
+	if err == nil {
+		return abs
+	}
+	return ""
+}
+
 // parseInterspersed parses flags even when positional arguments appear before
 // or between them. The standard flag package stops at the first positional;
 // blindly moving the first token was insufficient for e.g.

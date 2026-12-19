@@ -1,6 +1,10 @@
 package snapshot
 
-import "testing"
+import (
+	"testing"
+
+	"aotopsy/internal/binfmt"
+)
 
 // TestDetectVersionUnknownHashRefusesNearestProfile guards the fail-closed
 // contract. A first-cluster tag can identify a broad family, but cannot prove
@@ -108,26 +112,32 @@ func TestTargetFeaturesMatchELFMachineAndSupportedABI(t *testing.T) {
 		style    TargetFeatureStyle
 		features string
 		arm64    bool
+		format   binfmt.Format
 		wantErr  bool
 	}{
-		{"legacy arm64 sysv", TargetFeatureLegacyABI, "product arm64-sysv no-compressed-pointers", true, false},
-		{"legacy x64 sysv", TargetFeatureLegacyABI, "product x64-sysv no-compressed-pointers", false, false},
-		{"legacy machine mismatch", TargetFeatureLegacyABI, "product arm64-sysv", false, true},
-		{"legacy unsupported fuchsia", TargetFeatureLegacyABI, "product arm64-fuchsia", true, true},
-		{"legacy unsupported windows", TargetFeatureLegacyABI, "product x64-win", false, true},
-		{"modern arm64 android", TargetFeatureArchAndOS, "product arm64 android compressed-pointers", true, false},
-		{"modern x64 linux", TargetFeatureArchAndOS, "product x64 linux no-compressed-pointers", false, false},
-		{"modern machine mismatch", TargetFeatureArchAndOS, "product arm64 linux", false, true},
-		{"modern unsupported windows", TargetFeatureArchAndOS, "product x64 windows", false, true},
-		{"modern missing os", TargetFeatureArchAndOS, "product x64", false, true},
-		{"modern contradictory os", TargetFeatureArchAndOS, "product x64 linux android", false, true},
-		{"modern contradictory arch", TargetFeatureArchAndOS, "product x64 arm64 linux", false, true},
+		{"legacy arm64 sysv", TargetFeatureLegacyABI, "product arm64-sysv no-compressed-pointers", true, binfmt.FormatELF, false},
+		{"legacy x64 sysv", TargetFeatureLegacyABI, "product x64-sysv no-compressed-pointers", false, binfmt.FormatELF, false},
+		{"legacy macho arm64 sysv", TargetFeatureLegacyABI, "product arm64-sysv no-compressed-pointers", true, binfmt.FormatMachO, false},
+		{"legacy machine mismatch", TargetFeatureLegacyABI, "product arm64-sysv", false, binfmt.FormatELF, true},
+		{"legacy unsupported fuchsia", TargetFeatureLegacyABI, "product arm64-fuchsia", true, binfmt.FormatELF, true},
+		{"legacy unsupported windows", TargetFeatureLegacyABI, "product x64-win", false, binfmt.FormatELF, true},
+		{"modern arm64 android", TargetFeatureArchAndOS, "product arm64 android compressed-pointers", true, binfmt.FormatELF, false},
+		{"modern x64 linux", TargetFeatureArchAndOS, "product x64 linux no-compressed-pointers", false, binfmt.FormatELF, false},
+		{"modern macho arm64 ios", TargetFeatureArchAndOS, "product arm64 ios no-compressed-pointers", true, binfmt.FormatMachO, false},
+		{"modern macho x64 macos", TargetFeatureArchAndOS, "product x64 macos no-compressed-pointers", false, binfmt.FormatMachO, false},
+		{"modern elf rejects ios", TargetFeatureArchAndOS, "product arm64 ios no-compressed-pointers", true, binfmt.FormatELF, true},
+		{"modern macho rejects android", TargetFeatureArchAndOS, "product arm64 android compressed-pointers", true, binfmt.FormatMachO, true},
+		{"modern machine mismatch", TargetFeatureArchAndOS, "product arm64 linux", false, binfmt.FormatELF, true},
+		{"modern unsupported windows", TargetFeatureArchAndOS, "product x64 windows", false, binfmt.FormatELF, true},
+		{"modern missing os", TargetFeatureArchAndOS, "product x64", false, binfmt.FormatELF, true},
+		{"modern contradictory os", TargetFeatureArchAndOS, "product x64 linux android", false, binfmt.FormatELF, true},
+		{"modern contradictory arch", TargetFeatureArchAndOS, "product x64 arm64 linux", false, binfmt.FormatELF, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := targetFeaturesCompatible(tc.style, tc.features, tc.arm64)
+			err := targetFeaturesCompatible(tc.style, tc.features, tc.arm64, tc.format)
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("targetFeaturesCompatible(%d, %q, arm64=%v) error=%v, wantErr=%v", tc.style, tc.features, tc.arm64, err, tc.wantErr)
+				t.Fatalf("targetFeaturesCompatible(%d, %q, arm64=%v, format=%s) error=%v, wantErr=%v", tc.style, tc.features, tc.arm64, tc.format, err, tc.wantErr)
 			}
 		})
 	}

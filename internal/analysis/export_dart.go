@@ -387,6 +387,51 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		}
 		totalFiles++
 	}
+	if ctx.Container != nil && (ctx.Container.Kind != "binary" || len(ctx.Container.Dependencies) > 0 || len(ctx.Container.Assets) > 0) {
+		var cb strings.Builder
+		fmt.Fprintf(&cb, "kind: %s\n", ctx.Container.Kind)
+		fmt.Fprintf(&cb, "input: %s\n", ctx.Container.InputPath)
+		if ctx.Container.InnerPath != "" {
+			fmt.Fprintf(&cb, "inner_path: %s\n", ctx.Container.InnerPath)
+		}
+		if ctx.Container.ABI != "" {
+			fmt.Fprintf(&cb, "abi: %s\n", ctx.Container.ABI)
+		}
+		fmt.Fprintf(&cb, "format: %s\n", ctx.Container.Format.String())
+		fmt.Fprintf(&cb, "arch: %s\n", archLabel)
+		fmt.Fprintf(&cb, "dart_version: %s\n", info.Version.DartVersion)
+		if ctx.Container.BinarySHA256 != "" {
+			fmt.Fprintf(&cb, "binary_sha256: %s\n", ctx.Container.BinarySHA256)
+		}
+		fmt.Fprintf(&cb, "dependencies: %d\n", len(ctx.Container.Dependencies))
+		fmt.Fprintf(&cb, "assets: %d\n", len(ctx.Container.Assets))
+		for _, w := range ctx.Container.MetadataWarnings {
+			fmt.Fprintf(&cb, "warning: %s\n", w)
+		}
+		if err := output.WriteArtifactFile(stageOutDir, "container.txt", []byte(cb.String()), 0o644); err != nil {
+			return nil, fmt.Errorf("writing container.txt: %w", err)
+		}
+		if len(ctx.Container.Dependencies) > 0 {
+			var db strings.Builder
+			for _, dep := range ctx.Container.Dependencies {
+				db.WriteString(dep.Name)
+				db.WriteByte('\n')
+			}
+			if err := output.WriteArtifactFile(stageOutDir, "dependencies.txt", []byte(db.String()), 0o644); err != nil {
+				return nil, fmt.Errorf("writing dependencies.txt: %w", err)
+			}
+		}
+		if len(ctx.Container.Assets) > 0 {
+			var ab strings.Builder
+			for _, asset := range ctx.Container.Assets {
+				ab.WriteString(asset)
+				ab.WriteByte('\n')
+			}
+			if err := output.WriteArtifactFile(stageOutDir, "assets.txt", []byte(ab.String()), 0o644); err != nil {
+				return nil, fmt.Errorf("writing assets.txt: %w", err)
+			}
+		}
+	}
 	if err := failures.Finish(stageOutDir, os.Stderr); err != nil {
 		return nil, err
 	}

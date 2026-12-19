@@ -12,12 +12,14 @@ import (
 	"regexp"
 	"strings"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/elfx"
 	"aotopsy/internal/evidence"
 	"aotopsy/internal/frida"
 	"aotopsy/internal/jsonutil"
+	"aotopsy/internal/machox"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 	"aotopsy/internal/vmtables"
@@ -54,6 +56,18 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: incomplete provenance identity")
 	}
 	resolvedModule := prov.SourceName
+	if ctx.Container != nil && ctx.Container.InnerPath != "" {
+		inner := ctx.Container.InnerPath
+		if bang := strings.LastIndex(inner, "!"); bang >= 0 {
+			inner = inner[bang+1:]
+		}
+		if slash := strings.LastIndex(inner, "/"); slash >= 0 {
+			inner = inner[slash+1:]
+		}
+		if inner != "" {
+			resolvedModule = inner
+		}
+	}
 	if len(moduleName) > 0 && strings.TrimSpace(moduleName[0]) != "" {
 		resolvedModule = strings.TrimSpace(moduleName[0])
 	}
@@ -71,12 +85,12 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 	if prov.Arch != arch || prov.DartVersion != ctx.DartVersion || prov.CompressedPointers != ctx.Info.Version.CompressedPointers {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: provenance does not match analysis context")
 	}
-	if ctx.EF != nil {
-		sha, err := ctx.EF.SHA256()
+	if ctx.Bin != nil {
+		sha, err := ctx.Bin.SHA256()
 		if err != nil {
 			return frida.FridaMetadata{}, fmt.Errorf("frida metadata: hash context binary: %w", err)
 		}
-		if !strings.EqualFold(sha, prov.SHA256) || ctx.EF.FileSize() != prov.Size {
+		if !strings.EqualFold(sha, prov.SHA256) || ctx.Bin.FileSize() != prov.Size {
 			return frida.FridaMetadata{}, fmt.Errorf("frida metadata: provenance SHA/size does not match context binary")
 		}
 	}
@@ -131,7 +145,7 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 		HeaderBitOffset:    bitOffset,
 		HeaderBitWidth:     bitWidth,
 	}
-	meta.RuntimeIdentity, err = fridaRuntimeIdentityRegions(ctx.EF)
+	meta.RuntimeIdentity, err = fridaRuntimeIdentityRegions(ctx.Bin)
 	if err != nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: runtime identity: %w", err)
 	}
@@ -247,10 +261,58 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 	return meta, nil
 }
 
-func fridaRuntimeIdentityRegions(source *elfx.File) ([]frida.RuntimeRegionDigest, error) {
+func fridaRuntimeIdentityRegions(source binfmt.Binary) ([]frida.RuntimeRegionDigest, error) {
 	if source == nil {
-		return nil, fmt.Errorf("missing ELF source")
+		return nil, fmt.Errorf("missing binary source")
 	}
+	switch s := unwrapBinary(source).(type) {
+	case *elfx.File:
+		return fridaRuntimeIdentityELF(s)
+	case *machox.File:
+		return fridaRuntimeIdentityMachO(s)
+	default:
+		return nil, fmt.Errorf("unsupported binary format %q for Frida runtime identity", source.Format())
+	}
+}
+
+func fridaRuntimeIdentityMachO(source *machox.File) ([]frida.RuntimeRegionDigest, error) {
+	segments := source.Segments()
+	if len(segments) == 0 {
+		return nil, fmt.Errorf("Mach-O has no file-backed segments")
+	}
+	minVaddr := segments[0].Vaddr
+	for _, seg := range segments[1:] {
+		if seg.Vaddr < minVaddr {
+			minVaddr = seg.Vaddr
+		}
+	}
+	var regions []frida.RuntimeRegionDigest
+	for _, seg := range source.ImmutableSegments() {
+		if seg.Vaddr < minVaddr {
+			return nil, fmt.Errorf("immutable Mach-O segment is outside supported range")
+		}
+		digest, err := source.HashSegment(seg)
+		if err != nil {
+			return nil, fmt.Errorf("hash immutable Mach-O segment: %w", err)
+		}
+		kind := "readonly"
+		if seg.IsExecutable() {
+			kind = "executable"
+		}
+		regions = append(regions, frida.RuntimeRegionDigest{
+			Kind:   kind,
+			Offset: fmt.Sprintf("0x%x", seg.Vaddr-minVaddr),
+			Size:   int64(seg.Filesz),
+			SHA256: digest,
+		})
+	}
+	if len(regions) == 0 {
+		return nil, fmt.Errorf("Mach-O has no runtime-verifiable identity region")
+	}
+	return regions, nil
+}
+
+func fridaRuntimeIdentityELF(source *elfx.File) ([]frida.RuntimeRegionDigest, error) {
 	segments := source.LoadSegments()
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("ELF has no load segments")

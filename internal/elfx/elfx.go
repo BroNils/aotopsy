@@ -19,18 +19,20 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"aotopsy/internal/binfmt"
 )
 
 var (
 	ErrNotELF             = errors.New("elfx: not an ELF file")
-	ErrMalformed          = errors.New("elfx: malformed ELF")
-	ErrChanged            = errors.New("elfx: backing file changed while open")
-	ErrUnsupportedMachine = errors.New("elfx: unsupported machine (want EM_AARCH64 or EM_X86_64)")
-	ErrNotLittleEndian    = errors.New("elfx: not little-endian ELF")
+	ErrMalformed          = fmt.Errorf("%w: elfx: malformed ELF", binfmt.ErrMalformed)
+	ErrChanged            = fmt.Errorf("%w: elfx: backing file changed while open", binfmt.ErrChanged)
+	ErrUnsupportedMachine = fmt.Errorf("%w: elfx: unsupported machine (want EM_AARCH64 or EM_X86_64)", binfmt.ErrUnsupportedMachine)
+	ErrNotLittleEndian    = fmt.Errorf("%w: elfx: not little-endian ELF", binfmt.ErrNotLittleEndian)
 	ErrNotShared          = errors.New("elfx: not a shared object")
-	ErrNot64Bit           = errors.New("elfx: not 64-bit ELF")
-	ErrNoSymbol           = errors.New("elfx: symbol not found")
-	ErrNoSegment          = errors.New("elfx: no PT_LOAD segment covers address")
+	ErrNot64Bit           = fmt.Errorf("%w: elfx: not 64-bit ELF", binfmt.ErrNot64Bit)
+	ErrNoSymbol           = fmt.Errorf("%w: elfx: symbol not found", binfmt.ErrNoSymbol)
+	ErrNoSegment          = fmt.Errorf("%w: elfx: no PT_LOAD segment covers address", binfmt.ErrNoSegment)
 )
 
 const (
@@ -657,6 +659,12 @@ func fileChangeTime(file *os.File, info os.FileInfo) (sec, nsec int64, ok bool) 
 	}
 	return 0, 0, false
 }
+
+var _ binfmt.Binary = (*File)(nil)
+
+func (f *File) Format() binfmt.Format { return binfmt.FormatELF }
+
+func (f *File) MachineName() string { return f.Machine().String() }
 
 func (f *File) Machine() elf.Machine {
 	if f == nil || f.elfFile == nil {

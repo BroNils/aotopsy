@@ -7,7 +7,6 @@ import (
 
 	"aotopsy/internal/analysis"
 	"aotopsy/internal/cli"
-	"aotopsy/internal/elfx"
 )
 
 // cmdMeta handles "aotopsy meta <libapp.so>" — full pipeline producing flutter_meta.json.
@@ -71,18 +70,25 @@ func cmdMeta(args []string) error {
 	}
 
 	libPath := fs.Arg(0)
-	resolvedLib := resolvePositionalLib(libPath)
+	resolvedLib := resolveInputPath(libPath)
 	if resolvedLib == "" {
 		return fmt.Errorf("file not found: %s", libPath)
 	}
-	ef, err := elfx.Open(resolvedLib)
+	opened, err := analysis.OpenInput(resolvedLib, analysis.OpenInputOptions{})
 	if err != nil {
+		return fmt.Errorf("open input: %w", err)
+	}
+	ef, err := analysis.OpenBinary(opened.BinaryPath)
+	if err != nil {
+		_ = opened.Close()
 		return fmt.Errorf("open input: %w", err)
 	}
 	isARM64 := ef.IsARM64()
 	if err := ef.Close(); err != nil {
+		_ = opened.Close()
 		return fmt.Errorf("close input: %w", err)
 	}
+	_ = opened.Close()
 	if !isARM64 {
 		return fmt.Errorf("meta generation is ARM64-only for now; x86_64 Ghidra/IDA metadata is not implemented")
 	}

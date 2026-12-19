@@ -113,7 +113,7 @@ func InventoryScanLibapp(path, expectedABI string) (hash, dartVer, features stri
 		return "", "", "", fmt.Errorf("open elf: %w", err)
 	}
 	defer func() { _ = ef.Close() }()
-	if err := validateNativeELFABI(ef, expectedABI); err != nil {
+	if err := validateNativeBinaryABI(ef, expectedABI); err != nil {
 		return "", "", "", err
 	}
 

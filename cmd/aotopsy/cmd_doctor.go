@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"os"
 
+	"aotopsy/internal/analysis"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/dartfmt"
-	"aotopsy/internal/elfx"
 	"aotopsy/internal/snapshot"
 )
 
-// cmdDoctor handles "aotopsy doctor <libapp.so>" — diagnostic scan.
+// cmdDoctor handles "aotopsy doctor <input>" — diagnostic scan.
 func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
@@ -22,11 +23,11 @@ func cmdDoctor(args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: aotopsy doctor <libapp.so>")
+		return fmt.Errorf("usage: aotopsy doctor <libapp.so|App|apk|ipa|aab|xapk|dir>")
 	}
 
 	libPath := fs.Arg(0)
-	if resolvePositionalLib(libPath) == "" {
+	if resolveInputPath(libPath) == "" {
 		return fmt.Errorf("file not found: %s", libPath)
 	}
 
@@ -35,13 +36,27 @@ func cmdDoctor(args []string) error {
 		MaxSteps: *maxSteps,
 	}
 
-	ef, err := elfx.Open(libPath)
+	opened, err := analysis.OpenInput(libPath, analysis.OpenInputOptions{})
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stdout, "ELF:        FAIL (%v)\n", err)
-		return fmt.Errorf("elf: %w", err)
+		_, _ = fmt.Fprintf(os.Stdout, "Input:      FAIL (%v)\n", err)
+		return fmt.Errorf("open input: %w", err)
+	}
+	defer func() { _ = opened.Close() }()
+	if opened.Meta.Kind != "binary" {
+		_, _ = fmt.Fprintf(os.Stdout, "Container:   %s (%s)\n", opened.Meta.Kind, opened.Meta.InnerPath)
+	}
+
+	ef, err := analysis.OpenBinary(opened.BinaryPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stdout, "Binary:     FAIL (%v)\n", err)
+		return fmt.Errorf("binary: %w", err)
 	}
 	defer func() { _ = ef.Close() }()
-	_, _ = fmt.Fprintf(os.Stdout, "ELF:        OK (%d bytes)\n", ef.FileSize())
+	if ef.Format() == binfmt.FormatMachO {
+		_, _ = fmt.Fprintf(os.Stdout, "Mach-O:     OK (%d bytes, %s)\n", ef.FileSize(), ef.MachineName())
+	} else {
+		_, _ = fmt.Fprintf(os.Stdout, "ELF:        OK (%d bytes)\n", ef.FileSize())
+	}
 
 	info, err := snapshot.Extract(ef, opts)
 	if err != nil {

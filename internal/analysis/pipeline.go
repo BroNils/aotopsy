@@ -19,6 +19,7 @@ import (
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/disasm"
+	"aotopsy/internal/elfx"
 	"aotopsy/internal/evidence"
 	"aotopsy/internal/jsonutil"
 	"aotopsy/internal/naming"
@@ -399,7 +400,8 @@ func runPipeline(opts Opts) (*Result, error) {
 		return nil, err
 	}
 
-	ef := sc.EF
+	bin := sc.Bin
+	elfFile, _ := unwrapBinary(bin).(*elfx.File)
 	info := sc.Info
 	clResult := sc.Result
 	opts.reportDiagnostics(result, "snapshot", info.Diags)
@@ -429,9 +431,13 @@ func runPipeline(opts Opts) (*Result, error) {
 		arch = "arm64"
 	}
 	result.Arch = arch
-	rawFuncSyms, symErr := ef.FuncSymbols()
-	if symErr != nil {
-		return nil, fmt.Errorf("ELF function symbols: %w", symErr)
+	var rawFuncSyms map[uint64]string
+	if elfFile != nil {
+		var symErr error
+		rawFuncSyms, symErr = elfFile.FuncSymbols()
+		if symErr != nil {
+			return nil, fmt.Errorf("ELF function symbols: %w", symErr)
+		}
 	}
 	elfFuncSyms := prepareFuncSymbols(rawFuncSyms, ranges, codeVA, codeOff)
 	pl := sc.Pool
@@ -475,7 +481,7 @@ func runPipeline(opts Opts) (*Result, error) {
 		}
 		build := DetectBuildMode(len(clResult.CodeSourceMaps), discarded, len(ranges))
 		var err error
-		provenance, err = WriteProvenance(opts.OutDir, opts.LibPath, ef, dv, isARM64, compressed, build)
+		provenance, err = WriteProvenance(opts.OutDir, opts.LibPath, bin, dv, isARM64, compressed, build)
 		if err != nil {
 			return nil, fmt.Errorf("write provenance: %w", err)
 		}
@@ -648,18 +654,22 @@ func runPipeline(opts Opts) (*Result, error) {
 			return nil, err
 		}
 
-		// Step 5.1: High-entropy section observations.
-		if err := signal.WriteEntropyFindings(opts.OutDir, ef); err != nil {
-			return nil, fmt.Errorf("entropy: %w", err)
-		}
+		// Step 5.1: High-entropy section observations (ELF sections).
+		var cryptoFromBinary []signal.CryptoFinding
+		if elfFile != nil {
+			if err := signal.WriteEntropyFindings(opts.OutDir, elfFile); err != nil {
+				return nil, fmt.Errorf("entropy: %w", err)
+			}
 
-		// Step 5.1b: Crypto algorithm identification from binary scan.
-		// Dart AOT compiles integer constants to MOVZ/MOVK instructions,
-		// so crypto constants appear as raw bytes in .text, not as pool
-		// immediates. Scan the binary for known crypto constant patterns.
-		cryptoFromBinary, err := signal.IdentifyCryptoFromELF(ef)
-		if err != nil {
-			return nil, fmt.Errorf("crypto binary scan: %w", err)
+			// Step 5.1b: Crypto algorithm identification from binary scan.
+			// Dart AOT compiles integer constants to MOVZ/MOVK instructions,
+			// so crypto constants appear as raw bytes in .text, not as pool
+			// immediates. Scan the binary for known crypto constant patterns.
+			var err error
+			cryptoFromBinary, err = signal.IdentifyCryptoFromELF(elfFile)
+			if err != nil {
+				return nil, fmt.Errorf("crypto binary scan: %w", err)
+			}
 		}
 		cryptoFromPool, err := signal.IdentifyCryptoFromPoolImmediates(opts.OutDir)
 		if err != nil {

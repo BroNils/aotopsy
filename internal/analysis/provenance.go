@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/elfx"
+	"aotopsy/internal/machox"
 	"aotopsy/internal/output"
 )
 
@@ -33,6 +35,7 @@ type Provenance struct {
 	SHA256             string    `json:"sha256"`
 	Size               int64     `json:"size"`
 	ELFBase            uint64    `json:"elf_base,omitempty"`
+	Format             string    `json:"format,omitempty"`
 	Arch               string    `json:"arch"`
 	DartVersion        string    `json:"dart_version"`
 	CompressedPointers bool      `json:"compressed_pointers"`
@@ -86,7 +89,7 @@ func DetectBuildMode(csmCount, discarded, codeRanges int) BuildMode {
 // WriteProvenance captures identity from the same opened file descriptor and
 // atomically records it. Returning the immutable value lets later report stages
 // identify the analysed bytes without reopening a mutable input path.
-func WriteProvenance(outDir, libPath string, source *elfx.File, dartVersion string, isARM64, compressedPtrs bool, build BuildMode) (Provenance, error) {
+func WriteProvenance(outDir, libPath string, source binfmt.Binary, dartVersion string, isARM64, compressedPtrs bool, build BuildMode) (Provenance, error) {
 	if source == nil {
 		return Provenance{}, fmt.Errorf("nil provenance source")
 	}
@@ -94,19 +97,32 @@ func WriteProvenance(outDir, libPath string, source *elfx.File, dartVersion stri
 	if err != nil {
 		return Provenance{}, fmt.Errorf("resolve provenance source: %w", err)
 	}
-	var elfBase uint64
-	if segs := source.LoadSegments(); len(segs) > 0 {
-		elfBase = segs[0].Vaddr
-		for _, seg := range segs[1:] {
-			if seg.Vaddr < elfBase {
-				elfBase = seg.Vaddr
+	var baseVA uint64
+	switch s := unwrapBinary(source).(type) {
+	case *elfx.File:
+		if segs := s.LoadSegments(); len(segs) > 0 {
+			baseVA = segs[0].Vaddr
+			for _, seg := range segs[1:] {
+				if seg.Vaddr < baseVA {
+					baseVA = seg.Vaddr
+				}
+			}
+		}
+	case *machox.File:
+		if segs := s.Segments(); len(segs) > 0 {
+			baseVA = segs[0].Vaddr
+			for _, seg := range segs[1:] {
+				if seg.Vaddr < baseVA {
+					baseVA = seg.Vaddr
+				}
 			}
 		}
 	}
 	p := Provenance{
 		Source:             absSource,
 		SourceName:         filepath.Base(libPath),
-		ELFBase:            elfBase,
+		ELFBase:            baseVA,
+		Format:             source.Format().String(),
 		Arch:               "x64",
 		DartVersion:        dartVersion,
 		CompressedPointers: compressedPtrs,
@@ -149,10 +165,10 @@ func ReadProvenance(dir string) (p Provenance, ok bool, err error) {
 	return p, true, nil
 }
 
-// VerifyProvenanceBinary binds an existing analysis directory to the exact ELF
-// bytes a downstream importer/decompiler is about to use. Reusing semantic
-// artifacts with a same-architecture but different libapp silently applies
-// stale addresses and names, so --from/static consumers must fail closed.
+// VerifyProvenanceBinary binds an existing analysis directory to the exact
+// binary bytes a downstream importer/decompiler is about to use. Reusing
+// semantic artifacts with a same-architecture but different binary silently
+// applies stale addresses and names, so --from/static consumers must fail closed.
 func VerifyProvenanceBinary(dir, libPath string) (Provenance, error) {
 	p, ok, err := ReadProvenance(dir)
 	if err != nil {
@@ -162,7 +178,7 @@ func VerifyProvenanceBinary(dir, libPath string) (Provenance, error) {
 		(p.Arch != "arm64" && p.Arch != "x64") {
 		return Provenance{}, fmt.Errorf("analysis directory lacks complete binary provenance")
 	}
-	ef, err := elfx.Open(libPath)
+	ef, _, err := openSnapshotBinary(libPath)
 	if err != nil {
 		return Provenance{}, fmt.Errorf("open binary for provenance verification: %w", err)
 	}

@@ -30,7 +30,7 @@ import (
 // dart-3.9.2-gt-arm64). Run() says so on every run that does not use it,
 // so the capability is discoverable instead of merely present.
 func RunDecompileStage(opts *Opts, ctx *AnalysisContext) (int, error) {
-	if ctx == nil || ctx.EF == nil {
+	if ctx == nil || ctx.Bin == nil {
 		return 0, fmt.Errorf("decompile: missing analysis context")
 	}
 

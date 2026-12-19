@@ -480,7 +480,7 @@ func Load(libPath string) (*LoadedSet, error) {
 		Descriptors: built.Functions,
 		Identity:    built.Stats,
 		DartVersion: sc.Info.Version.DartVersion,
-		Machine:     sc.EF.Machine().String(),
+		Machine:     sc.Bin.MachineName(),
 	}, nil
 }
 

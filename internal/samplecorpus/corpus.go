@@ -828,3 +828,26 @@ func VersionMismatch(s Sample, got string) string {
 // string). A second copy of a rule, with the reason for the rule dropped,
 // is how the rule gets broken. Use snapshot.SupportedVersions or range
 // Registry directly.
+
+// testRunner is the minimal subset of testing.TB needed by RequireSampleForTest
+// without pulling the testing package into non-test binaries.
+type testRunner interface {
+	Helper()
+	Skipf(format string, args ...any)
+	Fatalf(format string, args ...any)
+}
+
+// RequireSampleForTest resolves fileName from samples/, skipping only when the
+// checkout has no samples/ directory at all (CI / fresh clone) and failing hard
+// if samples/ is present but incomplete or drifted.
+func RequireSampleForTest(tb testRunner, fileName string) string {
+	tb.Helper()
+	p, err := RequireSample(fileName)
+	if errors.Is(err, ErrNoCorpus) {
+		tb.Skipf("no samples/ directory in this checkout; %s cannot be resolved", fileName)
+	}
+	if err != nil {
+		tb.Fatalf("corpus sample %s cannot be used: %v", fileName, err)
+	}
+	return p
+}

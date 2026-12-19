@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/dartfmt"
-	"aotopsy/internal/elfx"
 	"aotopsy/internal/snapshot"
 )
 
@@ -32,7 +32,8 @@ type FindCandidate struct {
 	DartVersion string `json:"dart_version,omitempty"`
 }
 
-// FindLibappInZip probes a zip/APK for Dart AOT libapp.so files.
+// FindLibappInZip probes a zip/APK/AAB/IPA/XAPK for Dart AOT binaries
+// (libapp.so or iOS App.framework/App).
 func FindLibappInZip(zipPath string) (*FindResult, error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -49,6 +50,9 @@ func FindLibappInZip(zipPath string) (*FindResult, error) {
 	var soBudget uint64
 	nestedCount := 0
 	for _, f := range zr.File {
+		if !isSafeArchiveEntryName(f.Name) {
+			continue
+		}
 		if isSupportedNativeLibraryPath(f.Name) {
 			if len(soFiles) >= maxArchiveCandidates {
 				return nil, fmt.Errorf("archive has more than %d supported native-library candidates", maxArchiveCandidates)
@@ -67,7 +71,7 @@ func FindLibappInZip(zipPath string) (*FindResult, error) {
 		}
 	}
 
-	// Probe direct .so files, enforcing aggregate actual expanded bytes so
+	// Probe direct native binaries, enforcing aggregate actual expanded bytes so
 	// forged UncompressedSize64=0 headers cannot bypass maxArchiveProbeBytes.
 	var soExpanded uint64
 	for _, f := range soFiles {
@@ -101,7 +105,7 @@ func FindLibappInZip(zipPath string) (*FindResult, error) {
 }
 
 func probeSOFile(f *zip.File, pathLabel string, work *archiveWorkBudget) (*FindCandidate, error) {
-	tmpPath, n, sha, err := extractZipEntryToTemp(f, "probe-*.so", maxLibappEntryBytes, work)
+	tmpPath, n, sha, err := extractZipEntryToTemp(f, "probe-*", maxLibappEntryBytes, work)
 	if err != nil {
 		return nil, err
 	}
@@ -114,26 +118,27 @@ func probeSOFile(f *zip.File, pathLabel string, work *archiveWorkBudget) (*FindC
 		Hit:       "none",
 	}
 
-	// Try ELF + snapshot extract (symbol-based detection).
-	ef, err := elfx.Open(tmpPath)
+	// Try ELF or Mach-O + snapshot extract (symbol-based detection).
+	bin, err := OpenBinary(tmpPath)
 	if err != nil {
-		if errors.Is(err, elfx.ErrMalformed) || errors.Is(err, elfx.ErrChanged) {
-			return c, fmt.Errorf("inspect ELF: %w", err)
+		if errors.Is(err, binfmt.ErrMalformed) || errors.Is(err, binfmt.ErrChanged) ||
+			errors.Is(err, binfmt.ErrFatMachO) || errors.Is(err, binfmt.ErrARM64E) {
+			return c, fmt.Errorf("inspect binary: %w", err)
 		}
-		// A real supported libapp.so is an ELF64 ET_DYN for a supported machine.
-		// Raw magic in a non-ELF/unsupported file is not enough to claim a Dart
-		// binary; doing so let four attacker-controlled bytes become Found=true.
+		// A real supported AOT binary is a valid 64-bit ELF or Mach-O.
+		// Raw magic in an arbitrary non-binary file is not enough to claim a
+		// Dart binary; doing so let four attacker-controlled bytes become Found=true.
 		return c, nil
 	}
-	defer func() { _ = ef.Close() }()
-	if abi, ok := nativeLibraryABI(pathLabel); ok {
-		if err := validateNativeELFABI(ef, abi); err != nil {
+	defer func() { _ = bin.Close() }()
+	if abi, ok := probeBinaryABI(pathLabel); ok {
+		if err := validateNativeBinaryABI(bin, abi); err != nil {
 			return c, err
 		}
 	}
 
 	opts := dartfmt.Options{Mode: dartfmt.ModeBestEffort}
-	info, err := snapshot.Extract(ef, opts)
+	info, err := snapshot.Extract(bin, opts)
 	if err != nil {
 		if errors.Is(err, snapshot.ErrNoSnapshotSymbols) {
 			return c, nil
@@ -170,6 +175,9 @@ func probeNestedAPK(f *zip.File, work *archiveWorkBudget) ([]FindCandidate, erro
 	var expanded uint64
 	candidates := 0
 	for _, inf := range inner.File {
+		if !isSafeArchiveEntryName(inf.Name) {
+			continue
+		}
 		if isSupportedNativeLibraryPath(inf.Name) {
 			candidates++
 			if candidates > maxArchiveCandidates {
@@ -234,17 +242,34 @@ func classifyFindResult(r *FindResult) {
 }
 
 func isNestedAPKPath(name string) bool {
-	return strings.HasSuffix(strings.ToLower(name), ".apk")
+	return isSafeArchiveEntryName(name) && strings.HasSuffix(strings.ToLower(name), ".apk")
 }
 
 func isSupportedNativeLibraryPath(name string) bool {
+	if isIPAMachOAppPath(name) {
+		return true
+	}
 	_, ok := nativeLibraryABI(name)
 	return ok && strings.HasSuffix(name, ".so")
 }
 
+// probeBinaryABI resolves the expected ABI from either a raw archive entry path
+// or a composite nested-archive label ("outer.apk!lib/arm64-v8a/libapp.so").
+func probeBinaryABI(label string) (string, bool) {
+	if bang := strings.LastIndex(label, "!"); bang >= 0 {
+		label = label[bang+1:]
+	}
+	if isIPAMachOAppPath(label) {
+		return "ios", true
+	}
+	return nativeLibraryABI(label)
+}
+
+// nativeLibraryABI validates a raw archive entry path (rejecting traversal and
+// embedded '!' spoofing) and returns its Android ABI directory name.
 func nativeLibraryABI(name string) (string, bool) {
-	if bang := strings.LastIndex(name, "!"); bang >= 0 {
-		name = name[bang+1:]
+	if !isSafeArchiveEntryName(name) || strings.ContainsRune(name, '!') {
+		return "", false
 	}
 	name = strings.TrimPrefix(name, "base/")
 	var abi, rest string
@@ -263,28 +288,16 @@ func nativeLibraryABI(name string) (string, bool) {
 	return abi, true
 }
 
-func validateNativeELFABI(ef *elfx.File, abi string) error {
-	if ef == nil {
-		return fmt.Errorf("native ABI %s: missing ELF", abi)
-	}
-	switch abi {
-	case "arm64-v8a":
-		if !ef.IsARM64() {
-			return fmt.Errorf("native ABI path %s contradicts ELF machine %s", abi, ef.Machine())
-		}
-	case "x86_64":
-		if ef.IsARM64() {
-			return fmt.Errorf("native ABI path %s contradicts ELF machine %s", abi, ef.Machine())
-		}
-	default:
-		return fmt.Errorf("unsupported native ABI %q", abi)
-	}
-	return nil
-}
-
 func IsStandardLibappPath(name string) bool {
 	if bang := strings.LastIndex(name, "!"); bang >= 0 {
+		outer := name[:bang]
+		if !isSafeArchiveEntryName(outer) || !strings.HasSuffix(strings.ToLower(outer), ".apk") {
+			return false
+		}
 		name = name[bang+1:]
+	}
+	if !isSafeArchiveEntryName(name) || strings.ContainsRune(name, '!') {
+		return false
 	}
 	name = strings.TrimPrefix(name, "base/")
 	return name == "lib/arm64-v8a/libapp.so" || name == "lib/x86_64/libapp.so"

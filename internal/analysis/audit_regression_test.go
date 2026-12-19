@@ -276,7 +276,7 @@ func TestBuildFridaMetadataIncludesX64IndirectCalls(t *testing.T) {
 	ctx := &AnalysisContext{
 		Info:        &snapshot.Info{Version: &snapshot.VersionProfile{DartVersion: "3.12.2"}},
 		DartVersion: "3.12.2",
-		EF:          ef,
+		Bin:         ef,
 	}
 	meta, err := BuildFridaMetadata(ctx, dir)
 	if err != nil {
@@ -331,7 +331,7 @@ func TestBuildFridaMetadataRejectsRuntimeEnrichedGeneration(t *testing.T) {
 			ctx := &AnalysisContext{
 				Info:        &snapshot.Info{Version: &snapshot.VersionProfile{DartVersion: "3.12.2"}},
 				DartVersion: "3.12.2",
-				EF:          ef,
+				Bin:         ef,
 			}
 			if _, err := BuildFridaMetadata(ctx, dir); err == nil {
 				t.Fatal("runtime-enriched directory was accepted as a new static Frida generation")
@@ -368,7 +368,7 @@ func TestBuildFridaMetadataUsesExactVersionedHeaderAndHeapABI(t *testing.T) {
 				}},
 				DartVersion: tt.version,
 				IsARM64:     tt.arm64,
-				EF:          ef,
+				Bin:         ef,
 			}
 			meta, err := BuildFridaMetadata(ctx, dir)
 			if err != nil {
@@ -423,7 +423,7 @@ func TestBuildFridaMetadataUsesVersionedDispatchCIDRegister(t *testing.T) {
 				}},
 				DartVersion: tt.version,
 				IsARM64:     tt.arm64,
-				EF:          ef,
+				Bin:         ef,
 			}
 			meta, err := BuildFridaMetadata(ctx, dir)
 			if err != nil {

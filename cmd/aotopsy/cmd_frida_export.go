@@ -38,7 +38,7 @@ func cmdFridaExport(args []string) error {
 		if *libPath == "" {
 			return fmt.Errorf("--lib or --from is required")
 		}
-		resolved := resolvePositionalLib(*libPath)
+		resolved := resolveInputPath(*libPath)
 		if resolved == "" {
 			return fmt.Errorf("file not found: %s", *libPath)
 		}
@@ -72,7 +72,7 @@ func cmdFridaExport(args []string) error {
 			}
 			*libPath = provenance.Source
 		}
-		resolved := resolvePositionalLib(*libPath)
+		resolved := resolveInputPath(*libPath)
 		if resolved == "" {
 			return fmt.Errorf("file not found: %s", *libPath)
 		}
@@ -85,7 +85,7 @@ func cmdFridaExport(args []string) error {
 	}
 	defer func() { _ = ctx.Close() }()
 	if hasProvenance {
-		sha, err := ctx.EF.SHA256()
+		sha, err := ctx.Bin.SHA256()
 		if err != nil {
 			return fmt.Errorf("hash --lib for provenance check: %w", err)
 		}
@@ -95,7 +95,7 @@ func cmdFridaExport(args []string) error {
 		}
 		if !strings.EqualFold(sha, provenance.SHA256) || provenance.Arch != arch ||
 			provenance.DartVersion != ctx.DartVersion ||
-			(provenance.Size > 0 && provenance.Size != ctx.EF.FileSize()) {
+			(provenance.Size > 0 && provenance.Size != ctx.Bin.FileSize()) {
 			return fmt.Errorf("--lib does not match --from provenance (sha256/arch/version/size mismatch)")
 		}
 	}

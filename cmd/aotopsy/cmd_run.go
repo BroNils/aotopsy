@@ -76,7 +76,7 @@ func cmdRun(args []string) error {
 	}
 
 	libPath := fs.Arg(0)
-	if resolvePositionalLib(libPath) == "" {
+	if resolveInputPath(libPath) == "" {
 		return fmt.Errorf("file not found: %s", libPath)
 	}
 

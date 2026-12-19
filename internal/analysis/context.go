@@ -8,10 +8,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
 	"aotopsy/internal/disasm"
-	"aotopsy/internal/elfx"
 	"aotopsy/internal/naming"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
@@ -22,22 +22,15 @@ import (
 
 // Context bundles everything a per-function tool (FFI-target tracing,
 // CPU emulation, or any other future single-function analysis) needs
-// from the existing static pipeline, built once per libapp.so and
+// from the existing static pipeline, built once per binary/container and
 // reused across however many functions get analyzed in one run.
-//
-// This factors out the ELF→snapshot→cluster→pool-lookup setup sequence
-// (elfx.Open -> snapshot.Extract -> cluster.ScanClusters/ReadFill ->
-// ParseInstructionsTable -> ResolveCodeRanges -> naming.BuildPoolLookups) into a
-// reusable, exported entry point. cmd/aotopsy/decompile_native_cmd.go (and
-// the decompiler engine in internal/analysis) now calls
-// LoadContext instead of duplicating the sequence; new callers should do
-// the same.
 type AnalysisContext struct {
-	EF       *elfx.File
-	Info     *snapshot.Info
-	Result   *cluster.Result
-	VMResult *cluster.Result
-	Ranges   []cluster.CodeRange
+	Bin       binfmt.Binary
+	Container *ContainerMetadata
+	Info      *snapshot.Info
+	Result    *cluster.Result
+	VMResult  *cluster.Result
+	Ranges    []cluster.CodeRange
 
 	// InstrTable is the parsed InstructionsTable, needed to convert a
 	// dispatch-table entry's code_index into a ClusterIndex (see
@@ -283,11 +276,11 @@ func LoadContext(libPath string) (ctx *AnalysisContext, err error) {
 
 // analysisContextFromSnapshot projects the already-opened SnapshotContext into
 // the richer per-function context without reopening the input path. The caller
-// retains ownership of sc.EF. This distinction matters inside the main pipeline:
-// reopening opts.LibPath after provenance has been bound to sc.EF would allow a
+// retains ownership of sc.Bin. This distinction matters inside the main pipeline:
+// reopening opts.LibPath after provenance has been bound to sc.Bin would allow a
 // path replacement to mix two different binaries into one output generation.
 func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) {
-	if sc == nil || sc.EF == nil || sc.Info == nil || sc.Result == nil || sc.Pool == nil {
+	if sc == nil || sc.Bin == nil || sc.Info == nil || sc.Result == nil || sc.Pool == nil {
 		return nil, fmt.Errorf("incomplete snapshot context")
 	}
 	if err := sc.RequireCompleteVM(); err != nil {
@@ -301,7 +294,8 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 	entryOffsets, entryAliases := buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.IsARM64)
 
 	return &AnalysisContext{
-		EF:                sc.EF,
+		Bin:               sc.Bin,
+		Container:         sc.Container,
 		Info:              sc.Info,
 		Result:            sc.Result,
 		VMResult:          sc.VMResult,
@@ -325,7 +319,10 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 }
 
 func (c *AnalysisContext) Close() error {
-	return c.EF.Close()
+	if c == nil || c.Bin == nil {
+		return nil
+	}
+	return c.Bin.Close()
 }
 
 // SymbolLookup adapts Context.SymbolNames to the func(uint64)(string,bool)

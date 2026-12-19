@@ -3,6 +3,7 @@ package analysis
 import (
 	"testing"
 
+	"aotopsy/internal/elfx"
 	"aotopsy/internal/samplecorpus"
 )
 
@@ -79,7 +80,11 @@ func runSymtabDifferential(t *testing.T, libPath, name string) {
 	}
 	defer func() { _ = ctx.Close() }()
 
-	elfSyms, err := ctx.EF.FuncSymbols()
+	ef, ok := unwrapBinary(ctx.Bin).(*elfx.File)
+	if !ok {
+		t.Fatalf("expected ELF binary, got %T", ctx.Bin)
+	}
+	elfSyms, err := ef.FuncSymbols()
 	if err != nil {
 		t.Fatalf("FuncSymbols: %v", err)
 	}
