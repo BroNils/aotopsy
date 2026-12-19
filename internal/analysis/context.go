@@ -213,7 +213,9 @@ type DecompileEnrichment struct {
 	PcDescByCode               map[int][]cluster.PcDescriptorEntry
 	ParamTypeByCodeIndex       map[int]*cluster.NamedObject
 	ClassNameToID              map[string]int
+	ClassIsImplemented         map[int]bool
 	BoolClassID                int
+	DoubleClassID              int
 	ClassNameForCID            func(cid int) string
 	ClassRangeTypeForCID       func(lo, hi int) string
 	CallSiteAt                 func(poolIndex int) (decompiler.CallSite, bool)
@@ -468,6 +470,8 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		}
 		returnsBool := false
 		returnClassID := 0
+		var fpuParamMask uint64
+		fpuParamCount := 0
 		if c.Enrichment != nil {
 			ce := cluster.CodeEntry{RefID: r.RefID, OwnerRef: r.OwnerRef, ClusterIndex: r.Index}
 			if owner, okO := naming.ResolveCodeOwner(ce, c.Pool.RefToNamed, c.Enrichment.ParamTypeByCodeIndex, c.Pool.CT); okO && owner != nil {
@@ -475,11 +479,34 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 				if owner.SignatureRefID > 0 {
 					if ft, okFT := c.Enrichment.ParamFuncTypeByRef[owner.SignatureRefID]; okFT {
 						resultTypeRef = ft.ResultTypeRefID
+						if c.Enrichment.TypeParams != nil && ci.MayUseRegisterCC && ci.ParamCountKnown && ci.FixedParamsWithReceiver <= 64 {
+							vmDoubleCID := 0
+							if c.Pool.CT != nil {
+								vmDoubleCID = int(c.Pool.CT.Double)
+							}
+							isDoubles := c.Enrichment.TypeParams.ParamNonNullDoubles(*ft, c.Enrichment.DoubleClassID, vmDoubleCID)
+							// Align FunctionType parameter types with FixedParamsWithReceiver
+							// (instance methods prepend implicit receiver at slot 0 when not in isDoubles).
+							offset := 0
+							if len(isDoubles)+1 == ci.FixedParamsWithReceiver {
+								offset = 1
+							}
+							if len(isDoubles) > 0 && len(isDoubles)+offset == ci.FixedParamsWithReceiver {
+								for pi, isD := range isDoubles {
+									if isD {
+										fpuParamMask |= uint64(1) << (pi + offset)
+										fpuParamCount++
+									}
+								}
+							}
+						}
 					}
 				}
 				if resultTypeRef > cluster.RefNull {
 					if cid := int(typeByRef[resultTypeRef]); cid > 0 {
-						returnClassID = cid
+						if !c.Enrichment.ClassIsImplemented[cid] {
+							returnClassID = cid
+						}
 						if c.Enrichment.BoolClassID > 0 && cid == c.Enrichment.BoolClassID {
 							returnsBool = true
 						}
@@ -497,7 +524,9 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		}
 		if returnClassID == 0 && len(c.typeReturnClassByName) > 0 {
 			if sym := c.SymbolNames[va]; sym != "" {
-				returnClassID = c.typeReturnClassByName[sym]
+				if cid := c.typeReturnClassByName[sym]; cid > 0 && !c.Enrichment.ClassIsImplemented[cid] {
+					returnClassID = cid
+				}
 			}
 		}
 		switch {
@@ -509,7 +538,14 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		case ci.MustUseStackCC:
 			out[va] = decompiler.CalleeInfo{MustUseStackCC: true, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
 		case ci.MayUseRegisterCC && ci.ParamCountKnown:
-			out[va] = decompiler.CalleeInfo{FixedParams: ci.FixedParamsWithReceiver, OptionalParams: ci.OptionalParams, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
+			out[va] = decompiler.CalleeInfo{
+				FixedParams:    ci.FixedParamsWithReceiver,
+				OptionalParams: ci.OptionalParams,
+				ReturnsBool:    returnsBool,
+				ReturnClassID:  returnClassID,
+				FpuParamMask:   fpuParamMask,
+				FpuParamCount:  fpuParamCount,
+			}
 		case ci.MayUseRegisterCC:
 			out[va] = decompiler.CalleeInfo{ParamsUnknown: true, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
 		}
@@ -561,8 +597,12 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	// typed-data and string classes), which are exactly the ones cid-range
 	// tests name.
 	cidNames := make(map[int]string, len(result.Classes))
+	cidImplemented := make(map[int]bool)
 	if c.VMResult != nil {
 		for _, ci := range c.VMResult.Classes {
+			if ci.ClassID > 0 && ci.IsImplemented() {
+				cidImplemented[int(ci.ClassID)] = true
+			}
 			if ci.ClassID <= 0 || ci.NameRefID < 0 {
 				continue
 			}
@@ -572,16 +612,24 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 		}
 	}
 	for _, ci := range result.Classes {
+		if ci.ClassID > 0 && ci.IsImplemented() {
+			cidImplemented[int(ci.ClassID)] = true
+		}
 		if ci.ClassID <= 0 || ci.NameRefID < 0 {
 			continue
 		}
 		if s, ok := pl.StringForRef(ci.NameRefID); ok && s != "" {
 			cidNames[int(ci.ClassID)] = s
-			if s == "bool" && ci.LibraryRefID >= 0 && pl.ResolveObjectName(ci.LibraryRefID) == "dart:core" {
-				c.Enrichment.BoolClassID = int(ci.ClassID)
+			if ci.LibraryRefID >= 0 && pl.ResolveObjectName(ci.LibraryRefID) == "dart:core" {
+				if s == "bool" {
+					c.Enrichment.BoolClassID = int(ci.ClassID)
+				} else if s == "double" {
+					c.Enrichment.DoubleClassID = int(ci.ClassID)
+				}
 			}
 		}
 	}
+	c.Enrichment.ClassIsImplemented = cidImplemented
 	c.Enrichment.ClassNameForCID = func(cid int) string { return cidNames[cid] }
 	for _, cl := range layouts {
 		if perClass[cl.ClassID] == nil {
@@ -736,8 +784,8 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 		c.Enrichment.ParamFuncTypeByRef[result.FuncTypes[i].RefID] = &result.FuncTypes[i]
 	}
 	c.Enrichment.ClosureContextOffsetByFunc = BuildClosureContextOffsets(result, pl, c.Enrichment.ParamFuncTypeByRef, c.Info.Version.DartVersion, c.Info.Version.CompressedPointers)
-	c.Enrichment.CalleeByVA = c.buildCalleeByVA()
 	c.Enrichment.TypeParams = naming.NewTypeParamResolver(result, pl)
+	c.Enrichment.CalleeByVA = c.buildCalleeByVA()
 	c.Enrichment.FuncTypeGenerics = naming.BuildFuncTypeParamNames(result, pl)
 	c.Enrichment.PoolByIndex = make(map[int]cluster.PoolEntry, len(result.Pool))
 	c.Enrichment.PoolCodeByIndex = make(map[int]string)
@@ -1279,6 +1327,7 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 	fir.FieldNameResolver = c.Enrichment.FieldNameResolver
 	fir.StaticFieldResolver = c.Enrichment.StaticFieldResolver
 	fir.ClassNameToID = c.Enrichment.ClassNameToID
+	fir.ClassIsImplemented = c.Enrichment.ClassIsImplemented
 	fir.ClassNameForCID = c.Enrichment.ClassNameForCID
 	fir.ClassRangeTypeForCID = c.Enrichment.ClassRangeTypeForCID
 	fir.ExceptionReg = sdk.ExceptionObjectReg(c.IsARM64)
@@ -1410,10 +1459,18 @@ func (c *AnalysisContext) enrichSignatureAndAsync(fir *decompiler.FuncIR, r clus
 				if c.Enrichment.TypeParams != nil {
 					names := c.Enrichment.TypeParams.ParamTypeNames(*ft)
 					isBool := c.Enrichment.TypeParams.ParamNonNullBools(*ft, c.Enrichment.BoolClassID)
+					vmDoubleCID := 0
+					if c.Pool != nil && c.Pool.CT != nil {
+						vmDoubleCID = int(c.Pool.CT.Double)
+					}
+					isDouble := c.Enrichment.TypeParams.ParamNonNullDoubles(*ft, c.Enrichment.DoubleClassID, vmDoubleCID)
 					if ft.HasImplicit && len(names) > 0 {
 						names = names[1:] // drop the implicit receiver's own type
 						if len(isBool) > 0 {
 							isBool = isBool[1:]
+						}
+						if len(isDouble) > 0 {
+							isDouble = isDouble[1:]
 						}
 						fir.ParamTypesDroppedImplicit = true
 					}
@@ -1424,6 +1481,11 @@ func (c *AnalysisContext) enrichSignatureAndAsync(fir *decompiler.FuncIR, r clus
 						// Fail closed when bool class ID was absent: never treat
 						// untrusted or legacy param types as non-nullable bool.
 						fir.ParamIsBool = make([]bool, len(names))
+					}
+					if len(isDouble) == len(names) {
+						fir.ParamIsDouble = isDouble
+					} else if len(names) > 0 {
+						fir.ParamIsDouble = make([]bool, len(names))
 					}
 					fir.NamedParamNames = c.Enrichment.TypeParams.NamedParamNames(*ft)
 				}

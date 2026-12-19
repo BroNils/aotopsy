@@ -306,16 +306,36 @@ func MergeRanges(stubs, codes []CodeRange) []CodeRange {
 	all = append(all, codes...)
 
 	sort.Slice(all, func(i, j int) bool {
-		return all[i].PCOffset < all[j].PCOffset
+		if all[i].PCOffset != all[j].PCOffset {
+			return all[i].PCOffset < all[j].PCOffset
+		}
+		if (all[i].RefID >= 0) != (all[j].RefID >= 0) {
+			return all[i].RefID >= 0
+		}
+		if all[i].RefID != all[j].RefID {
+			return all[i].RefID < all[j].RefID
+		}
+		if all[i].Index != all[j].Index {
+			return all[i].Index < all[j].Index
+		}
+		return all[i].OwnerRef < all[j].OwnerRef
 	})
 
-	// Recompute sizes from sorted order.
-	for i := 0; i < len(all)-1; i++ {
-		all[i].Size = all[i+1].PCOffset - all[i].PCOffset
-	}
-	// Last entry: size 0 until caller sets it.
-	if len(all) > 0 {
-		all[len(all)-1].Size = 0
+	// Recompute sizes against the next DISTINCT PCOffset so deduplicated Code
+	// entries sharing a PCOffset all receive the shared span rather than Size 0.
+	for i := 0; i < len(all); {
+		j := i + 1
+		for j < len(all) && all[j].PCOffset == all[i].PCOffset {
+			j++
+		}
+		var sz uint32
+		if j < len(all) {
+			sz = all[j].PCOffset - all[i].PCOffset
+		}
+		for k := i; k < j; k++ {
+			all[k].Size = sz
+		}
+		i = j
 	}
 
 	return all

@@ -29,18 +29,35 @@ var (
 	tempAssignRe = regexp.MustCompile(`^(?:final\s+)?(t\d+)\s*=`)
 	// cseDeclRe matches a CSE-eligible declaration `final tN = expr;`.
 	cseDeclRe = regexp.MustCompile(`^final (t\d+) = (.+);$`)
-	// identRe matches a bare identifier.
-	identRe = regexp.MustCompile(`[A-Za-z_]\w*`)
 )
 
 // exprOperands returns the identifiers an expression reads, or ok=false when
 // the expression is beyond what these passes can reason about -- member or
 // index access, where aliasing and side effects are invisible.
+func scanIdents(s string) []string {
+	var ids []string
+	n := len(s)
+	for i := 0; i < n; {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+			start := i
+			i++
+			for i < n && isWordByte(s[i]) {
+				i++
+			}
+			ids = append(ids, s[start:i])
+		} else {
+			i++
+		}
+	}
+	return ids
+}
+
 func exprOperands(expr string) (ids []string, ok bool) {
 	if strings.Contains(expr, ".") || strings.Contains(expr, "[") {
 		return nil, false
 	}
-	for _, id := range identRe.FindAllString(expr, -1) {
+	for _, id := range scanIdents(expr) {
 		switch id {
 		case "true", "false", "null", "this":
 			continue

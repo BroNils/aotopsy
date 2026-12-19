@@ -84,6 +84,17 @@ func annotateDispatchCalls(fir *FuncIR) {
 
 	for bi := range fir.Blocks {
 		blk := &fir.Blocks[bi]
+		hasIndirectCall := false
+		for i := range blk.Instrs {
+			ins := &blk.Instrs[i]
+			if ins.Op == OpCall && !strings.HasPrefix(ins.Target, "0x") {
+				hasIndirectCall = true
+				break
+			}
+		}
+		if !hasIndirectCall {
+			continue
+		}
 		// lastIndexImm is the offset most recently written into the register used
 		// as the dispatch-table index by an add/sub, or none. Reset per block: a value flowing in from a
 		// predecessor is not something this pass can claim to know.
@@ -95,86 +106,91 @@ func annotateDispatchCalls(fir *FuncIR) {
 			ins := &blk.Instrs[i]
 			if ins.Op != OpCall {
 				if isARM64 {
-					switch {
-					case arm64DispatchLoadRe.MatchString(ins.Src):
-						// The load reads LR and writes it back; it consumes
-						// the index rather than destroying it. If an add/sub was
-						// recovered, require the load to use its destination.
-						m := arm64DispatchLoadRe.FindStringSubmatch(ins.Src)
-						idxReg, regOK := arm64RegNumber(m[1])
-						dispatchLoadSeen = regOK && sdk.IsARM64DispatchTableIndexReg(fir.DartVersion, idxReg) && (!haveIndex || m[1] == lastIndexReg)
-					case arm64IndexAddRe.MatchString(ins.Src):
-						m := arm64IndexAddRe.FindStringSubmatch(ins.Src)
-						dstReg, dstOK := arm64RegNumber(m[2])
-						srcReg, srcOK := arm64RegNumber(m[3])
-						if !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
+					src := ins.Src
+					if strings.HasPrefix(src, "ldr x30, [x21,") {
+						if m := arm64DispatchLoadRe.FindStringSubmatch(src); m != nil {
+							idxReg, regOK := arm64RegNumber(m[1])
+							dispatchLoadSeen = regOK && sdk.IsARM64DispatchTableIndexReg(fir.DartVersion, idxReg) && (!haveIndex || m[1] == lastIndexReg)
+							continue
+						}
+					} else if strings.HasPrefix(src, "add ") || strings.HasPrefix(src, "sub ") {
+						if m := arm64IndexAddRe.FindStringSubmatch(src); m != nil {
+							dstReg, dstOK := arm64RegNumber(m[2])
+							srcReg, srcOK := arm64RegNumber(m[3])
+							if !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
+								if m[2] == "x17" {
+									haveTmp2 = false
+								}
+								if m[2] == "x30" {
+									dispatchLoadSeen = false
+								}
+								if m[2] == "x30" || m[2] == lastIndexReg {
+									haveIndex, lastIndexReg = false, ""
+								}
+								continue
+							}
+							v := parseImmDec(m[4], m[5])
+							if m[1] == "sub" {
+								v = -v
+							}
 							if m[2] == "x17" {
 								haveTmp2 = false
 							}
-							if m[2] == "x30" {
-								dispatchLoadSeen = false
+							lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = v, m[2], true, false
+							continue
+						}
+						if strings.HasSuffix(src, ", x17") {
+							if m := arm64IndexAddTmp2Re.FindStringSubmatch(src); m != nil {
+								dstReg, dstOK := arm64RegNumber(m[1])
+								srcReg, srcOK := arm64RegNumber(m[2])
+								if !haveTmp2 || !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
+									if m[1] == "x17" {
+										haveTmp2 = false
+									}
+									if m[1] == "x30" {
+										dispatchLoadSeen = false
+									}
+									if m[1] == "x30" || m[1] == lastIndexReg {
+										haveIndex, lastIndexReg = false, ""
+									}
+									continue
+								}
+								if m[1] == "x17" {
+									haveTmp2 = false
+								}
+								lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = tmp2Val, m[1], true, false
+								continue
 							}
-							if m[2] == "x30" || m[2] == lastIndexReg {
+						}
+					} else if strings.HasPrefix(src, "movz x17,") {
+						if m := arm64Tmp2MovzRe.FindStringSubmatch(src); m != nil {
+							v := parseImmDec(m[1], m[2])
+							shift := 0
+							if m[3] != "" {
+								shift, _ = strconv.Atoi(m[3])
+							}
+							tmp2Val, haveTmp2 = v<<shift, true
+							if lastIndexReg == "x17" {
 								haveIndex, lastIndexReg = false, ""
 							}
-							break
+							continue
 						}
-						v := parseImmDec(m[4], m[5])
-						if m[1] == "sub" {
-							v = -v
-						}
-						if m[2] == "x17" {
-							haveTmp2 = false
-						}
-						lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = v, m[2], true, false
-					case arm64Tmp2MovzRe.MatchString(ins.Src):
-						m := arm64Tmp2MovzRe.FindStringSubmatch(ins.Src)
-						v := parseImmDec(m[1], m[2])
-						shift := 0
-						if m[3] != "" {
-							shift, _ = strconv.Atoi(m[3])
-						}
-						tmp2Val, haveTmp2 = v<<shift, true
-						if lastIndexReg == "x17" {
-							haveIndex, lastIndexReg = false, ""
-						}
-					case arm64IndexAddTmp2Re.MatchString(ins.Src):
-						m := arm64IndexAddTmp2Re.FindStringSubmatch(ins.Src)
-						dstReg, dstOK := arm64RegNumber(m[1])
-						srcReg, srcOK := arm64RegNumber(m[2])
-						if !haveTmp2 || !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
-							if m[1] == "x17" {
-								haveTmp2 = false
-							}
-							if m[1] == "x30" {
-								dispatchLoadSeen = false
-							}
-							if m[1] == "x30" || m[1] == lastIndexReg {
-								haveIndex, lastIndexReg = false, ""
-							}
-							break
-						}
-						if m[1] == "x17" {
-							haveTmp2 = false
-						}
-						lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = tmp2Val, m[1], true, false
-					default:
-						// Invalidate tracked constants/facts only on actual writes. Text
-						// mentions of x17/x30 as sources must not destroy provenance.
-						if definesReg(ins, "x17") {
-							haveTmp2 = false
-						}
-						if definesReg(ins, "x30") {
-							dispatchLoadSeen = false
-							if lastIndexReg == "x30" {
-								haveIndex = false
-								lastIndexReg = ""
-							}
-						}
-						if haveIndex && lastIndexReg != "" && definesReg(ins, lastIndexReg) {
+					}
+					// Invalidate tracked constants/facts only on actual writes. Text
+					// mentions of x17/x30 as sources must not destroy provenance.
+					if definesReg(ins, "x17") {
+						haveTmp2 = false
+					}
+					if definesReg(ins, "x30") {
+						dispatchLoadSeen = false
+						if lastIndexReg == "x30" {
 							haveIndex = false
 							lastIndexReg = ""
 						}
+					}
+					if haveIndex && lastIndexReg != "" && definesReg(ins, lastIndexReg) {
+						haveIndex = false
+						lastIndexReg = ""
 					}
 				}
 				continue

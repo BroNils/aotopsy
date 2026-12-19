@@ -36,6 +36,9 @@ var (
 // program semantics. Structural control flow is therefore preserved unless a
 // separate lowering-specific proof exists.
 func LinearizeAsyncStmt(stmts []Stmt) ([]Stmt, bool) {
+	if !treeContainsAny(stmts, "await ", "_SuspendState.", "_StreamIterator(") {
+		return stmts, false
+	}
 	anyChanged := false
 
 	var walk func([]Stmt) ([]Stmt, bool)

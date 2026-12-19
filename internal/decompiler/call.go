@@ -51,8 +51,8 @@ func (e *emitter) callArgs(calleeVA uint64, stub bool, stack []string) []string 
 	if len(regs) == 0 {
 		return stack // < 3.4.3: every argument is on the stack
 	}
-	if k, known := e.registerParamCount(calleeVA, len(stack)); known {
-		return append(e.callRegValues(k), stack...)
+	if args, known := e.knownCalleeRegArgs(calleeVA, stack); known {
+		return args
 	}
 	if len(stack) > 0 || stub {
 		// The callee is unknown: its stack arguments are arguments, and nothing
@@ -108,35 +108,84 @@ func (e *emitter) callRegValues(n int) []string {
 	return out
 }
 
-// registerParamCount returns how many arguments the direct callee at calleeVA
-// receives in registers, given the n stack arguments the call site wrote.
-//
-// A callee that may use the register convention takes min(F, registers) of
-// its F fixed parameters in registers and the rest of them, plus the optional
-// parameters passed, on the stack: n in [F - k, F - k + optionals]. Unboxing
-// metadata the full AOT snapshot does not carry can still force it onto the
-// stack entirely: n in [F, F + optionals]. The observed n decides; when it
-// fits neither, the callee is treated as unknown.
-func (e *emitter) registerParamCount(calleeVA uint64, n int) (int, bool) {
+// knownCalleeRegArgs returns the full ordered argument list (register + stack)
+// for a known direct callee at calleeVA given observed stack arguments. When
+// the callee declares non-nullable `double` parameters (CalleeInfo.FpuParamCount > 0)
+// and the caller has established non-speculative values in the corresponding
+// FpuArgRegs, CPU, FPU, and overflow stack arguments are placed in exact
+// declared parameter order matching ComputeCallingConvention
+// (SDK @3.12.2 dart_calling_conventions.cc:49-132).
+func (e *emitter) knownCalleeRegArgs(calleeVA uint64, stack []string) ([]string, bool) {
 	if calleeVA == 0 || e.fir.CalleeAt == nil {
-		return 0, false
+		return nil, false
 	}
 	ci, ok := e.fir.CalleeAt(calleeVA)
 	if !ok || ci.ParamsUnknown {
-		return 0, false
+		return nil, false
 	}
 	if ci.MustUseStackCC || ci.Stub {
-		return 0, true
+		return stack, true
+	}
+	n := len(stack)
+	// Check interleaved CPU + FPU register allocation when callee has non-nullable double params.
+	if ci.FpuParamCount > 0 && ci.FixedParams <= 64 && len(e.fir.FpuArgRegs) > 0 {
+		cpuUsed, fpuUsed := 0, 0
+		for i := 0; i < ci.FixedParams; i++ {
+			if ci.FpuParamMask&(uint64(1)<<i) != 0 {
+				if fpuUsed < len(e.fir.FpuArgRegs) {
+					fpuUsed++
+				}
+			} else if cpuUsed < len(e.fir.CallArgRegs) {
+				cpuUsed++
+			}
+		}
+		overflow := ci.FixedParams - (cpuUsed + fpuUsed)
+		if fpuUsed > 0 && n >= overflow && n <= overflow+ci.OptionalParams {
+			fpuReady := true
+			for fi := 0; fi < fpuUsed; fi++ {
+				freg := e.fir.FpuArgRegs[fi]
+				if (freg == e.fir.FpuReturnReg && e.state.FpuRetSpeculative) ||
+					e.state.lookupReg(freg) == freg {
+					fpuReady = false
+					break
+				}
+			}
+			if fpuReady {
+				out := make([]string, 0, ci.FixedParams+(n-overflow))
+				cIdx, fIdx, sIdx := 0, 0, 0
+				for i := 0; i < ci.FixedParams; i++ {
+					if ci.FpuParamMask&(uint64(1)<<i) != 0 {
+						if fIdx < fpuUsed {
+							out = append(out, e.state.lookupReg(e.fir.FpuArgRegs[fIdx]))
+							fIdx++
+						} else if sIdx < n {
+							out = append(out, stack[sIdx])
+							sIdx++
+						}
+					} else if cIdx < cpuUsed {
+						out = append(out, e.state.lookupReg(e.fir.CallArgRegs[cIdx]))
+						cIdx++
+					} else if sIdx < n {
+						out = append(out, stack[sIdx])
+						sIdx++
+					}
+				}
+				if sIdx < n {
+					out = append(out, stack[sIdx:]...)
+				}
+				return out, true
+			}
+		}
 	}
 	k := min(ci.FixedParams, len(e.fir.CallArgRegs))
 	overflow := ci.FixedParams - k
 	switch {
 	case n >= overflow && n <= overflow+ci.OptionalParams:
-		return k, true
+		return append(e.callRegValues(k), stack...), true
 	case n >= ci.FixedParams && n <= ci.FixedParams+ci.OptionalParams:
-		return 0, true
+		return stack, true
 	}
-	return 0, false
+	return nil, false
 }
 
 // sniffSelectorHint looks for a quoted string literal among the given
@@ -896,7 +945,7 @@ func (e *emitter) emitTTSSemanticCall(tmpName, typeName, dstTypeExpr string, ind
 				baseType = baseType[:lt]
 			}
 			baseType = strings.TrimSuffix(baseType, "?")
-			if cid := e.fir.ClassNameToID[baseType]; cid > 0 {
+			if cid := e.fir.ClassNameToID[baseType]; cid > 0 && !e.fir.ClassIsImplemented[cid] {
 				e.state.setRegClass(e.fir.ReturnReg, cid)
 			}
 		}

@@ -33,6 +33,9 @@ var (
 //     verbatim; an anonymous-closure reference stays an honest
 //     `Owner.method.<anonymous closure>`.
 func ClosureInliningStmt(stmts []Stmt) ([]Stmt, bool) {
+	if !treeContainsAny(stmts, "Closure") {
+		return stmts, false
+	}
 	anyChanged := false
 
 	var walk func([]Stmt) ([]Stmt, bool)

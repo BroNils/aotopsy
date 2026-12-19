@@ -1441,12 +1441,20 @@ func fillOneCluster(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefU
 	return nil
 }
 
-// classAbstractBit is Class::AbstractBit in state_bits_: Const(0), Implemented(1),
+// Class::StateBits bit positions in state_bits_: Const(0), Implemented(1),
 // ClassFinalized(2..3), ClassLoading(4..5), Abstract(6). The same position in every
 // supported version (object.h Class::StateBits enum up to 3.5.0, the BitField chain
 // from 3.6.2 -- read at 2.10.0, 2.12.0, 2.13.0, 2.14.0, 2.17.6, 2.19.0, 3.0.5, 3.2.5,
-// 3.5.0, 3.6.2, 3.9.2, 3.13.0 and md5-identical across 3.6.2..3.13.0).
-const classAbstractBit = 6
+// 3.5.0, 3.6.2, 3.9.2, 3.12.2, 3.13.0 and verified via SDK drift test).
+const (
+	classImplementedBit = 1
+	classAbstractBit    = 6
+)
+
+// IsImplemented reports whether another class implements this class as an
+// interface (Class::is_implemented, SDK runtime/vm/object.h). When true, an
+// `as C` check does NOT prove that the runtime instance shares C's field layout.
+func (c ClassInfo) IsImplemented() bool { return c.StateBits>>classImplementedBit&1 == 1 }
 
 // IsAbstract reports whether the class is declared abstract (Class::is_abstract).
 func (c ClassInfo) IsAbstract() bool { return c.StateBits>>classAbstractBit&1 == 1 }

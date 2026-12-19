@@ -237,10 +237,45 @@ func (e *emitter) annotateInlineFrames(va uint64, indent int) {
 // Fase 7 TASK 2: loop structure detection. Before emitting, identifies
 // loop headers (blocks that are targets of back-edges) and wraps loop
 // bodies in `while (true) { ... break; }` instead of bare `continue;`.
+func preparseFuncIR(fir *FuncIR) {
+	if fir == nil {
+		return
+	}
+	for bi := range fir.Blocks {
+		instrs := fir.Blocks[bi].Instrs
+		for ii := range instrs {
+			ins := &instrs[ii]
+			if !ins.parsed && ins.Src != "" {
+				mn, ops := splitOperands(ins.Src)
+				ins.parsedMnemonic = normalizeMnemonic(mn)
+				ins.parsedOps = ops
+				ins.parsed = true
+			}
+			if !ins.regUsageCached && ins.Op == OpOther {
+				reads, writes := inspectInstrRegUsage(*ins, fir.ReturnReg)
+				ins.cachedReads = reads[:len(reads):len(reads)]
+				ins.cachedWrites = writes[:len(writes):len(writes)]
+				ins.regUsageCached = true
+			}
+		}
+	}
+}
+
+func paramIsNonNullDouble(fir *FuncIR, idx int, typeName string) bool {
+	if typeName != "double" {
+		return false
+	}
+	if fir != nil && fir.ParamIsDouble != nil {
+		return idx >= 0 && idx < len(fir.ParamIsDouble) && fir.ParamIsDouble[idx]
+	}
+	return true
+}
+
 func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact {
 	fir = wireX64SuspendResumeEdges(fir, symbols)
 	fir.ComputePreds()         // A3: compute predecessors for if/else inlining
 	annotateDispatchCalls(fir) // mark DispatchTable calls and recover their selector
+	preparseFuncIR(fir)
 	e := &emitter{
 		fir:        fir,
 		symbols:    symbols,
@@ -294,6 +329,36 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	if len(argRegIdx) == 0 {
 		argRegIdx = LiveInArgIndices(fir)
 	}
+	var fpuArgIdx []int
+	if !fir.IsStub && len(fir.FpuArgRegs) > 0 {
+		fpuArgIdx = LiveInFpuArgIndices(fir)
+	}
+	// SDK @3.12.2 runtime/vm/compiler/backend/dart_calling_conventions.cc:49-132:
+	// ComputeCallingConvention allocates kUnboxedDouble (non-nullable double)
+	// params from fpu_allocator and kTagged/kUnboxedInt64 params from cpu_allocator
+	// in declared parameter order 0..argc-1. Account for ParamTypesDroppedImplicit
+	// (when slot 0 is the implicit receiver `this` passed in CPU argRegIdx[0]).
+	interleaveFpu := false
+	interleaveHasImplicitRecv := false
+	if len(fpuArgIdx) > 0 && len(fir.CallArgRegs) > 0 && (len(fir.ArgRegIndices) > 0 || len(argRegIdx) == 0) {
+		wantTypes := len(argRegIdx) + len(fpuArgIdx)
+		if fir.ParamTypesDroppedImplicit {
+			wantTypes--
+		}
+		if wantTypes > 0 && len(fir.ParamTypeNames) == wantTypes && (!fir.ParamTypesDroppedImplicit || len(argRegIdx) > 0) {
+			doubleCount := 0
+			for i, tn := range fir.ParamTypeNames {
+				if paramIsNonNullDouble(fir, i, tn) {
+					doubleCount++
+				}
+			}
+			if doubleCount == len(fpuArgIdx) {
+				interleaveFpu = true
+				interleaveHasImplicitRecv = fir.ParamTypesDroppedImplicit
+			}
+		}
+	}
+
 	// Real per-parameter type names are only trusted when their count EXACTLY
 	// matches arity that was CONFIDENTLY resolved from cross-call-site evidence
 	// (fir.ArgRegIndices) -- NOT the intraprocedural-liveness heuristic
@@ -301,15 +366,19 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// empty. Trusting types on a heuristic arity (audit C1) leaks confident-wrong
 	// parameter types; the liveness count is good enough to stop declaring 8 fake
 	// args, but not to vouch for per-parameter TYPES. Gate stays on ArgRegIndices.
-	trustParamTypes := len(fir.ArgRegIndices) > 0 && len(fir.ParamTypeNames) == len(argRegIdx)
+	trustParamTypes := interleaveFpu || (len(fir.ArgRegIndices) > 0 && len(fir.ParamTypeNames) == len(argRegIdx))
 
-	argList := make([]string, len(argRegIdx))
+	totalRegParams := len(argRegIdx)
+	if interleaveFpu {
+		totalRegParams = len(argRegIdx) + len(fpuArgIdx)
+	}
+	argList := make([]string, totalRegParams)
 	// effectiveParamTypes holds exactly the types the signature displays:
 	// "" wherever the emitter fell back to dynamic. Downstream passes
 	// (type annotation, arg renaming) MUST use this rather than the raw
 	// ParamTypeNames, or they would leak types through the trust gate that
 	// the signature itself refused to show.
-	effectiveParamTypes := make([]string, len(argRegIdx))
+	effectiveParamTypes := make([]string, totalRegParams)
 	// Item 11: NamedParamNames — use recovered named parameter names
 	// instead of generic "argN" when available and count matches.
 	//
@@ -317,45 +386,121 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	// so indexing it by i is correct; the length check is what rejects it
 	// when the FunctionType's parameter count disagrees with the arity
 	// observed at call sites, which would make the alignment meaningless.
-	trustNamedParams := len(fir.NamedParamNames) > 0 && len(fir.NamedParamNames) == len(argRegIdx)
-	for i, ri := range argRegIdx {
-		typeName := "dynamic"
-		if trustParamTypes && fir.ParamTypeNames[i] != "" && fir.ParamTypeNames[i] != "?" {
-			typeName = fir.ParamTypeNames[i]
-			effectiveParamTypes[i] = typeName
+	trustNamedParams := len(fir.NamedParamNames) > 0 && len(fir.NamedParamNames) == totalRegParams
+	if interleaveFpu {
+		cpuPos, fpuPos := 0, 0
+		if e.entryParams == nil {
+			e.entryParams = map[string]string{}
 		}
-		// Item 11: Use named parameter name when available.
-		paramName := fmt.Sprintf("arg%d", i)
-		if trustNamedParams && fir.NamedParamNames[i] != "" && fir.NamedParamNames[i] != "?" {
-			paramName = fir.NamedParamNames[i]
-		}
-		argList[i] = fmt.Sprintf("%s %s", typeName, paramName)
-		if ri >= 0 && ri < len(fir.ArgRegs) {
-			var vt ir.ValType
-			if cid := e.state.regClassAt(fir.ArgRegs[ri]); cid > 0 {
-				vt.ClassID = cid
-				vt.Repr = ir.ReprTaggedPtr
-			} else if effectiveParamTypes[i] != "" && fir.ClassNameToID != nil {
-				baseType := effectiveParamTypes[i]
-				if lt := strings.IndexByte(baseType, '<'); lt >= 0 {
-					baseType = baseType[:lt]
+		for i := 0; i < totalRegParams; i++ {
+			paramName := fmt.Sprintf("arg%d", i)
+			if trustNamedParams && fir.NamedParamNames[i] != "" && fir.NamedParamNames[i] != "?" {
+				paramName = fir.NamedParamNames[i]
+			}
+			// Slot 0 is implicit receiver (`this`) when ParamTypesDroppedImplicit is true.
+			if interleaveHasImplicitRecv && i == 0 {
+				argList[0] = fmt.Sprintf("dynamic %s", paramName)
+				ri := argRegIdx[cpuPos]
+				cpuPos++
+				if ri >= 0 && ri < len(fir.ArgRegs) {
+					var vt ir.ValType
+					if cid := e.state.regClassAt(fir.ArgRegs[ri]); cid > 0 {
+						vt.ClassID = cid
+						vt.Repr = ir.ReprTaggedPtr
+					}
+					e.state.setRegFull(fir.ArgRegs[ri], ir.ParamVar(paramName, vt))
+					e.entryParams[canonReg(fir.ArgRegs[ri])] = paramName
 				}
-				baseType = strings.TrimSuffix(baseType, "?")
-				if cid := fir.ClassNameToID[baseType]; cid > 0 {
+				continue
+			}
+			ptIdx := i
+			if interleaveHasImplicitRecv {
+				ptIdx = i - 1
+			}
+			tn := fir.ParamTypeNames[ptIdx]
+			typeName := "dynamic"
+			if tn != "" && tn != "?" {
+				typeName = tn
+				effectiveParamTypes[i] = typeName
+			}
+			argList[i] = fmt.Sprintf("%s %s", typeName, paramName)
+			if paramIsNonNullDouble(fir, ptIdx, tn) {
+				fi := fpuArgIdx[fpuPos]
+				fpuPos++
+				if fi >= 0 && fi < len(fir.FpuArgRegs) {
+					reg := fir.FpuArgRegs[fi]
+					e.state.setRegFull(reg, ir.ParamVar(paramName, ir.ValType{Repr: ir.ReprDouble, NonNull: true}))
+					e.entryParams[canonReg(reg)] = paramName
+				}
+				continue
+			}
+			ri := argRegIdx[cpuPos]
+			cpuPos++
+			if ri >= 0 && ri < len(fir.ArgRegs) {
+				var vt ir.ValType
+				if cid := e.state.regClassAt(fir.ArgRegs[ri]); cid > 0 {
 					vt.ClassID = cid
 					vt.Repr = ir.ReprTaggedPtr
+				} else if effectiveParamTypes[i] != "" && fir.ClassNameToID != nil {
+					baseType := effectiveParamTypes[i]
+					if lt := strings.IndexByte(baseType, '<'); lt >= 0 {
+						baseType = baseType[:lt]
+					}
+					baseType = strings.TrimSuffix(baseType, "?")
+					if cid := fir.ClassNameToID[baseType]; cid > 0 && !fir.ClassIsImplemented[cid] {
+						vt.ClassID = cid
+						vt.Repr = ir.ReprTaggedPtr
+					}
 				}
+				if paramIsNonNullBool(fir, ptIdx, effectiveParamTypes[i]) {
+					vt.IsBool = true
+					vt.Repr = ir.ReprBool
+					vt.NonNull = true
+				}
+				e.state.setRegFull(fir.ArgRegs[ri], ir.ParamVar(paramName, vt))
+				e.entryParams[canonReg(fir.ArgRegs[ri])] = paramName
 			}
-			if paramIsNonNullBool(fir, i, effectiveParamTypes[i]) {
-				vt.IsBool = true
-				vt.Repr = ir.ReprBool
-				vt.NonNull = true
+		}
+	} else {
+		for i, ri := range argRegIdx {
+			typeName := "dynamic"
+			if trustParamTypes && fir.ParamTypeNames[i] != "" && fir.ParamTypeNames[i] != "?" {
+				typeName = fir.ParamTypeNames[i]
+				effectiveParamTypes[i] = typeName
 			}
-			e.state.setRegFull(fir.ArgRegs[ri], ir.ParamVar(paramName, vt))
-			if e.entryParams == nil {
-				e.entryParams = map[string]string{}
+			// Item 11: Use named parameter name when available.
+			paramName := fmt.Sprintf("arg%d", i)
+			if trustNamedParams && fir.NamedParamNames[i] != "" && fir.NamedParamNames[i] != "?" {
+				paramName = fir.NamedParamNames[i]
 			}
-			e.entryParams[canonReg(fir.ArgRegs[ri])] = paramName
+			argList[i] = fmt.Sprintf("%s %s", typeName, paramName)
+			if ri >= 0 && ri < len(fir.ArgRegs) {
+				var vt ir.ValType
+				if cid := e.state.regClassAt(fir.ArgRegs[ri]); cid > 0 {
+					vt.ClassID = cid
+					vt.Repr = ir.ReprTaggedPtr
+				} else if effectiveParamTypes[i] != "" && fir.ClassNameToID != nil {
+					baseType := effectiveParamTypes[i]
+					if lt := strings.IndexByte(baseType, '<'); lt >= 0 {
+						baseType = baseType[:lt]
+					}
+					baseType = strings.TrimSuffix(baseType, "?")
+					if cid := fir.ClassNameToID[baseType]; cid > 0 && !fir.ClassIsImplemented[cid] {
+						vt.ClassID = cid
+						vt.Repr = ir.ReprTaggedPtr
+					}
+				}
+				if paramIsNonNullBool(fir, i, effectiveParamTypes[i]) {
+					vt.IsBool = true
+					vt.Repr = ir.ReprBool
+					vt.NonNull = true
+				}
+				e.state.setRegFull(fir.ArgRegs[ri], ir.ParamVar(paramName, vt))
+				if e.entryParams == nil {
+					e.entryParams = map[string]string{}
+				}
+				e.entryParams[canonReg(fir.ArgRegs[ri])] = paramName
+			}
 		}
 	}
 	prevStackBase, prevStackSlots := fir.stackParamBase, fir.stackParamSlots
@@ -368,7 +513,7 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		fir.receiverStackSlot, fir.hasReceiverStackSlot = prevRecvSlot, prevHasRecvSlot
 		fir.closureParamSlot, fir.hasClosureParamSlot = prevCloSlot, prevHasCloSlot
 	}()
-	if spBase, spSlots, spParams, recvSlot, hasRecv := resolveStackParams(fir, len(argRegIdx)); len(spParams) > 0 {
+	if spBase, spSlots, spParams, recvSlot, hasRecv := resolveStackParams(fir, totalRegParams); len(spParams) > 0 {
 		fir.stackParamBase = spBase
 		fir.stackParamSlots = spSlots
 		fir.boolStackSlots = nil
@@ -413,8 +558,8 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 			effectiveParamTypes = append(effectiveParamTypes, sp.TypeName)
 		}
 	}
-	if !fir.IsStub && len(fir.FpuArgRegs) > 0 {
-		for _, fi := range LiveInFpuArgIndices(fir) {
+	if !interleaveFpu && len(fpuArgIdx) > 0 {
+		for _, fi := range fpuArgIdx {
 			if fi < 0 || fi >= len(fir.FpuArgRegs) {
 				continue
 			}

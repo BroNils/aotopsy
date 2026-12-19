@@ -3,10 +3,30 @@ package cluster
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/snapshot"
 )
+
+// decodeLatin1 converts Dart OneByteString bytes (ISO-8859-1 / Latin-1,
+// 0x00..0xFF) to a valid UTF-8 Go string. Verified against Dart SDK
+// runtime/vm/object.h:10830 (OneByteString::CharAt zero-extends uint8_t
+// elements to uint16_t UTF-16 code units). Pure-ASCII strings (the common
+// case) avoid any extra allocation.
+func decodeLatin1(raw []byte) string {
+	for _, b := range raw {
+		if b >= 0x80 {
+			var sb strings.Builder
+			sb.Grow(len(raw) + 8)
+			for _, c := range raw {
+				sb.WriteRune(rune(c))
+			}
+			return sb.String()
+		}
+	}
+	return string(raw)
+}
 
 // readFillStrings reads the fill data for a String cluster.
 // When oldFormat is true (≤2.14), length is plain ReadUnsigned and
@@ -21,16 +41,16 @@ func readFillStrings(s *dartfmt.Stream, cm *ClusterMeta, oldFormat bool, ct *sna
 	// In old format, the CID determines one-byte vs two-byte for the entire cluster.
 	cidIsTwoByte := oldFormat && ct != nil && cm.CID == ct.TwoByteString
 
-	strings := make([]ParsedString, 0, initialCaptureCap(cm.Count, s.Remaining()))
+	parsed := make([]ParsedString, 0, initialCaptureCap(cm.Count, s.Remaining()))
 	ref := cm.StartRef
 
 	for i := 0; i < count; i++ {
 		encoded, err := s.ReadUnsigned()
 		if err != nil {
-			return strings, fmt.Errorf("string %d/%d encoded: %w", i, count, err)
+			return parsed, fmt.Errorf("string %d/%d encoded: %w", i, count, err)
 		}
 		if err := validateFillLength(cm, int64(i), encoded, "string"); err != nil {
-			return strings, err
+			return parsed, err
 		}
 
 		var length int
@@ -48,7 +68,7 @@ func readFillStrings(s *dartfmt.Stream, cm *ClusterMeta, oldFormat bool, ct *sna
 			nbytes := length * 2
 			raw, err := s.ReadBytes(nbytes)
 			if err != nil {
-				return strings, fmt.Errorf("string %d/%d data (%d bytes): %w", i, count, nbytes, err)
+				return parsed, fmt.Errorf("string %d/%d data (%d bytes): %w", i, count, nbytes, err)
 			}
 			runes := make([]rune, length)
 			for j := 0; j < length; j++ {
@@ -58,12 +78,12 @@ func readFillStrings(s *dartfmt.Stream, cm *ClusterMeta, oldFormat bool, ct *sna
 		} else {
 			raw, err := s.ReadBytes(length)
 			if err != nil {
-				return strings, fmt.Errorf("string %d/%d data (%d bytes): %w", i, count, length, err)
+				return parsed, fmt.Errorf("string %d/%d data (%d bytes): %w", i, count, length, err)
 			}
-			value = string(raw)
+			value = decodeLatin1(raw)
 		}
 
-		strings = append(strings, ParsedString{
+		parsed = append(parsed, ParsedString{
 			RefID:     ref,
 			Value:     value,
 			IsOneByte: !isTwoByte,
@@ -71,7 +91,7 @@ func readFillStrings(s *dartfmt.Stream, cm *ClusterMeta, oldFormat bool, ct *sna
 		ref++
 	}
 
-	return strings, nil
+	return parsed, nil
 }
 
 // extractRODataStrings reads string data from the data image for ROData string clusters.
@@ -107,7 +127,7 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 
 	runningOffset := int64(0)
 	ref := cm.StartRef
-	var strings []ParsedString
+	var parsed []ParsedString
 
 	for i := 0; i < len(cm.Lengths); i++ {
 		nextOffset, ok := advanceRODataOffset(runningOffset, cm.Lengths[i], alignShift)
@@ -150,7 +170,7 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 			if err := budget.charge(48); err != nil {
 				return nil, err
 			}
-			strings = append(strings, ParsedString{RefID: ref, Value: "", IsOneByte: isOneByte})
+			parsed = append(parsed, ParsedString{RefID: ref, Value: "", IsOneByte: isOneByte})
 			ref++
 			continue
 		}
@@ -163,7 +183,7 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 				if err := budget.charge(48); err != nil {
 					return nil, err
 				}
-				strings = append(strings, ParsedString{RefID: ref, Value: "", IsOneByte: false})
+				parsed = append(parsed, ParsedString{RefID: ref, Value: "", IsOneByte: false})
 				ref++
 				continue
 			}
@@ -181,17 +201,17 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 				if err := budget.charge(48); err != nil {
 					return nil, err
 				}
-				strings = append(strings, ParsedString{RefID: ref, Value: "", IsOneByte: true})
+				parsed = append(parsed, ParsedString{RefID: ref, Value: "", IsOneByte: true})
 				ref++
 				continue
 			}
 			if err := budget.charge(48 + strLen); err != nil {
 				return nil, err
 			}
-			value = string(data[dataStart : dataStart+strLen])
+			value = decodeLatin1(data[dataStart : dataStart+strLen])
 		}
 
-		strings = append(strings, ParsedString{
+		parsed = append(parsed, ParsedString{
 			RefID:     ref,
 			Value:     value,
 			IsOneByte: isOneByte,
@@ -199,5 +219,5 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 		ref++
 	}
 
-	return strings, nil
+	return parsed, nil
 }

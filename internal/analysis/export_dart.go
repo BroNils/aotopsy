@@ -19,14 +19,15 @@ import (
 
 // ExportDartOptions configures a full-codebase Dart synthesis run.
 type ExportDartOptions struct {
-	LibPath      string
-	OutDir       string
-	AppOnly      bool
-	FilterSubstr string
-	MaxFuncs     int
-	Workers      int
-	Fast         bool
-	Strict       bool
+	LibPath        string
+	OutDir         string
+	AppOnly        bool
+	FilterSubstr   string
+	MaxFuncs       int
+	Workers        int
+	Fast           bool
+	IncludeUnnamed bool
+	Strict         bool
 }
 
 // ExportDartResult summarizes a completed Dart codebase export.
@@ -244,15 +245,31 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 			continue
 		}
 		funcName := symbolNames[funcVA]
-		if funcName == "" || ctx.StubVAs[funcVA] || strings.HasPrefix(funcName, "stub_") || strings.HasPrefix(funcName, "Stub_") {
-			continue
+		isUnnamed := funcName == ""
+		isStub := ctx.StubVAs[funcVA] ||
+			strings.HasPrefix(funcName, "stub_") ||
+			strings.HasPrefix(funcName, "Stub_") ||
+			strings.HasPrefix(funcName, "TypeTestingStub_")
+		if isUnnamed || isStub {
+			if !opts.IncludeUnnamed {
+				continue
+			}
+			if isUnnamed {
+				funcName = fmt.Sprintf("sub_%x", funcVA)
+			}
 		}
 		if opts.FilterSubstr != "" && !strings.Contains(funcName, opts.FilterSubstr) {
 			continue
 		}
 		libURL := codeRefToLibURL[r.RefID]
 		if libURL == "" {
-			libURL = "package:app/app.dart"
+			if isStub {
+				libURL = "package:_ranges/stubs.dart"
+			} else if isUnnamed {
+				libURL = "package:_ranges/unnamed.dart"
+			} else {
+				libURL = "package:app/app.dart"
+			}
 		}
 		if opts.AppOnly && IsFrameworkLibraryURL(libURL) {
 			continue

@@ -19,6 +19,7 @@ func cmdExportDart(args []string) error {
 	maxFuncs := fs.Int("max", 0, "max methods/functions to decompile (0 = unlimited)")
 	workers := fs.Int("workers", runtime.GOMAXPROCS(0), "parallel decompilation workers (1 = sequential)")
 	fast := fs.Bool("fast", false, "skip whole-binary call-site arity aggregation for faster export on huge binaries")
+	includeUnnamed := fs.Bool("include-unnamed", false, "also export unnamed/discarded code ranges and stubs into _ranges/ files (full coverage on --obfuscate builds)")
 	strict := fs.Bool("strict", false, "abort on the first function that cannot be decompiled (default: skip it and list it in "+analysis.DecompileFailuresFile+")")
 
 	if err := parseInterspersed(fs, args); err != nil {
@@ -49,14 +50,15 @@ func cmdExportDart(args []string) error {
 	}
 
 	_, err := analysis.RunExportDart(analysis.ExportDartOptions{
-		LibPath:      *libapp,
-		OutDir:       *outDir,
-		AppOnly:      *appOnly,
-		FilterSubstr: *filterSubstr,
-		MaxFuncs:     *maxFuncs,
-		Workers:      *workers,
-		Fast:         *fast,
-		Strict:       *strict,
+		LibPath:        *libapp,
+		OutDir:         *outDir,
+		AppOnly:        *appOnly,
+		FilterSubstr:   *filterSubstr,
+		MaxFuncs:       *maxFuncs,
+		Workers:        *workers,
+		Fast:           *fast,
+		IncludeUnnamed: *includeUnnamed,
+		Strict:         *strict,
 	})
 	return err
 }

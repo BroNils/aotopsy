@@ -86,6 +86,16 @@ type Instr struct {
 	// NAME is not.
 	IsDispatchCall   bool
 	DispatchSelector int
+
+	// Cached pre-parsed instruction fields populated once by preparseFuncIR
+	// before fixpoint/phi/emission passes to eliminate repeated string
+	// splitting and lowercasing on every visit.
+	parsed         bool
+	parsedMnemonic string
+	parsedOps      []string
+	regUsageCached bool
+	cachedReads    []string
+	cachedWrites   []string
 }
 
 // Succ is a control-flow edge out of a Block.
@@ -136,6 +146,13 @@ type CalleeInfo struct {
 	// exact serialized Function/FunctionType return type or typetrack
 	// CalleeExitTypes), or 0 when unknown.
 	ReturnClassID int
+	// FpuParamMask has bit i set when fixed parameter i (0-indexed, including
+	// implicit receiver) has exact declared type "double" (non-nullable) and
+	// FpuParamCount is the number of set bits. Used by Dart >= 3.4 callers to
+	// interleave FpuArgRegs with CallArgRegs per ComputeCallingConvention
+	// (SDK @3.12.2 runtime/vm/compiler/backend/dart_calling_conventions.cc:49).
+	FpuParamMask  uint64
+	FpuParamCount int
 }
 
 // FuncIR is one function's arch-neutral intermediate representation, the
@@ -236,6 +253,10 @@ type FuncIR struct {
 	// ParamIsBool, aligned with ParamTypeNames when non-nil, marks parameters
 	// whose serialized TypeInfo is non-nullable `dart:core.bool`.
 	ParamIsBool []bool `json:"-"`
+	// ParamIsDouble, aligned with ParamTypeNames when non-nil, marks parameters
+	// whose serialized TypeInfo is non-nullable `dart:core.double` (eligible
+	// for unboxed FPU register passing per dart_calling_conventions.cc).
+	ParamIsDouble []bool `json:"-"`
 
 	// PoolIndexOf turns a byte displacement off PoolReg into an object-pool
 	// index. The arithmetic differs per architecture -- the ARM64 pool
@@ -534,7 +555,8 @@ type FuncIR struct {
 	// register with a concrete class when a call resolves to that class's
 	// allocation stub (`new <Class>`), so subsequent field accesses on the freshly
 	// allocated object resolve to real field names. Nil disables the feature.
-	ClassNameToID map[string]int `json:"-"`
+	ClassNameToID      map[string]int `json:"-"`
+	ClassIsImplemented map[int]bool   `json:"-"`
 
 	// FieldTypeResolver returns the class ID of the declared type of the field at
 	// (classID, byteOffset), or 0. It types field-load chains: reading field `a`

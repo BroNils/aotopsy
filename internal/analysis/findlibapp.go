@@ -246,6 +246,7 @@ func nativeLibraryABI(name string) (string, bool) {
 	if bang := strings.LastIndex(name, "!"); bang >= 0 {
 		name = name[bang+1:]
 	}
+	name = strings.TrimPrefix(name, "base/")
 	var abi, rest string
 	switch {
 	case strings.HasPrefix(name, "lib/arm64-v8a/"):
@@ -285,6 +286,7 @@ func IsStandardLibappPath(name string) bool {
 	if bang := strings.LastIndex(name, "!"); bang >= 0 {
 		name = name[bang+1:]
 	}
+	name = strings.TrimPrefix(name, "base/")
 	return name == "lib/arm64-v8a/libapp.so" || name == "lib/x86_64/libapp.so"
 }
 

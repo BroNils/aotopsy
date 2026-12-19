@@ -950,6 +950,31 @@ func (r *TypeParamResolver) ParamNonNullBools(ft cluster.FuncTypeInfo, boolClass
 	return out
 }
 
+// ParamNonNullDoubles returns, aligned with ParamTypeNames(ft), whether each
+// parameter has exact non-nullable `dart:core.double` (or `_Double`) type.
+// Nullable `double?` and legacy `double*` return false because Dart AOT passes
+// them as kTagged in CPU registers rather than unboxed in FPU registers
+// (SDK @3.12.2 runtime/vm/compiler/backend/dart_calling_conventions.cc:89-99).
+func (r *TypeParamResolver) ParamNonNullDoubles(ft cluster.FuncTypeInfo, doubleClassID, vmDoubleCID int) []bool {
+	if (doubleClassID <= 0 && vmDoubleCID <= 0) || ft.ParamTypesArrayRefID < 0 {
+		return nil
+	}
+	arr, ok := r.arrayByRef[ft.ParamTypesArrayRefID]
+	if !ok {
+		return nil
+	}
+	out := make([]bool, len(arr.ElementRefIDs))
+	for i, elemRef := range arr.ElementRefIDs {
+		ti, ok := r.typeByRef[elemRef]
+		if ok && ti.Nullability == cluster.TypeNullabilityNonNullable &&
+			((doubleClassID > 0 && int(ti.ClassID) == doubleClassID) ||
+				(vmDoubleCID > 0 && int(ti.ClassID) == vmDoubleCID)) {
+			out[i] = true
+		}
+	}
+	return out
+}
+
 // classDisplayName resolves a ClassID to a name, trying (in order) the
 // isolate string pool, the VM (core-library) string pool, then falling
 // back to cluster.CidNameV for predefined/builtin classes with no

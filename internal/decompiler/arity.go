@@ -183,6 +183,9 @@ func inspectInstrRegUsage(ins Instr, returnReg string) (reads []string, writes [
 		}
 		return reads, writes
 	}
+	if ins.regUsageCached {
+		return ins.cachedReads, ins.cachedWrites
+	}
 
 	src := strings.TrimSpace(ins.Src)
 	if src == "" {

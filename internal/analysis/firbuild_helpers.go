@@ -30,6 +30,12 @@ func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups,
 			typeClassByRef[result.Types[i].RefID] = result.Types[i].ClassID
 		}
 	}
+	implementedByCID := make(map[int32]bool)
+	for i := range result.Classes {
+		if result.Classes[i].ClassID > 0 && result.Classes[i].IsImplemented() {
+			implementedByCID[result.Classes[i].ClassID] = true
+		}
+	}
 	out := map[int]map[int64]int{}
 	owners := NewLibraryResolver(result, pl)
 	for i := range result.Fields {
@@ -46,7 +52,7 @@ func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups,
 			continue
 		}
 		tc, ok := typeClassByRef[f.TypeRefID]
-		if !ok || tc <= 0 {
+		if !ok || tc <= 0 || implementedByCID[tc] {
 			continue
 		}
 		ownerClass, ok := classByRef[owners.EffectiveClassRef(f.OwnerRefID)]

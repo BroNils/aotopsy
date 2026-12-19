@@ -1,7 +1,6 @@
 package stmt
 
 import (
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -21,12 +20,67 @@ import (
 // expression parser either understands that text completely or refuses it. A
 // pass that refuses leaves the text byte-for-byte alone.
 
-var (
-	// assignExprRe splits `[final ]LHS = RHS;` at the top-level `=`.
-	assignExprRe = regexp.MustCompile(`^((?:final\s+)?[A-Za-z_][\w.]*(?:\[[^\]]*\])?\s*=\s*)(.+);$`)
-	// returnExprRe splits `return RHS;`.
-	returnExprRe = regexp.MustCompile(`^(return\s+)(.+);$`)
-)
+// splitAssignOrReturnLine matches `[final ]LHS = RHS;` or `return RHS;` without
+// regex backtracking.
+func splitAssignOrReturnLine(text string) (prefix, rhs string, ok bool) {
+	n := len(text)
+	if n < 4 || text[n-1] != ';' {
+		return "", "", false
+	}
+	// Fast path: `return RHS;`
+	if strings.HasPrefix(text, "return") && (text[6] == ' ' || text[6] == '\t') {
+		i := 6
+		for i < n-1 && (text[i] == ' ' || text[i] == '\t') {
+			i++
+		}
+		if i < n-1 {
+			return text[:i], text[i : n-1], true
+		}
+		return "", "", false
+	}
+	// `[final ][A-Za-z_][\w.]*(?:\[[^\]]*\])?\s*=\s*(.+);`
+	i := 0
+	if strings.HasPrefix(text, "final") && (text[5] == ' ' || text[5] == '\t') {
+		i = 5
+		for i < n && (text[i] == ' ' || text[i] == '\t') {
+			i++
+		}
+	}
+	if i >= n || !((text[i] >= 'A' && text[i] <= 'Z') || (text[i] >= 'a' && text[i] <= 'z') || text[i] == '_') {
+		return "", "", false
+	}
+	i++
+	for i < n && (isWordByte(text[i]) || text[i] == '.') {
+		i++
+	}
+	if i < n && text[i] == '[' {
+		i++
+		for i < n && text[i] != ']' {
+			i++
+		}
+		if i >= n {
+			return "", "", false
+		}
+		i++
+	}
+	for i < n && (text[i] == ' ' || text[i] == '\t') {
+		i++
+	}
+	if i >= n || text[i] != '=' {
+		return "", "", false
+	}
+	i++
+	if i < n && text[i] == '=' {
+		return "", "", false
+	}
+	for i < n && (text[i] == ' ' || text[i] == '\t') {
+		i++
+	}
+	if i >= n-1 {
+		return "", "", false
+	}
+	return text[:i], text[i : n-1], true
+}
 
 // rewriteExprs applies fn to every expression slot in the tree, replacing the
 // slot when fn returns a different expression. Slots whose text the
@@ -42,16 +96,11 @@ func rewriteExprs(stmts []Stmt, fn func(Expr) Expr) bool {
 		for _, s := range body {
 			switch n := s.(type) {
 			case *Line:
-				for _, re := range []*regexp.Regexp{assignExprRe, returnExprRe} {
-					m := re.FindStringSubmatch(n.Text)
-					if m == nil {
-						continue
-					}
-					if got, ch := rewrite(m[2]); ch {
-						n.Text = m[1] + got + ";"
+				if prefix, rhs, ok := splitAssignOrReturnLine(n.Text); ok {
+					if got, ch := rewrite(rhs); ch {
+						n.Text = prefix + got + ";"
 						changed = true
 					}
-					break
 				}
 			case *Construct:
 				for i := range n.Clauses {

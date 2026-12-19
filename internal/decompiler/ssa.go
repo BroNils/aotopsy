@@ -296,6 +296,9 @@ func runFixpoint(fir *FuncIR, symbols SymbolLookup, pool PoolLookup, entryRegs m
 				in.Regs[r] = ir.PhiVar(joinPhiName(bi, r), phiVT)
 			}
 			in.Pool = pool
+			if exit[bi] != nil && entry[bi] != nil && liftStatesEqual(entry[bi], in) {
+				continue
+			}
 			out := in.Clone()
 			applyBlockToState(fir, out, blk, symbols, pool)
 			if p, ok := idioms[bi]; ok && p.reg != "" {

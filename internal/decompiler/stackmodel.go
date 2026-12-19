@@ -43,11 +43,29 @@ type stackOp struct {
 }
 
 func classifyStackOp(fir *FuncIR, src string) stackOp {
-	if fir.StackReg == "" {
+	if fir.StackReg == "" || src == "" {
 		return stackOp{}
 	}
-	mn, ops := splitOperands(strings.ToLower(src))
 	sp := fir.StackReg
+	// Fast path: 95%+ of instructions neither touch StackReg nor are push/pop/leave.
+	// Only skip when src is already trimmed lowercase and lacks sp/push/pop/leave.
+	if src[0] != ' ' && src[0] != '\t' &&
+		!strings.Contains(src, sp) &&
+		!strings.HasPrefix(src, "push") &&
+		!strings.HasPrefix(src, "pop") &&
+		!strings.HasPrefix(src, "leave") {
+		hasUpper := false
+		for i := 0; i < len(src); i++ {
+			if src[i] >= 'A' && src[i] <= 'Z' {
+				hasUpper = true
+				break
+			}
+		}
+		if !hasUpper {
+			return stackOp{}
+		}
+	}
+	mn, ops := splitOperands(strings.ToLower(src))
 	trim := func(i int) string { return strings.TrimSpace(ops[i]) }
 	switch mn {
 	case "str", "stur":
