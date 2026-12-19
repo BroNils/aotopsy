@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,8 +42,9 @@ func TestClassIdTagLayoutMatchesSDK(t *testing.T) {
 			"and nowhere else; three separate predicates for this one fact is the\n"+
 			"state this function was introduced to end.", err)
 	}
-	if !strings.Contains(string(out), "matches SDK exactly for all 23 version(s)") {
-		t.Fatalf("gate did not report a clean run:\n%s", out)
+	wantSummary := fmt.Sprintf("matches SDK exactly for all %d version(s)", len(SupportedVersions()))
+	if !strings.Contains(string(out), wantSummary) {
+		t.Fatalf("gate did not report a clean run (want %q):\n%s", wantSummary, out)
 	}
 }
 
@@ -59,6 +61,7 @@ func TestClassIdTagLayoutBoundary(t *testing.T) {
 		{"2.19.0", 12, 20}, // first 20-bit version
 		{"3.0.5", 12, 20},
 		{"3.13.0", 12, 20},
+		{"3.14.0", 12, 20},
 	} {
 		pos, size, ok := ClassIdTagLayout(tc.version)
 		if !ok || pos != tc.pos || size != tc.size {

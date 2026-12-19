@@ -299,6 +299,9 @@ func ClassifyAlloc(cid int, ct *snapshot.CIDTable) AllocKind {
 	if ct.UnwindError != 0 {
 		simples = append(simples, ct.UnwindError)
 	}
+	if ct.LocalVarDescriptor != 0 {
+		simples = append(simples, ct.LocalVarDescriptor)
+	}
 	if ct.TypeRef != 0 {
 		simples = append(simples, ct.TypeRef)
 	}
@@ -460,6 +463,14 @@ func cidNameFromTable(cid int, ct *snapshot.CIDTable) string {
 		return "CodeSourceMap"
 	case cid == ct.CompressedStackMaps:
 		return "CompressedStackMaps"
+	case ct.LocalVarDescriptors != 0 && cid == ct.LocalVarDescriptors:
+		return "LocalVarDescriptors"
+	case ct.LocalVarDescriptor != 0 && cid == ct.LocalVarDescriptor:
+		return "LocalVarDescriptor"
+	case ct.ApiError != 0 && cid == ct.ApiError:
+		return "ApiError"
+	case ct.UnwindError != 0 && cid == ct.UnwindError:
+		return "UnwindError"
 	case cid == ct.ExceptionHandlers:
 		return "ExceptionHandlers"
 	case cid == ct.Context:

@@ -56,7 +56,7 @@ func TestBaseObjectNamesMatchSDK(t *testing.T) {
 // TestBaseObjectNamesRefusesUnknownVersions guards the deliberate nil: a
 // version outside the verified range must NOT borrow a neighbour's list.
 func TestBaseObjectNamesRefusesUnknownVersions(t *testing.T) {
-	for _, v := range []string{"", "2.11.0", "3.12.99", "4.0.0", "3.14.0", "nonsense", "3"} {
+	for _, v := range []string{"", "2.11.0", "3.12.99", "4.0.0", "3.15.0", "nonsense", "3"} {
 		if got := BaseObjectNames(v); got != nil {
 			t.Errorf("BaseObjectNames(%q) = %q, want nil -- an unverified version must stay unnamed", v, got)
 		}

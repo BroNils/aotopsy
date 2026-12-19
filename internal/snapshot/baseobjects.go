@@ -93,7 +93,7 @@ var baseObjectLayouts = []baseObjectLayout{
 	// add the same 7 in the same order. Roots::null_obj is ref 1, false is
 	// ref 2, true is ref 3 — note true/false are SWAPPED vs 3.12.2 where
 	// true=ref 9, false=ref 10.
-	{3, 13, 3, 13, []string{
+	{3, 13, 3, 14, []string{
 		"null", "false", "true", "sentinel", "unknown constant",
 		"non constant", "<optimized out>",
 	}},

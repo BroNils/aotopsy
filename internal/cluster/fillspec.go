@@ -1045,6 +1045,10 @@ func GetFillSpec(cid int, cm *ClusterMeta, profile *snapshot.VersionProfile) Fil
 		return FillSpec{Kind: FillRefs, NumRefs: 1, Scalars: []ScalarOp{OpBool}, NameIdx: -1, OwnerIdx: -1}
 	case ct.LocalVarDescriptors != 0 && cid == ct.LocalVarDescriptors:
 		return FillSpec{Kind: FillLocalVarDescriptors, NameIdx: -1, OwnerIdx: -1}
+	case ct.LocalVarDescriptor != 0 && cid == ct.LocalVarDescriptor:
+		// Dart 3.14.0+. UntaggedLocalVarDescriptor: VISIT_FROM(name)..VISIT_TO(static_type)
+		// = 2 refs, no scalars (SDK @3.14.0 runtime/vm/raw_object.h:2539-2549).
+		return FillSpec{Kind: FillRefs, NumRefs: 2, NameIdx: 0, OwnerIdx: -1}
 	case ct.Record != 0 && cid == ct.Record:
 		return FillSpec{Kind: FillRecord, NameIdx: -1, OwnerIdx: -1}
 	}

@@ -51,7 +51,7 @@ func TestThreadStubOffsetsAreProfileAware(t *testing.T) {
 
 func TestThreadStubOffsetsRefuseUnsupportedProfile(t *testing.T) {
 	for _, p := range []TargetProfile{
-		target("3.14.0", ArchitectureARM64, true),
+		target("3.15.0", ArchitectureARM64, true),
 		{DartVersion: "3.12.2", Architecture: ArchitectureUnknown, CompressedPointers: true},
 		{DartVersion: "3.12.2", Architecture: ArchitectureX64, CompressedPointers: true, BuildMode: snapshot.BuildRelease},
 	} {
@@ -67,6 +67,7 @@ func TestThreadStubTablesAreInjective(t *testing.T) {
 		target("2.18.0", ArchitectureARM64, true), target("3.9.2", ArchitectureX64, true),
 		target("3.9.2", ArchitectureX64, false), target("3.12.2", ArchitectureX64, true),
 		target("3.12.2", ArchitectureX64, false), target("3.13.0", ArchitectureARM64, true),
+		target("3.14.0", ArchitectureARM64, true), target("3.14.0", ArchitectureX64, true),
 	}
 	for _, p := range profiles {
 		tbl := ThreadStubOffsets(p)

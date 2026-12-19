@@ -401,6 +401,10 @@ type CIDTable struct {
 	// cluster tag, which is why a 3.13.0 snapshot decoded two clusters with
 	// CID 0xFFFFF and then failed in fill.
 	LocalVarDescriptors int
+	// LocalVarDescriptor is added in Dart 3.14.0 right after LocalVarDescriptors
+	// (SDK @3.14.0 runtime/vm/class_id.h:50, app_snapshot.cc:3787-3847).
+	// ReadAlloc is ReadAllocFixedSize; ReadFill reads 2 refs (name, static_type).
+	LocalVarDescriptor int
 
 	// ApiError / UnwindError gain deserialization clusters in Dart 3.13.0
 	// (absent from app_snapshot.cc@3.12.2). Both alloc as ReadAllocFixedSize
@@ -546,7 +550,12 @@ var knownHashes = map[string]string{
 	// locally with Flutter 3.47.0 stable (whose dart_sdk_version is 3.13.0 per
 	// the official releases_linux.json), not from a hash list, so it is a
 	// measured value rather than a transcribed one.
-	"0451907c2eaa8467e848c0067bfe8ed4": "3.13.0", // Flutter 3.47.0
+	"0451907c2eaa8467e848c0067bfe8ed4": "3.13.0", // Flutter 3.47.0 (Dart 3.13.0..3.13.7)
+
+	// Dart 3.14.0..3.14.4 -- unified-snapshot format. Hash computed directly from
+	// exact SDK tag 3.14.0 VM_SNAPSHOT_FILES (tools/make_version.py); verified
+	// 3.14.0..3.14.4 have zero diff in VM_SNAPSHOT_FILES.
+	"6b959e9909a17b8e29b0663a6d99e646": "3.14.0", // Dart 3.14.0..3.14.4
 
 	// Dart 2.14-2.19 (supported with CID tables)
 	"9cf77f4405212c45daf608e1cd646852": "2.14.0", // Flutter 2.5.0
@@ -1074,6 +1083,39 @@ var cidsV3130 = CIDTable{
 	LocalVarDescriptors: 27, ApiError: 41, UnwindError: 44,
 }
 
+// v3.14.0: V(LocalVarDescriptor) added right after V(LocalVarDescriptors) in
+// CLASS_LIST_INTERNAL_ONLY (SDK @3.14.0 runtime/vm/class_id.h:50).
+// Every CID from Class(5)..LocalVarDescriptors(27) is unchanged;
+// LocalVarDescriptor = 28; every subsequent CID shifts +1 vs cidsV3130.
+var cidsV3140 = CIDTable{
+	Class: 5, PatchClass: 6, Function: 7, TypeParameters: 8,
+	ClosureData: 9, FfiTrampolineData: 10, Field: 11, Script: 12,
+	Library: 13, Namespace: 14, KernelProgramInfo: 15,
+	WeakSerializationReference: 16, WeakArray: 17,
+	Code: 18, ObjectPool: 23, PcDescriptors: 24, CodeSourceMap: 25,
+	CompressedStackMaps: 26, LocalVarDescriptors: 27, LocalVarDescriptor: 28,
+	ExceptionHandlers: 29, Context: 30, ContextScope: 31, Sentinel: 32,
+	SingleTargetCache: 33, MonomorphicSmiableCall: 34, CallSiteData: 35,
+	UnlinkedCall: 36, ICData: 37, MegamorphicCache: 38, SubtypeTestCache: 39,
+	LoadingUnit: 40, ApiError: 42, LanguageError: 43, UnhandledException: 44,
+	UnwindError: 45, Instance: 46, LibraryPrefix: 47, TypeArguments: 48,
+	Type: 50, FunctionType: 51, RecordType: 52, TypeParameter: 53,
+	Closure: 58, Mint: 62, Double: 63,
+	Float32x4: 65, Int32x4: 66, Float64x2: 67, Record: 68,
+	TypedData: 70, ExternalTypedData: 71, TypedDataView: 72,
+	Capability: 75, ReceivePort: 76, SendPort: 77,
+	StackTrace: 78, SuspendState: 79, RegExp: 80,
+	WeakProperty: 81, WeakReference: 82,
+	FutureOr: 84, UserTag: 85, TransferableTypedData: 86,
+	Map: 87, ConstMap: 88, Set: 89, ConstSet: 90,
+	Array: 91, ImmutableArray: 92, GrowableObjectArray: 93,
+	String: 94, OneByteString: 95, TwoByteString: 96,
+	// LinkedHashBaseCid = 97
+	TypedDataInt8ArrayCid: 114, ByteDataViewCid: 170, TypedDataCidStride: 4,
+	FfiMarkerFirstCid: 99, FfiMarkerLastCid: 111,
+	NativePointerCid: 1, NumPredefinedCids: 177,
+}
+
 var versionProfiles = map[string]*VersionProfile{
 	// StringRODataPerSubclass: at 2.10 ReadOnlyObjectType() already names
 	// kOneByteStringCid and kTwoByteStringCid, so NewClusterForClass hands
@@ -1130,6 +1172,13 @@ var versionProfiles = map[string]*VersionProfile{
 	// offsets, and function kind layout all verified via gh api to
 	// dart-lang/sdk at tag 3.13.0.
 	"3.13.0": {DartVersion: "3.13.0", Supported: true, HeaderFields: 5, Tags: TagStyleObjectHeader, CIDs: &cidsV3130, FuncTypeParamTypesIdx: 4, ObjectStoreAOTFieldCount: 171, RootsPrefixRefCount: 1518, RootsStubHandleStart: 1178, CodeIndexOneBased: true, ClassAllocFixedSize: true, CodeFillHasIndexRefs: true, ClosureAllocHasLength: true},
+	// 3.14.0 (covers 3.14.0..3.14.4; identical VM_SNAPSHOT_FILES): class_id.h
+	// adds LocalVarDescriptor after LocalVarDescriptors (shifting all subsequent
+	// CIDs +1); roots.h +1 handle root (64), symbol_list.h +4 symbols (561),
+	// stub_code_list.h +3 stubs (176: BoxInt32x4, InterpretedFfiCallbackTrampoline,
+	// DynamicInvocationForwarder), classtable +1 (162) -> RootsPrefixRefCount=1527,
+	// RootsStubHandleStart=1183. Verified by tools/extract_thr.go -check-roots.
+	"3.14.0": {DartVersion: "3.14.0", Supported: true, HeaderFields: 5, Tags: TagStyleObjectHeader, CIDs: &cidsV3140, FuncTypeParamTypesIdx: 4, ObjectStoreAOTFieldCount: 171, RootsPrefixRefCount: 1527, RootsStubHandleStart: 1183, CodeIndexOneBased: true, ClassAllocFixedSize: true, CodeFillHasIndexRefs: true, ClosureAllocHasLength: true},
 }
 
 // verifiedWireDimensions holds format facts that used to be inferred from
@@ -1183,6 +1232,7 @@ var verifiedWireDimensions = map[string]wireDimensions{
 	"3.11.0": {symbols: SnapshotSymbolsLegacy, compression: CompressionFeatureExplicit, instructionsImage: InstructionsImageSection64, fullAOTKind: KindFullAOT, dataImageAlignment: 64, imageHeaderSize: 64, classIDTagPos: 12, classIDTagSize: 20, initialFieldTable: true, sharedInitialFieldTable: true},
 	"3.12.2": {symbols: SnapshotSymbolsLegacy, compression: CompressionFeatureExplicit, instructionsImage: InstructionsImageSection64, fullAOTKind: KindFullAOT, dataImageAlignment: 64, imageHeaderSize: 64, classIDTagPos: 12, classIDTagSize: 20, initialFieldTable: true, sharedInitialFieldTable: true},
 	"3.13.0": {symbols: SnapshotSymbolsUnified, compression: CompressionFeatureExplicit, instructionsImage: InstructionsImageSection64, fullAOTKind: KindFullAOTV313, dataImageAlignment: 64, imageHeaderSize: 64, classIDTagPos: 12, classIDTagSize: 20, initialFieldTable: true, sharedInitialFieldTable: true},
+	"3.14.0": {symbols: SnapshotSymbolsUnified, compression: CompressionFeatureExplicit, instructionsImage: InstructionsImageSection64, fullAOTKind: KindFullAOTV313, dataImageAlignment: 64, imageHeaderSize: 64, classIDTagPos: 12, classIDTagSize: 20, initialFieldTable: true, sharedInitialFieldTable: true},
 }
 
 func init() {
@@ -1405,6 +1455,16 @@ func SupportedVersions() []string {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return compareDartVersions(out[i], out[j]) < 0 })
+	return out
+}
+
+// KnownVersionHashes returns a copy of the 32-character snapshot MD5 hash to
+// Dart version label registry (single source of truth for tagwatch and drift tools).
+func KnownVersionHashes() map[string]string {
+	out := make(map[string]string, len(knownHashes))
+	for h, v := range knownHashes {
+		out[h] = v
+	}
 	return out
 }
 

@@ -83,7 +83,7 @@ func TestVMStubNamesMatchSDK(t *testing.T) {
 // unverified version must NOT borrow a neighbour's list. Borrowing is
 // what made 3.1.0 and 3.5.0 wrong for as long as they were supported.
 func TestVMStubNamesRefusesUnknownVersions(t *testing.T) {
-	for _, v := range []string{"", "2.11.0", "3.14.0", "4.0.0", "nonsense"} {
+	for _, v := range []string{"", "2.11.0", "3.15.0", "4.0.0", "nonsense"} {
 		if got := VMStubNames(v); got != nil {
 			t.Errorf("VMStubNames(%q) returned %d names, want nil", v, len(got))
 		}

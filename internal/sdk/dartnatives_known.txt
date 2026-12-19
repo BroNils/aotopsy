@@ -73,7 +73,11 @@ Ffi_loadUint16
 Ffi_loadUint32
 Ffi_loadUint64
 Ffi_loadUint8
+Ffi_nativeAsyncCallbackFunction
 Ffi_nativeCallbackFunction
+Ffi_nativeIsolateGroupBoundCallbackFunction
+Ffi_nativeIsolateGroupBoundClosureFunction
+Ffi_nativeIsolateLocalCallbackFunction
 Ffi_pointerFromFunction
 Ffi_pointerAsyncFromFunction
 Ffi_sizeOf

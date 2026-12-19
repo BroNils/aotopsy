@@ -84,6 +84,7 @@ var allTargets = []extractTarget{
 	{"3.11.0", "arm64", true, true},
 	{"3.12.2", "arm64", true, true},
 	{"3.13.0", "arm64", true, true},
+	{"3.14.0", "arm64", true, true},
 	// ARM64 + compressed + PRODUCT (v2.14-2.17; Flutter arm64 from 2.15.0)
 	{"2.14.0", "arm64", true, true},
 	{"2.15.0", "arm64", true, true},
@@ -120,6 +121,7 @@ var allTargets = []extractTarget{
 	{"3.11.0", "x64", true, true},
 	{"3.12.2", "x64", true, true},
 	{"3.13.0", "x64", true, true},
+	{"3.14.0", "x64", true, true},
 	// x86_64 + non-compressed + PRODUCT (v2.x)
 	{"2.10.0", "x64", false, true},
 	{"2.12.0", "x64", false, true},
@@ -2789,6 +2791,8 @@ func stubNameStorageVar(tag string) string {
 		return "stubNames3122"
 	case "3.13.0":
 		return "stubNames3130"
+	case "3.14.0":
+		return "stubNames3140"
 	default:
 		return ""
 	}
