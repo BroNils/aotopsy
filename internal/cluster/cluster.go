@@ -145,6 +145,17 @@ type PoolEntry struct {
 	Imm              int64 // valid when Kind == PoolImmediate
 }
 
+// TypedDataPayload stores a bounded raw little-endian payload extracted from a
+// TypedData or ExternalTypedData cluster object.
+type TypedDataPayload struct {
+	RefID       int
+	CID         int
+	ElementSize int
+	Length      int
+	External    bool
+	Data        []byte
+}
+
 // Result holds all parsed cluster data.
 type Result struct {
 	Header      Header
@@ -165,9 +176,13 @@ type Result struct {
 	// of kTypedDataInt32ArrayCid, one int32 per case, each the byte offset
 	// from the Code's entry to that case's block. See readFillTypedData.
 	Int32Arrays map[int][]byte
-	MintValues  map[int]int64 // Mint/Smi ref→int64 value from alloc phase
-	FillStart   int           // byte offset where the fill section begins
-	FillEnd     int           // byte offset right after the last cluster's fill data (set by ReadFill; 0 if not run). See ParseDispatchTable.
+	// TypedDataByRef captures bounded raw payloads for ALL TypedData and
+	// ExternalTypedData objects in the snapshot (Uint8List, Int32List,
+	// Float64List, etc.) for embedded constant-table decoding and `constants`.
+	TypedDataByRef map[int]TypedDataPayload
+	MintValues     map[int]int64 // Mint/Smi ref→int64 value from alloc phase
+	FillStart      int           // byte offset where the fill section begins
+	FillEnd        int           // byte offset right after the last cluster's fill data (set by ReadFill; 0 if not run). See ParseDispatchTable.
 	// AllocComplete is set only when every declared cluster's alloc record was
 	// consumed successfully and the final reference count agrees with the
 	// snapshot header's num_objects. Best-effort ScanClusters may return a

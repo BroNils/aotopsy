@@ -770,6 +770,7 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 	fillRefUnsigned := profile.FillRefUnsigned
 	maxSteps := opts.EffectiveMaxSteps()
 	instrIdx := 0 // running instructions_index_ across Code clusters
+	typedDataCapturedBytes := 0
 
 	if debugFill {
 		fmt.Fprintf(os.Stderr, "fill: %d clusters, fillStart=0x%x, dataLen=0x%x\n", len(result.Clusters), result.FillStart, len(data))
@@ -946,12 +947,18 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 			if result.Int32Arrays == nil {
 				result.Int32Arrays = make(map[int][]byte)
 			}
-			if err := readFillTypedData(s, cm, profile.CIDs, profile.PreCanonicalSplit, result.Int32Arrays); err != nil {
+			if result.TypedDataByRef == nil {
+				result.TypedDataByRef = make(map[int]TypedDataPayload)
+			}
+			if err := readFillTypedData(s, cm, profile.CIDs, profile.PreCanonicalSplit, result.Int32Arrays, result.TypedDataByRef, &typedDataCapturedBytes); err != nil {
 				return fmt.Errorf("fill: cluster %d (TypedData CID %d): %w", i, cm.CID, err)
 			}
 
 		case FillExternalTypedData:
-			if err := skipFillExternalTypedData(s, cm, profile.CIDs); err != nil {
+			if result.TypedDataByRef == nil {
+				result.TypedDataByRef = make(map[int]TypedDataPayload)
+			}
+			if err := readFillExternalTypedData(s, cm, profile.CIDs, result.TypedDataByRef, &typedDataCapturedBytes); err != nil {
 				return fmt.Errorf("fill: cluster %d (ExternalTypedData CID %d): %w", i, cm.CID, err)
 			}
 
@@ -1399,9 +1406,9 @@ func fillOneCluster(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefU
 	case FillTypedData:
 		// Skip-only path (used to step over a cluster whose contents are not
 		// wanted): pass no sink, so nothing is captured.
-		return readFillTypedData(s, cm, profile.CIDs, profile.PreCanonicalSplit, nil)
+		return readFillTypedData(s, cm, profile.CIDs, profile.PreCanonicalSplit, nil, nil, nil)
 	case FillExternalTypedData:
-		return skipFillExternalTypedData(s, cm, profile.CIDs)
+		return readFillExternalTypedData(s, cm, profile.CIDs, nil, nil)
 	case FillSimd128:
 		return skipFillSimd128(s, cm)
 	case FillDeltaEncodedTypedData:

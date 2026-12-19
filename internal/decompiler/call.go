@@ -295,13 +295,23 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 	// A stub is not a Dart call; its registers are the stub's own ABI.
 	stub := e.isStubCall(ins)
-	stackArgs := e.takeOutgoingStackArgs(calleeName)
+	stackArgs, stackRecvCID := e.takeOutgoingStackArgs(calleeName)
 	args := e.callArgs(calleeVA, stub, stackArgs)
 	boundArgs := stackArgs // stack/pushed arguments bound to this call (switchable.go)
-	if pushed := e.takePushedArgs(calleeName); len(pushed) > 0 {
+	pushed, pushedRecvCID := e.takePushedArgs(calleeName)
+	if len(pushed) > 0 {
 		// <= 2.19.0: every argument is pushed.
 		args = pushed
 		boundArgs = pushed
+	}
+	dispatchRecvCID := 0
+	switch {
+	case len(pushed) > 0:
+		dispatchRecvCID = pushedRecvCID
+	case len(stackArgs) > 0:
+		dispatchRecvCID = stackRecvCID
+	case !stub && len(args) > 0 && len(e.fir.CallArgRegs) > 0:
+		dispatchRecvCID = e.state.regClassAt(e.fir.CallArgRegs[0])
 	}
 
 	// Check bool-returning and SubtypeTestCache calls before clobbering state.
@@ -348,6 +358,25 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 					e.emit(indent, "final %s = %s;", tmpName, expr)
 				} else {
 					e.emit(indent, "final %s = %s(%s);", tmpName, target, argsText)
+				}
+				bound = true
+			}
+		}
+		if !bound && e.fir.DispatchSelectorAt != nil && ins.DispatchSelector >= 0 {
+			if sel, ok := e.fir.DispatchSelectorAt(ins.DispatchSelector, dispatchRecvCID); ok && sel.Name != "" {
+				if sel.ReturnClassID > 0 && !e.fir.ClassIsImplemented[sel.ReturnClassID] {
+					e.state.setRegClass(e.fir.ReturnReg, sel.ReturnClassID)
+				}
+				if sel.ReturnsBool {
+					returnsBool = true
+				}
+				e.stats.IndirectCalls++
+				e.stats.SemanticIndirectCalls++
+				if expr, okExpr := formatDispatchSelectorCall(sel, args); okExpr {
+					e.emit(indent, "final %s = %s;", tmpName, expr)
+				} else {
+					e.emit(indent, "final %s = dispatchCall(selector: %d /* %s */, [%s]);",
+						tmpName, ins.DispatchSelector, sel.Name, argsText)
 				}
 				bound = true
 			}
@@ -968,6 +997,91 @@ func formatCoreOperatorCall(name string, args []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// formatDispatchSelectorCall formats a corroborated DispatchTable selector
+// call into idiomatic Dart (property get/set, index/binary/unary operator,
+// or receiver.method(...)). Returns false if arguments do not match the
+// selector's syntactic arity or if the selector name is not a valid Dart
+// identifier/operator.
+func formatDispatchSelectorCall(sel DispatchSelectorInfo, args []string) (string, bool) {
+	if sel.Name == "" || len(args) == 0 {
+		return "", false
+	}
+	recv := strings.TrimSpace(args[0])
+	if recv == "" {
+		return "", false
+	}
+	name := strings.TrimPrefix(sel.Name, "dyn:")
+	if name == "" {
+		return "", false
+	}
+	wRecv := wrapClosureReceiver(recv)
+	if sel.IsGetter {
+		if len(args) == 1 && isValidDartMemberIdent(name) {
+			return wRecv + "." + name, true
+		}
+		return "", false
+	}
+	if sel.IsSetter {
+		if len(args) == 2 && isValidDartMemberIdent(name) {
+			return wRecv + "." + name + " = " + strings.TrimSpace(args[1]), true
+		}
+		return "", false
+	}
+	switch name {
+	case "[]":
+		if len(args) == 2 {
+			return wRecv + "[" + strings.TrimSpace(args[1]) + "]", true
+		}
+		return "", false
+	case "[]=":
+		if len(args) == 3 {
+			return wRecv + "[" + strings.TrimSpace(args[1]) + "] = " + strings.TrimSpace(args[2]), true
+		}
+		return "", false
+	case "unary-":
+		if len(args) == 1 {
+			return "-" + wRecv, true
+		}
+		return "", false
+	case "~":
+		if len(args) == 1 {
+			return "~" + wRecv, true
+		}
+		return "", false
+	case "==", "+", "-", "*", "/", "~/", "%", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>", ">>>":
+		if len(args) == 2 {
+			return wRecv + " " + name + " " + strings.TrimSpace(args[1]), true
+		}
+		return "", false
+	}
+	if !isValidDartMemberIdent(name) {
+		return "", false
+	}
+	rest := ""
+	if len(args) > 1 {
+		rest = strings.Join(args[1:], ", ")
+	}
+	return wRecv + "." + name + "(" + rest + ")", true
+}
+
+func isValidDartMemberIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if i > 0 && !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func wrapClosureReceiver(expr string) string {

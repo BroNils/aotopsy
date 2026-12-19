@@ -216,6 +216,7 @@ type DecompileEnrichment struct {
 	ClassIsImplemented         map[int]bool
 	BoolClassID                int
 	DoubleClassID              int
+	DispatchSelectors          *DispatchSelectorTable
 	ClassNameForCID            func(cid int) string
 	ClassRangeTypeForCID       func(lo, hi int) string
 	CallSiteAt                 func(poolIndex int) (decompiler.CallSite, bool)
@@ -895,6 +896,7 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	// Class hierarchy for exact CID-range type recovery (e.g. IndexError..RangeError
 	// -> RangeError in typed `on T` catch clauses, _Smi.._Mint -> int,
 	// _OneByteString.._TwoByteString -> String, BwRect..BwCircle -> BwShape).
+	c.Enrichment.DispatchSelectors = BuildDispatchSelectorTable(c)
 	hierarchy := cluster.NewClassHierarchy(result, c.VMResult)
 	classNameForCID := c.Enrichment.ClassNameForCID
 	c.Enrichment.ClassRangeTypeForCID = func(lo, hi int) string {
@@ -1373,6 +1375,9 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 			}
 			return ci, ok
 		}
+	}
+	if c.Enrichment.DispatchSelectors != nil {
+		fir.DispatchSelectorAt = c.Enrichment.DispatchSelectors.Lookup
 	}
 	if c.Enrichment.FieldTypeByClassOffset != nil {
 		fir.FieldTypeResolver = func(classID int, off int64) int {

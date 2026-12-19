@@ -246,7 +246,12 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		}
 		funcName := symbolNames[funcVA]
 		isUnnamed := funcName == ""
+		var ci naming.CodeNameInfo
+		if r.RefID >= 0 {
+			ci = pl.CodeNames[r.RefID]
+		}
 		isStub := ctx.StubVAs[funcVA] ||
+			ci.IsAllocationStub ||
 			strings.HasPrefix(funcName, "stub_") ||
 			strings.HasPrefix(funcName, "Stub_") ||
 			strings.HasPrefix(funcName, "TypeTestingStub_")
@@ -273,10 +278,6 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		}
 		if opts.AppOnly && IsFrameworkLibraryURL(libURL) {
 			continue
-		}
-		var ci naming.CodeNameInfo
-		if r.RefID >= 0 {
-			ci = pl.CodeNames[r.RefID]
 		}
 		ownerClass, methodName := SplitExportOwnerAndMethod(funcName, ci)
 		items = append(items, exportWorkItem{

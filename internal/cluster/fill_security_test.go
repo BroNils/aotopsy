@@ -128,7 +128,7 @@ func TestReadFillTypedDataRejectsByteCountOverflowOrTruncation(t *testing.T) {
 		Lengths:  []int64{length},
 	}
 	s := dartfmt.NewStream(encUnsigned(length))
-	if err := readFillTypedData(s, cm, ct, false, map[int][]byte{}); err == nil {
+	if err := readFillTypedData(s, cm, ct, false, map[int][]byte{}, nil, nil); err == nil {
 		t.Fatal("typed data accepted enormous length with no payload")
 	}
 }

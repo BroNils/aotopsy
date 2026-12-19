@@ -169,20 +169,18 @@ func skipFillWeakArray(s *dartfmt.Stream, cm *ClusterMeta, fillRefUnsigned bool)
 	return nil
 }
 
-// readFillTypedData reads TypedData fill, capturing Int32Array payloads.
+const (
+	maxTypedDataCaptureBytes = 256 * 1024       // 256 KB per constant table
+	maxTypedDataTotalBytes   = 32 * 1024 * 1024 // 32 MB aggregate cap per snapshot
+)
+
+// readFillTypedData reads TypedData fill, capturing Int32Array jump tables into
+// int32Out and bounded payloads for ALL TypedData kinds into typedOut.
 // Per object: ReadUnsigned(length) + length × element_size raw bytes.
 // v2.10: Read<bool>(is_canonical) after length.
-//
-// Only Int32Arrays are kept, and only their bytes. That is not a size
-// compromise -- it is the one TypedData the static analyzer can read a
-// meaning out of: a switch's jump table. IndirectGotoInstr holds its targets
-// in `const TypedData& offsets_` of kTypedDataInt32ArrayCid, one int32 per
-// case, each the byte offset from the Code's entry to that case's block.
-// Every other TypedData in a snapshot is program data whose bytes mean
-// nothing without the program.
-func readFillTypedData(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.CIDTable, preCanonicalSplit bool, out map[int][]byte) error {
+func readFillTypedData(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.CIDTable, preCanonicalSplit bool, int32Out map[int][]byte, typedOut map[int]TypedDataPayload, totalBytes *int) error {
 	elemSize := typedDataElementSize(cm.CID, ct)
-	keep := cm.CID == typedDataInt32ArrayCid(ct)
+	keepInt32 := cm.CID == typedDataInt32ArrayCid(ct)
 	ref := cm.StartRef
 	for i := int64(0); i < cm.Count; i++ {
 		// Fill reads: ReadUnsigned(length), then length * element_size raw bytes.
@@ -203,13 +201,30 @@ func readFillTypedData(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.CIDTable
 				i, cm.Count, length, elemSize, s.Remaining())
 		}
 		nbytes := int(length) * elemSize
-		if keep && out != nil && nbytes > 0 {
+		wantInt32 := keepInt32 && int32Out != nil && nbytes > 0
+		wantTyped := typedOut != nil && nbytes > 0 && nbytes <= maxTypedDataCaptureBytes &&
+			(totalBytes == nil || *totalBytes+nbytes <= maxTypedDataTotalBytes)
+		if wantInt32 || wantTyped {
 			payload, err := s.ReadBytes(nbytes)
 			if err != nil {
 				return fmt.Errorf("typed_data %d/%d data (%d bytes): %w", i, cm.Count, nbytes, err)
 			}
-			// ReadBytes already returns an owned copy; store it directly.
-			out[ref+int(i)] = payload
+			objRef := ref + int(i)
+			if wantInt32 {
+				int32Out[objRef] = payload
+			}
+			if wantTyped {
+				typedOut[objRef] = TypedDataPayload{
+					RefID:       objRef,
+					CID:         cm.CID,
+					ElementSize: elemSize,
+					Length:      int(length),
+					Data:        payload,
+				}
+				if totalBytes != nil {
+					*totalBytes += nbytes
+				}
+			}
 		} else if err := s.Skip(nbytes); err != nil {
 			return fmt.Errorf("typed_data %d/%d data (%d bytes): %w", i, cm.Count, nbytes, err)
 		}
@@ -482,17 +497,18 @@ func contextScopeRefsPerVariable(profile *snapshot.VersionProfile) int {
 	}
 }
 
-// skipFillExternalTypedData mirrors ExternalTypedDataDeserializationCluster:
+// readFillExternalTypedData mirrors ExternalTypedDataDeserializationCluster:
 // ReadUnsigned(length), align to kDataSerializationAlignment (8 on every
-// supported SDK), then advance length*element_size bytes. No object refs are
-// present in this fill shape.
-func skipFillExternalTypedData(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.CIDTable) error {
+// supported SDK), then read or skip length*element_size bytes. Captures bounded
+// payloads into typedOut when non-nil.
+func readFillExternalTypedData(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.CIDTable, typedOut map[int]TypedDataPayload, totalBytes *int) error {
 	const dataAlignment = 8
 	elementSize := typedDataElementSize(cm.CID, ct)
 	if elementSize <= 0 {
 		return fmt.Errorf("external_typed_data CID %d has invalid element size %d", cm.CID, elementSize)
 	}
 	maxInt := int64(^uint(0) >> 1)
+	ref := cm.StartRef
 	for i := int64(0); i < cm.Count; i++ {
 		length, err := s.ReadUnsigned()
 		if err != nil {
@@ -510,7 +526,27 @@ func skipFillExternalTypedData(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.
 		if byteLen > int64(s.Remaining()) {
 			return fmt.Errorf("external_typed_data %d/%d payload %d bytes exceeds remaining %d", i, cm.Count, byteLen, s.Remaining())
 		}
-		if err := s.Skip(int(byteLen)); err != nil {
+		nbytes := int(byteLen)
+		wantTyped := typedOut != nil && nbytes > 0 && nbytes <= maxTypedDataCaptureBytes &&
+			(totalBytes == nil || *totalBytes+nbytes <= maxTypedDataTotalBytes)
+		if wantTyped {
+			payload, err := s.ReadBytes(nbytes)
+			if err != nil {
+				return fmt.Errorf("external_typed_data %d/%d payload: %w", i, cm.Count, err)
+			}
+			objRef := ref + int(i)
+			typedOut[objRef] = TypedDataPayload{
+				RefID:       objRef,
+				CID:         cm.CID,
+				ElementSize: elementSize,
+				Length:      int(length),
+				External:    true,
+				Data:        payload,
+			}
+			if totalBytes != nil {
+				*totalBytes += nbytes
+			}
+		} else if err := s.Skip(nbytes); err != nil {
 			return fmt.Errorf("external_typed_data %d/%d payload: %w", i, cm.Count, err)
 		}
 	}

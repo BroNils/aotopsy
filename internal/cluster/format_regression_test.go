@@ -82,8 +82,8 @@ func TestExternalTypedDataUsesLengthAlignmentAndRawPayload(t *testing.T) {
 	data = append(data, 0x11, 0x22, 0x33, 0x5a)
 	s := dartfmt.NewStream(data)
 	cm := &ClusterMeta{CID: externalInt8CID, Count: 1}
-	if err := skipFillExternalTypedData(s, cm, ct); err != nil {
-		t.Fatalf("skipFillExternalTypedData: %v", err)
+	if err := readFillExternalTypedData(s, cm, ct, nil, nil); err != nil {
+		t.Fatalf("readFillExternalTypedData: %v", err)
 	}
 	marker, err := s.ReadByte()
 	if err != nil || marker != 0x5a {
@@ -99,7 +99,7 @@ func TestExternalTypedDataRejectsPaddingPastTheInput(t *testing.T) {
 	// before the payload; only 3 bytes exist. Align must fail, not clamp to the
 	// end and let a truncated blob look like an empty payload.
 	data := append(encUnsigned(3), 0, 0, 0)
-	err := skipFillExternalTypedData(dartfmt.NewStream(data), &ClusterMeta{CID: cid, Count: 1}, ct)
+	err := readFillExternalTypedData(dartfmt.NewStream(data), &ClusterMeta{CID: cid, Count: 1}, ct, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "alignment") {
 		t.Fatalf("padding past the input error = %v", err)
 	}

@@ -114,6 +114,17 @@ type Block struct {
 	Preds   []int // predecessor block IDs (computed by ComputePreds)
 }
 
+// DispatchSelectorInfo carries SDK-corroborated metadata for a DispatchTable
+// selector offset (inverted from DispatchTableGenerator).
+type DispatchSelectorInfo struct {
+	Name          string // clean method/getter/setter/operator name (e.g. "hashCode", "length", "[]", "add")
+	IsGetter      bool
+	IsSetter      bool
+	ReturnsBool   bool // true when every corroborated implementation returns non-nullable bool
+	ReturnsDouble bool // true when every corroborated implementation returns non-nullable double
+	ReturnClassID int  // shared unimplemented concrete return ClassID across implementations (0 if heterogeneous)
+}
+
 // CalleeInfo is what a call site needs to know about the Function it calls to
 // tell its arguments apart: Function::MaxNumberOfParametersInRegisters is
 // num_fixed_parameters for a function that may use the register calling
@@ -481,6 +492,11 @@ type FuncIR struct {
 	// to its Dart static field name (e.g. `bwTable` or `BwRegistry.hits`).
 	// Nil disables static-field naming (F-026).
 	StaticFieldResolver func(fieldID int, shared bool) string `json:"-"`
+
+	// DispatchSelectorAt resolves a DispatchTable selector offset (plus optional
+	// known receiver class ID) to its corroborated selector name and return
+	// properties, inverted from DispatchTableGenerator (SDK dispatch_table_generator.cc).
+	DispatchSelectorAt func(selector int, receiverClassID int) (DispatchSelectorInfo, bool) `json:"-"`
 
 	// IsAsync is set from the serialized Function modifier when owner metadata is
 	// available, with SDK-classified suspendable stubs as a fallback while walking

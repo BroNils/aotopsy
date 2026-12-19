@@ -55,23 +55,27 @@ func callDrop(fir *FuncIR, instrs []Instr, i int, pushed []stackEntry, stub bool
 // emitted, in source order, and removes their push statements: the top
 // drop/8 pushed values. They stay on the model's stack until the drop itself
 // releases them.
-func (e *emitter) takePushedArgs(calleeName string) []string {
+func (e *emitter) takePushedArgs(calleeName string) ([]string, int) {
 	drop := e.dropAfterCall
 	if e.movesStackArgs() || drop == 0 || drop%8 != 0 || isStubLikeCallee(calleeName) {
-		return nil
+		return nil, 0
 	}
 	n := int(drop / 8)
 	pushed := e.state.Pushed
 	if n > len(pushed) {
-		return nil
+		return nil, 0
 	}
 	top := pushed[len(pushed)-n:]
 	args := make([]string, n)
 	for i, p := range top {
 		if p.opaque || p.bytes != 8 {
-			return nil
+			return nil, 0
 		}
 		args[i] = ir.Render(p.val)
+	}
+	recvCID := 0
+	if len(top) > 0 && top[0].val != nil {
+		recvCID = top[0].val.Type().ClassID
 	}
 	for i := len(top) - 1; i >= 0; i-- {
 		if top[i].line != "" {
@@ -79,7 +83,7 @@ func (e *emitter) takePushedArgs(calleeName string) []string {
 			top[i].line = ""
 		}
 	}
-	return args
+	return args, recvCID
 }
 
 // dropRestoredPushes removes the `push(...)` statements whose values a pop has

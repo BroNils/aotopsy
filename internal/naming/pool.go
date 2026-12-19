@@ -218,6 +218,7 @@ type PoolLookups struct {
 	InstanceByRef    map[int]*cluster.InstanceInfo
 	ArrayByRef       map[int]*cluster.ArrayInfo
 	MintValues       map[int]int64
+	TypedDataByRef   map[int]cluster.TypedDataPayload
 }
 
 // BuildPoolLookups builds the lookup maps from a fill result.
@@ -254,6 +255,7 @@ func BuildPoolLookups(result *cluster.Result, ct *snapshot.CIDTable, vmResult *c
 		InstanceByRef:    make(map[int]*cluster.InstanceInfo, len(result.Instances)),
 		ArrayByRef:       make(map[int]*cluster.ArrayInfo, len(result.Arrays)),
 		MintValues:       result.MintValues,
+		TypedDataByRef:   result.TypedDataByRef,
 	}
 
 	for _, ps := range result.Strings {

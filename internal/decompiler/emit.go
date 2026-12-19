@@ -600,6 +600,10 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	}
 	e.lcfg = buildLogicalCFG(fir, e.idioms, e.isRuntimeSlowPathBlock, e.isNoReturnBlock, handlerRoots)
 	e.loopTree = buildLoopTree(e.lcfg, e.blockTryIndex, handlerEntrySet)
+	tailDuplicated := e.duplicateShortTailBlocks(handlerRoots, handlerEntrySet)
+	if tailDuplicated {
+		fir = e.fir
+	}
 	e.joinPhis = computeJoinPhis(fir, e.isRuntimeSlowPathBlock, e.isNoReturnBlock, e.idiomSkip)
 	entryStates, fixpointConverged := runFixpoint(fir, e.symbols, pool, e.state.Regs, e.joinPhis, e.idioms, e.isNoReturnBlock)
 	if fixpointConverged {
@@ -877,6 +881,9 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		EmittedEdges:      emittedEdges,
 		Pre218Linearized:  fir.Pre218ContinuationKind != "",
 		DuplicatedReturns: e.duplicatedReturns,
+	}
+	if tailDuplicated {
+		art.VerifiedIR = fir
 	}
 	if fir.Pre218ContinuationIR != nil {
 		art = inlinePre218Continuation(fir, art, symbols, pool)
