@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"aotopsy/internal/analysis"
 	"aotopsy/internal/cli"
@@ -67,11 +68,17 @@ func cmdInspect(args []string) error {
 	if (*funcVAStr == "") == (*findSubstr == "") {
 		return usageErrorf("exactly one of --func <hex VA> or --find <substr> is required")
 	}
+	if *genFrida && *libapp == "" {
+		return usageErrorf("--gen-frida requires an explicit <input> binary/container path")
+	}
 	if !*genFrida && (*genFridaOut != "" || *genFridaStalker || flagWasSet(fs, "gen-frida-stalker-min") || *moduleName != "") {
 		return usageErrorf("--gen-frida-out/--gen-frida-stalker/--module-name require --gen-frida")
 	}
 	if *genFrida && *genFridaOut == "" && (*showDisasm || *showDecomp || *strictDart || *showXrefs || *jsonMode) {
 		return usageErrorf("--gen-frida to stdout cannot be combined with --disasm/--decompile/--dart/--xrefs/--json; pass --gen-frida-out <file>")
+	}
+	if *genFrida && (*strictDart || *jsonMode) {
+		return usageErrorf("--gen-frida cannot be combined with --dart or --json")
 	}
 
 	if *funcVAStr != "" {
@@ -187,34 +194,34 @@ func cmdInspect(args []string) error {
 	defer func() { _ = deps.Ctx.Close() }()
 	deps.MaxSteps = *maxSteps
 
+	var dartLayout *frida.FridaDartLayout
+	if deps.Ctx != nil && deps.Ctx.Info != nil {
+		dartLayout = frida.BuildDartLayout(deps.Ctx.Info.Version, deps.IsARM64)
+	}
+	effModule := strings.TrimSpace(*moduleName)
+	if effModule == "" {
+		low := strings.ToLower(*libapp)
+		switch {
+		case strings.HasSuffix(low, ".ipa"):
+			effModule = "App"
+		case strings.HasSuffix(low, ".apk") || strings.HasSuffix(low, ".aab") || strings.HasSuffix(low, ".xapk") || strings.HasSuffix(low, ".zip"):
+			effModule = "libapp.so"
+		default:
+			if st, statErr := os.Stat(*libapp); statErr == nil && st.IsDir() {
+				effModule = "libapp.so"
+			}
+		}
+	}
 	fridaOpts := frida.FridaOptions{
 		Stalker:         *genFridaStalker,
 		StalkerMinCalls: *genFridaStalkerMin,
-		ModuleName:      *moduleName,
-	}
-
-	if *findSubstr != "" && !anyView {
-		matched := analysis.MatchFunctionsByName(deps.SymbolNames, deps.SymbolAliases, *findSubstr)
-		if len(matched) == 0 {
-			return fmt.Errorf("%w: no functions matched %q", query.ErrNotFound, *findSubstr)
-		}
-		for _, va := range matched {
-			name := deps.SymbolNames[va]
-			if aliases := deps.SymbolAliases[va]; len(aliases) > 1 {
-				name = fmt.Sprintf("%s  [+%d alias(es)]", name, len(aliases)-1)
-			}
-			fmt.Printf("0x%x  size=%d  %s\n", va, deps.SymbolSizes[va], name)
-		}
-		cli.Errf("%d match(es) for %q among %d functions\n", len(matched), *findSubstr, len(deps.SymbolNames))
-		return nil
+		ModuleName:      effModule,
+		DartLayout:      dartLayout,
 	}
 
 	wantDisasm := *showDisasm
 	wantDecomp := *showDecomp
 	wantXrefs := *showXrefs
-	if !wantDisasm && !wantDecomp && !wantXrefs && !*genFrida {
-		wantDecomp = true
-	}
 
 	var targetVAs []uint64
 	if *funcVAStr != "" {
@@ -255,10 +262,31 @@ func cmdInspect(args []string) error {
 			analysis.WriteInspectOutput(os.Stdout, res, wantDisasm, wantDecomp, wantXrefs)
 		}
 		if *genFrida {
+			hookVA := res.VA
+			var guardBytes []byte
+			if fs, okS := deps.Ctx.Slice(*found); okS {
+				entryOff := deps.Ctx.EntryOffsets[res.VA]
+				if entryOff > 0 && int(entryOff) < len(fs.Code) {
+					hookVA = res.VA + entryOff
+				} else {
+					entryOff = 0
+				}
+				rem := fs.Code[entryOff:]
+				wantLen := 8
+				if deps.IsARM64 {
+					wantLen = 4
+				}
+				if len(rem) >= wantLen {
+					guardBytes = append([]byte(nil), rem[:wantLen]...)
+				} else if len(rem) > 0 {
+					guardBytes = append([]byte(nil), rem...)
+				}
+			}
 			fridaHooks = append(fridaHooks, frida.FridaHook{
-				VA:      res.VA,
-				Name:    res.Artifact.FunctionName,
-				ArgRegs: frida.RealArgRegs(res.FIR),
+				VA:         hookVA,
+				Name:       res.Artifact.FunctionName,
+				ArgRegs:    frida.RealArgRegs(res.FIR),
+				GuardBytes: guardBytes,
 			})
 			for _, p := range frida.CollectIndirectCallProbes(res.FIR) {
 				if len(fridaProbes) < frida.MaxFridaProbes {

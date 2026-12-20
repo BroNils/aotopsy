@@ -2,12 +2,14 @@ package frida
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"aotopsy/internal/cluster"
+	"aotopsy/internal/snapshot"
 )
 
 const testSourceSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -494,5 +496,77 @@ func TestScanIndirectCallsHandlesTHRTablePoolIndexAndClobber(t *testing.T) {
 	}
 	if len(sitesGDT) != 1 || sitesGDT[0].Kind != "gdt" {
 		t.Fatalf("expected GDT call site, got %+v", sitesGDT)
+	}
+}
+
+func TestGenerateFridaScriptDartDecoderAndGuardBytesValidJS(t *testing.T) {
+	nodeBin, _ := exec.LookPath("node")
+	profiles := []struct {
+		name    string
+		version string
+		comp    bool
+		arm64   bool
+		guard   []byte
+	}{
+		{"arm64_3.12.2_comp", "3.12.2", true, true, []byte{0xfd, 0x7b, 0xbf, 0xa9}},
+		{"x64_3.12.2_comp", "3.12.2", true, false, []byte{0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10}},
+		{"arm64_2.12.0_uncomp", "2.12.0", false, true, []byte{0xfd, 0x7b, 0xbf, 0xa9}},
+	}
+	for _, tc := range profiles {
+		t.Run(tc.name, func(t *testing.T) {
+			prof := snapshot.ProfileForVersion(tc.version)
+			if prof == nil {
+				t.Fatalf("ProfileForVersion(%s) returned nil", tc.version)
+			}
+			prof.BuildMode = snapshot.BuildProduct
+			prof.CompressedPointers = tc.comp
+			dl := BuildDartLayout(prof, tc.arm64)
+			if dl == nil {
+				t.Fatalf("BuildDartLayout(%s, arm64=%v) returned nil", tc.version, tc.arm64)
+			}
+			if dl.THRObjectNullOff < 0 {
+				t.Errorf("%s: expected SDK-resolved THRObjectNullOff >= 0, got %d", tc.name, dl.THRObjectNullOff)
+			}
+			if !tc.arm64 && tc.comp && dl.THRHeapBaseOff < 0 {
+				t.Errorf("%s: expected SDK-resolved THRHeapBaseOff >= 0 for x64 compressed, got %d", tc.name, dl.THRHeapBaseOff)
+			}
+			hooks := []FridaHook{{
+				VA:         0x12340,
+				Name:       "AuthService.verifyToken",
+				ArgRegs:    []string{"x1", "x2"},
+				GuardBytes: tc.guard,
+			}}
+			probes := []FridaProbe{{VA: 0x12380, Reg: "x30", FuncName: "AuthService.verifyToken"}}
+			script := GenerateFridaScriptWithOptions("libapp.so", tc.arm64, hooks, probes, FridaOptions{
+				DartLayout: dl,
+				Stalker:    true,
+			})
+			for _, want := range []string{
+				"Process.attachModuleObserver",
+				"let observer = null;",
+				"verifyGuardBytes(target, h.guard)",
+				"function decodeDartVal(val, ctx)",
+				"function decodeSigned64Smi(",
+				"function readLatin1(",
+				"DART_LAYOUT",
+				"nullObj.add(0x20)",
+				"nullObj.add(0x30)",
+				"guard: \"",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("%s: generated JS missing %q", tc.name, want)
+				}
+			}
+			if nodeBin != "" {
+				jsPath := filepath.Join(t.TempDir(), tc.name+".js")
+				if err := os.WriteFile(jsPath, []byte(script), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				out, err := exec.Command(nodeBin, "--check", jsPath).CombinedOutput()
+				if err != nil {
+					t.Fatalf("node --check failed for %s: %v\n%s", tc.name, err, string(out))
+				}
+			}
+		})
 	}
 }

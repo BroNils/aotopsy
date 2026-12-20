@@ -61,7 +61,8 @@ Always pass **`-j` / `--json`** when parsing output programmatically (compact si
 | Security & API behavioral surface (FFI, TLS, channels, crypto) | `aotopsy behavior <input> -j` |
 | Export full Dart project tree (`flutter_assets`, `dependencies.txt`, `assets.txt`) | `aotopsy export-dart <input> <out-dir> --app-only` |
 | Export symbols for radare2 / Ghidra / IDA / JSON | `aotopsy symbols <input> --format r2|ghidra|ida|json` |
-| Generate ready-to-run Frida hook script | `aotopsy inspect <input> --func 0x<va> --gen-frida` |
-| Diff two builds (added/removed/modified functions) | `aotopsy diff <old> <new> -j` |
+| Generate ready-to-run Frida hook script (with guard bytes & Dart value decoder) | `aotopsy inspect <input> --func 0x<va> --gen-frida` |
+| Diff two builds (6-stage obfuscation-resilient matching & `--body` Dart diff) | `aotopsy diff <old> <new> --stages --body -j` |
+| Extract / match obfuscation-resilient function signature DB | `aotopsy signatures extract <ref> --out sigs.json` / `aotopsy signatures match <obf> --sigs sigs.json -j` |
 | Self-verify snapshot, field-accessor machine code, & CFG (G3–G17) | `aotopsy verify <input> -j` |
 | Full artifact pipeline (JSONL, ASM, CFG, SARIF, HTML) | `aotopsy <input> --out <dir> --graph` |

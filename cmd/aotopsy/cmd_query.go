@@ -421,18 +421,25 @@ func cmdXrefs(args []string) error {
 	return nil
 }
 
-// cmdDiff implements top-level "aotopsy diff <old> <new> [--top N] [--out <file>] [-j]".
+// cmdDiff implements top-level "aotopsy diff <old> <new> [--stages] [--body] [--body-limit N] [--filter <pat>] [--top N] [--out <file>] [-j]".
 func cmdDiff(args []string) error {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	oldPath := fs.String("old", "", "path to OLD build binary/container")
 	newPath := fs.String("new", "", "path to NEW build binary/container")
 	topN := fs.Int("top", 200, "max entries per diff category (0 = unlimited)")
+	stages := fs.Bool("stages", false, "run 6-stage obfuscation-resilient matching (descriptor, bytes, semantic norm, strings, callgraph, CFG shape)")
+	body := fs.Bool("body", false, "emit unified decompiled Dart diffs for modified/matched functions (implies --stages)")
+	bodyLimit := fs.Int("body-limit", 20, "max functions to decompile and diff with --body")
+	filter := fs.String("filter", "", "filter staged/body diff matches by function name or VA substring (implies --stages)")
 	out := fs.String("out", "", "write JSON report to file instead of stdout")
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
 	if err := requireNonNegativeFlag("top", *topN); err != nil {
+		return err
+	}
+	if err := requireNonNegativeFlag("body-limit", *bodyLimit); err != nil {
 		return err
 	}
 	pos := fs.Args()
@@ -445,7 +452,7 @@ func cmdDiff(args []string) error {
 		pos = pos[1:]
 	}
 	if len(pos) > 0 || *oldPath == "" || *newPath == "" {
-		return usageErrorf("usage: aotopsy diff <old> <new> [--top N] [--out <file>] [-j]")
+		return usageErrorf("usage: aotopsy diff <old> <new> [--stages] [--body] [--filter <pat>] [--top N] [--out <file>] [-j]")
 	}
 	if *out != "" {
 		for _, p := range []string{*oldPath, *newPath} {
@@ -458,6 +465,45 @@ func cmdDiff(args []string) error {
 			}
 		}
 	}
+
+	if *stages || *body || strings.TrimSpace(*filter) != "" {
+		srep, err := funcdiff.DiffStaged(*oldPath, *newPath, funcdiff.StagedDiffOptions{
+			TopN:        *topN,
+			Filter:      *filter,
+			IncludeBody: *body,
+			BodyLimit:   *bodyLimit,
+		})
+		if err != nil {
+			return err
+		}
+		if *out != "" {
+			if err := output.WriteAtomic(*out, 0o644, func(w io.Writer) error {
+				return query.WriteJSON(w, srep, true)
+			}); err != nil {
+				return err
+			}
+			cli.Errf("wrote staged diff report to %s\n", *out)
+			return nil
+		}
+		if *jsonMode {
+			return query.WriteJSON(os.Stdout, srep, isStdoutTTY())
+		}
+		fmt.Printf("staged diff: matched=%d unmatched_old=%d unmatched_new=%d body_diffs=%d\n",
+			srep.TotalMatched, srep.UnmatchedOldCount, srep.UnmatchedNewCount, srep.ModifiedWithDiff)
+		for _, st := range srep.StagesUsed {
+			if c := srep.ByStage[st]; c > 0 {
+				fmt.Printf("  stage %-22s %d\n", st, c)
+			}
+		}
+		for _, m := range srep.Matches {
+			fmt.Printf("%-14s %-22s (%.2f) %s (%s) -> %s (%s)\n", m.Status, m.Stage, m.Confidence, m.OldName, m.OldVA, m.NewName, m.NewVA)
+			if m.UnifiedDiff != "" {
+				fmt.Print(m.UnifiedDiff)
+			}
+		}
+		return nil
+	}
+
 	rep, err := funcdiff.Diff(*oldPath, *newPath, *topN)
 	if err != nil {
 		return err

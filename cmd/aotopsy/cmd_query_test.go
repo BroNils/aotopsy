@@ -150,4 +150,39 @@ func TestQueryCommandsCLIContract(t *testing.T) {
 	if err := json.Unmarshal(verOut, &verRep); err != nil || !verRep.Passed || verRep.FailCount != 0 || verRep.PassCount < 14 {
 		t.Fatalf("verify -j unexpected report: err=%v rep=%+v", err, verRep)
 	}
+
+	// 10. signatures extract + match -j
+	sigsFile := filepath.Join(t.TempDir(), "sigs.json")
+	sigExtOut, err := exec.Command(binPath, "signatures", "extract", samplePath, "--out", sigsFile, "-j").Output()
+	if err != nil {
+		t.Fatalf("signatures extract -j: %v", err)
+	}
+	var sigExt struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(sigExtOut, &sigExt); err != nil || sigExt.Count == 0 {
+		t.Fatalf("signatures extract -j unexpected output: err=%v out=%s", err, sigExtOut)
+	}
+	sigMatchOut, err := exec.Command(binPath, "signatures", "match", samplePath, "--sigs", sigsFile, "-j").Output()
+	if err != nil {
+		t.Fatalf("signatures match -j: %v", err)
+	}
+	var sigMatch struct {
+		MatchedCount int `json:"matched_count"`
+	}
+	if err := json.Unmarshal(sigMatchOut, &sigMatch); err != nil || sigMatch.MatchedCount == 0 {
+		t.Fatalf("signatures match -j unexpected output: err=%v out=%s", err, sigMatchOut)
+	}
+
+	// 11. diff --stages --body -j
+	diffOut, err := exec.Command(binPath, "diff", samplePath, samplePath, "--stages", "--top", "10", "-j").Output()
+	if err != nil {
+		t.Fatalf("diff --stages -j: %v", err)
+	}
+	var diffRep struct {
+		TotalMatched int `json:"total_matched"`
+	}
+	if err := json.Unmarshal(diffOut, &diffRep); err != nil || diffRep.TotalMatched == 0 {
+		t.Fatalf("diff --stages -j unexpected output: err=%v out=%s", err, diffOut)
+	}
 }
