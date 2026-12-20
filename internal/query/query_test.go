@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,53 +15,99 @@ import (
 	"aotopsy/internal/samplecorpus"
 )
 
+// shortUnixTempDir creates a short temporary directory under /tmp so socket
+// paths stay well under macOS's 103-byte sockaddr_un.sun_path limit (whereas
+// t.TempDir() on macOS expands to /var/folders/.../T/TestName.../001).
+func shortUnixTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ap-")
+	if err != nil {
+		t.Fatalf("MkdirTemp(/tmp): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestValidateSocketDirSecurity(t *testing.T) {
-	// /tmp directly is world-writable (1777) -> MUST be refused.
+	if runtime.GOOS == "windows" {
+		sockPath := filepath.Join(t.TempDir(), "aotopsy.sock")
+		if err := ValidateSocketDir(sockPath); err == nil || !strings.Contains(err.Error(), "only supported on Unix") {
+			t.Fatalf("ValidateSocketDir on Windows = %v, want Unix-only error", err)
+		}
+		c := NewUnixClient(sockPath)
+		if c.MatchesInput(sockPath) {
+			t.Fatal("Client.MatchesInput on Windows = true, want false")
+		}
+		if _, err := c.Meta(); err == nil || !strings.Contains(err.Error(), "only supported on Unix") {
+			t.Fatalf("Client.Meta on Windows = %v, want Unix-only error", err)
+		}
+		if err := c.Call("/v1/meta", nil, nil); err == nil || !strings.Contains(err.Error(), "only supported on Unix") {
+			t.Fatalf("Client.Call on Windows = %v, want Unix-only error", err)
+		}
+		return
+	}
+
+	// /tmp directly is world-writable (1777 on Linux) or a symlink (macOS) -> MUST be refused.
 	if err := ValidateSocketDir("/tmp/aotopsy-insecure.sock"); err == nil {
 		t.Fatal("expected ValidateSocketDir to refuse world-writable /tmp directly")
 	}
 
+	base := shortUnixTempDir(t)
+
 	// Private 0700 dir owned by current user -> allowed.
-	privDir := filepath.Join(t.TempDir(), "priv")
+	privDir := filepath.Join(base, "p")
 	if err := os.Mkdir(privDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateSocketDir(filepath.Join(privDir, "aotopsy.sock")); err != nil {
+	if err := ValidateSocketDir(filepath.Join(privDir, "a.sock")); err != nil {
 		t.Fatalf("private 0700 dir rejected: %v", err)
 	}
 
+	// Socket path >= 104 bytes -> MUST be refused (Unix sockaddr_un limit).
+	longSock := filepath.Join(privDir, strings.Repeat("x", 104)+".sock")
+	if err := ValidateSocketDir(longSock); err == nil || !strings.Contains(err.Error(), "sockaddr_un") {
+		t.Fatalf("expected sockaddr_un limit error for long socket path, got: %v", err)
+	}
+
 	// 0755 dir -> MUST be refused (strict 0700 required).
-	openDir := filepath.Join(t.TempDir(), "open755")
+	openDir := filepath.Join(base, "o")
 	if err := os.Mkdir(openDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(openDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateSocketDir(filepath.Join(openDir, "aotopsy.sock")); err == nil {
+	if err := ValidateSocketDir(filepath.Join(openDir, "a.sock")); err == nil {
 		t.Fatal("expected ValidateSocketDir to refuse 0755 directory")
 	}
 
 	// Symlink parent dir -> MUST be refused.
-	linkDir := filepath.Join(t.TempDir(), "link")
+	linkDir := filepath.Join(base, "l")
 	if err := os.Symlink(privDir, linkDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateSocketDir(filepath.Join(linkDir, "aotopsy.sock")); err == nil {
+	if err := ValidateSocketDir(filepath.Join(linkDir, "a.sock")); err == nil {
 		t.Fatal("expected ValidateSocketDir to refuse symlink parent directory")
 	}
 }
 
 func TestEngineAndUnixDaemonEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if err := ServeUnix(context.Background(), ServeOptions{InputPath: "unused", SocketPath: filepath.Join(t.TempDir(), "a.sock")}); err == nil || !strings.Contains(err.Error(), "only supported on Unix") {
+			t.Fatalf("ServeUnix on Windows = %v, want Unix-only error", err)
+		}
+		return
+	}
+
 	samplePath := samplecorpus.RequireSampleForTest(t, "dart-3.12.2-arm64.so")
 	otherPath := samplecorpus.RequireSampleForTest(t, "dart-3.9.2-arm64.so")
 
-	// Start Unix-socket daemon in private 0700 temp directory.
-	sockDir := filepath.Join(t.TempDir(), "sock")
+	// Start Unix-socket daemon in private 0700 short temp directory.
+	sockDir := filepath.Join(shortUnixTempDir(t), "s")
 	if err := os.Mkdir(sockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sockPath := filepath.Join(sockDir, "aotopsy.sock")
+	sockPath := filepath.Join(sockDir, "a.sock")
 
 	// Pre-check: refusing to overwrite a regular file at socketPath.
 	regFile := filepath.Join(sockDir, "not_a_socket")
@@ -230,14 +278,53 @@ func TestBehaviorWordBoundaryAvoidsFalsePositives(t *testing.T) {
 }
 
 func TestFormatStrictDart(t *testing.T) {
-	formatted, err := FormatStrictDart("int add(int a,int b){return a+b;}")
-	if err != nil {
-		t.Fatalf("FormatStrictDart valid snippet failed: %v", err)
-	}
-	if !strings.Contains(formatted, "int add(int a, int b)") {
-		t.Fatalf("unexpected formatted Dart: %q", formatted)
-	}
-	if _, err := FormatStrictDart("int broken( {"); err == nil {
-		t.Fatal("expected FormatStrictDart to reject invalid Dart syntax")
+	t.Run("fake_dart_cli", func(t *testing.T) {
+		installFakeDart(t, fakeDartFormat)
+		formatted, err := FormatStrictDart("int add(int a,int b){return a+b;}")
+		if err != nil {
+			t.Fatalf("FormatStrictDart valid snippet failed: %v", err)
+		}
+		if !strings.Contains(formatted, "int add(int a, int b)") {
+			t.Fatalf("unexpected formatted Dart: %q", formatted)
+		}
+		if _, err := FormatStrictDart("int broken( {"); err == nil {
+			t.Fatal("expected FormatStrictDart to reject invalid Dart syntax")
+		}
+	})
+
+	t.Run("oversize_output_rejected", func(t *testing.T) {
+		installFakeDart(t, fakeDartOversize)
+		if _, err := FormatStrictDart("void f() {}"); err == nil || !strings.Contains(err.Error(), "2 MiB") {
+			t.Fatalf("expected 2 MiB truncation error, got: %v", err)
+		}
+	})
+
+	// When a real Dart SDK CLI is installed on this host, verify against it too.
+	if _, err := exec.LookPath("dart"); err == nil {
+		t.Run("real_dart_cli", func(t *testing.T) {
+			formatted, err := FormatStrictDart("int add(int a,int b){return a+b;}")
+			if err != nil {
+				t.Fatalf("FormatStrictDart valid snippet failed: %v", err)
+			}
+			if !strings.Contains(formatted, "int add(int a, int b)") {
+				t.Fatalf("unexpected formatted Dart: %q", formatted)
+			}
+			if _, err := FormatStrictDart("int broken( {"); err == nil {
+				t.Fatal("expected FormatStrictDart to reject invalid Dart syntax")
+			}
+		})
+	} else if _, err := exec.LookPath("/opt/flutter/bin/dart"); err == nil {
+		t.Run("real_flutter_dart_cli", func(t *testing.T) {
+			formatted, err := FormatStrictDart("int add(int a,int b){return a+b;}")
+			if err != nil {
+				t.Fatalf("FormatStrictDart valid snippet failed: %v", err)
+			}
+			if !strings.Contains(formatted, "int add(int a, int b)") {
+				t.Fatalf("unexpected formatted Dart: %q", formatted)
+			}
+			if _, err := FormatStrictDart("int broken( {"); err == nil {
+				t.Fatal("expected FormatStrictDart to reject invalid Dart syntax")
+			}
+		})
 	}
 }
