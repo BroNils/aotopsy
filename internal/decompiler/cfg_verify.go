@@ -2,8 +2,291 @@ package decompiler
 
 import (
 	"fmt"
+	"sort"
 	"strings"
+
+	"aotopsy/internal/decompiler/stmt"
 )
+
+// ASTVerification holds structural metrics derived by parsing the rendered
+// Dart pseudocode into a statement tree (`stmt.ParseStmts`), ignoring comments
+// and string literals.
+type ASTVerification struct {
+	UnbalancedConstructs int
+	Branches             int
+	Loops                int
+	Returns              int
+	Throws               int
+	SwitchCases          int
+	TryBlocks            int
+	DanglingGotos        []string
+	UnreferencedLabels   []string
+}
+
+// stripDartCommentsAndStrings removes `//` line comments, `/* ... */` block
+// comments, raw strings (`r"..."`, `r'...'`), triple-quoted strings, and
+// regular string literal contents (preserving `${...}` interpolation code and
+// newlines) so structural AST checks never fire on comments or string data.
+func stripDartCommentsAndStrings(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+
+	var scanCode func(i int, stopAtBrace bool) int
+	scanString := func(i int, raw bool) int {
+		q := src[i]
+		triple := i+2 < len(src) && src[i+1] == q && src[i+2] == q
+		if triple {
+			i += 3
+		} else {
+			i++
+		}
+		b.WriteByte(q)
+		for i < len(src) {
+			if triple {
+				if i+2 < len(src) && src[i] == q && src[i+1] == q && src[i+2] == q {
+					i += 3
+					break
+				}
+			} else if src[i] == q {
+				i++
+				break
+			}
+			if !raw && src[i] == '\\' && i+1 < len(src) {
+				if src[i+1] == '\n' {
+					b.WriteByte('\n')
+				}
+				i += 2
+				continue
+			}
+			if !raw && src[i] == '$' && i+1 < len(src) && src[i+1] == '{' {
+				// Preserve balanced Dart interpolation expression as code (separated by spaces),
+				// without counting its `${` / `}` as statement-block braces.
+				b.WriteByte(q)
+				b.WriteByte(' ')
+				i = scanCode(i+2, true)
+				b.WriteByte(' ')
+				b.WriteByte(q)
+				continue
+			}
+			if src[i] == '\n' {
+				b.WriteByte('\n')
+			}
+			i++
+		}
+		b.WriteByte(q)
+		return i
+	}
+
+	scanCode = func(i int, stopAtBrace bool) int {
+		braceDepth := 0
+		for i < len(src) {
+			c := src[i]
+			// Line comment: `// ...`
+			if c == '/' && i+1 < len(src) && src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			// Block comment: `/* ... */` (preserve newlines)
+			if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+				b.WriteByte(' ')
+				i += 2
+				for i < len(src) {
+					if src[i] == '*' && i+1 < len(src) && src[i+1] == '/' {
+						i += 2
+						break
+					}
+					if src[i] == '\n' {
+						b.WriteByte('\n')
+					}
+					i++
+				}
+				b.WriteByte(' ')
+				continue
+			}
+			// Raw string: `r"..."` or `r'...'` (not preceded by identifier char)
+			if c == 'r' && i+1 < len(src) && (src[i+1] == '"' || src[i+1] == '\'') &&
+				(i == 0 || !isASTIdentByte(src[i-1])) {
+				i = scanString(i+1, true)
+				continue
+			}
+			if c == '"' || c == '\'' {
+				i = scanString(i, false)
+				continue
+			}
+			if stopAtBrace {
+				if c == '{' {
+					braceDepth++
+				} else if c == '}' {
+					if braceDepth == 0 {
+						return i + 1
+					}
+					braceDepth--
+				}
+			}
+			b.WriteByte(c)
+			i++
+		}
+		return i
+	}
+
+	scanCode(0, false)
+	return b.String()
+}
+
+func isASTIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+// VerifySourceAST parses emitted pseudocode into a statement tree and checks
+// per-character brace balance, control-flow structure counts, and goto/label
+// consistency without false positives on comments, raw strings, or string
+// interpolation.
+func VerifySourceAST(src string) ASTVerification {
+	var out ASTVerification
+	if strings.TrimSpace(src) == "" {
+		return out
+	}
+
+	stripped := stripDartCommentsAndStrings(src)
+
+	// Per-character running brace balance catches both unterminated `{` AND
+	// intra-line brace underflow such as `} {` at depth 0.
+	depth := 0
+	braceImbalance := 0
+	for i := 0; i < len(stripped); i++ {
+		switch stripped[i] {
+		case '{':
+			depth++
+		case '}':
+			if depth == 0 {
+				braceImbalance++
+			} else {
+				depth--
+			}
+		}
+	}
+	braceImbalance += depth
+
+	// Also check stmt.ParseStmts construct termination so any parser-visible
+	// truncation is reflected.
+	unterminated := 0
+	var countUnterminated func([]stmt.Stmt)
+	countUnterminated = func(stmts []stmt.Stmt) {
+		for _, s := range stmts {
+			if c, ok := s.(*stmt.Construct); ok {
+				if c.Unterminated {
+					unterminated++
+				}
+				for _, cl := range c.Clauses {
+					countUnterminated(cl.Body)
+				}
+			}
+		}
+	}
+	countUnterminated(stmt.ParseStmts(strings.Split(stripped, "\n")))
+
+	// Scan every stripped line for labels, switch cases, and goto references so
+	// an early top-level `}` never hides dangling gotos on subsequent lines.
+	declared := make(map[string]bool)
+	referenced := make(map[string]bool)
+	for _, line := range strings.Split(stripped, "\n") {
+		code := strings.TrimSpace(line)
+		if code == "" {
+			continue
+		}
+		if m := stmt.LabelDeclRe.FindStringSubmatch(code); m != nil {
+			declared["block_"+m[1]] = true
+			continue
+		}
+		if code == "default:" || (strings.HasPrefix(code, "case ") && strings.HasSuffix(code, ":")) {
+			out.SwitchCases++
+			continue
+		}
+		for _, m := range gotoRefRe.FindAllStringSubmatch(code, -1) {
+			referenced["block_"+m[1]] = true
+		}
+	}
+
+	// Token-level scan of stripped code for branches, loops, try blocks,
+	// returns, and throws — handles single-line constructs, header-inline
+	// statements, adjacent `return;return;`, and `return(x);`.
+	for i := 0; i < len(stripped); {
+		if !isASTIdentByte(stripped[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(stripped) && isASTIdentByte(stripped[i]) {
+			i++
+		}
+		tok := stripped[start:i]
+		// Skip member accesses (e.g. `obj.return`, `foo.try`).
+		prev := start - 1
+		for prev >= 0 && (stripped[prev] == ' ' || stripped[prev] == '\t') {
+			prev--
+		}
+		if prev >= 0 && stripped[prev] == '.' {
+			continue
+		}
+		next := i
+		for next < len(stripped) && (stripped[next] == ' ' || stripped[next] == '\t') {
+			next++
+		}
+		var nextCh byte
+		if next < len(stripped) {
+			nextCh = stripped[next]
+		}
+		switch tok {
+		case "if":
+			if nextCh == '(' {
+				out.Branches++
+			}
+		case "while", "for":
+			if nextCh == '(' {
+				out.Loops++
+			}
+		case "do":
+			if nextCh == '{' {
+				out.Loops++
+			}
+		case "try":
+			if nextCh == '{' {
+				out.TryBlocks++
+			}
+		case "return":
+			// Matches `return;`, `return x;`, `return(x);` (not `return = 1`).
+			if nextCh != '=' && nextCh != ':' {
+				out.Returns++
+			}
+		case "throw":
+			if nextCh != '=' && nextCh != ':' && nextCh != ';' {
+				out.Throws++
+			}
+		case "rethrow":
+			if nextCh == ';' {
+				out.Throws++
+			}
+		}
+	}
+
+	out.UnbalancedConstructs = max(braceImbalance, unterminated)
+	for lbl := range referenced {
+		if !declared[lbl] {
+			out.DanglingGotos = append(out.DanglingGotos, lbl)
+		}
+	}
+	for lbl := range declared {
+		if !referenced[lbl] {
+			out.UnreferencedLabels = append(out.UnreferencedLabels, lbl)
+		}
+	}
+	sort.Strings(out.DanglingGotos)
+	sort.Strings(out.UnreferencedLabels)
+	return out
+}
 
 // CFGVerification holds the result of comparing the pseudocode's
 // control flow structure against the binary's CFG.
@@ -13,12 +296,8 @@ import (
 // gen_snapshot, not available in AOT runtime — SDK-verified:
 // Compiler::CompileFunction calls FATAL in DART_PRECOMPILED_RUNTIME),
 // we verify that the emitted pseudocode's control flow matches the
-// binary's CFG structure. If the pseudocode has the same branches,
-// loops, and returns as the binary, it is structurally correct.
-//
-// This turns "looks right" into a measurement: a function with
-// MismatchedBranches > 0 has control flow that doesn't match the
-// binary, which means the pseudocode is structurally wrong.
+// binary's CFG structure and that the rendered Dart statement tree is
+// structurally sound (balanced constructs, zero dangling gotos).
 type CFGVerification struct {
 	TotalBlocks        int
 	TotalBranches      int
@@ -35,17 +314,22 @@ type CFGVerification struct {
 	// in the pseudocode. Below 100% means some blocks were omitted
 	// (budget exceeded, visit count limit, etc).
 	CoveragePct float64
+
+	// Rendered statement-tree AST metrics from VerifySourceAST.
+	ASTUnbalancedConstructs int
+	ASTBranches             int
+	ASTLoops                int
+	ASTReturns              int
+	ASTThrows               int
+	ASTSwitchCases          int
+	ASTTryBlocks            int
+	ASTDanglingGotos        []string
+	ASTUnreferencedLabels   []string
 }
 
 // VerifyCFG compares the pseudocode artifact's control flow structure
-// against the FuncIR's CFG. Returns a verification report.
-//
-// The check is structural, not semantic: it verifies that every
-// branch in the binary has a corresponding if/else in the pseudocode,
-// every return has a corresponding return, and every loop header
-// has a corresponding while loop. It does NOT verify that the
-// condition expressions are correct (that would require semantic
-// equivalence, which is the full recompile-and-diff problem).
+// against the FuncIR's CFG and parses the rendered source into a statement
+// tree to catch unbalanced constructs and dangling gotos.
 func VerifyCFG(fir *FuncIR, artifact Artifact) CFGVerification {
 	if artifact.VerifiedIR != nil {
 		fir = artifact.VerifiedIR
@@ -71,24 +355,20 @@ func VerifyCFG(fir *FuncIR, artifact Artifact) CFGVerification {
 	}
 	v.TotalLoops = len(identifyLoopHeaders(fir, dominators(fir)))
 
-	// Count pseudocode return structures by scanning emitted lines. Branch
-	// correctness is verified from the emitter's recorded source->target edges
-	// below; token counts cannot distinguish two unrelated CFGs with the same
-	// number of `if` statements.
 	src := artifact.Source
+	ast := VerifySourceAST(src)
+	v.ASTUnbalancedConstructs = ast.UnbalancedConstructs
+	v.ASTBranches = ast.Branches
+	v.ASTLoops = ast.Loops
+	v.ASTReturns = ast.Returns
+	v.ASTThrows = ast.Throws
+	v.ASTSwitchCases = ast.SwitchCases
+	v.ASTTryBlocks = ast.TryBlocks
+	v.ASTDanglingGotos = ast.DanglingGotos
+	v.ASTUnreferencedLabels = ast.UnreferencedLabels
+
+	pseudocodeReturns := ast.Returns
 	lines := strings.Split(src, "\n")
-
-	pseudocodeReturns := 0
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		// Count if/else as branches (exclude comments).
-		if !strings.HasPrefix(trimmed, "//") {
-			if strings.HasPrefix(trimmed, "return ") || trimmed == "return;" {
-				pseudocodeReturns++
-			}
-		}
-	}
 
 	// Calculate coverage based on actual blocks visited and emitted in pseudocode.
 	if v.TotalBlocks > 0 {
@@ -187,12 +467,14 @@ func VerifyCFG(fir *FuncIR, artifact Artifact) CFGVerification {
 
 // Summary renders a one-line verification summary.
 func (v CFGVerification) Summary() string {
-	return fmt.Sprintf("blocks=%d coverage=%.1f%% branches=%d/%d edges=%d/%d returns=%d/%d loops=%d",
+	return fmt.Sprintf("blocks=%d coverage=%.1f%% branches=%d/%d edges=%d/%d returns=%d/%d loops=%d ast_unbal=%d dangling_gotos=%d",
 		v.TotalBlocks, v.CoveragePct,
 		v.MatchedBranches, v.TotalBranches,
 		v.MatchedEdges, v.TotalEdges,
 		v.MatchedReturns, v.TotalReturns,
-		v.TotalLoops)
+		v.TotalLoops,
+		v.ASTUnbalancedConstructs,
+		len(v.ASTDanglingGotos))
 }
 
 func abs(x int) int {

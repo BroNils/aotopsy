@@ -819,17 +819,21 @@ func VerifyArtifactsG16(sampled []sampledArtifact, sym decompiler.SymbolLookup, 
 	for i, s := range sampled {
 		if s.FIR != nil {
 			v := decompiler.VerifyCFG(s.FIR, s.Art)
-			if v.MismatchedEdges > 0 || (len(s.FIR.Blocks) > 0 && v.CoveragePct == 0) {
+			if v.MismatchedEdges > 0 || (len(s.FIR.Blocks) > 0 && v.CoveragePct == 0) ||
+				v.ASTUnbalancedConstructs > 0 || len(v.ASTDanglingGotos) > 0 {
 				g.Failed++
 				if len(g.Evidence) < 10 {
-					g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: CFG verification failed (%s)", s.Name, s.VA, v.Summary()))
+					g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: CFG/AST verification failed (%s)", s.Name, s.VA, v.Summary()))
 				}
 			}
-		}
-		if strings.Count(s.Art.Source, "{") != strings.Count(s.Art.Source, "}") {
-			g.Failed++
-			if len(g.Evidence) < 10 {
-				g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: unbalanced braces", s.Name, s.VA))
+		} else {
+			ast := decompiler.VerifySourceAST(s.Art.Source)
+			if ast.UnbalancedConstructs > 0 || len(ast.DanglingGotos) > 0 {
+				g.Failed++
+				if len(g.Evidence) < 10 {
+					g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: AST verification failed (unbalanced=%d dangling_gotos=%v)",
+						s.Name, s.VA, ast.UnbalancedConstructs, ast.DanglingGotos))
+				}
 			}
 		}
 		// Byte-identical determinism check on first 10 sampled functions.
