@@ -83,11 +83,11 @@ when its exact instrumented callsite emitted a dispatch event.
 
 ## What It Hooks
 
-**Function entry/exit**: logs argument registers (only the real declared arity when confidently resolved, not the full register set) and return value.
+**Function entry/exit**: attaches at each function's exact `EntryVA`, verifies the leading prologue guard bytes before calling `Interceptor.attach()` (refusing to hook mismatched builds), uses `Process.attachModuleObserver` when supported by Frida, and logs argument registers (only the real declared arity when confidently resolved) and return values decoded via an SDK-verified live Dart value decoder (`decodeDartVal` — compressed/uncompressed signed Smis, `null`/`true`/`false` via `x22` or `THR.object_null`, Latin-1 `OneByteString`, `Mint`, and `Double`, falling back honestly to `Obj(cid=N)@0x...` or raw hex).
 
 ```
-[aotopsy] -> MyClass.myMethod @ 0x7f8a2bb4c4 args={"x1":"0x..."}
-[aotopsy] <- MyClass.myMethod retval=0x...
+[aotopsy] -> MyClass.myMethod @ 0x7f8a2bb4c4 args={"x1":"\"Bearer ...\"","x2":"Smi(42)"}
+[aotopsy] <- MyClass.myMethod retval=true
 ```
 
 **Indirect-call probes**: at every unresolved `dynamicCall(indirectTarget_xN, ...)` site, attaches directly at the instruction and reads the target register from live CPU context. Logs the real runtime target as a module-relative offset — paste it into `--func`/`--find` to identify what actually got called.

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Dart `3.14.0`–`3.14.4` SDK-verified support & release watcher (`tools/tagwatch`)**:
+  Modeled Dart 3.14 snapshot profiles, CID tables, and THR offsets with SDK drift gates, plus a standalone hash/tag watcher utility.
+- **Mach-O 64-bit, unified container opener (`internal/binfmt`, `internal/machox`), and `flutter_assets`**:
+  Added hardened 64-bit Mach-O / fat-slice loading for iOS/macOS `App.framework/App` and unified `OpenInput` across `.apk`, `.aab`, `.ipa`, `.xapk`, directories, and bare ELF/Mach-O inputs with bounded zip extraction and `flutter_assets` metadata decoding.
+- **Android ARM32 (`armeabi-v7a`) Tier 0–2 support**:
+  Added ELF32 parsing, 32-bit snapshot/cluster/ROData deserialization, `internal/sdk/arm32.go`, and pure-Go A32 disassembly/CFG/call-edges/strxref/funcdiff; decompilation returns an honest unsupported error (`ErrARM32DecompileUnsupported`).
+- **Agent-First query CLI, pure-syscall `AF_UNIX` daemon, `--dart` mode, and `SKILL.md`**:
+  Added `classes`, `functions`, `strings`, `constants`, `xrefs`, `diff`, `symbols`, `behavior`, `serve` (warm-cache Unix-socket daemon with zero `net`/`cgo` imports), strict `--dart` formatting on `inspect`, deterministic JSON (`-j`) + exit-code contracts (`0/1/2/3/130`), and `skills/aotopsy/SKILL.md`.
+- **Runtime self-verification (`aotopsy verify`, `internal/verify`) & rendered-AST `VerifySourceAST`**:
+  Added `aotopsy verify <input> [--strict] [--max-decompile N] [-j]` enforcing gates `G3..G17` (including byte-exact ARM64/x86_64 `ImplicitGetter`/`ImplicitSetter` machine-code cross-checks across Dart 2.12–3.13 and rendered-AST syntax/CFG validation via `decompiler.VerifySourceAST`).
+- **Opt-in Unicorn 2.x differential CPU semantic oracle (`tools/semoracle`, `//go:build semoracle`)**:
+  Added an isolated differential execution harness comparing Unicorn ARM64/x86_64 execution against AOTopsy's decompiled pseudocode evaluator while keeping the `aotopsy` binary 100% pure Go (`CGO_ENABLED=0`).
+- **Obfuscation-resilient signature DB (`aotopsy signatures`) & 6-stage `aotopsy diff --stages --body`**:
+  Added portable address-independent signature extraction/matching (`exact_bytes`, `semantic_norm`, `string_anchors`, symmetric `callgraph_propagation`) and single-load 6-stage cross-version diffing with bounded unified Dart decompile diffs.
+- **Frida live Dart value decoder & prologue guard bytes (`internal/frida`)**:
+  Added SDK-verified `BuildDartLayout` + `decodeDartVal` (32-bit/64-bit signed Smi, compressed heap-base reconstruction, `null`/`true`/`false`, Latin-1 `OneByteString`, `Mint`, `Double`), prologue guard-byte verification, and TDZ-safe `Process.attachModuleObserver`.
+- **Decompiler & snapshot enhancements**:
+  Added 4-form ARM64 `AddImmediate` + O(N) `DispatchSelectorTable` selector-offset naming, allocation stub routing, bounded `TypedData` + `ExtractConstants`, and post-idiom controlled CFG short-tail duplication (`taildup.go`).
+
+### Fixed
+- **SDK-verified soundness fixes (`P1A`) & hot-path decompiler speedup**:
+  Fixed SDK-verified lifting/layout/provenance edge cases (`B1..B9`) and reduced decompiler hot-path allocations.
+- **Frida `inspect --gen-frida` entry targeting**:
+  Hook exact `EntryVA` with prologue guard bytes and container-aware default module names (`libapp.so` / `App`).
+
 ## [2.0.0] - 2026-12-17
 
 Major architectural release transforming AOTopsy into a full-system **Inverse

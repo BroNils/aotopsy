@@ -107,13 +107,15 @@ Central name-resolution, pool lookup, and stub symbolization surface:
   - `BuildTTSCallTargets` & `TtsCallTarget`: Resolves indirect type-testing stub call sites via object pool indexes.
 - **`codeowner.go`**: Resolves code ownership and constructor name prefixing (`"new "`).
 
-### `internal/elfx`
+### `internal/elfx`, `internal/machox`, and `internal/binfmt`
 
-Thin wrapper around `debug/elf`. Validates 64-bit ELF, accepts `EM_AARCH64` and `EM_X86_64`. Extracts snapshot regions by looking up well-known symbols (`_kDartIsolateSnapshotData`, `_kDartVmSnapshotData`, `_kDartIsolateSnapshotInstructions`, `_kDartVmSnapshotInstructions`).
+- **`internal/elfx`**: Thin wrapper around `debug/elf`. Validates ELF64 (`EM_AARCH64`, `EM_X86_64`) and ELF32 (`EM_ARM` / `armeabi-v7a`). Extracts snapshot regions (`_kDartIsolateSnapshotData`, `_kDartVmSnapshotData`, `_kDartIsolateSnapshotInstructions`, `_kDartVmSnapshotInstructions`, plus Dart 3.13+ unified symbols).
+- **`internal/machox`**: Hardened 64-bit Mach-O & universal fat binary loader for iOS/macOS `App.framework/App` slices with bounded header/load-command validation.
+- **`internal/binfmt`**: Unified `OpenInput` abstraction accepting bare ELF/Mach-O binaries and containers (`.apk`, `.aab`, `.ipa`, `.xapk`, or extracted directories) with bounded zip extraction, architecture selection, and `flutter_assets` metadata inspection.
 
 ### `internal/snapshot`
 
-Parses snapshot headers (magic `0xf5f5dcdc`, 32-byte version hash, features string) and selects a `VersionProfile` — a struct of per-Dart-version format flags declaring how each object type is encoded. `DetectVersion` returns a copy to prevent concurrent data races.
+Parses snapshot headers (magic `0xf5f5dcdc`, 32-byte version hash, features string) and selects a `VersionProfile` covering **Dart 2.10 through 3.14** (`3.14.0`–`3.14.4` SDK-verified) — a struct of per-Dart-version format flags declaring how each object type is encoded. `DetectVersion` returns a copy to prevent concurrent data races.
 
 ### `internal/dartfmt`
 
@@ -121,16 +123,16 @@ Dart's variable-length integer wire encodings (`ReadUnsigned`, `ReadRefId`, etc.
 
 ### `internal/cluster`
 
-Core two-phase snapshot deserializer:
+Core two-phase snapshot deserializer (both 64-bit and 32-bit ARM32 snapshots):
 1. **Alloc** (`ScanClusters`): Walks clusters in CID order, assigns sequential ref IDs.
-2. **Fill** (`ReadFill`): Walks clusters again, reading field values, strings, and scalars via `fillspec.go` and `fill_scalar_handlers.go`.
+2. **Fill** (`ReadFill`): Walks clusters again, reading field values, strings, scalars, and bounded `TypedData` byte payloads (`ExtractConstants`) via `fillspec.go` and `fill_scalar_handlers.go`.
 
-Includes `dispatchtable.go` for parsing the snapshot's instance dispatch table (classifying entries into `DispatchCode`, `DispatchStub`, `DispatchNull`).
+Includes `dispatchtable.go` for parsing the snapshot's instance dispatch table (classifying entries into `DispatchCode`, `DispatchStub`, `DispatchNull`) and O(N) `DispatchSelectorTable` selector-offset naming.
 
 ### `internal/disasm`
 
-ARM64 & x86_64 disassembly, CFG construction, and call-edge extraction:
-- **Register provenance**: CFG-wide forward dataflow tracking pool loads (`PP`), thread fields (`THR`), dispatch tables (`DT`), and code entry-point offsets (`IsCodeEntryPointDisp`).
+ARM64, x86_64, and pure-Go ARM32 (A32) disassembly, CFG construction, and call-edge extraction:
+- **Register provenance**: CFG-wide forward dataflow tracking pool loads (`PP`), thread fields (`THR`), dispatch tables (`DT`), 4-form ARM64 `AddImmediate` dispatch-offset reconstruction, and code entry-point offsets (`IsCodeEntryPointDisp`).
 - **Arity reconstruction**: Contiguous 12-instruction backward scan (`inferCallArgRegMaskLocal`) estimating parameter counts from argument register setups.
 
 ### `internal/typetrack`
@@ -141,21 +143,31 @@ Whole-program type inference and receiver recovery:
 
 ### `internal/decompiler`
 
-Inverse Dart AOT compiler / native pseudocode decompiler (ARM64 + x86_64, Dart `2.10`–`3.13`, compressed & uncompressed pointers, obfuscated & non-obfuscated):
+Inverse Dart AOT compiler / native pseudocode decompiler (ARM64 + x86_64, Dart `2.10`–`3.14`, compressed & uncompressed pointers, obfuscated & non-obfuscated; ARM32 returns honest `ErrARM32DecompileUnsupported`):
 
 1. **Typed SSA Expression IR (`internal/decompiler/ir/`)**: Machine registers and expressions are represented as immutable typed AST nodes (`Const`, `Var`, `Field`, `Index`, `Unary`, `Binary`, `Ternary`, `Call`, `TypeOp`, `ClassID`, `Alloc`, `RecordField`, `BitField`, `Deref`, `Raw`) carrying a `ValType` provenance/type lattice (`Repr`, `VMKind`, `ClassID`, `PoolIndex`, `TTSTypeName`, `CodeTarget`, `IsCodeEntry`, `IsClosureEntry`, `NonNull`, `IsBool`, `IsClassID`) plus structured branch comparison state (`CmpState` / `CmpKind`). Algebraic simplification, Smi/Int64/Double folding, compressed-pointer unmasking, and precedence-aware Dart rendering operate directly on the typed AST rather than regex-rewriting strings.
 2. **IR Lift & Inverse-Compiler Semantics (`lift.go`, `liftarm64.go`, `liftx86.go`, `lift_float.go`, `ssa.go`, `async_suspend.go`, `pool_operand.go`)**:
    - Unified ARM64/x86_64 lifting including FP/SIMD (`fminnm`/`fmaxnm`, `Float32x4`/`Float64x2`/`Int32x4`), `CmpAddOverflow` / `CmpZFSF` flag comparisons, and `OptimizedIdenticalWithNumberCheck`.
-   - Indirect call resolution: `ObjectPool` Code targets (`ObjectPool::SnapshotBehavior`), `AssertAssignableInstr` / `TypeTestingStub` (`x as T` with `dst_name`), `ClosureCallInstr` (`.call`), Thread-cached stubs (`suspend_state_*_entry_point`, `*_stub`), and `FfiCallInstr` (`THR.exit_through_ffi`).
+   - Indirect call resolution: `ObjectPool` Code targets (`ObjectPool::SnapshotBehavior`), `AssertAssignableInstr` / `TypeTestingStub` (`x as T` with `dst_name`), `ClosureCallInstr` (`.call`), allocation stub routing, Thread-cached stubs (`suspend_state_*_entry_point`, `*_stub`), and `FfiCallInstr` (`THR.exit_through_ffi`).
    - Core VM object layouts (`internal/sdk/corelayouts.go`, SDK drift-gated across all supported releases): CID-driven, obfuscate-safe field resolution for `Untagged*` VM/core objects (`_GrowableList`, `_OneByteString`, `_TwoByteString`, `_Closure`, `_Record`, `_SuspendState`, `_TypedDataView`, etc.) plus `TypeTestABI` and `ArgsDescReg` provenance.
    - Async/generator `SuspendState` recovery: x64 5-byte `SuspendInstr` resume-PC epilogues (`SuspendStubABI::kResumePcDistance == 5`) are rewired back into fallthrough CFG edges (`wireX64SuspendResumeEdges`), and `DartReturnInstr` tail-jumps to `ReturnAsync*` stubs are folded into `return`.
    - Register calling convention recovery (`DartCallingConvention::SimpleAllocator`): live-in parameter recovery and gap-aware call argument reconstruction, paired with `Precompiler::DropFunctions` honesty (never inventing dropped signatures).
-3. **Post-Dominator & Natural-Loop CFG Structurer (`postdom.go`, `loops.go`, `structurer.go`, `emit.go`)**:
-   - Cooper–Harvey–Kennedy dominator/post-dominator trees and natural-loop detection replace bounded recursive-descent duplication (`maxVisitCount`).
+3. **Post-Dominator & Natural-Loop CFG Structurer (`postdom.go`, `loops.go`, `structurer.go`, `taildup.go`, `emit.go`, `cfg_verify.go`)**:
+   - Cooper–Harvey–Kennedy dominator/post-dominator trees and natural-loop detection replace bounded recursive-descent duplication (`maxVisitCount`), paired with post-idiom controlled short-tail duplication (`taildup.go`) and rendered-AST verification (`VerifySourceAST`).
    - Structured region emission handles `if`/`else`/`else if`, short-circuit `&&`/`||`, ternary `?:`, `while`/`do-while`/labeled multi-exit loops with `break`/`continue`, `switch` (jump-table and comparison chains), and `try`/`catch`/`on T`/`finally` bounded by `ExceptionHandlerTable` and `PcDescriptors`.
    - Every emission entry point enforces recursion depth, step, and region-ownership guards. Blocks unreachable from structured control flow are preserved after the function body (`emitOrphanBlocks`) rather than silently dropped.
 4. **Statement-Tree Compaction (`internal/decompiler/stmt/`)**: Scope-aware copy propagation, CSE, single-use temp inlining, `for-in` / `await` / `await for` idioms, closure arrow inlining, null-aware (`?.`, `??`), cascades (`..`), collection literals, and string interpolation.
-5. **Parallel Whole-Project Synthesizer & Unified Inspector (`project_synthesizer.go`, `internal/analysis/export_dart.go`, `internal/analysis/inspect.go`)**: Reconstructs modular `.dart` files mapped by library URIs with class inheritance (`extends`), field layouts (`+0xNN` offsets), recovered signatures, generic type parameters, async/generator modifiers, and `@va` annotations (`RunExportDart`, retaining only compact `MethodDecl` outputs per worker), alongside architecture-agnostic per-function inspection (`InspectRange` for `aotopsy inspect`). `AnalysisContext.EnsureDecompileMaps()` (`sync.Once`) and mutex-guarded `arm64.DecodeInst` enable deterministic, race-free parallel worker execution (`--workers N`).
+5. **Parallel Whole-Project Synthesizer & Unified Inspector (`project_synthesizer.go`, `internal/analysis/export_dart.go`, `internal/analysis/inspect.go`)**: Reconstructs modular `.dart` files mapped by library URIs with class inheritance (`extends`), field layouts (`+0xNN` offsets), recovered signatures, generic type parameters, async/generator modifiers, and `@va` annotations (`RunExportDart`, retaining only compact `MethodDecl` outputs per worker), alongside architecture-agnostic per-function inspection (`InspectRange` for `aotopsy inspect` incl. `--dart`). `AnalysisContext.EnsureDecompileMaps()` (`sync.Once`) and mutex-guarded `arm64.DecodeInst` enable deterministic, race-free parallel worker execution (`--workers N`).
+
+### `internal/query` & `internal/verify`
+
+- **`internal/query`**: Agent-First structured query services (`classes`, `functions`, `strings`, `constants`, `xrefs`, `symbols`, `behavior`) plus a pure-syscall `AF_UNIX` warm-cache daemon (`serve`) keeping `cmd/aotopsy` free of `net` and `cgo`.
+- **`internal/verify`**: Runtime self-verification gates `G3..G17` (`aotopsy verify`) covering snapshot/pool/symbol/CFG consistency, rendered-AST verification (`VerifySourceAST`), and byte-exact ARM64/x86_64 `ImplicitGetter`/`ImplicitSetter` machine-code cross-checks.
+
+### `internal/funcdiff`
+
+- **Signature DB (`signatures.go`)**: Portable address-independent function signature extraction and 4-stage obfuscation recovery (`exact_bytes`, `semantic_norm`, `string_anchors`, symmetric `callgraph_propagation`), including discarded-code functions and `EntryAliases`.
+- **6-Stage Staged Diff (`stages.go`)**: Single-load cross-version diffing (`exact_descriptor`, `exact_bytes`, `semantic_norm`, `string_anchors`, `callgraph_propagation`, same-ISA `cfg_shape`) with bounded `--body` unified Dart pseudocode diffs.
 
 ### `internal/output`
 
@@ -166,7 +178,7 @@ Output artifact writers:
 ### `internal/frida`
 
 Ready-to-run Frida script generator (`generator.go`, `export.go`, `import.go`):
-- Emits `Interceptor.attach()` hooks dumping declared argument registers and return values.
+- Emits `Interceptor.attach()` hooks with prologue guard-byte verification, `Process.attachModuleObserver`, and an SDK-verified live Dart value decoder (`BuildDartLayout` + `decodeDartVal` for compressed/uncompressed Smis, `null`/`true`/`false`, `OneByteString`, `Mint`, and `Double`).
 - Injects instruction-level probes at unresolved indirect call sites (`dynamicCall`) to log runtime target addresses.
 
 ### `internal/signal`
@@ -181,9 +193,15 @@ Generic JSONL stream readers (`ReadJSONL[T]`) and writers (`WriteJSONLFile`), ex
 
 ANSI color constants and logging helpers (`MakeLogf`, `MakeStagef`) for CLI stage output, extracted from the pipeline package.
 
+### `tools/`
+
+- `tools/extract_thr.go`: SDK THR & ObjectStore table extractor and drift checker.
+- `tools/tagwatch/`: Dart SDK snapshot-hash release watcher.
+- `tools/semoracle/`: Opt-in Unicorn 2.x differential CPU semantic oracle (`//go:build semoracle`), kept isolated from the pure-Go `aotopsy` binary.
+
 ### `cmd/aotopsy`
 
-Thin CLI entry point (~30–60 lines per handler). Dispatches primary user commands and `_debug` diagnostic subcommands directly to `internal/analysis`.
+Thin pure-Go CLI entry point (zero `net` / zero `cgo`, enforced by `TestCommandDoesNotLinkNetOrCgo`). Dispatches primary user commands, Agent-First query commands, `verify`, `signatures`, `serve`, and `_debug` diagnostic subcommands to `internal/`.
 
 ---
 

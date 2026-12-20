@@ -33,7 +33,7 @@ It is not intended for, and the maintainers do not support: analyzing software y
 | Pseudocode | Architecture-neutral decompiled output from ARM64 or x86_64 machine code |
 | Dart Source Export | Whole-project modular `.dart` files reconstructed with classes, fields, and methods |
 
-Supports **ARM64** and **x86_64**. Covers **Dart 2.10 through 3.13** (3.13.2 is the current stable frontier) — every modeled version parses cleanly on both architectures, see [COVERAGE.md](COVERAGE.md) (95 sample builds, 0 failures).
+Supports **ARM64**, **x86_64** (full Tier-3 native decompilation), and **Android ARM32 (`armeabi-v7a`)** (Tier 0–2 ELF32, 32-bit snapshot/cluster, A32 disassembly/CFG/call-edges/strxref/funcdiff, with honest refusal on ARM32 decompilation). Reads **ELF** (`.so`), **Mach-O 64** (iOS/macOS `App.framework/App` incl. fat universal slices), and **containers** (`.apk`, `.aab`, `.ipa`, `.xapk`, or extracted directories, including `flutter_assets` metadata). Covers **Dart 2.10 through 3.14** (`3.14.0`–`3.14.4` SDK-verified) — every modeled version parses cleanly, see [COVERAGE.md](COVERAGE.md).
 
 ## Accuracy & Honesty
 
@@ -194,6 +194,41 @@ aotopsy _debug decompile-native --lib libapp.so --all --filter MyClass   # bulk,
 
 Warning: `--all` without a small `--max` can require ~64GB RAM on a real app. Prefer `inspect` or `--from-main`.
 
+### Agent-First Query & Persistent Daemon
+
+Direct single-shot query commands with deterministic JSON (`-j`/`--json`) and exit-code contracts (`0` OK, `1` error, `2` usage, `3` not found, `130` interrupted). All commands accept bare ELF/Mach-O binaries or containers (`.apk`, `.aab`, `.ipa`, `.xapk`, directory):
+
+```bash
+aotopsy classes app.apk --filter Auth -j               # classes, superclasses, fields, offsets
+aotopsy functions app.apk --filter verifyToken -j      # functions, VAs, sizes, owners
+aotopsy strings app.apk --filter "https://" --xref -j  # pool strings + referencing functions
+aotopsy constants app.apk --filter aes -j              # typed constants (TypedData, Mint, Double, List/Map)
+aotopsy xrefs app.apk 0x1a92728 -j                     # callers, callees, and string references
+aotopsy symbols app.apk -j                             # full symbol table (incl. SymbolAliases)
+aotopsy behavior app.apk -j                            # security/behavioral signals & findings
+aotopsy inspect app.apk --func 0x1a92728 --dart        # strict compilable-style Dart output
+aotopsy serve app.apk                                  # pure-syscall AF_UNIX warm-cache daemon
+```
+
+AI coding agents can load the bundled skill at [`skills/aotopsy/SKILL.md`](skills/aotopsy/SKILL.md).
+
+### Runtime Self-Verification & Differential Semantic Oracle
+
+```bash
+aotopsy verify libapp.so --strict -j                   # gates G3..G17 (metadata, CFG, rendered AST,
+                                                       #   and byte-exact ARM64/x64 ImplicitGetter/Setter checks)
+```
+
+For machine-code-vs-pseudocode equivalence testing, an opt-in Unicorn 2.x differential CPU semantic oracle lives under [`tools/semoracle/`](tools/semoracle/README.md) (`go test -tags semoracle ./tools/semoracle/...`). The `aotopsy` binary itself remains 100% pure Go with zero CGo dependencies (`CGO_ENABLED=0`).
+
+### Signatures & 6-Stage Obfuscation-Resilient Diff
+
+```bash
+aotopsy signatures extract unstripped.so --out sigs.json            # portable address-independent DB
+aotopsy signatures match obfuscated.so --db sigs.json -j            # 4-stage recovery (exact, norm, strings, CG)
+aotopsy diff old.so new.so --stages --body --body-limit 20          # 6-stage matching + unified Dart diffs
+```
+
 ### Ghidra / IDA (ARM64 only)
 
 ```bash
@@ -201,7 +236,7 @@ aotopsy ghidra libapp.so        # headless Ghidra with metadata injection (suppo
 aotopsy ida libapp.so           # headless IDA via idalib (supports --scripts <dir>)
 ```
 
-Both reject x86_64 input. Use `inspect` / `export-dart` for x86_64 pseudocode and disassembly.
+Both reject x86_64 and ARM32 input. Use `inspect` / `export-dart` for x86_64 pseudocode and disassembly.
 
 ### Frida script generation
 
@@ -211,7 +246,7 @@ aotopsy frida-export --lib libapp.so --gen-script --module-name libapp.so
 frida -U -f com.example.app -l hooks.js
 ```
 
-See `FRIDA.md` for the full guide.
+Generated scripts verify prologue guard bytes before attaching, use `Process.attachModuleObserver` when available, and include an SDK-verified live Dart value decoder (`decodeDartVal` for compressed/uncompressed Smis, `null`/`true`/`false`, `OneByteString`, `Mint`, and `Double`). See `FRIDA.md` for the full guide.
 
 ### Cross-referencing and tracing
 
@@ -263,28 +298,33 @@ internal/
   arch/arm64/         Centralized ARM64 bitmask instruction decoders
   arch/x86/           Centralized x86_64 decode primitives and register helpers
   naming/             Central pool lookups, name resolution, and stub builders
-  elfx/               ELF validation and symbol extraction
-  snapshot/           Snapshot region extraction, version profiles
+  elfx/               ELF64 + ELF32 (ARM32) validation and symbol extraction
+  machox/             Hardened Mach-O 64-bit / universal slice loader (iOS/macOS)
+  binfmt/             Unified container & binary opener (APK/AAB/IPA/XAPK/Dir/ELF/Mach-O + flutter_assets)
+  snapshot/           Snapshot region extraction, version profiles (Dart 2.10–3.14)
   dartfmt/            Dart VM variable-length integer encoding
-  cluster/            Two-phase snapshot deserialization (alloc + fill)
-  disasm/             ARM64 + x86_64 decode, CFG, call-edge provenance
+  cluster/            Two-phase snapshot deserialization (alloc + fill) + TypedData constants
+  disasm/             ARM64 + x86_64 + ARM32 (A32) decode, CFG, call-edge provenance
   callgraph/          Call graph construction and DOT rendering
   signal/             Behavioral string and malware signal classification
   render/             HTML/DOT/SVG visualization
   output/             JSONL and SARIF 2.1.0 serialization
-  decompiler/         Dart-AOT pseudocode decompiler (both architectures)
+  decompiler/         Dart-AOT pseudocode decompiler (ARM64 + x86_64) & rendered-AST CFG verifier
   typetrack/          Whole-program type inference and receiver recovery
   fingerprint/        ELF/snapshot identity and bounded version evidence
-  funcdiff/           Function identity + instruction-byte diffing between builds
+  funcdiff/           Signature DB, 6-stage obfuscation-resilient diffing, and unified Dart body diffs
+  query/              Agent-First query services and pure-syscall AF_UNIX warm-cache daemon
+  verify/             Runtime self-verification gates (G3..G17) incl. ImplicitGetter/Setter cross-checks
   symbolmap/          Stripped-vs-unstripped symbol resolution
   ffitrace/           Static dart:ffi call-site tracing
   strxref/            String-to-function cross-referencing
   strutil/            Dart syntax sanitization and metadata serialization
   jsonutil/           Generic JSONL stream readers and writers
   evidence/           Unified evidence model with confidence and provenance
-  frida/              Frida runtime hook and probe generation
+  frida/              Frida runtime hooks, live Dart value decoder, guard bytes, and indirect probes
   cli/                ANSI color helpers for CLI output
-tools/                Standalone utilities (THR table extractor and validator)
+skills/aotopsy/       Agent skill definition for autonomous RE workflows
+tools/                Standalone utilities (extract_thr, tagwatch, opt-in Unicorn semoracle)
 ghidra_scripts/       Ghidra integration (Python)
 ida_scripts/          IDA integration (Python)
 ```
@@ -351,10 +391,11 @@ fabricating over them.
 
 **Engineering scope:**
 - **AOT only.** No JIT support.
-- **Ghidra/IDA decompilation is ARM64-only.** x86_64 is rejected with a clear error — use `decompile-native` instead (the only static x86_64 Flutter decompiler).
+- **ARM32 (`armeabi-v7a`) is Tier 0–2.** ELF32, 32-bit snapshot/cluster, A32 disassembly, CFG, call edges, strings, signatures, and staged diff work cleanly; native pseudocode decompilation returns an honest unsupported error (`ErrARM32DecompileUnsupported`).
+- **Ghidra/IDA decompilation is ARM64-only.** x86_64 and ARM32 are rejected with a clear error — use `inspect` / `export-dart` for x86_64 pseudocode.
 - **`--all` decompilation can crash the host.** A real full-size app needs ~64GB RAM for unbounded `--all`. Use targeted modes (`--find`, `--func`, `--from-main`) or cap with `--max`.
 - **Virtual dispatch is invisible to `--from-main` reachability.** Widget lifecycle callbacks go through Flutter's framework dispatch, not direct call instructions. A class-touch heuristic recovers some, but it's an over-approximation. Use Frida for the rest.
-- **Every Dart version change must be modeled.** There is no VM to handle format changes automatically. The snapshot carries a git-derived hash, not a version number, so support is structure-based. Currently modeled: Dart 2.10 → 3.13.
+- **Every Dart version change must be modeled.** There is no VM to handle format changes automatically. The snapshot carries a git-derived hash, not a version number, so support is structure-based. Currently modeled: Dart 2.10 → 3.14.
 - **Ground-truth twins are not redistributable** (real production builds), so the
   name-recovery differential runs locally, not in public CI.
 
