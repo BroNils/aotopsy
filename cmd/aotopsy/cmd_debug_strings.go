@@ -14,9 +14,9 @@ import (
 	"aotopsy/internal/strxref"
 )
 
-// cmdStrings implements "aotopsy _debug strings" for searching and xref'ing strings in snapshots.
+// cmdStrings implements "aotopsy _debug raw-strings" for searching and xref'ing strings in snapshots.
 func cmdStrings(args []string) error {
-	fs := flag.NewFlagSet("strings", flag.ContinueOnError)
+	fs := flag.NewFlagSet("raw-strings", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so")
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
 	which := fs.String("which", "both", "which snapshot: vm, isolate, or both")
