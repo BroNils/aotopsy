@@ -47,6 +47,7 @@ type SnapshotContext struct {
 	CodeVA  uint64
 	CodeOff uint64
 
+	Arch    binfmt.Arch
 	IsARM64 bool
 }
 
@@ -265,6 +266,7 @@ func LoadSnapshot(libPath string, opts dartfmt.Options) (*SnapshotContext, error
 		Code:        code,
 		CodeVA:      codeVA,
 		CodeOff:     codeOff,
+		Arch:        ef.Arch(),
 		IsARM64:     isARM64,
 	}, nil
 }

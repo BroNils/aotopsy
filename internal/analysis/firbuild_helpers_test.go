@@ -92,7 +92,7 @@ func TestBuildClassLayoutsExcludesCompressedObjectHeader(t *testing.T) {
 	}}}
 	pl := &naming.PoolLookups{RefToStr: map[int]string{11: "Widget"}}
 
-	layouts := BuildClassLayouts(result, pl, true)
+	layouts := BuildClassLayouts(result, pl, true, false)
 	if len(layouts) != 1 {
 		t.Fatalf("layouts = %d, want 1", len(layouts))
 	}
@@ -101,6 +101,16 @@ func TestBuildClassLayoutsExcludesCompressedObjectHeader(t *testing.T) {
 	}
 	if layouts[0].Fields[0].ByteOffset != 8 || layouts[0].Fields[1].ByteOffset != 12 {
 		t.Fatalf("compressed field offsets = %d,%d, want 8,12", layouts[0].Fields[0].ByteOffset, layouts[0].Fields[1].ByteOffset)
+	}
+
+	// ARM32 uses 4-byte words with a 1-word header (tags only), so word 1 (+0x4)
+	// is the first real instance field and must NOT be dropped.
+	arm32Layouts := BuildClassLayouts(result, pl, false, true)
+	if len(arm32Layouts) != 1 || len(arm32Layouts[0].Fields) != 3 {
+		t.Fatalf("arm32 fields = %+v, want 3 fields at offsets 4, 8, 12", arm32Layouts[0].Fields)
+	}
+	if arm32Layouts[0].Fields[0].ByteOffset != 4 || arm32Layouts[0].Fields[1].ByteOffset != 8 || arm32Layouts[0].Fields[2].ByteOffset != 12 {
+		t.Fatalf("arm32 field offsets = %+v, want 4, 8, 12", arm32Layouts[0].Fields)
 	}
 }
 
@@ -125,7 +135,7 @@ func TestNamingConsumersUseGuardedVMBaseStrings(t *testing.T) {
 		},
 	}
 
-	layouts := BuildClassLayouts(result, pl, true)
+	layouts := BuildClassLayouts(result, pl, true, false)
 	if len(layouts) != 1 || layouts[0].ClassName != "Widget" {
 		t.Fatalf("class layouts from VM-base names = %+v, want only Widget", layouts)
 	}
@@ -185,7 +195,7 @@ func TestPatchClassOwnedFieldFeedsLayoutsAndTypeChains(t *testing.T) {
 		},
 	}
 
-	layouts := BuildClassLayouts(result, pl, true)
+	layouts := BuildClassLayouts(result, pl, true, false)
 	if len(layouts) != 1 || len(layouts[0].Fields) != 2 {
 		t.Fatalf("layouts = %#v, want one 2-slot class", layouts)
 	}

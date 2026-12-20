@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -19,6 +20,13 @@ import (
 	"aotopsy/internal/typetrack"
 	"aotopsy/internal/vmtables"
 )
+
+// ErrARM32DecompileUnsupported is returned honestly when Tier-3 pseudocode
+// decompilation or Dart source export is requested on an ARM32 (armeabi-v7a)
+// binary. Tier 0-2 (ELF32, snapshot/clusters, symbols, A32 disassembly, CFG,
+// call edges, string refs, signals) are fully supported without fabricated
+// pseudocode.
+var ErrARM32DecompileUnsupported = errors.New("ARM32 (armeabi-v7a) Tier-3 pseudocode decompilation is not supported; use disassembly, CFG, call edges, string refs, and snapshot inspection")
 
 // Context bundles everything a per-function tool (FFI-target tracing,
 // CPU emulation, or any other future single-function analysis) needs
@@ -82,6 +90,7 @@ type AnalysisContext struct {
 	// disagreement on every version. Sparse -- most addresses are absent.
 	SymbolNamesVMForm map[uint64]string
 
+	Arch        binfmt.Arch
 	IsARM64     bool
 	DartVersion string
 
@@ -291,7 +300,12 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 	if err != nil {
 		return nil, err
 	}
-	entryOffsets, entryAliases := buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.IsARM64)
+	var entryOffsets, entryAliases map[uint64]uint64
+	if sc.Arch != binfmt.ArchARM32 {
+		entryOffsets, entryAliases = buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.IsARM64)
+	} else {
+		entryOffsets, entryAliases = map[uint64]uint64{}, map[uint64]uint64{}
+	}
 
 	return &AnalysisContext{
 		Bin:               sc.Bin,
@@ -313,6 +327,7 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 		StubVAs:           syms.Stubs,
 		EntryOffsets:      entryOffsets,
 		EntryAliases:      entryAliases,
+		Arch:              sc.Arch,
 		IsARM64:           sc.IsARM64,
 		DartVersion:       sc.Info.Version.DartVersion,
 	}, nil
@@ -586,7 +601,7 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	pl := c.Pool
 	ct := c.Info.Version.CIDs
 	// Field names by (classID, byteOffset) for proven class receivers only.
-	layouts := BuildClassLayouts(result, pl, c.Info.Version.CompressedPointers)
+	layouts := BuildClassLayouts(result, pl, c.Info.Version.CompressedPointers, c.Arch == binfmt.ArchARM32)
 	perClass := map[int32]map[int32]string{}
 	c.Enrichment.ClassNameToID = BuildClassNameToID(layouts)
 	c.Enrichment.CallSiteAt = BuildCallSiteLookup(result, pl, c.Info.Version.DartVersion)
@@ -1137,6 +1152,9 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 }
 
 func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensureMaps bool) (*decompiler.FuncIR, error) {
+	if c.Arch == binfmt.ArchARM32 {
+		return nil, ErrARM32DecompileUnsupported
+	}
 	fs, ok := c.Slice(r)
 	if !ok {
 		return nil, fmt.Errorf("empty function range")

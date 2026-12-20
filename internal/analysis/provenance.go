@@ -118,18 +118,28 @@ func WriteProvenance(outDir, libPath string, source binfmt.Binary, dartVersion s
 			}
 		}
 	}
+	archName := "x64"
+	switch source.Arch() {
+	case binfmt.ArchARM64:
+		archName = "arm64"
+	case binfmt.ArchARM32:
+		archName = "arm32"
+	case binfmt.ArchX86_64:
+		archName = "x64"
+	default:
+		if isARM64 {
+			archName = "arm64"
+		}
+	}
 	p := Provenance{
 		Source:             absSource,
 		SourceName:         filepath.Base(libPath),
 		ELFBase:            baseVA,
 		Format:             source.Format().String(),
-		Arch:               "x64",
+		Arch:               archName,
 		DartVersion:        dartVersion,
 		CompressedPointers: compressedPtrs,
 		Build:              build,
-	}
-	if isARM64 {
-		p.Arch = "arm64"
 	}
 	p.Size = source.FileSize()
 	sha, err := source.SHA256()
@@ -156,7 +166,7 @@ func ReadProvenance(dir string) (p Provenance, ok bool, err error) {
 		return Provenance{}, false, err
 	}
 	if p.Source == "" || !filepath.IsAbs(p.Source) || p.SourceName == "" || p.Size <= 0 ||
-		(p.Arch != "arm64" && p.Arch != "x64") || p.DartVersion == "" || len(p.SHA256) != 64 {
+		(p.Arch != "arm64" && p.Arch != "x64" && p.Arch != "arm32") || p.DartVersion == "" || len(p.SHA256) != 64 {
 		return Provenance{}, false, fmt.Errorf("%s: incomplete provenance identity", ProvenanceFileName)
 	}
 	if _, err := hex.DecodeString(p.SHA256); err != nil {
@@ -175,7 +185,7 @@ func VerifyProvenanceBinary(dir, libPath string) (Provenance, error) {
 		return Provenance{}, fmt.Errorf("read provenance: %w", err)
 	}
 	if !ok || len(p.SHA256) != 64 || p.Size <= 0 || p.DartVersion == "" ||
-		(p.Arch != "arm64" && p.Arch != "x64") {
+		(p.Arch != "arm64" && p.Arch != "x64" && p.Arch != "arm32") {
 		return Provenance{}, fmt.Errorf("analysis directory lacks complete binary provenance")
 	}
 	ef, _, err := openSnapshotBinary(libPath)
@@ -184,8 +194,13 @@ func VerifyProvenanceBinary(dir, libPath string) (Provenance, error) {
 	}
 	defer func() { _ = ef.Close() }()
 	arch := "x64"
-	if ef.IsARM64() {
+	switch ef.Arch() {
+	case binfmt.ArchARM64:
 		arch = "arm64"
+	case binfmt.ArchARM32:
+		arch = "arm32"
+	case binfmt.ArchX86_64:
+		arch = "x64"
 	}
 	sha, err := ef.SHA256()
 	if err != nil {

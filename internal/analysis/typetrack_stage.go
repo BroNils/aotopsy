@@ -815,9 +815,10 @@ func writeFieldAccessorXref(
 	}
 
 	compressedPtrs := profile != nil && profile.CompressedPointers
+	is32Bit := profile != nil && profile.Is32Bit
 	// class ID → (layout byte offset → field name)
 	fieldNames := map[int]map[int32]string{}
-	for _, layout := range BuildClassLayouts(clResult, pl, compressedPtrs) {
+	for _, layout := range BuildClassLayouts(clResult, pl, compressedPtrs, is32Bit) {
 		m := make(map[int32]string, len(layout.Fields))
 		for _, f := range layout.Fields {
 			m[f.ByteOffset] = f.Name

@@ -67,7 +67,14 @@ func readFillInstance(s *dartfmt.Stream, cm *ClusterMeta, profile *snapshot.Vers
 	}
 	headerWords := 1
 	wordSize := 8
-	if compressedPointers {
+	if profile.Is32Bit {
+		// SDK @3.12.2 runtime/vm/object.h & datastream.h:161-168:
+		// On 32-bit targets (TARGET_ARCH_ARM), sizeof(UntaggedInstance) = 4
+		// (1 machine word) and kBitsPerWord / kBitsPerInt32 == 1, so
+		// ReadWordWith32BitReads performs a single ReadTagged32 per unboxed slot.
+		headerWords = 1
+		wordSize = 4
+	} else if compressedPointers {
 		headerWords = 2
 		wordSize = 4
 	}
@@ -96,46 +103,26 @@ func readFillInstance(s *dartfmt.Stream, cm *ClusterMeta, profile *snapshot.Vers
 		for j := 0; j < numFields; j++ {
 			fieldWordIdx := headerWords + j
 			isUnboxed := fieldWordIdx < 64 && (bitmap>>uint(fieldWordIdx))&1 != 0
-			// Two 32-bit reads per unboxed slot, always -- and NOT for the
-			// reason the TODO that used to sit here gave. It claimed the
-			// bitmap granularity is the machine word "not the compressed
-			// word", and warned this would "need revisiting if bitmap
-			// granularity became compressed-word-sized". Checked against
-			// the SDK at 3.9.2: it already IS compressed-word-sized, and
-			// nothing needs revisiting.
-			//
-			// app_snapshot.cc, InstanceSerializationCluster::WriteFill:
-			//
-			//	while (offset < next_field_offset) {
-			//	  if (unboxed_fields_bitmap.Get(offset / kCompressedWordSize)) {
-			//	    s->WriteWordWith32BitWrites(value);   // one slot
-			//	  } else { ... WriteElementRef(...); }
-			//	  offset += kCompressedWordSize;
-			//	}
-			//
-			// so the bitmap is indexed per COMPRESSED word and the loop
-			// steps by one. What fixes the read at two is datastream.h:
+			// Two 32-bit reads per unboxed slot on 64-bit, one 32-bit read on 32-bit.
+			// SDK @3.12.2 runtime/vm/datastream.h:161-168:
 			//
 			//	uword ReadWordWith32BitReads() {
 			//	  constexpr intptr_t kNumRead32PerWord =
-			//	      kBitsPerWord / kBitsPerInt32;      // 64/32 = 2
+			//	      kBitsPerWord / kBitsPerInt32; // 2 on 64-bit, 1 on 32-bit
 			//
-			// kBitsPerWord is the MACHINE word, which does not change when
-			// pointers are compressed. So the count is 2 on every 64-bit
-			// target regardless of compression, and it is the machine word
-			// -- not the bitmap -- that would have to change for this to
-			// need revisiting.
-			//
-			// Our loop matches the serializer on both axes: numFields and
-			// fieldWordIdx are counted in compressed words when
-			// compressedPointers is set (headerWords=2, wordSize=4), which
-			// is the same indexing the bitmap uses.
+			// On 64-bit, compressed pointers do not change kBitsPerWord (still 64),
+			// so unboxed slots always perform 2 ReadTagged32 reads. On 32-bit ARM32,
+			// kBitsPerWord == 32, so each set bit in unboxed_fields_bitmap performs
+			// 1 ReadTagged32 read (64-bit doubles/int64s set two consecutive bits in
+			// CalculateTargetUnboxedFieldsBitmap).
 			if isUnboxed {
 				if _, err := s.ReadTagged32(); err != nil {
 					return result, fmt.Errorf("instance(%d) %d/%d unboxed field %d lo: %w", cm.CID, i, cm.Count, j, err)
 				}
-				if _, err := s.ReadTagged32(); err != nil {
-					return result, fmt.Errorf("instance(%d) %d/%d unboxed field %d hi: %w", cm.CID, i, cm.Count, j, err)
+				if !profile.Is32Bit {
+					if _, err := s.ReadTagged32(); err != nil {
+						return result, fmt.Errorf("instance(%d) %d/%d unboxed field %d hi: %w", cm.CID, i, cm.Count, j, err)
+					}
 				}
 				continue
 			}

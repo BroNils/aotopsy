@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/arch/x86"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
 	"aotopsy/internal/disasm"
@@ -32,7 +33,7 @@ type InspectFunctionResult struct {
 }
 
 // InspectRange produces disassembly, Dart pseudocode, and/or cross-reference
-// views for one CodeRange on either ARM64 or x86_64.
+// views for one CodeRange on ARM64, x86_64, or ARM32 (disasm + xrefs).
 func InspectRange(deps *DecompileNativeDeps, r cluster.CodeRange, showDisasm, showDecomp, showXrefs bool) (*InspectFunctionResult, error) {
 	if deps == nil || deps.Ctx == nil {
 		return nil, fmt.Errorf("inspect: nil analysis context")
@@ -69,6 +70,45 @@ func InspectRange(deps *DecompileNativeDeps, r cluster.CodeRange, showDisasm, sh
 	}
 	closureEntry := disasm.ClosureEntryFor(dartVersion, compressed)
 	disasmLookup := disasm.PlaceholderLookup(deps.SymbolNames)
+
+	if ctx.Arch == binfmt.ArchARM32 {
+		if showDecomp {
+			return nil, ErrARM32DecompileUnsupported
+		}
+		if showDisasm || showXrefs {
+			scan := disasm.ScanARM32Function(fs.Code, funcVA, name, disasmLookup, ctx.PoolDisplay)
+			if showDisasm {
+				var sb strings.Builder
+				for _, inst := range scan.Insts {
+					fmt.Fprintf(&sb, "0x%x %08x  %s\n", inst.Addr, inst.Raw, inst.Text)
+				}
+				out.Disasm = sb.String()
+			}
+			if showXrefs {
+				seenCallees := make(map[string]bool)
+				for _, e := range scan.Edges {
+					label := e.TargetName
+					if label == "" && e.TargetValid {
+						label = fmt.Sprintf("0x%x", e.TargetPC)
+					}
+					if label != "" && !seenCallees[label] {
+						seenCallees[label] = true
+						out.Callees = append(out.Callees, label)
+					}
+				}
+				sort.Strings(out.Callees)
+				seenStrs := make(map[string]bool)
+				for _, sr := range scan.StringRefs {
+					if sr.Value != "" && !seenStrs[sr.Value] {
+						seenStrs[sr.Value] = true
+						out.StringRefs = append(out.StringRefs, sr.Value)
+					}
+				}
+				sort.Strings(out.StringRefs)
+			}
+		}
+		return out, nil
+	}
 
 	if showDisasm {
 		if ctx.IsARM64 {

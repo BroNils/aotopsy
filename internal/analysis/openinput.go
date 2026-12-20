@@ -208,8 +208,10 @@ func candidatePriority(abi string, preferred bool, preferABI string) int {
 		score += 0
 	case "ios":
 		score += 1
-	case "x86_64":
+	case "armeabi-v7a":
 		score += 2
+	case "x86_64":
+		score += 3
 	default:
 		score += 5
 	}
@@ -606,7 +608,7 @@ func openInputDir(dirPath string, opts OpenInputOptions) (*OpenedInput, error) {
 				abi := ""
 				if a, ok := nativeLibraryABI(rel); ok {
 					abi = a
-				} else if parent := filepath.Base(cur); parent == "arm64-v8a" || parent == "x86_64" {
+				} else if parent := filepath.Base(cur); parent == "arm64-v8a" || parent == "armeabi-v7a" || parent == "x86_64" {
 					abi = parent
 				}
 				cands = append(cands, dirCand{absPath: full, relPath: rel, abi: abi, isPreferred: true})
@@ -751,11 +753,15 @@ func validateNativeBinaryABI(bin binfmt.Binary, abi string) error {
 	}
 	switch abi {
 	case "arm64-v8a":
-		if bin.Format() != binfmt.FormatELF || !bin.IsARM64() {
+		if bin.Format() != binfmt.FormatELF || bin.Arch() != binfmt.ArchARM64 {
+			return fmt.Errorf("native ABI path %s contradicts %s machine %s", abi, bin.Format(), bin.MachineName())
+		}
+	case "armeabi-v7a":
+		if bin.Format() != binfmt.FormatELF || bin.Arch() != binfmt.ArchARM32 {
 			return fmt.Errorf("native ABI path %s contradicts %s machine %s", abi, bin.Format(), bin.MachineName())
 		}
 	case "x86_64":
-		if bin.Format() != binfmt.FormatELF || bin.IsARM64() {
+		if bin.Format() != binfmt.FormatELF || bin.Arch() != binfmt.ArchX86_64 {
 			return fmt.Errorf("native ABI path %s contradicts %s machine %s", abi, bin.Format(), bin.MachineName())
 		}
 	case "ios":

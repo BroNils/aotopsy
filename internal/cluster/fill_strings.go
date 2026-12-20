@@ -116,12 +116,25 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 
 	// The ROData running_offset delta is encoded in units of kObjectAlignment
 	// (RODataDeserializationCluster::ReadAlloc: `running_offset += ReadUnsigned()
-	// << kObjectAlignmentLog2`). kObjectAlignment = 2*kWordSize = 16 on 64-bit
-	// (kObjectAlignmentLog2 = 4). This is a DIFFERENT, smaller alignment than the
-	// data-image BASE alignment (kObjectStartAlignment = 64 for >=2.19, applied in
-	// dataImageObjStart) — the two must not be conflated. The ROData path only
-	// runs for non-compressed-pointers snapshots, which are 64-bit in practice.
+	// << kObjectAlignmentLog2`).
+	// SDK @3.12.2 runtime/vm/pointer_tagging.h:31-33:
+	//   64-bit: kObjectAlignment = 16, kObjectAlignmentLog2 = 4
+	//   32-bit: kObjectAlignment = 8,  kObjectAlignmentLog2 = 3
+	//
+	// 32-bit String header layout (!defined(HASH_IN_OBJECT_HEADER)):
+	//   SDK @2.18.0 runtime/vm/raw_object.h: +0 tags(4), +4 length(4), +8 hash(4), +12 data
+	//   SDK @2.19.0..3.14.0 runtime/vm/raw_object.h: +0 tags(4), +4 hash(4), +8 length(4), +12 data
+	//   OneByteString_data_offset = TwoByteString_data_offset = 12 (0xc) on all 32-bit versions.
 	alignShift := uint(4)
+	hdrBytes := int64(16)
+	lenOffset32 := int64(8) // >=2.19: hash at +4, length at +8
+	if profile.Is32Bit {
+		alignShift = 3
+		hdrBytes = 12
+		if !snapshot.VersionAtLeast(profile.DartVersion, "2.19.0") {
+			lenOffset32 = 4 // <=2.18: length at +4, hash at +8
+		}
+	}
 
 	headerAdjust := int64(0)
 
@@ -144,14 +157,19 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 			break
 		}
 
-		// Need at least 16 bytes for header (tags + length).
-		if len(data) < 16 || objPos > int64(len(data))-16 {
+		// Need at least hdrBytes (16 on 64-bit, 12 on 32-bit) for object header.
+		if int64(len(data)) < hdrBytes || objPos > int64(len(data))-hdrBytes {
 			ref++
 			continue
 		}
 
-		tags := binary.LittleEndian.Uint64(data[objPos : objPos+8])
-		cid := int((uint32(tags) >> classIDTagPos) & ((1 << classIDTagSize) - 1))
+		var tags32 uint32
+		if profile.Is32Bit {
+			tags32 = binary.LittleEndian.Uint32(data[objPos : objPos+4])
+		} else {
+			tags32 = uint32(binary.LittleEndian.Uint64(data[objPos : objPos+8]))
+		}
+		cid := int((tags32 >> classIDTagPos) & ((1 << classIDTagSize) - 1))
 
 		// Check if this is a string object.
 		isOneByte := cid == ct.OneByteString
@@ -163,8 +181,13 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 			continue
 		}
 
-		lenSmi := int64(binary.LittleEndian.Uint64(data[objPos+8 : objPos+16]))
-		strLen := lenSmi >> 1 // Smi decode (kSmiTagShift=1 on arm64)
+		var lenSmi int64
+		if profile.Is32Bit {
+			lenSmi = int64(int32(binary.LittleEndian.Uint32(data[objPos+lenOffset32 : objPos+lenOffset32+4])))
+		} else {
+			lenSmi = int64(binary.LittleEndian.Uint64(data[objPos+8 : objPos+16]))
+		}
+		strLen := lenSmi >> 1 // Smi decode (kSmiTagShift=1)
 
 		if strLen < 0 || strLen > 1<<20 {
 			if err := budget.charge(48); err != nil {
@@ -175,7 +198,7 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 			continue
 		}
 
-		dataStart := objPos + 16 // oneByteStringHeaderSize
+		dataStart := objPos + hdrBytes
 		var value string
 		if isTwoByte {
 			nbytes := strLen * 2

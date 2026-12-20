@@ -129,7 +129,7 @@ func skipAllocV(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool, ct *snapsh
 	case AllocLocalVarDescriptors:
 		return skipCountedLengthAlloc(s, cm, maxSteps, "local_var_descriptors", true)
 	case AllocInstance:
-		return skipInstanceAllocV(s, cm, maxSteps, profile.CompressedPointers)
+		return skipInstanceAllocV(s, cm, maxSteps, !profile.Is32Bit && profile.CompressedPointers)
 	case AllocEmpty:
 		// WeakSerializationReference changes at 2.13. In 2.10/2.12 WriteAlloc
 		// carries a count and allocates canonical WSR objects; 2.13+ forwards the

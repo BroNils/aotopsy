@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
@@ -86,6 +87,9 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		return nil, err
 	}
 	defer func() { _ = ctx.Close() }()
+	if ctx.Arch == binfmt.ArchARM32 {
+		return nil, ErrARM32DecompileUnsupported
+	}
 
 	tx, err := output.BeginDirTransaction(opts.OutDir)
 	if err != nil {

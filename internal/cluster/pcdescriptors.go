@@ -234,6 +234,13 @@ func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageO
 	}
 
 	alignShift := uint(4)
+	hdrBytes := int64(16)
+	if profile.Is32Bit {
+		// SDK @3.12.2 runtime_offsets_extracted.h:673,730 (TARGET_ARCH_ARM):
+		// PcDescriptors_HeaderSize = CodeSourceMap_HeaderSize = 0x8 (tags u32 + length u32).
+		alignShift = 3
+		hdrBytes = 8
+	}
 	headerAdjust := int64(0)
 
 	runningOffset := int64(0)
@@ -255,20 +262,27 @@ func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageO
 			break
 		}
 
-		if len(data) < 16 || objPos < 0 || objPos > int64(len(data))-16 {
+		if int64(len(data)) < hdrBytes || objPos < 0 || objPos > int64(len(data))-hdrBytes {
 			ref++
 			continue
 		}
 
-		tags := binary.LittleEndian.Uint64(data[objPos : objPos+8])
-		cid := int((uint32(tags) >> classIDTagPos) & ((1 << classIDTagSize) - 1))
+		var tags32 uint32
+		var length int64
+		if profile.Is32Bit {
+			tags32 = binary.LittleEndian.Uint32(data[objPos : objPos+4])
+			length = int64(binary.LittleEndian.Uint32(data[objPos+4 : objPos+8]))
+		} else {
+			tags32 = uint32(binary.LittleEndian.Uint64(data[objPos : objPos+8]))
+			length = int64(binary.LittleEndian.Uint64(data[objPos+8 : objPos+16]))
+		}
+		cid := int((tags32 >> classIDTagPos) & ((1 << classIDTagSize) - 1))
 		if cid != wantCID {
 			ref++
 			continue
 		}
 
-		length := int64(binary.LittleEndian.Uint64(data[objPos+8 : objPos+16]))
-		dataStart := objPos + 16 // safe because the header bound above proved it fits
+		dataStart := objPos + hdrBytes // safe because the header bound above proved it fits
 		if length <= 0 || length > 1<<20 || length > int64(len(data))-dataStart {
 			ref++
 			continue
@@ -295,12 +309,16 @@ func extractRODataCompressedStackMaps(data []byte, cm *ClusterMeta, dataImageObj
 		return nil, nil
 	}
 
-	const (
-		alignShift  = uint(4) // ROData running-offset units are 16 bytes.
-		flagsOffset = int64(8)
-	)
+	alignShift := uint(4) // ROData running-offset units are 16 bytes on 64-bit, 8 on 32-bit.
+	flagsOffset := int64(8)
 	headerSize := int64(16)
-	if !snapshot.VersionAtLeast(profile.DartVersion, "2.12.0") {
+	if profile.Is32Bit {
+		// SDK @3.12.2 runtime_offsets_extracted.h:675-677 (TARGET_ARCH_ARM):
+		// CompressedStackMaps_ObjectHeaderSize = 0x4, PayloadHeaderSize = 0x4 -> 8 bytes total.
+		alignShift = 3
+		flagsOffset = 4
+		headerSize = 8
+	} else if !snapshot.VersionAtLeast(profile.DartVersion, "2.12.0") {
 		headerSize = 12
 	}
 	runningOffset := int64(0)
@@ -321,8 +339,13 @@ func extractRODataCompressedStackMaps(data []byte, cm *ClusterMeta, dataImageObj
 			continue
 		}
 
-		tags := binary.LittleEndian.Uint64(data[objPos : objPos+8])
-		cid := int((uint32(tags) >> classIDTagPos) & ((1 << classIDTagSize) - 1))
+		var tags32 uint32
+		if profile.Is32Bit {
+			tags32 = binary.LittleEndian.Uint32(data[objPos : objPos+4])
+		} else {
+			tags32 = uint32(binary.LittleEndian.Uint64(data[objPos : objPos+8]))
+		}
+		cid := int((tags32 >> classIDTagPos) & ((1 << classIDTagSize) - 1))
 		if cid != profile.CIDs.CompressedStackMaps {
 			ref++
 			continue

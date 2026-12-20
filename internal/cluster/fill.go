@@ -1293,7 +1293,7 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 			}
 		case FillInstance:
 			headerWords := int64(1)
-			if profile.CompressedPointers {
+			if !profile.Is32Bit && profile.CompressedPointers {
 				headerWords = 2
 			}
 			if slots := int64(cm.NextFieldOffsetInWords) - headerWords; slots > 0 {

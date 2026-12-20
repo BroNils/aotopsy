@@ -70,9 +70,13 @@ func dataImageAlignment(profile *snapshot.VersionProfile) int64 {
 }
 
 // oneByteStringHeaderSize is the size of a OneByteString object header in the
-// image. On arm64, WriteROData writes tags (8 bytes) + length (8 bytes via
-// WriteTargetWord) = 16 bytes before the payload data.
-const oneByteStringHeaderSize = 16
+// image. On 64-bit, WriteROData writes tags (8 bytes) + length (8 bytes via
+// WriteTargetWord) = 16 bytes. On 32-bit (TARGET_ARCH_ARM), tags (4) + hash (4)
+// + length (4) = 12 bytes (SDK @3.12.2 runtime_offsets_extracted.h:314).
+const (
+	oneByteStringHeaderSize   = 16
+	oneByteStringHeaderSize32 = 12
+)
 
 // instrTableDataHeaderSize is sizeof(UntaggedInstructionsTable::Data):
 // {canon_offset u32, length u32, first_entry_with_code u32, padding u32}.
@@ -126,15 +130,20 @@ func ParseInstructionsTable(data []byte, hdr *Header, profile *snapshot.VersionP
 		return nil, fmt.Errorf("instrtable: table offset overflow data_image=%d relative=%d", diStart, hdr.InstructionTableDataOffset)
 	}
 
+	strHdrSize := int64(oneByteStringHeaderSize)
+	if profile.Is32Bit {
+		strHdrSize = oneByteStringHeaderSize32
+	}
+
 	// Minimum: oneByteStringHeader + Data header + 0 entries
-	minSize, ok := checkedAddInt64(tableObjOff, oneByteStringHeaderSize+instrTableDataHeaderSize)
+	minSize, ok := checkedAddInt64(tableObjOff, strHdrSize+instrTableDataHeaderSize)
 	if !ok || minSize > int64(len(data)) {
 		return nil, fmt.Errorf("instrtable: data too short for table at offset %d (need %d, have %d)",
 			tableObjOff, minSize, len(data))
 	}
 
 	// Skip OneByteString header to reach Data payload.
-	payloadOff := int(tableObjOff) + oneByteStringHeaderSize
+	payloadOff := int(tableObjOff + strHdrSize)
 
 	// Read Data header: {canon_offset u32, length u32, first_entry_with_code u32, padding u32}
 	canonOff := binary.LittleEndian.Uint32(data[payloadOff : payloadOff+4])

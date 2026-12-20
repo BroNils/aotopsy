@@ -1,0 +1,163 @@
+package disasm
+
+import (
+	"encoding/binary"
+	"strings"
+	"testing"
+)
+
+func encodeARM32Words(words ...uint32) []byte {
+	buf := make([]byte, len(words)*4)
+	for i, w := range words {
+		binary.LittleEndian.PutUint32(buf[i*4:i*4+4], w)
+	}
+	return buf
+}
+
+func TestDisassembleARM32AndScanFunction(t *testing.T) {
+	// Function at 0x1000:
+	//   0x1000: push {r4, fp, lr}     0xe92d4810
+	//   0x1004: ldr r0, [r5, #0xb]    0xe595000b  (PP[1] = "https://example.com")
+	//   0x1008: bl 0x1020             0xeb000004  (0x1008 + 8 + 4*4 = 0x1020)
+	//   0x100c: cmp r0, #0            0xe3500000
+	//   0x1010: beq 0x101c            0x0a000001  (0x1010 + 8 + 1*4 = 0x101c)
+	//   0x1014: blx r12               0xe12fff3c
+	//   0x1018: add r0, r0, #1        0xe2800001
+	//   0x101c: pop {r4, fp, pc}      0xe8bd8810
+	code := encodeARM32Words(
+		0xe92d4810,
+		0xe595000b,
+		0xeb000004,
+		0xe3500000,
+		0x0a000001,
+		0xe12fff3c,
+		0xe2800001,
+		0xe8bd8810,
+	)
+
+	syms := map[uint64]string{0x1020: "MyClass.fetch"}
+	lookup := func(addr uint64) (string, bool) {
+		s, ok := syms[addr]
+		return s, ok
+	}
+	pool := map[int]string{1: `"https://example.com"`}
+
+	res := ScanARM32Function(code, 0x1000, "MyClass.run", lookup, pool)
+	if len(res.Insts) != 8 {
+		t.Fatalf("decoded %d insts, want 8", len(res.Insts))
+	}
+	if res.Insts[0].Text != "push {r4, fp, lr}" {
+		t.Errorf("inst[0] = %q, want push {r4, fp, lr}", res.Insts[0].Text)
+	}
+	if !strings.Contains(res.Insts[1].Text, `PP[1] = "https://example.com"`) {
+		t.Errorf("inst[1] = %q, missing PP[1] annotation", res.Insts[1].Text)
+	}
+	if !strings.Contains(res.Insts[2].Text, "bl 0x1020 <MyClass.fetch>") {
+		t.Errorf("inst[2] = %q, want bl 0x1020 <MyClass.fetch>", res.Insts[2].Text)
+	}
+	if res.Insts[7].Text != "pop {r4, fp, pc}" {
+		t.Errorf("inst[7] = %q, want pop {r4, fp, pc}", res.Insts[7].Text)
+	}
+
+	if len(res.Edges) != 2 {
+		t.Fatalf("edges = %d, want 2: %+v", len(res.Edges), res.Edges)
+	}
+	if res.Edges[0].Kind != "bl" || res.Edges[0].TargetPC != 0x1020 || res.Edges[0].TargetName != "MyClass.fetch" {
+		t.Errorf("edge[0] = %+v, want bl -> 0x1020 MyClass.fetch", res.Edges[0])
+	}
+	if res.Edges[1].Kind != "blx" || res.Edges[1].Reg != "ip" {
+		t.Errorf("edge[1] = %+v, want blx ip", res.Edges[1])
+	}
+
+	if len(res.StringRefs) != 1 || res.StringRefs[0].PoolIdx != 1 || res.StringRefs[0].Value != "https://example.com" {
+		t.Errorf("stringRefs = %+v, want single PP[1] https://example.com", res.StringRefs)
+	}
+
+	cfg := BuildARM32CFG("MyClass.run", res.Insts)
+	if len(cfg.Blocks) != 3 {
+		t.Fatalf("CFG blocks = %d, want 3 (entry -> cond branch, fallthrough, return)", len(cfg.Blocks))
+	}
+	if !cfg.Blocks[2].IsTerm {
+		t.Errorf("return block (pop {r4, fp, pc}) not marked terminal")
+	}
+}
+
+func TestDisassembleARM32TruncatedTailAndMOVW(t *testing.T) {
+	// movw r0, #0x1234 -> cond=e, 0011 0000 0001 0000 0010 0011 0100 = 0xe3010234
+	// bx lr            -> 0xe12fff1e
+	// + 2 trailing truncated bytes
+	raw := append(encodeARM32Words(0xe3010234, 0xe12fff1e), 0xaa, 0xbb)
+	insts := DisassembleARM32(raw, Options{BaseAddr: 0x2000})
+	if len(insts) != 3 {
+		t.Fatalf("len(insts) = %d, want 3", len(insts))
+	}
+	if insts[0].Text != "movw r0, #0x1234" {
+		t.Errorf("inst[0] = %q, want movw r0, #0x1234", insts[0].Text)
+	}
+	if insts[1].Text != "bx lr" {
+		t.Errorf("inst[1] = %q, want bx lr", insts[1].Text)
+	}
+	if !insts[2].Bad || insts[2].Mnemonic != ".byte" {
+		t.Errorf("inst[2] = %+v, want Bad .byte", insts[2])
+	}
+}
+
+func TestDisassembleARM32ReviewRegressions(t *testing.T) {
+	// 0: ubfx r0, r0, #12, #20  (Dart 2.19+ LoadClassId, width=20 sets bit 20=1): 0xe7f30650
+	// 1: smull r0, r1, r2, r3   (64-bit mul, must NOT decode as sbc DP):          0xe0c10392
+	// 2: ldrex r1, [r0]         (sync exclusive, must NOT decode as DP):          0xe1901f9f
+	// 3: vldr d0, [r0]          (VFP, must NOT be Bad/CFG barrier):               0xed900b00
+	// 4: dmb ish                (barrier, must NOT be Bad/CFG barrier):           0xf57ff05b
+	// 5: ldr r0, [r5], #7       (post-indexed P=0, must NOT match PP[0]):         0xe4950007
+	// 6: add ip, r5, #0x1000    (split pool base +4096):                          0xe285ca01
+	// 7: ldr r0, [ip, #0x7]     (split pool load -> offset 4103 -> PP[1024]):     0xe59c0007
+	// 8: mov pc, lr             (return):                                         0xe1a0f00e
+	code := encodeARM32Words(
+		0xe7f30650,
+		0xe0c10392,
+		0xe1901f9f,
+		0xed900b00,
+		0xf57ff05b,
+		0xe4950007,
+		0xe285ca01,
+		0xe59c0007,
+		0xe1a0f00e,
+	)
+	pool := map[int]string{
+		0:    `"should_not_match_postindex"`,
+		1024: `"line1\nline2"`,
+	}
+
+	res := ScanARM32Function(code, 0x1000, "Test.fn", nil, pool)
+	if res.Insts[0].Text != "ubfx r0, r0, #12, #20" {
+		t.Errorf("UBFX width=20 = %q, want %q", res.Insts[0].Text, "ubfx r0, r0, #12, #20")
+	}
+	if res.Insts[1].Text != "smull r0, r1, r2, r3" {
+		t.Errorf("SMULL = %q, want %q", res.Insts[1].Text, "smull r0, r1, r2, r3")
+	}
+	if res.Insts[2].Text != "ldrex r1, [r0]" {
+		t.Errorf("LDREX = %q, want %q", res.Insts[2].Text, "ldrex r1, [r0]")
+	}
+	if res.Insts[3].Bad || res.Insts[4].Bad {
+		t.Errorf("VFP/DMB marked Bad: vfp=%+v dmb=%+v", res.Insts[3], res.Insts[4])
+	}
+	if res.Insts[4].Mnemonic != "dmb" {
+		t.Errorf("DMB = %q, want dmb", res.Insts[4].Text)
+	}
+	if len(res.StringRefs) != 1 || res.StringRefs[0].PoolIdx != 1024 || res.StringRefs[0].Value != "line1\nline2" {
+		t.Fatalf("StringRefs = %+v, want single unquoted PP[1024] (and NO post-index PP[0])", res.StringRefs)
+	}
+
+	// Single straight-line CFG block ending in mov pc, lr (VFP/DMB must NOT split it).
+	cfg := BuildARM32CFG("Test.fn", res.Insts)
+	if len(cfg.Blocks) != 1 || !cfg.Blocks[0].IsTerm {
+		t.Fatalf("CFG blocks = %d (IsTerm=%v), want 1 terminal block", len(cfg.Blocks), cfg.Blocks[0].IsTerm)
+	}
+
+	// Single-register pop {pc} = ldr pc, [sp], #4 (0xe49df004) must also be FlowRet.
+	popPC := DisassembleARM32(encodeARM32Words(0xe49df004), Options{BaseAddr: 0x2000})
+	popCFG := BuildARM32CFG("Test.pop", popPC)
+	if len(popCFG.Blocks) != 1 || !popCFG.Blocks[0].IsTerm {
+		t.Fatalf("ldr pc, [sp], #4 not recognized as return: %+v", popCFG.Blocks)
+	}
+}

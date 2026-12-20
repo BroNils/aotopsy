@@ -59,9 +59,9 @@ const (
 // (or the start of the object's own fields, when there is no superclass) up to
 // this class's next-field offset, so a layout describes what the class ADDS
 // rather than repeating everything it inherits.
-func BuildClassLayouts(result *cluster.Result, pl *naming.PoolLookups, compressedPtrs bool) []DartClassLayout {
+func BuildClassLayouts(result *cluster.Result, pl *naming.PoolLookups, compressedPtrs, is32Bit bool) []DartClassLayout {
 	var wordSize int32 = 8
-	if compressedPtrs {
+	if compressedPtrs || is32Bit {
 		wordSize = 4
 	}
 
@@ -164,11 +164,11 @@ func BuildClassLayouts(result *cluster.Result, pl *naming.PoolLookups, compresse
 			endWords = ci.InstanceSize
 		}
 
-		// The object header is one 8-byte word without pointer compression and
-		// two 4-byte compressed words with it. Starting compressed layouts at
-		// word 1 invents a field at byte offset 4 inside the 8-byte header.
+		// The object header is one word on 64-bit uncompressed (8 bytes) and
+		// 32-bit ARM32 (4 bytes), and two 4-byte words on 64-bit compressed
+		// pointers (tags + hash = 8 bytes).
 		startWords := int32(1)
-		if compressedPtrs {
+		if compressedPtrs && !is32Bit {
 			startWords = 2
 		}
 		for w := startWords; w < endWords; w++ {

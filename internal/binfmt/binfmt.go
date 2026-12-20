@@ -27,6 +27,40 @@ func (f Format) String() string {
 	}
 }
 
+// Arch identifies the target CPU architecture.
+type Arch uint8
+
+const (
+	ArchUnknown Arch = iota
+	ArchARM64
+	ArchX86_64
+	ArchARM32
+)
+
+func (a Arch) String() string {
+	switch a {
+	case ArchARM64:
+		return "arm64"
+	case ArchX86_64:
+		return "x64"
+	case ArchARM32:
+		return "arm32"
+	default:
+		return "unknown"
+	}
+}
+
+// Is32Bit reports whether a uses 32-bit machine words (kWordSize == 4).
+func (a Arch) Is32Bit() bool { return a == ArchARM32 }
+
+// WordSize returns the target machine word size in bytes (4 or 8).
+func (a Arch) WordSize() int {
+	if a.Is32Bit() {
+		return 4
+	}
+	return 8
+}
+
 // Shared sentinel errors across binary container loaders.
 var (
 	ErrNoSymbol           = errors.New("binfmt: symbol not found")
@@ -45,6 +79,7 @@ var (
 // extraction and downstream analysis.
 type Binary interface {
 	Format() Format
+	Arch() Arch
 	IsARM64() bool
 	MachineName() string
 	FileSize() int64

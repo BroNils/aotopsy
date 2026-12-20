@@ -276,6 +276,8 @@ func nativeLibraryABI(name string) (string, bool) {
 	switch {
 	case strings.HasPrefix(name, "lib/arm64-v8a/"):
 		abi, rest = "arm64-v8a", strings.TrimPrefix(name, "lib/arm64-v8a/")
+	case strings.HasPrefix(name, "lib/armeabi-v7a/"):
+		abi, rest = "armeabi-v7a", strings.TrimPrefix(name, "lib/armeabi-v7a/")
 	case strings.HasPrefix(name, "lib/x86_64/"):
 		abi, rest = "x86_64", strings.TrimPrefix(name, "lib/x86_64/")
 	default:
@@ -300,7 +302,7 @@ func IsStandardLibappPath(name string) bool {
 		return false
 	}
 	name = strings.TrimPrefix(name, "base/")
-	return name == "lib/arm64-v8a/libapp.so" || name == "lib/x86_64/libapp.so"
+	return name == "lib/arm64-v8a/libapp.so" || name == "lib/armeabi-v7a/libapp.so" || name == "lib/x86_64/libapp.so"
 }
 
 func hitPriority(hit string) int {

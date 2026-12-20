@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
@@ -426,9 +427,12 @@ func runPipeline(opts Opts) (*Result, error) {
 	codeVA := sc.CodeVA
 	payloadLen := uint64(len(code))
 	isARM64 := sc.IsARM64
+	isARM32 := sc.Arch == binfmt.ArchARM32
 	arch := "x64"
 	if isARM64 {
 		arch = "arm64"
+	} else if isARM32 {
+		arch = "arm32"
 	}
 	result.Arch = arch
 	var rawFuncSyms map[uint64]string
@@ -500,7 +504,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	}
 
 	// Build and write class layouts.
-	classLayouts := BuildClassLayouts(clResult, pl, info.Version.CompressedPointers)
+	classLayouts := BuildClassLayouts(clResult, pl, info.Version.CompressedPointers, isARM32)
 	if len(classLayouts) > 0 {
 		classesPath := filepath.Join(opts.OutDir, "classes.jsonl")
 		if _, err := jsonutil.WriteJSONLFile(classesPath, classLayouts); err != nil {
@@ -571,25 +575,23 @@ func runPipeline(opts Opts) (*Result, error) {
 	}
 	thrFields := vmtables.THRFields(targetProfile)
 	ptrSize := 8
-	if info.Version.CompressedPointers {
+	if info.Version.CompressedPointers || isARM32 {
 		ptrSize = 4
 	}
 	result.PointerSize = ptrSize
-	targetArch := "x64"
-	if isARM64 {
-		targetArch = "arm64"
-	}
+	targetArch := arch
 	if err := strutil.WriteDartMeta(opts.OutDir, targetProfile); err != nil {
 		return nil, fmt.Errorf("write dart_meta.json: %w", err)
 	}
 
-	// Step 4: Per-function disassembly. x86_64 uses a separate, narrower
-	// stage (internal/disasm/x86.go) -- see RunDisasmStageX86's doc
-	// comment for exactly what it does and doesn't cover yet.
+	// Step 4: Per-function disassembly.
 	var disasmResult *DisasmResult
-	if isARM64 {
+	switch {
+	case isARM64:
 		disasmResult, err = RunDisasmStage(&opts, pl, poolDisplay, clResult, ranges, code, codeOff, codeVA, thrFields, info, table, fmtOpts, elfFuncSyms)
-	} else {
+	case isARM32:
+		disasmResult, err = RunDisasmStageARM32(&opts, pl, poolDisplay, clResult, ranges, code, codeOff, codeVA, info, table, fmtOpts, elfFuncSyms)
+	default:
 		disasmResult, err = RunDisasmStageX86(&opts, pl, poolDisplay, clResult, ranges, code, codeOff, codeVA, info, table, fmtOpts, thrFields, elfFuncSyms)
 	}
 	if err != nil {
@@ -598,15 +600,13 @@ func runPipeline(opts Opts) (*Result, error) {
 	result.FuncCount = disasmResult.Written
 
 	// Step 4.5: Type inference — resolve dispatch-table BLR call sites
-	// by inferring receiver ClassID at each call site.
-	// A failed type inference stage would make all downstream xrefs/evidence a
-	// mixture of complete disassembly and silently degraded call semantics.
-	// Fail the staged generation instead of publishing that partial result.
-	// Runs BEFORE xref so that dispatch_table.jsonl is available for
-	// selector_dispatch_xref.jsonl generation.
-	tiOut, err := RunTypeInferenceStage(&opts, isARM64, pl, clResult, analysisRanges, code, codeOff, codeVA, info, table, thrFields, sc.VMResult, disasmResult.FuncNames)
-	if err != nil {
-		return nil, fmt.Errorf("type inference: %w", err)
+	// by inferring receiver ClassID at each call site (64-bit ARM64/x86_64).
+	var tiOut *TypeInferenceOutput
+	if !isARM32 {
+		tiOut, err = RunTypeInferenceStage(&opts, isARM64, pl, clResult, analysisRanges, code, codeOff, codeVA, info, table, thrFields, sc.VMResult, disasmResult.FuncNames)
+		if err != nil {
+			return nil, fmt.Errorf("type inference: %w", err)
+		}
 	}
 
 	// Step 4.6: Cross-referencing JSONL outputs (gap-analysis §6).
@@ -956,12 +956,12 @@ func runFromExisting(opts *Opts, result *Result) (*Result, error) {
 		return nil, fmt.Errorf("read --from provenance: %w", err)
 	}
 	if hasProv {
-		if prov.Arch == "arm64" || prov.Arch == "x64" {
+		if prov.Arch == "arm64" || prov.Arch == "x64" || prov.Arch == "arm32" {
 			result.Arch = prov.Arch
 		}
 		result.DartVersion = prov.DartVersion
 		result.PointerSize = 8
-		if prov.CompressedPointers {
+		if prov.CompressedPointers || prov.Arch == "arm32" {
 			result.PointerSize = 4
 		}
 	}
@@ -984,7 +984,7 @@ func runFromExisting(opts *Opts, result *Result) (*Result, error) {
 	}
 
 	if opts.Meta != MetaDisabled {
-		archKnown := hasProv && (prov.Arch == "arm64" || prov.Arch == "x64")
+		archKnown := hasProv && (prov.Arch == "arm64" || prov.Arch == "x64" || prov.Arch == "arm32")
 		if err := runMetaForTarget(opts, result, opts.FromDir, outDir, prov.Arch, archKnown); err != nil {
 			return nil, err
 		}

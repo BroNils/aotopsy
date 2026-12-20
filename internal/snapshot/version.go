@@ -160,6 +160,7 @@ type VersionProfile struct {
 	RootsHasInitialFieldTable       bool         // Program roots serialize initial_field_table
 	RootsHasSharedInitialFieldTable bool         // Program roots serialize shared_initial_field_table
 	CompressedPointers              bool         // true if snapshot uses compressed pointers (from features string)
+	Is32Bit                         bool         // true if target binary is 32-bit (e.g. ARM32 armeabi-v7a; kWordSize=4)
 	FillRefUnsigned                 bool         // ≤2.17: ReadRef() = ReadUnsigned(); Function has packed_fields
 	CodeIndexOneBased               bool         // ≥2.16: Function.code_index is a 1-based InstructionsTable slot (0=LazyCompile stub). ≤2.15: the serialized scalar is an absolute snapshot Code ref ID.
 	PreV32Format                    bool         // ≤3.1: PatchClass has 3 refs; ObjectPool uses v2 type bits
@@ -1555,6 +1556,8 @@ func IsExactSupportedProfile(profile *VersionProfile) bool {
 	// than fixed by the exact SDK version.
 	got.CompressedPointers = false
 	want.CompressedPointers = false
+	got.Is32Bit = false
+	want.Is32Bit = false
 	got.BuildMode = BuildUnknown
 	want.BuildMode = BuildUnknown
 	return got == want

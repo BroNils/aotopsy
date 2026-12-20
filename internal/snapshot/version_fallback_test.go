@@ -111,33 +111,40 @@ func TestTargetFeaturesMatchELFMachineAndSupportedABI(t *testing.T) {
 		name     string
 		style    TargetFeatureStyle
 		features string
-		arm64    bool
+		arch     binfmt.Arch
 		format   binfmt.Format
 		wantErr  bool
 	}{
-		{"legacy arm64 sysv", TargetFeatureLegacyABI, "product arm64-sysv no-compressed-pointers", true, binfmt.FormatELF, false},
-		{"legacy x64 sysv", TargetFeatureLegacyABI, "product x64-sysv no-compressed-pointers", false, binfmt.FormatELF, false},
-		{"legacy macho arm64 sysv", TargetFeatureLegacyABI, "product arm64-sysv no-compressed-pointers", true, binfmt.FormatMachO, false},
-		{"legacy machine mismatch", TargetFeatureLegacyABI, "product arm64-sysv", false, binfmt.FormatELF, true},
-		{"legacy unsupported fuchsia", TargetFeatureLegacyABI, "product arm64-fuchsia", true, binfmt.FormatELF, true},
-		{"legacy unsupported windows", TargetFeatureLegacyABI, "product x64-win", false, binfmt.FormatELF, true},
-		{"modern arm64 android", TargetFeatureArchAndOS, "product arm64 android compressed-pointers", true, binfmt.FormatELF, false},
-		{"modern x64 linux", TargetFeatureArchAndOS, "product x64 linux no-compressed-pointers", false, binfmt.FormatELF, false},
-		{"modern macho arm64 ios", TargetFeatureArchAndOS, "product arm64 ios no-compressed-pointers", true, binfmt.FormatMachO, false},
-		{"modern macho x64 macos", TargetFeatureArchAndOS, "product x64 macos no-compressed-pointers", false, binfmt.FormatMachO, false},
-		{"modern elf rejects ios", TargetFeatureArchAndOS, "product arm64 ios no-compressed-pointers", true, binfmt.FormatELF, true},
-		{"modern macho rejects android", TargetFeatureArchAndOS, "product arm64 android compressed-pointers", true, binfmt.FormatMachO, true},
-		{"modern machine mismatch", TargetFeatureArchAndOS, "product arm64 linux", false, binfmt.FormatELF, true},
-		{"modern unsupported windows", TargetFeatureArchAndOS, "product x64 windows", false, binfmt.FormatELF, true},
-		{"modern missing os", TargetFeatureArchAndOS, "product x64", false, binfmt.FormatELF, true},
-		{"modern contradictory os", TargetFeatureArchAndOS, "product x64 linux android", false, binfmt.FormatELF, true},
-		{"modern contradictory arch", TargetFeatureArchAndOS, "product x64 arm64 linux", false, binfmt.FormatELF, true},
+		{"legacy arm64 sysv", TargetFeatureLegacyABI, "product arm64-sysv no-compressed-pointers", binfmt.ArchARM64, binfmt.FormatELF, false},
+		{"legacy x64 sysv", TargetFeatureLegacyABI, "product x64-sysv no-compressed-pointers", binfmt.ArchX86_64, binfmt.FormatELF, false},
+		{"legacy arm32 eabi", TargetFeatureLegacyABI, "product arm-eabi no-compressed-pointers", binfmt.ArchARM32, binfmt.FormatELF, false},
+		{"legacy arm32 rejects arm64", TargetFeatureLegacyABI, "product arm64-sysv no-compressed-pointers", binfmt.ArchARM32, binfmt.FormatELF, true},
+		{"legacy arm64 rejects arm-eabi", TargetFeatureLegacyABI, "product arm-eabi no-compressed-pointers", binfmt.ArchARM64, binfmt.FormatELF, true},
+		{"legacy macho arm64 sysv", TargetFeatureLegacyABI, "product arm64-sysv no-compressed-pointers", binfmt.ArchARM64, binfmt.FormatMachO, false},
+		{"legacy machine mismatch", TargetFeatureLegacyABI, "product arm64-sysv", binfmt.ArchX86_64, binfmt.FormatELF, true},
+		{"legacy unsupported fuchsia", TargetFeatureLegacyABI, "product arm64-fuchsia", binfmt.ArchARM64, binfmt.FormatELF, true},
+		{"legacy unsupported windows", TargetFeatureLegacyABI, "product x64-win", binfmt.ArchX86_64, binfmt.FormatELF, true},
+		{"modern arm64 android", TargetFeatureArchAndOS, "product arm64 android compressed-pointers", binfmt.ArchARM64, binfmt.FormatELF, false},
+		{"modern arm32 android", TargetFeatureArchAndOS, "product arm android no-compressed-pointers", binfmt.ArchARM32, binfmt.FormatELF, false},
+		{"modern arm32 linux", TargetFeatureArchAndOS, "product arm linux no-compressed-pointers", binfmt.ArchARM32, binfmt.FormatELF, false},
+		{"modern arm32 rejects ios", TargetFeatureArchAndOS, "product arm ios no-compressed-pointers", binfmt.ArchARM32, binfmt.FormatELF, true},
+		{"modern arm32 rejects arm64", TargetFeatureArchAndOS, "product arm64 android compressed-pointers", binfmt.ArchARM32, binfmt.FormatELF, true},
+		{"modern x64 linux", TargetFeatureArchAndOS, "product x64 linux no-compressed-pointers", binfmt.ArchX86_64, binfmt.FormatELF, false},
+		{"modern macho arm64 ios", TargetFeatureArchAndOS, "product arm64 ios no-compressed-pointers", binfmt.ArchARM64, binfmt.FormatMachO, false},
+		{"modern macho x64 macos", TargetFeatureArchAndOS, "product x64 macos no-compressed-pointers", binfmt.ArchX86_64, binfmt.FormatMachO, false},
+		{"modern elf rejects ios", TargetFeatureArchAndOS, "product arm64 ios no-compressed-pointers", binfmt.ArchARM64, binfmt.FormatELF, true},
+		{"modern macho rejects android", TargetFeatureArchAndOS, "product arm64 android compressed-pointers", binfmt.ArchARM64, binfmt.FormatMachO, true},
+		{"modern machine mismatch", TargetFeatureArchAndOS, "product arm64 linux", binfmt.ArchX86_64, binfmt.FormatELF, true},
+		{"modern unsupported windows", TargetFeatureArchAndOS, "product x64 windows", binfmt.ArchX86_64, binfmt.FormatELF, true},
+		{"modern missing os", TargetFeatureArchAndOS, "product x64", binfmt.ArchX86_64, binfmt.FormatELF, true},
+		{"modern contradictory os", TargetFeatureArchAndOS, "product x64 linux android", binfmt.ArchX86_64, binfmt.FormatELF, true},
+		{"modern contradictory arch", TargetFeatureArchAndOS, "product x64 arm64 linux", binfmt.ArchX86_64, binfmt.FormatELF, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := targetFeaturesCompatible(tc.style, tc.features, tc.arm64, tc.format)
+			err := targetFeaturesCompatible(tc.style, tc.features, tc.arch, tc.format)
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("targetFeaturesCompatible(%d, %q, arm64=%v, format=%s) error=%v, wantErr=%v", tc.style, tc.features, tc.arm64, tc.format, err, tc.wantErr)
+				t.Fatalf("targetFeaturesCompatible(%d, %q, arch=%s, format=%s) error=%v, wantErr=%v", tc.style, tc.features, tc.arch, tc.format, err, tc.wantErr)
 			}
 		})
 	}

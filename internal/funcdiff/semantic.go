@@ -12,6 +12,7 @@ import (
 	"aotopsy/internal/analysis"
 	"aotopsy/internal/arch/arm64"
 	"aotopsy/internal/arch/x86"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/disasm"
@@ -30,6 +31,7 @@ import (
 // and unresolved call targets are NEVER collapsed into a shared token; they
 // hash their raw bytes so unrelated objects/targets cannot falsely match.
 type SemanticNormalizer struct {
+	Arch        binfmt.Arch
 	IsARM64     bool
 	CodeVA      uint64
 	Symbols     map[uint64]string
@@ -88,7 +90,7 @@ func buildSemanticNormalizer(sc *analysis.SnapshotContext) *SemanticNormalizer {
 		if ci, ok := sc.Pool.CodeNames[r.RefID]; ok {
 			if name := stableDescriptorName(ci.DisplayName()); name != "" {
 				syms[va] = name
-				if pi, hasPI := payloadInfoByCodeRef[r.RefID]; hasPI {
+				if pi, hasPI := payloadInfoByCodeRef[r.RefID]; hasPI && sc.Arch != binfmt.ArchARM32 {
 					entry, unchecked := sdk.CodeEntryOffsets(dartVersion, sc.IsARM64, pi)
 					if entry > 0 && entry < int64(r.Size) {
 						syms[va+uint64(entry)] = name
@@ -102,6 +104,7 @@ func buildSemanticNormalizer(sc *analysis.SnapshotContext) *SemanticNormalizer {
 	}
 
 	return &SemanticNormalizer{
+		Arch:        sc.Arch,
 		IsARM64:     sc.IsARM64,
 		CodeVA:      sc.CodeVA,
 		Symbols:     syms,
@@ -131,12 +134,55 @@ func (n *SemanticNormalizer) ComputeNormHash(fnCode []byte, fnVA uint64) string 
 		return ""
 	}
 	h := sha256.New()
-	if n.IsARM64 {
+	switch {
+	case n.Arch == binfmt.ArchARM32:
+		n.hashARM32(h, fnCode, fnVA)
+	case n.Arch == binfmt.ArchARM64 || n.IsARM64:
 		n.hashARM64(h, fnCode, fnVA)
-	} else {
+	default:
 		n.hashX86(h, fnCode, fnVA)
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (n *SemanticNormalizer) hashARM32(h interface{ Write([]byte) (int, error) }, fnCode []byte, fnVA uint64) {
+	poolByPC := make(map[uint64]int)
+	disasm.ScanARM32PoolLoads(fnCode, fnVA, func(pc uint64, idx int) bool {
+		poolByPC[pc] = idx
+		return true
+	})
+	fnEnd := fnVA + uint64(len(fnCode))
+	insts := disasm.DisassembleARM32(fnCode, disasm.Options{BaseAddr: fnVA})
+	for _, inst := range insts {
+		if poolIdx, ok := poolByPC[inst.Addr]; ok {
+			if disp, okD := stablePoolDisplay(n.PoolDisplay[poolIdx]); okD {
+				_, _ = fmt.Fprintf(h, "PP:%s\n", disp)
+				continue
+			}
+			_, _ = h.Write([]byte("PP:<slot>\n"))
+			continue
+		}
+		raw := inst.Raw
+		cond := (raw >> 28) & 0xf
+		// Normalize direct B/BL targets to symbol name or intra-function relative offset.
+		if cond != 0xf && ((raw>>25)&0x7) == 0x5 {
+			imm24 := int32(raw&0x00ffffff) << 8 >> 8
+			target := uint64(uint32(int32(inst.Addr) + 8 + imm24*4))
+			if ((raw >> 24) & 1) != 0 {
+				if sym := n.Symbols[target]; sym != "" {
+					_, _ = fmt.Fprintf(h, "BL:%s\n", sym)
+				} else {
+					_, _ = h.Write([]byte("BL:<sym>\n"))
+				}
+			} else if target >= fnVA && target < fnEnd {
+				_, _ = fmt.Fprintf(h, "B%d:+%d\n", cond, int64(target)-int64(inst.Addr))
+			} else {
+				_, _ = fmt.Fprintf(h, "B%d:<ext>\n", cond)
+			}
+			continue
+		}
+		_, _ = fmt.Fprintf(h, "%s %s\n", inst.Mnemonic, inst.Operands)
+	}
 }
 
 func (n *SemanticNormalizer) hashARM64(h interface{ Write([]byte) (int, error) }, fnCode []byte, fnVA uint64) {

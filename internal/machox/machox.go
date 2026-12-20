@@ -430,6 +430,21 @@ func readExactAt(r io.ReaderAt, dst []byte, off int64) error {
 // Format implements binfmt.Binary.
 func (f *File) Format() binfmt.Format { return binfmt.FormatMachO }
 
+// Arch implements binfmt.Binary.
+func (f *File) Arch() binfmt.Arch {
+	if f == nil {
+		return binfmt.ArchUnknown
+	}
+	switch f.cpu {
+	case macho.CpuArm64:
+		return binfmt.ArchARM64
+	case macho.CpuAmd64:
+		return binfmt.ArchX86_64
+	default:
+		return binfmt.ArchUnknown
+	}
+}
+
 // IsARM64 implements binfmt.Binary.
 func (f *File) IsARM64() bool { return f != nil && f.cpu == macho.CpuArm64 }
 

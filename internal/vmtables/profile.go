@@ -12,6 +12,7 @@ const (
 	ArchitectureUnknown Architecture = iota
 	ArchitectureARM64
 	ArchitectureX64
+	ArchitectureARM32
 )
 
 // TargetProfile is the complete set of snapshot properties that select VM
@@ -32,7 +33,9 @@ func TargetProfileFromVersion(profile *snapshot.VersionProfile, isARM64 bool) (T
 		return TargetProfile{}, false
 	}
 	arch := ArchitectureX64
-	if isARM64 {
+	if profile.Is32Bit {
+		arch = ArchitectureARM32
+	} else if isARM64 {
 		arch = ArchitectureARM64
 	}
 	return TargetProfile{
