@@ -136,4 +136,18 @@ func TestQueryCommandsCLIContract(t *testing.T) {
 			t.Fatalf("%v stderr = %q, want JSON error code=2", badArgs, string(outBytes))
 		}
 	}
+
+	// 9. verify -j (G3..G17 byte-exact self-verification)
+	verOut, err := exec.Command(binPath, "verify", samplePath, "--max-decompile", "10", "-j").Output()
+	if err != nil {
+		t.Fatalf("verify -j: %v", err)
+	}
+	var verRep struct {
+		Passed    bool `json:"passed"`
+		PassCount int  `json:"pass_count"`
+		FailCount int  `json:"fail_count"`
+	}
+	if err := json.Unmarshal(verOut, &verRep); err != nil || !verRep.Passed || verRep.FailCount != 0 || verRep.PassCount < 14 {
+		t.Fatalf("verify -j unexpected report: err=%v rep=%+v", err, verRep)
+	}
 }

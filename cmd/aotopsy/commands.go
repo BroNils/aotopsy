@@ -44,6 +44,7 @@ var primaryCommands = []Command{
 	{Name: "symbols", Usage: "symbols <input> [--format r2|ghidra|ida|json] [--out <file>]", Short: "Export recovered symbols for radare2, Ghidra, IDA, or JSON", Run: cmdSymbols},
 	{Name: "behavior", Usage: "behavior <input> [--category <cat>] [-j]", Short: "Report security/API behavioral surface with caller VAs & libraries", Run: cmdBehavior},
 	{Name: "inspect", Usage: "inspect <input> (--func <va> | --find <substr>) [flags]", Short: "Inspect disassembly, Dart pseudocode (--dart), callers/xrefs, Frida hooks, -j", Run: cmdInspect},
+	{Name: "verify", Usage: "verify <input> [--strict] [--max-decompile N] [-j]", Short: "Run byte-exact structural, accessor disasm, and CFG self-verification gates (G3-G17)", Run: cmdVerify},
 	{Name: "sdk-check", Usage: "sdk-check [flags]", Short: "Verify SDK tables (THR, ObjectStore, stubs, roots) against dart-lang/sdk", Run: cmdSDKCheck},
 	{Name: "signal", Usage: "signal <libapp.so> [flags] | signal --from <dir> [flags]", Short: "Signal analysis", Run: cmdSignalPipeline},
 	{Name: "_debug", Usage: "_debug <command> [args]", Short: "Internal commands", Run: cmdDebug},

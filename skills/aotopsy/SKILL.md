@@ -63,4 +63,5 @@ Always pass **`-j` / `--json`** when parsing output programmatically (compact si
 | Export symbols for radare2 / Ghidra / IDA / JSON | `aotopsy symbols <input> --format r2|ghidra|ida|json` |
 | Generate ready-to-run Frida hook script | `aotopsy inspect <input> --func 0x<va> --gen-frida` |
 | Diff two builds (added/removed/modified functions) | `aotopsy diff <old> <new> -j` |
+| Self-verify snapshot, field-accessor machine code, & CFG (G3–G17) | `aotopsy verify <input> -j` |
 | Full artifact pipeline (JSONL, ASM, CFG, SARIF, HTML) | `aotopsy <input> --out <dir> --graph` |

@@ -50,6 +50,10 @@ func main() {
 			return
 		}
 		if err != nil {
+			var silentErr *silentExitError
+			if errors.As(err, &silentErr) {
+				os.Exit(silentErr.code)
+			}
 			code := commandErrorExitCode(err)
 			emitStructuredCLIError(err, code, jsonMode)
 			os.Exit(code)
@@ -94,9 +98,22 @@ func main() {
 	os.Exit(1)
 }
 
+// silentExitError signals a non-zero exit code when the command has already
+// written its full structured output (e.g. `aotopsy verify -j` with failed gates).
+type silentExitError struct {
+	code int
+	msg  string
+}
+
+func (e *silentExitError) Error() string { return e.msg }
+
 func commandErrorExitCode(err error) int {
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
+	}
+	var silentErr *silentExitError
+	if errors.As(err, &silentErr) {
+		return silentErr.code
 	}
 	if errors.Is(err, context.Canceled) {
 		return 130

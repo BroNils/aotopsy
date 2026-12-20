@@ -856,10 +856,37 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 		}
 	}
 	// A deliberately elided runtime stub block (stack-overflow / write-barrier
-	// slow path) is accounted for, not lost.
+	// slow path) is accounted for, not lost -- including its return edge back
+	// to the visited join block. Only single-successor blocks whose join target
+	// is itself accounted for are credited so a misclassified multi-successor
+	// branch can never be masked from VerifyCFG.
 	for id, elided := range e.elidedSlowPaths {
-		if elided && e.visits[id] == 0 {
-			visited[id] = true
+		if !elided || e.visits[id] != 0 || id < 0 || id >= len(fir.Blocks) {
+			continue
+		}
+		succs := fir.Blocks[id].Succs
+		if len(succs) > 1 {
+			continue
+		}
+		if len(succs) == 1 {
+			target := succs[0].BlockID
+			if e.visits[target] == 0 && !e.elidedSlowPaths[target] {
+				continue
+			}
+			e.recordEmittedEdge(id, target)
+		}
+		visited[id] = true
+	}
+	// Visited noreturn blocks (trap / SDK error-throw stub) carry a synthetic
+	// fallthrough edge to the next contiguous cold block in raw disassembly;
+	// emitBlock intentionally stops at the throw rather than falling through.
+	for id := range fir.Blocks {
+		if e.visits[id] > 0 && e.isNoReturnBlock(id) {
+			for _, s := range fir.Blocks[id].Succs {
+				if s.Cond == "" {
+					e.recordEmittedEdge(id, s.BlockID)
+				}
+			}
 		}
 	}
 	emittedEdges := make([]CFGEdge, 0, len(e.emittedEdges))
