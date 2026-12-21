@@ -174,6 +174,29 @@ func TestBuildFieldTypeByClassOffsetResolvesHostOffsetReference(t *testing.T) {
 	}
 }
 
+// D-F-07: a field declared as a class that another class implements does not
+// type the loaded value: the object may be the implementing class.
+func TestBuildFieldTypeByClassOffsetSkipsImplementedType(t *testing.T) {
+	const implementedBit = 1 // Class::ImplementedBit, cluster.ClassInfo.IsImplemented
+	build := func(stateBits uint32) map[int]map[int64]int {
+		result := &cluster.Result{
+			Classes: []cluster.ClassInfo{{RefID: 10, ClassID: 42}, {RefID: 11, ClassID: 99, StateBits: stateBits}},
+			Types:   []cluster.TypeInfo{{RefID: 20, ClassID: 99}},
+			Fields: []cluster.FieldInfo{{
+				RefID: 30, OwnerRefID: 10, TypeRefID: 20, HostOffset: 777,
+			}},
+			MintValues: map[int]int64{777: 3},
+		}
+		return BuildFieldTypeByClassOffset(result, &naming.PoolLookups{}, true)
+	}
+	if got := build(0)[42][12]; got != 99 {
+		t.Fatalf("unimplemented field type = %d, want 99 (fixture check)", got)
+	}
+	if got, ok := build(1 << implementedBit)[42][12]; ok {
+		t.Fatalf("implemented field type %d typed the field", got)
+	}
+}
+
 func TestPatchClassOwnedFieldFeedsLayoutsAndTypeChains(t *testing.T) {
 	ct := &snapshot.CIDTable{PatchClass: 6}
 	result := &cluster.Result{

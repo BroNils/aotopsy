@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"aotopsy/internal/cluster"
+	"aotopsy/internal/decompiler"
 	"aotopsy/internal/naming"
 	"aotopsy/internal/snapshot"
 )
@@ -27,6 +28,13 @@ type calleeFpuFixture struct {
 	// Function.num_fixed_parameters (receiver included) and optional count.
 	fixedWithRecv int
 	optional      int
+	// returnsRecvClass declares the receiver's class (90) as the result
+	// type; recvImplemented marks that class as implemented elsewhere.
+	returnsRecvClass bool
+	recvImplemented  bool
+	// typetrackReturnsRecv: typetrack's exit types say the callee returns
+	// the receiver's class (the fallback when the signature does not).
+	typetrackReturnsRecv bool
 }
 
 const (
@@ -34,12 +42,23 @@ const (
 	fpuFixtureDoubleType = 61
 	fpuFixtureRecvType   = 62
 	fpuFixtureDoubleCID  = 77
+	fpuFixtureRecvCID    = 90
 )
 
-// calleeFpuMask builds an AnalysisContext holding the single callee f and
-// returns the FPU parameter mask buildCalleeByVA reports for it.
+// calleeFpuMask returns the FPU parameter mask buildCalleeByVA reports for f.
 func calleeFpuMask(t *testing.T, f calleeFpuFixture) uint64 {
 	t.Helper()
+	return calleeFixtureInfo(t, f).FpuParamMask
+}
+
+// calleeFixtureInfo builds an AnalysisContext holding the single callee f and
+// returns what buildCalleeByVA reports for it.
+func calleeFixtureInfo(t *testing.T, f calleeFpuFixture) decompiler.CalleeInfo {
+	t.Helper()
+	resultType := cluster.RefNull
+	if f.returnsRecvClass {
+		resultType = fpuFixtureRecvType
+	}
 	code := make([]byte, 4*len(f.words))
 	for i, w := range f.words {
 		binary.LittleEndian.PutUint32(code[4*i:], w)
@@ -50,7 +69,7 @@ func calleeFpuMask(t *testing.T, f calleeFpuFixture) uint64 {
 		Types: []cluster.TypeInfo{
 			{RefID: fpuFixtureIntType, ClassID: 70, Nullability: cluster.TypeNullabilityNonNullable},
 			{RefID: fpuFixtureDoubleType, ClassID: fpuFixtureDoubleCID, Nullability: cluster.TypeNullabilityNonNullable},
-			{RefID: fpuFixtureRecvType, ClassID: 90, Nullability: cluster.TypeNullabilityNonNullable},
+			{RefID: fpuFixtureRecvType, ClassID: fpuFixtureRecvCID, Nullability: cluster.TypeNullabilityNonNullable},
 		},
 	}
 	pl := &naming.PoolLookups{
@@ -69,14 +88,20 @@ func calleeFpuMask(t *testing.T, f calleeFpuFixture) uint64 {
 		CodeOff:     0x100,
 		IsARM64:     true,
 		DartVersion: "3.12.2",
+		Result:      result,
 		Pool:        pl,
 		Enrichment: &DecompileEnrichment{
-			TypeParams:    naming.NewTypeParamResolver(result, pl),
-			DoubleClassID: fpuFixtureDoubleCID,
+			TypeParams:         naming.NewTypeParamResolver(result, pl),
+			DoubleClassID:      fpuFixtureDoubleCID,
+			ClassIsImplemented: map[int]bool{fpuFixtureRecvCID: f.recvImplemented},
 			ParamFuncTypeByRef: map[int]*cluster.FuncTypeInfo{
-				200: {RefID: 200, NumFixed: f.numFixed, NumOptional: f.numOptional, HasImplicit: f.hasImplicit, ParamTypesArrayRefID: 50, ResultTypeRefID: cluster.RefNull},
+				200: {RefID: 200, NumFixed: f.numFixed, NumOptional: f.numOptional, HasImplicit: f.hasImplicit, ParamTypesArrayRefID: 50, ResultTypeRefID: resultType},
 			},
 		},
+	}
+	if f.typetrackReturnsRecv {
+		ctx.SymbolNames = map[uint64]string{0x10000: "f"}
+		ctx.typeReturnClassByName = map[string]int{"f": fpuFixtureRecvCID}
 	}
 	info, ok := ctx.buildCalleeByVA()[0x10000]
 	if !ok {
@@ -85,7 +110,36 @@ func calleeFpuMask(t *testing.T, f calleeFpuFixture) uint64 {
 	if info.FixedParams != f.fixedWithRecv {
 		t.Fatalf("FixedParams = %d, want %d", info.FixedParams, f.fixedWithRecv)
 	}
-	return info.FpuParamMask
+	return info
+}
+
+// D-F-07: a callee's declared return class types its result register only
+// when no other class implements it as an interface.
+func TestCalleeReturnClassSkipsImplementedClass(t *testing.T) {
+	f := calleeFpuFixture{
+		words:            []uint32{a64MovX0X3, a64Ret},
+		paramTypes:       []int{fpuFixtureIntType},
+		numFixed:         1,
+		fixedWithRecv:    1,
+		returnsRecvClass: true,
+	}
+	if got := calleeFixtureInfo(t, f).ReturnClassID; got != fpuFixtureRecvCID {
+		t.Fatalf("unimplemented return class: ReturnClassID = %d, want %d (fixture check)", got, fpuFixtureRecvCID)
+	}
+	f.recvImplemented = true
+	if got := calleeFixtureInfo(t, f).ReturnClassID; got != 0 {
+		t.Fatalf("implemented return class must not type the result: ReturnClassID = %d", got)
+	}
+
+	// The same guard on typetrack's exit-type fallback.
+	f.returnsRecvClass, f.typetrackReturnsRecv, f.recvImplemented = false, true, false
+	if got := calleeFixtureInfo(t, f).ReturnClassID; got != fpuFixtureRecvCID {
+		t.Fatalf("typetrack return class, unimplemented: ReturnClassID = %d, want %d (fixture check)", got, fpuFixtureRecvCID)
+	}
+	f.recvImplemented = true
+	if got := calleeFixtureInfo(t, f).ReturnClassID; got != 0 {
+		t.Fatalf("typetrack return class, implemented: ReturnClassID = %d, want 0", got)
+	}
 }
 
 // D-F-01: the SDK passes a parameter in an FPU register only when TFA's
