@@ -73,6 +73,7 @@ var (
 	ErrNoSegment          = errors.New("binfmt: no loadable segment covers address")
 	ErrFatMachO           = errors.New("binfmt: universal/fat Mach-O binary")
 	ErrARM64E             = errors.New("binfmt: arm64e (PAC) Mach-O slice is not supported")
+	ErrEncrypted          = errors.New("binfmt: FairPlay-encrypted Mach-O; decrypt it on a device first")
 )
 
 // Binary is the validated, bounded container surface consumed by snapshot

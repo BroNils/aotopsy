@@ -2,8 +2,10 @@ package machox_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"debug/macho"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -37,12 +39,15 @@ type synthMachOSegment struct {
 // buildSyntheticMachO64 builds a minimal valid 64-bit little-endian Mach-O
 // binary with one section per segment plus an LC_SYMTAB containing nlist_64
 // entries (zero-size symbols, matching real Darwin Mach-O binaries).
-func buildSyntheticMachO64(cpu macho.Cpu, subtype uint32, segs []synthMachOSegment, syms []synthMachOSymbol) []byte {
+func buildSyntheticMachO64(cpu macho.Cpu, subtype uint32, segs []synthMachOSegment, syms []synthMachOSymbol, extraCmds ...[]byte) []byte {
 	const headerSize = 32
 	const segCmdSize = 72 + 80 // segment_command_64 + 1 section_64
 	const symtabCmdSize = 24
-	ncmds := uint32(len(segs) + 1)
+	ncmds := uint32(len(segs) + 1 + len(extraCmds))
 	sizeofcmds := uint32(len(segs)*segCmdSize + symtabCmdSize)
+	for _, c := range extraCmds {
+		sizeofcmds += uint32(len(c))
+	}
 
 	align8 := func(n uint64) uint64 { return (n + 7) &^ 7 }
 	curOff := align8(uint64(headerSize) + uint64(sizeofcmds))
@@ -107,6 +112,11 @@ func buildSyntheticMachO64(cpu macho.Cpu, subtype uint32, segs []synthMachOSegme
 	binary.LittleEndian.PutUint32(buf[off+12:off+16], uint32(len(syms)))
 	binary.LittleEndian.PutUint32(buf[off+16:off+20], uint32(strOff))
 	binary.LittleEndian.PutUint32(buf[off+20:off+24], uint32(strTab.Len()))
+	off += symtabCmdSize
+	for _, c := range extraCmds {
+		copy(buf[off:], c)
+		off += len(c)
+	}
 
 	// nlist_64 entries (16 bytes each)
 	for i, sym := range syms {
@@ -130,10 +140,12 @@ func TestMachOXRefusalsAndPreflightBounds(t *testing.T) {
 		return p
 	}
 
-	// Fat Mach-O -> explicit ErrFatMachO with lipo hint.
+	// Universal binaries are now loaded by slice selection (see
+	// TestFatMachOSliceSelection); a fat header whose arch table is cut off is
+	// malformed rather than "refused".
 	fat := write("fat", []byte{0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2, 0, 0, 0, 0})
-	if _, err := machox.Open(fat); !errors.Is(err, binfmt.ErrFatMachO) || !strings.Contains(err.Error(), "lipo -thin") {
-		t.Fatalf("expected ErrFatMachO with lipo hint, got %v", err)
+	if _, err := machox.Open(fat); !errors.Is(err, binfmt.ErrMalformed) {
+		t.Fatalf("expected ErrMalformed for truncated fat arch table, got %v", err)
 	}
 
 	// 32-bit Mach-O -> ErrNot64Bit.
@@ -386,5 +398,218 @@ func TestMachOXHardeningAndTOCTOU(t *testing.T) {
 	}
 	if _, err := mf.ReadBytesAtVA(0x10000, 16); !errors.Is(err, binfmt.ErrChanged) {
 		t.Fatalf("ReadBytesAtVA(truncated open Mach-O) = %v, want ErrChanged", err)
+	}
+}
+
+type synthFatSlice struct {
+	cpu     macho.Cpu
+	subtype uint32
+	data    []byte
+}
+
+// buildFatMachO wraps thin Mach-O images into a universal binary. Slices are
+// placed on 16-byte boundaries after the arch table, like lipo does.
+func buildFatMachO(is64 bool, slices []synthFatSlice) []byte {
+	archSize := 20
+	magic := uint32(0xcafebabe)
+	if is64 {
+		archSize = 32
+		magic = 0xcafebabf
+	}
+	hdrEnd := 8 + len(slices)*archSize
+	buf := make([]byte, hdrEnd)
+	binary.BigEndian.PutUint32(buf[0:4], magic)
+	binary.BigEndian.PutUint32(buf[4:8], uint32(len(slices)))
+	for i, s := range slices {
+		for len(buf)%16 != 0 {
+			buf = append(buf, 0)
+		}
+		off := len(buf)
+		buf = append(buf, s.data...)
+		e := buf[8+i*archSize:]
+		binary.BigEndian.PutUint32(e[0:4], uint32(s.cpu))
+		binary.BigEndian.PutUint32(e[4:8], s.subtype)
+		if is64 {
+			binary.BigEndian.PutUint64(e[8:16], uint64(off))
+			binary.BigEndian.PutUint64(e[16:24], uint64(len(s.data)))
+			binary.BigEndian.PutUint32(e[24:28], 4)
+		} else {
+			binary.BigEndian.PutUint32(e[8:12], uint32(off))
+			binary.BigEndian.PutUint32(e[12:16], uint32(len(s.data)))
+			binary.BigEndian.PutUint32(e[16:20], 4)
+		}
+	}
+	return buf
+}
+
+func thinMachO(cpu macho.Cpu, subtype uint32, payload byte) []byte {
+	data := bytes.Repeat([]byte{payload}, 64)
+	return buildSyntheticMachO64(cpu, subtype,
+		[]synthMachOSegment{{name: "__TEXT", sectName: "__text", vaddr: 0x4000, initProt: 5, maxProt: 5, data: data}},
+		[]synthMachOSymbol{{name: "_kDartIsolateSnapshotData", sect: 1, value: 0x4000}})
+}
+
+func TestFatMachOSliceSelection(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	arm := synthFatSlice{macho.CpuArm64, 0, thinMachO(macho.CpuArm64, 0, 0xaa)}
+	x64 := synthFatSlice{macho.CpuAmd64, 3, thinMachO(macho.CpuAmd64, 3, 0xbb)}
+	arm64e := synthFatSlice{macho.CpuArm64, 2, thinMachO(macho.CpuArm64, 2, 0xcc)}
+
+	for _, is64 := range []bool{false, true} {
+		name := "fat32"
+		if is64 {
+			name = "fat64"
+		}
+		t.Run(name+"_default_prefers_arm64_over_arm64e_and_x64", func(t *testing.T) {
+			whole := buildFatMachO(is64, []synthFatSlice{x64, arm64e, arm})
+			mf, err := machox.Open(write(name, whole))
+			if err != nil {
+				t.Fatalf("Open(fat): %v", err)
+			}
+			defer func() { _ = mf.Close() }()
+			if mf.Arch() != binfmt.ArchARM64 {
+				t.Fatalf("Arch = %v, want arm64", mf.Arch())
+			}
+			if mf.FileSize() != int64(len(whole)) {
+				t.Fatalf("FileSize = %d, want whole-file size %d", mf.FileSize(), len(whole))
+			}
+			want := sha256.Sum256(whole)
+			if got, err := mf.SHA256(); err != nil || got != hex.EncodeToString(want[:]) {
+				t.Fatalf("SHA256 = (%s, %v), want whole-file digest", got, err)
+			}
+			va, _, err := mf.DynamicSnapshotSymbol("_kDartIsolateSnapshotData")
+			if err != nil {
+				t.Fatalf("DynamicSnapshotSymbol: %v", err)
+			}
+			b, err := mf.ReadBytesAtVA(va, 4)
+			if err != nil || !bytes.Equal(b, []byte{0xaa, 0xaa, 0xaa, 0xaa}) {
+				t.Fatalf("ReadBytesAtVA = (%x, %v), want the arm64 slice payload", b, err)
+			}
+			off, err := mf.VAToFileOffset(va)
+			if err != nil || !bytes.Equal(whole[off:off+4], []byte{0xaa, 0xaa, 0xaa, 0xaa}) {
+				t.Fatalf("VAToFileOffset = (%d, %v), want an offset into the whole file", off, err)
+			}
+			seg := mf.Segments()[0]
+			digest, err := mf.HashSegment(seg)
+			wantSeg := sha256.Sum256(bytes.Repeat([]byte{0xaa}, 64))
+			if err != nil || digest != hex.EncodeToString(wantSeg[:]) {
+				t.Fatalf("HashSegment = (%s, %v), want digest of the slice segment bytes", digest, err)
+			}
+		})
+	}
+
+	t.Run("preference_selects_x86_64", func(t *testing.T) {
+		mf, err := machox.OpenPreferring(write("fatpref", buildFatMachO(false, []synthFatSlice{arm, x64})), binfmt.ArchX86_64)
+		if err != nil {
+			t.Fatalf("OpenPreferring(x64): %v", err)
+		}
+		defer func() { _ = mf.Close() }()
+		if mf.Arch() != binfmt.ArchX86_64 {
+			t.Fatalf("Arch = %v, want x64", mf.Arch())
+		}
+	})
+
+	t.Run("preferred_slice_missing_is_ErrFatMachO", func(t *testing.T) {
+		_, err := machox.OpenPreferring(write("fatmissing", buildFatMachO(false, []synthFatSlice{arm})), binfmt.ArchX86_64)
+		if !errors.Is(err, binfmt.ErrFatMachO) {
+			t.Fatalf("OpenPreferring(x64) on arm64-only fat = %v, want ErrFatMachO", err)
+		}
+	})
+
+	t.Run("arm64e_only_is_ErrARM64E", func(t *testing.T) {
+		_, err := machox.Open(write("fate", buildFatMachO(false, []synthFatSlice{arm64e})))
+		if !errors.Is(err, binfmt.ErrARM64E) {
+			t.Fatalf("Open(arm64e-only fat) = %v, want ErrARM64E", err)
+		}
+	})
+
+	t.Run("no_supported_slice_is_ErrFatMachO", func(t *testing.T) {
+		armv7 := synthFatSlice{macho.Cpu386, 3, []byte("not parsed")}
+		_, err := machox.Open(write("fatnone", buildFatMachO(false, []synthFatSlice{armv7})))
+		if !errors.Is(err, binfmt.ErrFatMachO) {
+			t.Fatalf("Open(i386-only fat) = %v, want ErrFatMachO", err)
+		}
+	})
+
+	t.Run("slice_out_of_bounds_is_ErrMalformed", func(t *testing.T) {
+		whole := buildFatMachO(false, []synthFatSlice{arm})
+		binary.BigEndian.PutUint32(whole[8+12:8+16], uint32(len(whole))) // size > remaining bytes
+		if _, err := machox.Open(write("fatoob", whole)); !errors.Is(err, binfmt.ErrMalformed) {
+			t.Fatalf("Open(out-of-bounds slice) = %v, want ErrMalformed", err)
+		}
+	})
+
+	t.Run("overlapping_slices_are_ErrMalformed", func(t *testing.T) {
+		whole := buildFatMachO(false, []synthFatSlice{arm, x64})
+		// Point the second slice at the first one's bytes.
+		copy(whole[8+20+8:8+20+12], whole[8+8:8+12])
+		if _, err := machox.Open(write("fatoverlap", whole)); !errors.Is(err, binfmt.ErrMalformed) {
+			t.Fatalf("Open(overlapping slices) = %v, want ErrMalformed", err)
+		}
+	})
+
+	t.Run("slice_overlapping_arch_table_is_ErrMalformed", func(t *testing.T) {
+		whole := buildFatMachO(false, []synthFatSlice{arm})
+		binary.BigEndian.PutUint32(whole[8+8:8+12], 0)
+		if _, err := machox.Open(write("fathdr", whole)); !errors.Is(err, binfmt.ErrMalformed) {
+			t.Fatalf("Open(slice at offset 0) = %v, want ErrMalformed", err)
+		}
+	})
+
+	t.Run("too_many_archs_is_ErrMalformed", func(t *testing.T) {
+		whole := make([]byte, 64)
+		copy(whole, []byte{0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 200})
+		if _, err := machox.Open(write("fatmany", whole)); !errors.Is(err, binfmt.ErrMalformed) {
+			t.Fatalf("Open(200-arch fat) = %v, want ErrMalformed", err)
+		}
+	})
+}
+
+func encryptionInfoCmd(cmd macho.LoadCmd, size int, cryptid uint32) []byte {
+	c := make([]byte, size)
+	binary.LittleEndian.PutUint32(c[0:4], uint32(cmd))
+	binary.LittleEndian.PutUint32(c[4:8], uint32(size))
+	binary.LittleEndian.PutUint32(c[8:12], 0x1000) // cryptoff
+	binary.LittleEndian.PutUint32(c[12:16], 0x40)  // cryptsize
+	binary.LittleEndian.PutUint32(c[16:20], cryptid)
+	return c
+}
+
+func TestFairPlayEncryptedMachORefused(t *testing.T) {
+	segs := []synthMachOSegment{{name: "__TEXT", sectName: "__text", vaddr: 0x4000, initProt: 5, maxProt: 5, data: make([]byte, 64)}}
+	for _, tc := range []struct {
+		name string
+		cmd  macho.LoadCmd
+		size int
+	}{
+		{"LC_ENCRYPTION_INFO", 0x21, 20},
+		{"LC_ENCRYPTION_INFO_64", 0x2c, 24},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			enc := filepath.Join(dir, "enc")
+			if err := os.WriteFile(enc, buildSyntheticMachO64(macho.CpuArm64, 0, segs, nil, encryptionInfoCmd(tc.cmd, tc.size, 1)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := machox.Open(enc); !errors.Is(err, binfmt.ErrEncrypted) {
+				t.Fatalf("Open(cryptid=1) = %v, want ErrEncrypted", err)
+			}
+			dec := filepath.Join(dir, "dec")
+			if err := os.WriteFile(dec, buildSyntheticMachO64(macho.CpuArm64, 0, segs, nil, encryptionInfoCmd(tc.cmd, tc.size, 0)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mf, err := machox.Open(dec)
+			if err != nil {
+				t.Fatalf("Open(cryptid=0): %v", err)
+			}
+			_ = mf.Close()
+		})
 	}
 }

@@ -46,6 +46,9 @@ const (
 	magicFat64BE = uint32(0xcafebabf) // FAT_MAGIC_64
 	magicFat64LE = uint32(0xbfbafeca) // FAT_CIGAM_64
 
+	loadCmdEncryptionInfo   = macho.LoadCmd(0x21) // LC_ENCRYPTION_INFO
+	loadCmdEncryptionInfo64 = macho.LoadCmd(0x2c) // LC_ENCRYPTION_INFO_64
+
 	cpuSubtypeMask   = uint32(0x00ffffff)
 	cpuSubtypeARM64E = uint32(2) // CPU_SUBTYPE_ARM64E (PAC)
 
@@ -123,9 +126,16 @@ func (f *File) checkStable() error {
 }
 
 // Open validates and opens a 64-bit little-endian Mach-O binary (ARM64 or x86_64).
-// Fat/universal Mach-O archives and arm64e (PAC) slices are explicitly refused
-// with actionable errors.
+// A universal (fat) binary is opened through its arm64 slice, falling back to
+// x86_64. arm64e (PAC) slices are refused with an actionable error.
 func Open(path string) (*File, error) {
+	return OpenPreferring(path, binfmt.ArchUnknown)
+}
+
+// OpenPreferring is Open with an explicit slice choice for universal binaries:
+// prefer must be ArchARM64 or ArchX86_64 to require that slice, or ArchUnknown
+// for the default order. A thin Mach-O ignores prefer.
+func OpenPreferring(path string, prefer binfmt.Arch) (*File, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("machox: open %s: %w", path, err)
@@ -152,7 +162,7 @@ func Open(path string) (*File, error) {
 		return nil, malformedf("file size %d exceeds limit %d", size, maxMachOFileBytes)
 	}
 
-	parsed, err := parseMachO64(f, size)
+	parsed, err := parseFileOrSlice(f, size, prefer)
 	if err != nil {
 		return nil, err
 	}
@@ -166,6 +176,35 @@ func Open(path string) (*File, error) {
 	return parsed, nil
 }
 
+// parseFileOrSlice parses a thin Mach-O, or the slice chosen from a universal
+// binary. Slice-relative offsets are rebased to absolute file offsets and the
+// File reads, hashes and reports the size of the whole file, so provenance
+// (size + SHA-256) stays that of the file the user supplied.
+func parseFileOrSlice(r io.ReaderAt, size int64, prefer binfmt.Arch) (*File, error) {
+	var magicBytes [4]byte
+	if err := readExactAt(r, magicBytes[:], 0); err != nil {
+		return nil, malformedf("read Mach-O magic: %v", err)
+	}
+	order, is64, isFat := fatHeaderLayout(magicBytes)
+	if !isFat {
+		return parseMachO64(r, size)
+	}
+	sliceOff, sliceSize, err := selectFatSlice(r, size, order, is64, prefer)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := parseMachO64(io.NewSectionReader(r, sliceOff, sliceSize), sliceSize)
+	if err != nil {
+		return nil, err
+	}
+	parsed.raw = r
+	parsed.size = size
+	for i := range parsed.segments {
+		parsed.segments[i].Offset += uint64(sliceOff)
+	}
+	return parsed, nil
+}
+
 func parseMachO64(r io.ReaderAt, size int64) (*File, error) {
 	var magicBytes [4]byte
 	if err := readExactAt(r, magicBytes[:], 0); err != nil {
@@ -176,7 +215,7 @@ func parseMachO64(r io.ReaderAt, size int64) (*File, error) {
 
 	switch {
 	case magicBE == magicFatBE || magicBE == magicFat64BE || magicLE == magicFatBE || magicLE == magicFat64BE:
-		return nil, fmt.Errorf("%w: universal/fat Mach-O binary; extract a single arm64 or x86_64 slice with `lipo -thin arm64 <input> -output <out>`", binfmt.ErrFatMachO)
+		return nil, fmt.Errorf("%w: universal Mach-O nested inside a slice", binfmt.ErrFatMachO)
 	case magicLE == magicMH32LE || magicBE == magicMH32BE:
 		return nil, fmt.Errorf("%w: 32-bit Mach-O is not supported", binfmt.ErrNot64Bit)
 	case magicLE == magicMH64BE:
@@ -290,6 +329,16 @@ func parseMachO64(r io.ReaderAt, size int64) (*File, error) {
 					MaxProt:  maxProt,
 					InitProt: initProt,
 				})
+			}
+		case loadCmdEncryptionInfo, loadCmdEncryptionInfo64:
+			// struct encryption_info_command{,_64}: cryptoff, cryptsize, cryptid.
+			// App Store binaries carry cryptid=1 and their __TEXT (which holds the
+			// Dart snapshot) is ciphertext until the app is decrypted on a device.
+			if cmdSize < 20 {
+				return nil, malformedf("encryption info command %d too small (%d bytes)", i, cmdSize)
+			}
+			if cryptsize, cryptid := binary.LittleEndian.Uint32(body[12:16]), binary.LittleEndian.Uint32(body[16:20]); cryptid != 0 && cryptsize != 0 {
+				return nil, binfmt.ErrEncrypted
 			}
 		case macho.LoadCmdSymtab:
 			if symtabSeen {
