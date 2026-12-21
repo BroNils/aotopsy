@@ -151,6 +151,13 @@ func writeSummary(w io.Writer, result *analysis.Result) {
 	if result.DecompiledCount > 0 {
 		logger.Printf("  %spseudocode:%s %s%d%s functions\n", cli.Muted, cli.Reset, cli.Gold, result.DecompiledCount, cli.Reset)
 	}
+	// The stage warnings scroll away above the summary; a run ends on this.
+	if len(result.Diags) > 0 {
+		logger.Printf("  %sdiagnostics:%s %s%d%s\n", cli.Muted, cli.Reset, cli.Gold, len(result.Diags), cli.Reset)
+		for _, d := range result.Diags {
+			logger.Warn("%s", d)
+		}
+	}
 
 	// Follow-up commands.
 	absOut := result.OutDir
