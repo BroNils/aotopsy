@@ -228,6 +228,10 @@ func readFillTypedData(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.CIDTable
 		} else if err := s.Skip(nbytes); err != nil {
 			return fmt.Errorf("typed_data %d/%d data (%d bytes): %w", i, cm.Count, nbytes, err)
 		}
+		if typedOut != nil && nbytes > 0 && !wantTyped {
+			objRef := ref + int(i)
+			typedOut[objRef] = TypedDataPayload{RefID: objRef, CID: cm.CID, ElementSize: elemSize, Length: int(length), Omitted: true}
+		}
 	}
 	return nil
 }
@@ -546,8 +550,14 @@ func readFillExternalTypedData(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.
 			if totalBytes != nil {
 				*totalBytes += nbytes
 			}
-		} else if err := s.Skip(nbytes); err != nil {
-			return fmt.Errorf("external_typed_data %d/%d payload: %w", i, cm.Count, err)
+		} else {
+			if err := s.Skip(nbytes); err != nil {
+				return fmt.Errorf("external_typed_data %d/%d payload: %w", i, cm.Count, err)
+			}
+			if typedOut != nil && nbytes > 0 {
+				objRef := ref + int(i)
+				typedOut[objRef] = TypedDataPayload{RefID: objRef, CID: cm.CID, ElementSize: elementSize, Length: int(length), External: true, Omitted: true}
+			}
 		}
 	}
 	return nil

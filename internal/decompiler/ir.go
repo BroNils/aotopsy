@@ -121,8 +121,10 @@ type DispatchSelectorInfo struct {
 	IsGetter      bool
 	IsSetter      bool
 	ReturnsBool   bool // true when every corroborated implementation returns non-nullable bool
-	ReturnsDouble bool // true when every corroborated implementation returns non-nullable double
 	ReturnClassID int  // shared unimplemented concrete return ClassID across implementations (0 if heterogeneous)
+	// A declared `double` return is deliberately not carried: whether the
+	// result comes back unboxed in the FPU return register is TFA metadata the
+	// snapshot does not carry (see CalleeInfo.FpuParamMask).
 }
 
 // CalleeInfo is what a call site needs to know about the Function it calls to
