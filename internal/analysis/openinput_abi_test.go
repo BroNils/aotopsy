@@ -4,6 +4,7 @@ import (
 	"debug/elf"
 	"debug/macho"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -88,6 +89,46 @@ func TestProvenanceRecordsAndReopensChosenABI(t *testing.T) {
 	}
 	if _, err := VerifyProvenanceBinary(outDir, apk); err != nil {
 		t.Fatalf("VerifyProvenanceBinary must reopen the recorded ABI: %v", err)
+	}
+}
+
+// The container ABI label of a universal macOS app ("macos", or "" for a bare
+// binary) does not say which slice was analysed. Verification must reopen that
+// slice, not fall back to arm64-first.
+func TestProvenanceReopensTheAnalysedMachOSlice(t *testing.T) {
+	fat := synthbin.Fat(
+		synthbin.FatEntry{CPU: macho.CpuArm64, Subtype: 0, Data: synthbin.MachO(macho.CpuArm64, 0)},
+		synthbin.FatEntry{CPU: macho.CpuAmd64, Subtype: 3, Data: synthbin.MachO(macho.CpuAmd64, 3)},
+	)
+	app := t.TempDir()
+	writeTree(t, app, map[string][]byte{"Contents/Frameworks/App.framework/Versions/A/App": fat})
+	bare := filepath.Join(t.TempDir(), "App")
+	if err := os.WriteFile(bare, fat, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, input := range map[string]string{"macOS app directory": app, "bare universal binary": bare} {
+		t.Run(name, func(t *testing.T) {
+			bin, meta, err := openSnapshotBinary(input, OpenInputOptions{PreferABI: "x86_64"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = bin.Close() }()
+			outDir := t.TempDir()
+			prov, err := WriteProvenance(outDir, input, bin, meta, "3.12.2", false, false, BuildMode{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if prov.Arch != "x64" {
+				t.Fatalf("provenance arch = %q, want x64", prov.Arch)
+			}
+			if _, err := VerifyProvenanceBinary(outDir, input); err != nil {
+				t.Fatalf("VerifyProvenanceBinary must reopen the x86_64 slice that was analysed: %v", err)
+			}
+			if got := prov.OpenOptions().PreferABI; PreferredArch(got) != binfmt.ArchX86_64 {
+				t.Fatalf("OpenOptions().PreferABI = %q does not select the x86_64 slice", got)
+			}
+		})
 	}
 }
 

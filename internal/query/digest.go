@@ -81,35 +81,40 @@ func statInput(inputPath, abi string) *InputStamp {
 // binary that inputPath resolves to. When the file's path, size, modification
 // time and ABI are exactly what the daemon recorded at load time it is the same
 // file and no work is needed; otherwise (including any change, which could be a
-// different file) the binary is resolved and its SHA-256 compared, so results
-// are never served for different bytes.
-func matchesDaemonInput(meta *BinarySummary, inputPath string, in analysis.OpenInputOptions, digest func(string, analysis.OpenInputOptions) (string, error)) bool {
+// different file) the binary is resolved and its SHA-256 and architecture are
+// compared, so results are never served for different bytes. The architecture
+// matters because both slices of a universal Mach-O share the whole-file digest.
+func matchesDaemonInput(meta *BinarySummary, inputPath string, in analysis.OpenInputOptions, digest func(string, analysis.OpenInputOptions) (sha, arch string, err error)) bool {
 	if meta.InputStamp != nil {
 		if cur := statInput(inputPath, in.PreferABI); cur != nil && *cur == *meta.InputStamp {
 			return true
 		}
 	}
-	sha, err := digest(inputPath, in)
-	return err == nil && strings.EqualFold(meta.SHA256, sha)
+	sha, arch, err := digest(inputPath, in)
+	return err == nil && strings.EqualFold(meta.SHA256, sha) && meta.Arch == arch
 }
 
 // openDigestOnly resolves inputPath through OpenInput + OpenBinary and returns
-// only the target binary's SHA-256 digest without running cluster parsing.
-func openDigestOnly(inputPath string, in analysis.OpenInputOptions) (string, error) {
+// the target binary's SHA-256 digest and architecture (as Engine.Meta reports
+// it) without running cluster parsing.
+func openDigestOnly(inputPath string, in analysis.OpenInputOptions) (sha, arch string, err error) {
 	opened, err := analysis.OpenInput(inputPath, in)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer func() { _ = opened.Close() }()
-	if opened.Meta.BinarySHA256 != "" {
-		return opened.Meta.BinarySHA256, nil
-	}
 	bin, err := analysis.OpenBinaryPreferring(opened.BinaryPath, analysis.PreferredArch(in.PreferABI))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer func() { _ = bin.Close() }()
-	return bin.SHA256()
+	sha = opened.Meta.BinarySHA256
+	if sha == "" {
+		if sha, err = bin.SHA256(); err != nil {
+			return "", "", err
+		}
+	}
+	return sha, bin.Arch().String(), nil
 }
 
 // WriteSymbolEntries formats a SymbolEntry slice (either local or fetched from
