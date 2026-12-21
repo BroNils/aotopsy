@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"aotopsy/internal/binfmt"
+	"aotopsy/internal/synthbin"
 )
 
 func hasWarning(meta ContainerMetadata, parts ...string) bool {
@@ -134,7 +135,7 @@ func TestOpenInputDirMacOSAppBundle(t *testing.T) {
 	app := t.TempDir()
 	fw := filepath.Join(app, "Contents", "Frameworks", "App.framework")
 	writeTree(t, app, map[string][]byte{
-		"Contents/Frameworks/App.framework/Versions/A/App": synthDartMachO(macho.CpuArm64, 0),
+		"Contents/Frameworks/App.framework/Versions/A/App": synthbin.MachO(macho.CpuArm64, 0),
 	})
 	// Real macOS framework bundles expose the binary through symlinks, which the
 	// scan must never follow.
@@ -163,7 +164,7 @@ func TestOpenInputXAPKStopsExtractingWhenResultCannotImprove(t *testing.T) {
 	var manifest bytes.Buffer
 	encodeTestStandardMessage(&manifest, map[string]any{"assets/a.png": []any{}})
 	first := buildTestZIPBytes(t, map[string][]byte{
-		"lib/arm64-v8a/libapp.so":                 synthELF64(elf.EM_AARCH64, "product arm64 android no-compressed-pointers"),
+		"lib/arm64-v8a/libapp.so":                 synthbin.ELF64(elf.EM_AARCH64, "product arm64 android no-compressed-pointers"),
 		"assets/flutter_assets/NOTICES.Z":         zlibCompress(t, []byte("realpkg\n\nMIT\n")),
 		"assets/flutter_assets/AssetManifest.bin": manifest.Bytes(),
 	})
@@ -183,9 +184,9 @@ func TestOpenInputXAPKStopsExtractingWhenResultCannotImprove(t *testing.T) {
 }
 
 func TestOpenInputIPAUniversalMachO(t *testing.T) {
-	fat := synthFat(
-		synthFatEntry{macho.CpuAmd64, 3, synthDartMachO(macho.CpuAmd64, 3)},
-		synthFatEntry{macho.CpuArm64, 0, synthDartMachO(macho.CpuArm64, 0)},
+	fat := synthbin.Fat(
+		synthbin.FatEntry{CPU: macho.CpuAmd64, Subtype: 3, Data: synthbin.MachO(macho.CpuAmd64, 3)},
+		synthbin.FatEntry{CPU: macho.CpuArm64, Subtype: 0, Data: synthbin.MachO(macho.CpuArm64, 0)},
 	)
 	ipa := filepath.Join(t.TempDir(), "Runner.ipa")
 	writeZipFiles(t, ipa, map[string][]byte{"Payload/Runner.app/Frameworks/App.framework/App": fat})
@@ -212,7 +213,7 @@ func TestOpenInputIPAUniversalMachO(t *testing.T) {
 func TestOpenInputIPAFairPlayEncrypted(t *testing.T) {
 	ipa := filepath.Join(t.TempDir(), "AppStore.ipa")
 	writeZipFiles(t, ipa, map[string][]byte{
-		"Payload/Runner.app/Frameworks/App.framework/App": synthDartMachO(macho.CpuArm64, 0, synthEncryptionInfoCmd(1)),
+		"Payload/Runner.app/Frameworks/App.framework/App": synthbin.MachO(macho.CpuArm64, 0, synthbin.EncryptionInfoCmd(1)),
 	})
 	if _, err := OpenInput(ipa, OpenInputOptions{}); !errors.Is(err, binfmt.ErrEncrypted) {
 		t.Fatalf("OpenInput(encrypted IPA) = %v, want binfmt.ErrEncrypted", err)

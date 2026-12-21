@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"aotopsy/internal/binfmt"
+	"aotopsy/internal/synthbin"
 )
 
 func TestParseABI(t *testing.T) {
@@ -34,9 +35,9 @@ func TestPreferABISelectsAmongMultiABIContainers(t *testing.T) {
 	const feat = "product arm64 android no-compressed-pointers"
 	apk := filepath.Join(t.TempDir(), "multi.apk")
 	writeZipFiles(t, apk, map[string][]byte{
-		"lib/arm64-v8a/libapp.so":   synthELF64(elf.EM_AARCH64, feat),
+		"lib/arm64-v8a/libapp.so":   synthbin.ELF64(elf.EM_AARCH64, feat),
 		"lib/armeabi-v7a/libapp.so": synthARM32ELF(t),
-		"lib/x86_64/libapp.so":      synthELF64(elf.EM_X86_64, "product x64 android no-compressed-pointers"),
+		"lib/x86_64/libapp.so":      synthbin.ELF64(elf.EM_X86_64, "product x64 android no-compressed-pointers"),
 	})
 	for _, tc := range []struct{ prefer, wantABI string }{
 		{"", "arm64-v8a"},
@@ -69,7 +70,7 @@ func TestPreferABISelectsAmongMultiABIContainers(t *testing.T) {
 func TestProvenanceRecordsAndReopensChosenABI(t *testing.T) {
 	apk := filepath.Join(t.TempDir(), "multi.apk")
 	writeZipFiles(t, apk, map[string][]byte{
-		"lib/arm64-v8a/libapp.so":   synthELF64(elf.EM_AARCH64, "product arm64 android no-compressed-pointers"),
+		"lib/arm64-v8a/libapp.so":   synthbin.ELF64(elf.EM_AARCH64, "product arm64 android no-compressed-pointers"),
 		"lib/armeabi-v7a/libapp.so": synthARM32ELF(t),
 	})
 	bin, meta, err := openSnapshotBinary(apk, OpenInputOptions{PreferABI: "armeabi-v7a"})
@@ -91,9 +92,9 @@ func TestProvenanceRecordsAndReopensChosenABI(t *testing.T) {
 }
 
 func TestPreferABIPicksMachOSliceInUniversalMacApp(t *testing.T) {
-	fat := synthFat(
-		synthFatEntry{macho.CpuArm64, 0, synthDartMachO(macho.CpuArm64, 0)},
-		synthFatEntry{macho.CpuAmd64, 3, synthDartMachO(macho.CpuAmd64, 3)},
+	fat := synthbin.Fat(
+		synthbin.FatEntry{CPU: macho.CpuArm64, Subtype: 0, Data: synthbin.MachO(macho.CpuArm64, 0)},
+		synthbin.FatEntry{CPU: macho.CpuAmd64, Subtype: 3, Data: synthbin.MachO(macho.CpuAmd64, 3)},
 	)
 	root := t.TempDir()
 	writeTree(t, root, map[string][]byte{"Contents/Frameworks/App.framework/Versions/A/App": fat})

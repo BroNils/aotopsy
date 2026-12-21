@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 
+	"aotopsy/internal/analysis"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/fingerprint"
 	"aotopsy/internal/jsonutil"
@@ -16,8 +17,9 @@ import (
 // Version::String evidence. The JSON keeps those evidence classes separate.
 func cmdFingerprint(args []string) error {
 	fs := flag.NewFlagSet("fingerprint", flag.ContinueOnError)
-	libPath := fs.String("lib", "", "path to supported ELF64 little-endian ET_DYN libapp.so to fingerprint")
+	libPath := fs.String("lib", "", "path to a supported ELF libapp.so, or an APK/AAB/XAPK/dir holding one, to fingerprint")
 	out := fs.String("out", "", "write JSON report to this path (default: stdout)")
+	abi := bindABIFlag(fs)
 	if err := parseNoPositionals(fs, args); err != nil {
 		return err
 	}
@@ -34,9 +36,18 @@ func cmdFingerprint(args []string) error {
 		}
 	}
 
-	rep, err := fingerprint.Run(*libPath)
+	opened, err := analysis.OpenInput(*libPath, abi.openOptions())
+	if err != nil {
+		return fmt.Errorf("open input: %w", err)
+	}
+	defer func() { _ = opened.Close() }()
+	rep, err := fingerprint.Run(opened.BinaryPath)
 	if err != nil {
 		return err
+	}
+	if opened.Meta.Kind != "binary" {
+		// Name the entry the user asked about, not the temporary extraction.
+		rep.Path = *libPath + "!" + opened.Meta.InnerPath
 	}
 
 	data, err := json.MarshalIndent(rep, "", "  ")
