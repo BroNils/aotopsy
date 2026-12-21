@@ -23,6 +23,7 @@ import (
 	"aotopsy/internal/elfx"
 	"aotopsy/internal/evidence"
 	"aotopsy/internal/jsonutil"
+	"aotopsy/internal/machox"
 	"aotopsy/internal/naming"
 	"aotopsy/internal/output"
 	"aotopsy/internal/signal"
@@ -654,22 +655,31 @@ func runPipeline(opts Opts) (*Result, error) {
 			return nil, err
 		}
 
-		// Step 5.1: High-entropy section observations (ELF sections).
+		// Step 5.1: High-entropy section observations.
+		// Step 5.1b: Crypto algorithm identification from binary scan.
+		// Dart AOT compiles integer constants to MOVZ/MOVK instructions,
+		// so crypto constants appear as raw bytes in executable code, not as
+		// pool immediates. Scan the code for known crypto constant patterns.
+		var entropyFindings []signal.EntropyFinding
 		var cryptoFromBinary []signal.CryptoFinding
-		if elfFile != nil {
-			if err := signal.WriteEntropyFindings(opts.OutDir, elfFile); err != nil {
-				return nil, fmt.Errorf("entropy: %w", err)
+		var scanErr error
+		switch b := unwrapBinary(bin).(type) {
+		case *elfx.File:
+			if entropyFindings, scanErr = signal.AnalyzeEntropy(b); scanErr == nil {
+				cryptoFromBinary, scanErr = signal.IdentifyCryptoFromELF(b)
 			}
-
-			// Step 5.1b: Crypto algorithm identification from binary scan.
-			// Dart AOT compiles integer constants to MOVZ/MOVK instructions,
-			// so crypto constants appear as raw bytes in .text, not as pool
-			// immediates. Scan the binary for known crypto constant patterns.
-			var err error
-			cryptoFromBinary, err = signal.IdentifyCryptoFromELF(elfFile)
-			if err != nil {
-				return nil, fmt.Errorf("crypto binary scan: %w", err)
+		case *machox.File:
+			if entropyFindings, scanErr = signal.AnalyzeEntropyMachO(b); scanErr == nil {
+				cryptoFromBinary, scanErr = signal.IdentifyCryptoFromMachO(b)
 			}
+		default:
+			scanErr = fmt.Errorf("no section scanner for %s input", bin.Format())
+		}
+		if scanErr != nil {
+			return nil, fmt.Errorf("binary scan: %w", scanErr)
+		}
+		if err := signal.WriteEntropyFindings(opts.OutDir, entropyFindings); err != nil {
+			return nil, fmt.Errorf("entropy: %w", err)
 		}
 		cryptoFromPool, err := signal.IdentifyCryptoFromPoolImmediates(opts.OutDir)
 		if err != nil {

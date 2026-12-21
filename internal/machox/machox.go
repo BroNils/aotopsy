@@ -74,6 +74,37 @@ type Segment struct {
 // IsExecutable reports whether the segment has VM_PROT_EXECUTE in InitProt.
 func (s Segment) IsExecutable() bool { return s.InitProt&vmProtExecute != 0 }
 
+// Section is one section_64 header of a file-backed LC_SEGMENT_64. Its bytes
+// are read through ReadBytesAtVA, which checks them against the segment.
+type Section struct {
+	Name    string // sectname, e.g. __text
+	Segment string // segname, e.g. __TEXT
+	Addr    uint64
+	Size    uint64
+	Offset  uint64 // file offset; 0 for zero-fill sections
+	Flags   uint32
+}
+
+// section_64 flag bits (mach-o/loader.h; the same values as Go's
+// cmd/link/internal/ld/macho.go).
+const (
+	sectionTypeMask         = uint32(0xff)
+	sectionZerofill         = uint32(0x1)
+	sectionPureInstructions = uint32(0x80000000)
+	sectionSomeInstructions = uint32(0x00000400)
+)
+
+// HasFileBytes reports whether the section occupies bytes in the file. Every
+// zero-fill section type has file offset 0.
+func (s Section) HasFileBytes() bool {
+	return s.Size > 0 && s.Offset != 0 && s.Flags&sectionTypeMask != sectionZerofill
+}
+
+// HasInstructions reports S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS.
+func (s Section) HasInstructions() bool {
+	return s.Flags&(sectionPureInstructions|sectionSomeInstructions) != 0
+}
+
 var _ binfmt.Binary = (*File)(nil)
 
 type fileStamp struct {
@@ -92,6 +123,7 @@ type File struct {
 	stamp    fileStamp
 	cpu      macho.Cpu
 	segments []Segment          // sorted by Vaddr, file-backed only (Filesz > 0)
+	sections []Section          // of the file-backed segments, in load-command order
 	symbols  map[string]symInfo // defined N_SECT|N_EXT symbol name -> unique VA
 }
 
@@ -228,6 +260,7 @@ func parseMachO64(r io.ReaderAt, size int64) (*File, error) {
 		totalSections uint64
 		totalMem      uint64
 		segs          []Segment
+		sects         []Section
 		symtabSeen    bool
 		symoff        uint64
 		nsyms         uint64
@@ -290,6 +323,19 @@ func parseMachO64(r io.ReaderAt, size int64) (*File, error) {
 					MaxProt:  maxProt,
 					InitProt: initProt,
 				})
+				// section_64: sectname[16] segname[16] addr size offset align
+				// reloff nreloc flags reserved1..3 (80 bytes, debug/macho.Section64).
+				for j := uint64(0); j < nsects; j++ {
+					sh := body[72+j*80 : 72+(j+1)*80]
+					sects = append(sects, Section{
+						Name:    cstringTrim(sh[0:16]),
+						Segment: cstringTrim(sh[16:32]),
+						Addr:    binary.LittleEndian.Uint64(sh[32:40]),
+						Size:    binary.LittleEndian.Uint64(sh[40:48]),
+						Offset:  uint64(binary.LittleEndian.Uint32(sh[48:52])),
+						Flags:   binary.LittleEndian.Uint32(sh[64:68]),
+					})
+				}
 			}
 		case macho.LoadCmdSymtab:
 			if symtabSeen {
@@ -402,6 +448,7 @@ func parseMachO64(r io.ReaderAt, size int64) (*File, error) {
 		size:     size,
 		cpu:      cpu,
 		segments: segs,
+		sections: sects,
 		symbols:  syms,
 	}, nil
 }
@@ -506,6 +553,16 @@ func (f *File) Segments() []Segment {
 	}
 	out := make([]Segment, len(f.segments))
 	copy(out, f.segments)
+	return out
+}
+
+// Sections returns a defensive copy of the file-backed segments' sections.
+func (f *File) Sections() []Section {
+	if f == nil {
+		return nil
+	}
+	out := make([]Section, len(f.sections))
+	copy(out, f.sections)
 	return out
 }
 
