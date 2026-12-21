@@ -71,7 +71,7 @@ func RunReFlutterImport(opts ReFlutterImportOptions) (*ReFlutterImportResult, er
 	// codeVA is NOT persisted in any static output artifact — it's derived fresh
 	// from the ELF/snapshot every run (see internal/analysis/context.go). The
 	// binary is the container entry the static directory was produced from.
-	ctx, err := LoadContextWith(opts.LibPath, OpenInputOptions{PreferABI: prov.ABI})
+	ctx, err := LoadContextWith(opts.LibPath, prov.OpenOptions())
 	if err != nil {
 		return nil, fmt.Errorf("load context for --lib %s: %w", opts.LibPath, err)
 	}

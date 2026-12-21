@@ -185,6 +185,18 @@ func ReadProvenance(dir string) (p Provenance, ok bool, err error) {
 	return p, true, nil
 }
 
+// OpenOptions reproduces the selection that produced the analysed binary, for
+// re-opening the same input. The container ABI label alone does not name the
+// slice of a universal Mach-O ("macos", or "" for a bare binary), so an x64
+// analysis there asks for "x86_64", which selects that slice.
+func (p Provenance) OpenOptions() OpenInputOptions {
+	abi := p.ABI
+	if p.Arch == "x64" && (abi == "" || abi == "macos") {
+		abi = "x86_64"
+	}
+	return OpenInputOptions{PreferABI: abi}
+}
+
 // VerifyProvenanceBinary binds an existing analysis directory to the exact
 // binary bytes a downstream importer/decompiler is about to use. Reusing
 // semantic artifacts with a same-architecture but different binary silently
@@ -198,7 +210,7 @@ func VerifyProvenanceBinary(dir, libPath string) (Provenance, error) {
 		(p.Arch != "arm64" && p.Arch != "x64" && p.Arch != "arm32") {
 		return Provenance{}, fmt.Errorf("analysis directory lacks complete binary provenance")
 	}
-	ef, _, err := openSnapshotBinary(libPath, OpenInputOptions{PreferABI: p.ABI})
+	ef, _, err := openSnapshotBinary(libPath, p.OpenOptions())
 	if err != nil {
 		return Provenance{}, fmt.Errorf("open binary for provenance verification: %w", err)
 	}

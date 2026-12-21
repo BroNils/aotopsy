@@ -84,8 +84,8 @@ func cmdFridaExport(args []string) error {
 
 	openOpts := abi.openOptions()
 	if hasProvenance && openOpts.PreferABI == "" {
-		// Re-open the entry the analysis directory was produced from.
-		openOpts.PreferABI = provenance.ABI
+		// Re-open the entry and slice the analysis directory was produced from.
+		openOpts = provenance.OpenOptions()
 	}
 	ctx, err := analysis.LoadContextWith(*libPath, openOpts)
 	if err != nil {

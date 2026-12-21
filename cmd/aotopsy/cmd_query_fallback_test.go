@@ -29,8 +29,8 @@ func minimalELF() []byte {
 	return h
 }
 
-// fakeDaemon answers /v1/meta with the digest of the input and every other
-// endpoint with the given response line.
+// fakeDaemon answers /v1/meta with the digest and architecture of the input
+// (arm64, like minimalELF) and every other endpoint with the given response line.
 func fakeDaemon(t *testing.T, sock, sha, other string) {
 	t.Helper()
 	l, err := net.Listen("unix", sock)
@@ -57,7 +57,7 @@ func fakeDaemon(t *testing.T, sock, sha, other string) {
 					return
 				}
 				if req.Endpoint == "/v1/meta" {
-					_, _ = c.Write([]byte(`{"code":0,"data":{"sha256":"` + sha + `"}}` + "\n"))
+					_, _ = c.Write([]byte(`{"code":0,"data":{"sha256":"` + sha + `","arch":"arm64"}}` + "\n"))
 					return
 				}
 				_, _ = c.Write([]byte(other + "\n"))
