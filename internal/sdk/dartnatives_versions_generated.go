@@ -1,5 +1,15 @@
-// Code generated from all exact local supported Dart SDK working trees; DO NOT EDIT.
-// Regenerate via scratch/sdk-native-matrix.go + scratch/gen-native-version-masks.py.
+// Per-version membership of the natives in dartnatives_known.txt. Bit
+// dartNativeVersionBit[v] of a mask is set when the native is declared at
+// release v (BOOTSTRAP_NATIVE_LIST / BOOTSTRAP_FFI_NATIVE_LIST in
+// runtime/vm/bootstrap_natives.h, IO_NATIVE_LIST in runtime/bin/io_natives.cc);
+// a native absent from dartNativeVersionOverrides exists at every version.
+//
+// The tables were first produced by scripts outside the repository that were
+// never committed, so they are maintained by hand. A new SDK version gets the
+// next bit, and every override whose native it declares gets that bit too.
+// TestKnownNativeMembershipIsSDKBacked (AOTOPSY_TEST_SDK=1) is the gate: it
+// re-derives membership from those SDK lists at every supported version, in
+// both directions.
 package sdk
 
 var dartNativeVersionBit = map[string]uint32{
