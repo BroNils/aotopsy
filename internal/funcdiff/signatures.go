@@ -72,6 +72,8 @@ type SignatureMatch struct {
 	Kind        string  `json:"kind,omitempty"`
 	Stage       string  `json:"stage"`
 	Confidence  float64 `json:"confidence"`
+
+	targetVA uint64 // TargetVA as a number, for ordering
 }
 
 // SignatureMatchReport summarizes `aotopsy signatures match`.
@@ -652,6 +654,7 @@ func MatchSignaturesInContext(ctx *analysis.AnalysisContext, db *SignatureDB) *S
 		delete(ambiguous, ti)
 		rep.Matches = append(rep.Matches, SignatureMatch{
 			TargetVA:    fmt.Sprintf("0x%x", targets[ti].VA),
+			targetVA:    targets[ti].VA,
 			TargetName:  targets[ti].Name,
 			MatchedName: e.Name,
 			LibraryURI:  e.LibraryURI,
@@ -797,8 +800,8 @@ func MatchSignaturesInContext(ctx *analysis.AnalysisContext, db *SignatureDB) *S
 	}
 
 	sort.Slice(rep.Matches, func(i, j int) bool {
-		if rep.Matches[i].TargetVA != rep.Matches[j].TargetVA {
-			return rep.Matches[i].TargetVA < rep.Matches[j].TargetVA
+		if rep.Matches[i].targetVA != rep.Matches[j].targetVA {
+			return rep.Matches[i].targetVA < rep.Matches[j].targetVA
 		}
 		return rep.Matches[i].MatchedName < rep.Matches[j].MatchedName
 	})

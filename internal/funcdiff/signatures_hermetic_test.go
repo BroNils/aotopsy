@@ -131,3 +131,19 @@ func TestMatchSignaturesCallgraphIgnoresDuplicateNames(t *testing.T) {
 		t.Fatalf("P' was matched to %q through a same-named but different neighbour", name)
 	}
 }
+
+// Matches are ordered by target VA as a number ("0x10000" sorts before
+// "0xfff0" as a string).
+func TestMatchSignaturesOrdersByNumericVA(t *testing.T) {
+	funcs := []synthFunc{
+		{"A.f", []uint32{arm64MovzX0(1), arm64RET}},
+		{"B.g", []uint32{arm64MovzX0(2), arm64RET, arm64NOP, arm64NOP}},
+	}
+	db := ExtractSignaturesFromContext(syntheticARM64Context(t, funcs))
+	tgt := syntheticARM64Context(t, []synthFunc{{"", funcs[0].words}, {"", funcs[1].words}})
+	tgt.CodeVA = 0xfff8 // A at 0xfff8, B at 0x10000
+	rep := MatchSignaturesInContext(tgt, db)
+	if len(rep.Matches) != 2 || rep.Matches[0].TargetVA != "0xfff8" || rep.Matches[1].TargetVA != "0x10000" {
+		t.Fatalf("order = %+v", rep.Matches)
+	}
+}
