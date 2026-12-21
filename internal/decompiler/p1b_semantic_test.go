@@ -208,3 +208,31 @@ func TestFormatDispatchSelectorCallFailsClosedOnBadArityAndInvalidIdent(t *testi
 		t.Fatalf("expected non-identifier selector to fail closed")
 	}
 }
+
+// D-F-02: operand texts arrive already rendered, so a compound operand must be
+// parenthesised by Dart precedence or the printed expression computes
+// something else (`a.*(b + c)` printed as `a * b + c`).
+func TestFormatDispatchSelectorBinaryOperandPrecedence(t *testing.T) {
+	cases := []struct {
+		op   string
+		args []string
+		want string
+	}{
+		{"*", []string{"a", "b + c"}, "a * (b + c)"},
+		{"-", []string{"a", "b - c"}, "a - (b - c)"},
+		{"+", []string{"a", "x ?? y"}, "a + (x ?? y)"},
+		{"==", []string{"a", "b == c"}, "a == (b == c)"},
+		{"+", []string{"a", "b * c"}, "a + b * c"},
+		{"*", []string{"a + b", "c"}, "(a + b) * c"},
+		{"+", []string{"a * b", "c"}, "a * b + c"},
+		{"-", []string{"a - b", "c"}, "a - b - c"},
+		{"<<", []string{"a", "cond ? b : c"}, "a << (cond ? b : c)"},
+		{"+", []string{"a.f7[0]", "t1.length"}, "a.f7[0] + t1.length"},
+	}
+	for _, tc := range cases {
+		got, ok := formatDispatchSelectorCall(DispatchSelectorInfo{Name: tc.op}, tc.args)
+		if !ok || got != tc.want {
+			t.Errorf("%s %q: got (%q, %v), want %q", tc.op, tc.args, got, ok, tc.want)
+		}
+	}
+}

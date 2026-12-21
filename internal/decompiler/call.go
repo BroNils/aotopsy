@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/decompiler/ir"
+	"aotopsy/internal/decompiler/stmt"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/strutil"
 )
@@ -1052,7 +1053,9 @@ func formatDispatchSelectorCall(sel DispatchSelectorInfo, args []string) (string
 		return "", false
 	case "==", "+", "-", "*", "/", "~/", "%", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>", ">>>":
 		if len(args) == 2 {
-			return wRecv + " " + name + " " + strings.TrimSpace(args[1]), true
+			if right := strings.TrimSpace(args[1]); right != "" {
+				return stmt.FormatBinaryText(name, recv, right)
+			}
 		}
 		return "", false
 	}
