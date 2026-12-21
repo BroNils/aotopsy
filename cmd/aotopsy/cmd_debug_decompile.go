@@ -22,6 +22,7 @@ import (
 func cmdDecompileNative(args []string) error {
 	fs := flag.NewFlagSet("decompile-native", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so (ARM64 or x86_64)")
+	abi := bindABIFlag(fs)
 	funcVAStr := fs.String("func", "", "hex VA of any address inside the target function")
 	all := fs.Bool("all", false, "decompile every function, writing one combined.dart file under --out")
 	fromMain := fs.Bool("from-main", false, "decompile the app's own code reachable from its main() entry point")
@@ -90,7 +91,7 @@ func cmdDecompileNative(args []string) error {
 	if !*genFrida && (*genFridaOut != "" || *genFridaStalker || flagWasSet(fs, "gen-frida-stalker-min") || *moduleName != "") {
 		return fmt.Errorf("--gen-frida-out/--gen-frida-stalker/--module-name options require --gen-frida")
 	}
-	deps, err := analysis.BuildDecompileNativeDeps(*libapp)
+	deps, err := analysis.BuildDecompileNativeDepsWith(*libapp, abi.openOptions())
 	if err != nil {
 		return err
 	}

@@ -16,6 +16,7 @@ import (
 func cmdClusters(args []string) error {
 	fs := flag.NewFlagSet("clusters", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so")
+	abi := bindABIFlag(fs)
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
 	which := fs.String("which", "both", "which snapshot: vm, isolate, or both")
 	debugFill := fs.Bool("debug-fill", false, "print fill position per cluster")
@@ -38,7 +39,7 @@ func cmdClusters(args []string) error {
 		MaxSteps: *maxSteps,
 	}
 
-	ef, info, err := analysis.LoadSnapshotRaw(*libapp, opts)
+	ef, info, err := analysis.LoadSnapshotRawWith(*libapp, abi.openOptions(), opts)
 	if err != nil {
 		return err
 	}
@@ -149,6 +150,7 @@ func cmdClusters(args []string) error {
 func cmdRefInfo(args []string) error {
 	fs := flag.NewFlagSet("refinfo", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so")
+	abi := bindABIFlag(fs)
 	refsFlag := fs.String("refs", "", "comma-separated ref IDs to inspect")
 	codeRefFlag := fs.Int("find-owner-of-code-ref", -1, "given a Code cluster's own ref ID, find its owning Function via code_index cross-reference")
 	siblingsOfFlag := fs.Int("siblings-of-owner", -1, "list all Function/Field NamedObjects whose OwnerRefID equals this ref")
@@ -181,7 +183,7 @@ func cmdRefInfo(args []string) error {
 	}
 
 	opts := dartfmt.Options{Mode: dartfmt.ModeBestEffort}
-	sc, err := analysis.LoadSnapshot(*libapp, opts)
+	sc, err := analysis.LoadSnapshotWith(*libapp, abi.openOptions(), opts)
 	if err != nil {
 		return err
 	}

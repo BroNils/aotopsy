@@ -21,6 +21,7 @@ func cmdFridaExport(args []string) error {
 	genScript := fs.Bool("gen-script", false, "also generate a ready-to-run Frida JS script")
 	moduleName := fs.String("module-name", "", "override runtime module name in exported metadata/script (default: libapp filename)")
 	maxSteps := fs.Int("max-steps", 0, "global loop cap for a fresh --lib analysis (0 = default)")
+	abi := bindABIFlag(fs)
 	if err := parseNoPositionals(fs, args); err != nil {
 		return err
 	}
@@ -45,12 +46,13 @@ func cmdFridaExport(args []string) error {
 		*libPath = resolved
 		dir = defaultOutDir(*libPath)
 		opts := analysis.Opts{
-			LibPath:  *libPath,
-			OutDir:   dir,
-			Quiet:    true,
-			Signal:   true,
-			SignalK:  2,
-			MaxSteps: *maxSteps,
+			LibPath:   *libPath,
+			OpenInput: abi.openOptions(),
+			OutDir:    dir,
+			Quiet:     true,
+			Signal:    true,
+			SignalK:   2,
+			MaxSteps:  *maxSteps,
 		}
 		cli.Errf("Running full analysis...\n")
 		_, err := analysis.Run(opts)
@@ -79,7 +81,12 @@ func cmdFridaExport(args []string) error {
 		*libPath = resolved
 	}
 
-	ctx, err := analysis.LoadContext(*libPath)
+	openOpts := abi.openOptions()
+	if hasProvenance && openOpts.PreferABI == "" {
+		// Re-open the entry the analysis directory was produced from.
+		openOpts.PreferABI = provenance.ABI
+	}
+	ctx, err := analysis.LoadContextWith(*libPath, openOpts)
 	if err != nil {
 		return fmt.Errorf("load context: %w", err)
 	}

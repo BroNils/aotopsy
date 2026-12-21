@@ -16,6 +16,7 @@ import (
 func cmdX64Refs(args []string) error {
 	fs := flag.NewFlagSet("x64refs", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so (x86_64)")
+	abi := bindABIFlag(fs)
 	find := fs.String("find", "", "substring to search for in resolved pool-entry display strings (case-sensitive); empty = dump all pool refs found")
 	maxHits := fs.Int("max", 200, "stop after this many matches (0 = unlimited)")
 	disasmFuncVA := fs.String("disasm-func", "", "hex VA of any address inside a function; dumps full disassembly with pool annotations")
@@ -72,7 +73,7 @@ func cmdX64Refs(args []string) error {
 
 	opts := dartfmt.Options{Mode: dartfmt.ModeBestEffort}
 
-	sc, err := analysis.LoadSnapshot(*libapp, opts)
+	sc, err := analysis.LoadSnapshotWith(*libapp, abi.openOptions(), opts)
 	if err != nil {
 		return err
 	}

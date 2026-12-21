@@ -25,6 +25,7 @@ type poolRecord struct {
 func cmdObjects(args []string) error {
 	fs := flag.NewFlagSet("objects", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so")
+	abi := bindABIFlag(fs)
 	jsonOut := fs.Bool("json", false, "output JSONL instead of text")
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
 
@@ -43,7 +44,7 @@ func cmdObjects(args []string) error {
 		MaxSteps: *maxSteps,
 	}
 
-	sc, err := analysis.LoadSnapshot(*libapp, opts)
+	sc, err := analysis.LoadSnapshotWith(*libapp, abi.openOptions(), opts)
 	if err != nil {
 		return err
 	}

@@ -18,6 +18,7 @@ import (
 func cmdStrings(args []string) error {
 	fs := flag.NewFlagSet("raw-strings", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so")
+	abi := bindABIFlag(fs)
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
 	which := fs.String("which", "both", "which snapshot: vm, isolate, or both")
 	maxLen := fs.Int("max-len", 200, "max display length per string (0 = unlimited)")
@@ -68,7 +69,7 @@ func cmdStrings(args []string) error {
 	)
 
 	if *xref {
-		ctx, err := analysis.LoadContext(*libapp)
+		ctx, err := analysis.LoadContextWith(*libapp, abi.openOptions())
 		if err != nil {
 			return fmt.Errorf("--xref: load context: %w", err)
 		}
@@ -107,7 +108,7 @@ func cmdStrings(args []string) error {
 			MaxSteps: *maxSteps,
 		}
 
-		ef, rawInfo, err := analysis.LoadSnapshotRaw(*libapp, opts)
+		ef, rawInfo, err := analysis.LoadSnapshotRawWith(*libapp, abi.openOptions(), opts)
 		if err != nil {
 			return err
 		}

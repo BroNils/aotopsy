@@ -63,13 +63,15 @@ func RunReFlutterImport(opts ReFlutterImportOptions) (*ReFlutterImportResult, er
 	if opts.LibPath == "" {
 		return nil, fmt.Errorf("--lib is required (offset->VA conversion needs the original libapp.so's codeVA base; see LoadContext)")
 	}
-	if _, err := VerifyProvenanceBinary(opts.StaticDir, opts.LibPath); err != nil {
+	prov, err := VerifyProvenanceBinary(opts.StaticDir, opts.LibPath)
+	if err != nil {
 		return nil, fmt.Errorf("verify --lib against --static provenance: %w", err)
 	}
 
 	// codeVA is NOT persisted in any static output artifact — it's derived fresh
-	// from the ELF/snapshot every run (see internal/analysis/context.go).
-	ctx, err := LoadContext(opts.LibPath)
+	// from the ELF/snapshot every run (see internal/analysis/context.go). The
+	// binary is the container entry the static directory was produced from.
+	ctx, err := LoadContextWith(opts.LibPath, OpenInputOptions{PreferABI: prov.ABI})
 	if err != nil {
 		return nil, fmt.Errorf("load context for --lib %s: %w", opts.LibPath, err)
 	}

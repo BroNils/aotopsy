@@ -15,6 +15,7 @@ import (
 func cmdDispatchTable(args []string) error {
 	fs := flag.NewFlagSet("dispatch-table", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so (ARM64 or x86_64)")
+	abi := bindABIFlag(fs)
 	filter := fs.String("filter", "", "only print entries whose resolved name contains this substring")
 	showAll := fs.Bool("all", false, "print every entry, including null/unresolved (default: only entries with a resolved name)")
 	if err := parseNoPositionals(fs, args); err != nil {
@@ -24,7 +25,7 @@ func cmdDispatchTable(args []string) error {
 		return fmt.Errorf("--lib is required")
 	}
 
-	ctx, err := analysis.LoadContext(*libapp)
+	ctx, err := analysis.LoadContextWith(*libapp, abi.openOptions())
 	if err != nil {
 		return err
 	}
