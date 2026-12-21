@@ -94,18 +94,8 @@ func ScanARM32PoolLoads(data []byte, baseAddr uint64, cb ARM32PoolLoadCallback) 
 	if cb == nil {
 		return
 	}
-	// Pre-scan intra-function branch targets so split ADD+LDR pool bases never
-	// bleed across control-flow joins.
-	fnEnd := baseAddr + uint64(len(data))
-	joinTargets := make(map[uint64]bool)
-	for off := 0; off+4 <= len(data); off += 4 {
-		raw := binary.LittleEndian.Uint32(data[off : off+4])
-		pc := baseAddr + uint64(off)
-		fi := arm32FlowInfo(raw, pc)
-		if fi.HasTarget && fi.Target >= baseAddr && fi.Target < fnEnd {
-			joinTargets[fi.Target] = true
-		}
-	}
+	// Split ADD+LDR pool bases never bleed across control-flow joins.
+	joinTargets := arm32JoinTargets(data, baseAddr)
 
 	// ppBase[r] is valid when r holds PP + ppBase[r]; imm[r] is valid when r
 	// holds the constant a movw (and optional movt) loaded into it.
@@ -186,6 +176,82 @@ func ScanARM32PoolLoads(data []byte, baseAddr uint64, cb ARM32PoolLoadCallback) 
 		ppValid &^= written
 		immValid &^= written
 	}
+}
+
+// arm32JoinTargets returns the in-function targets of direct branches: the
+// points where a register value tracked along straight-line code may have
+// been set differently on another path.
+func arm32JoinTargets(data []byte, baseAddr uint64) map[uint64]bool {
+	fnEnd := baseAddr + uint64(len(data))
+	out := make(map[uint64]bool)
+	for off := 0; off+4 <= len(data); off += 4 {
+		fi := arm32FlowInfo(binary.LittleEndian.Uint32(data[off:off+4]), baseAddr+uint64(off))
+		if fi.HasTarget && fi.Target >= baseAddr && fi.Target < fnEnd {
+			out[fi.Target] = true
+		}
+	}
+	return out
+}
+
+// arm32IndirectCallVia names where the target register of the `blx rX` at
+// insts[call] came from, following its definitions back through
+// straight-line code (no join, no branch in between):
+//   - `ldr rX, [r10, #off]`: a Thread slot. No ARM32 Thread offset table
+//     exists, so the slot is reported as "THR+0x<off>", as x86 does for
+//     offsets its table lacks.
+//   - EmitDispatchTableCall: "dispatch_table".
+//
+// Anything else returns "": an unproven provenance is not reported.
+func arm32IndirectCallVia(insts []Inst, call int, joins map[uint64]bool) string {
+	rx := insts[call].Raw & 0xf
+	sawLoad := false
+	for i := call - 1; i >= 0 && i >= call-8; i-- {
+		if joins[insts[i+1].Addr] {
+			return ""
+		}
+		in := insts[i]
+		raw := in.Raw
+		if in.Bad || raw>>28 == 0xf {
+			return ""
+		}
+		if _, _, isBranch := ARM32Branch(raw, in.Addr); isBranch || raw&0x0fffffd0 == 0x012fff10 {
+			return "" // B/BL/BX/BLX: a call clobbers rX, a branch leaves the path
+		}
+		if arm32WrittenRegs(raw)&(1<<rx) == 0 {
+			continue
+		}
+		rn := (raw >> 16) & 0xf
+		switch {
+		case raw>>28 != 0xe || (raw>>12)&0xf != rx:
+			return "" // conditional, or rX written as a side effect
+		case raw&0x0f700000 == 0x05100000: // ldr rX, [rn, #±imm] (pre-indexed, no writeback)
+			if sawLoad && rn != rx {
+				return ""
+			}
+			switch {
+			case !sawLoad && rn == sdk.ARM32ThreadReg && (raw>>23)&1 == 1:
+				return fmt.Sprintf("THR+0x%x", raw&0xfff)
+			case rn != rx:
+				return ""
+			}
+			sawLoad = true // ldr lr, [lr, #off]: continue to the base
+		case raw&0x0ff00ff0 == 0x07900100 && rn == sdk.ARM32DispatchTableReg: // ldr rX, [r7, rC, lsl #2]
+			if sawLoad {
+				return ""
+			}
+			return "dispatch_table"
+		case !sawLoad:
+			return ""
+		case raw&0x0ff00ff0 == 0x00800100 && rn == sdk.ARM32DispatchTableReg: // add rX, r7, rC, lsl #2
+			return "dispatch_table"
+		case (raw&0x0de00000 == 0x00800000 || raw&0x0de00000 == 0x00400000) && rn == rx && (raw>>20)&1 == 0 &&
+			!((raw>>25)&1 == 0 && raw&0x90 == 0x90):
+			// add/sub rX, rX, op2: AddImmediate(lr, lr, adjust) on the way to the base
+		default:
+			return ""
+		}
+	}
+	return ""
 }
 
 // arm32WrittenRegs returns the set of core registers an A32 instruction may
@@ -289,6 +355,7 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 	})
 	res.PoolLoads = poolByPC
 
+	var joins map[uint64]bool // computed on the first indirect call
 	for i := range insts {
 		inst := &insts[i]
 		if inst.Bad {
@@ -316,11 +383,14 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 		// shared indirect-call class ("blr"), not the A32 mnemonic: render,
 		// signal and evidence accept only bl/blr/call/call_indirect.
 		if cond != 0xf && (raw&0x0ffffff0) == 0x012fff30 {
-			rm := int(raw & 0xf)
+			if joins == nil {
+				joins = arm32JoinTargets(data, baseAddr)
+			}
 			res.Edges = append(res.Edges, CallEdge{
 				FromPC: inst.Addr,
 				Kind:   "blr",
-				Reg:    arm32RegNames[rm],
+				Reg:    arm32RegNames[raw&0xf],
+				Via:    arm32IndirectCallVia(insts, i, joins),
 			})
 			continue
 		}

@@ -213,6 +213,50 @@ func TestWireARM32JumpTables(t *testing.T) {
 	}
 }
 
+// D-C-05: provenance of ARM32 indirect calls. Thread-slot calls are
+// `ldr lr, [THR=r10, #off]; blx lr`; dispatch-table calls are
+// FlowGraphCompiler::EmitDispatchTableCall (flow_graph_compiler_arm.cc:596-626
+// @3.14.0, same shape since 2.10.0): `ldr lr, [r7, cid, lsl #2]` or
+// `add lr, r7, cid, lsl #2; [AddImmediate(lr, lr, adj)]; ldr lr, [lr, #off]`,
+// then `blx lr`.
+func TestScanARM32IndirectCallProvenance(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		words []uint32
+		via   string
+	}{
+		{"THR slot", []uint32{0xe59ae1a4, 0xe12fff3e}, "THR+0x1a4"}, // ldr lr, [r10, #0x1a4] ; blx lr
+		{"dispatch, offset 0", []uint32{0xe797e100, 0xe12fff3e}, "dispatch_table"},
+		{"dispatch, adjusted offset", []uint32{
+			0xe087e100, // add lr, r7, r0, lsl #2
+			0xe28eea01, // add lr, lr, #0x1000
+			0xe59ee018, // ldr lr, [lr, #0x18]
+			0xe12fff3e,
+		}, "dispatch_table"},
+		{"object field load", []uint32{0xe590e004, 0xe12fff3e}, ""}, // ldr lr, [r0, #4]
+		{"no definition", []uint32{0xe12fff3c}, ""},                 // blx ip
+		{"definition on one path only", []uint32{
+			0xe3500000, // cmp r0, #0
+			0x0a000000, // beq 0x100c
+			0xe59ae008, // ldr lr, [r10, #8]
+			0xe12fff3e, // 0x100c: blx lr  (join)
+		}, ""},
+		{"definition clobbered", []uint32{0xe59ae008, 0xe1a0e000, 0xe12fff3e}, ""}, // ...; mov lr, r0; blx lr
+	} {
+		code := encodeARM32Words(append(tc.words, 0xe12fff1e)...)
+		res := ScanARM32Function(code, 0x1000, "A.f", nil, nil)
+		var edges []CallEdge
+		for _, e := range res.Edges {
+			if e.Kind == "blr" {
+				edges = append(edges, e)
+			}
+		}
+		if len(edges) != 1 || edges[0].Via != tc.via {
+			t.Errorf("%s: indirect edges = %+v, want one with Via %q", tc.name, edges, tc.via)
+		}
+	}
+}
+
 func TestARM32Branch(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

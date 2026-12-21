@@ -71,6 +71,23 @@ func TestARM32IndirectCallIsSharedIndirectKind(t *testing.T) {
 	}
 }
 
+// D-C-05: call_edges.jsonl carries the provenance of ARM32 indirect calls and
+// the stage counts them as annotated.
+func TestARM32StageIndirectCallProvenance(t *testing.T) {
+	// ldr lr, [r10, #0x1a4] ; blx lr ; ldr lr, [r7, r0, lsl #2] ; blx lr ; bx lr
+	code := arm32Words(0xe59ae1a4, 0xe12fff3e, 0xe797e100, 0xe12fff3e, 0xe12fff1e)
+	ranges := []cluster.CodeRange{{RefID: 1, PCOffset: 0, Size: uint32(len(code))}}
+	pl := &naming.PoolLookups{CodeNames: map[int]naming.CodeNameInfo{1: {FuncName: "run", OwnerName: "App"}}}
+	dr, outDir := runSyntheticARM32Stage(t, code, ranges, pl, &cluster.Result{})
+	if dr.TotalBLR != 2 || dr.BLRAnnotated != 2 || dr.BLRUnannotated != 0 {
+		t.Fatalf("TotalBLR=%d annotated=%d unannotated=%d, want 2/2/0", dr.TotalBLR, dr.BLRAnnotated, dr.BLRUnannotated)
+	}
+	edges, err := jsonutil.ReadJSONL[disasm.CallEdgeRecord](filepath.Join(outDir, "call_edges.jsonl"), jsonutil.StandardLimits)
+	if err != nil || len(edges) != 2 || edges[0].Via != "THR+0x1a4" || edges[1].Via != "dispatch_table" {
+		t.Fatalf("call_edges.jsonl = %+v, err=%v", edges, err)
+	}
+}
+
 // D-C-04: with --graph, the ARM32 stage wires an IndirectGotoInstr switch to
 // its case blocks from the captured Int32Array the pool load names.
 func TestARM32StageWiresJumpTableCases(t *testing.T) {

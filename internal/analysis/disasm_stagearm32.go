@@ -269,7 +269,11 @@ func RunDisasmStageARM32(
 				dr.TotalEdges++
 				if rec.Kind == "blr" {
 					dr.TotalBLR++
-					dr.BLRUnannotated++
+					if rec.Via != "" {
+						dr.BLRAnnotated++
+					} else {
+						dr.BLRUnannotated++
+					}
 				}
 			}
 			if opts.Graph {
