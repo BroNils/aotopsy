@@ -136,22 +136,18 @@ func buildBaseReportFromContexts(oldCtx *analysis.AnalysisContext, oldNorm *Sema
 	newCtx *analysis.AnalysisContext, newNorm *SemanticNormalizer, newFuncs []stagedFunc, topN int) (rep *Report, oldBuilt, newBuilt BuildResult) {
 	oldBuilt = buildFuncSet(oldCtx.Result, oldCtx.Pool, oldCtx.Info.Version, oldCtx.InstrTable, oldCtx.Ranges, oldCtx.Code, oldCtx.CodeOff, oldNorm, knownNormHashes(oldFuncs))
 	newBuilt = buildFuncSet(newCtx.Result, newCtx.Pool, newCtx.Info.Version, newCtx.InstrTable, newCtx.Ranges, newCtx.Code, newCtx.CodeOff, newNorm, knownNormHashes(newFuncs))
-	oldMachine := oldCtx.Bin.MachineName()
-	newMachine := newCtx.Bin.MachineName()
-	bytesComparable := oldMachine == newMachine
-	rep = diffDescriptors(oldBuilt.Functions, newBuilt.Functions, topN, bytesComparable)
-	rep.OldVersion = oldCtx.DartVersion
-	rep.NewVersion = newCtx.DartVersion
-	rep.SameDartVersion = oldCtx.DartVersion != "" && oldCtx.DartVersion == newCtx.DartVersion
-	rep.OldMachine = oldMachine
-	rep.NewMachine = newMachine
-	rep.OldIdentity = oldBuilt.Stats
-	rep.NewIdentity = newBuilt.Stats
-	rep.InstructionBytesComparable = bytesComparable
-	if !bytesComparable {
-		rep.InstructionBytesIncomparableReason = fmt.Sprintf("instruction bytes use different machines (%s vs %s)", oldMachine, newMachine)
-	}
+	rep = diffLoadedSets(loadedSetOf(oldCtx, oldBuilt), loadedSetOf(newCtx, newBuilt), topN)
 	return rep, oldBuilt, newBuilt
+}
+
+func loadedSetOf(ctx *analysis.AnalysisContext, built BuildResult) *LoadedSet {
+	return &LoadedSet{
+		Descriptors: built.Functions,
+		Identity:    built.Stats,
+		DartVersion: ctx.DartVersion,
+		Machine:     ctx.Bin.MachineName(),
+		Obfuscated:  obfuscatedBuild(ctx),
+	}
 }
 
 // obfuscatedBuild reports whether the precompiler renamed ctx's identifiers.
@@ -250,17 +246,19 @@ func stage1Key(f stagedFunc, obfuscated bool) string {
 // and bounded by opts.BodyLimit) include unified decompiled Dart diffs. Returns
 // analysis.ErrARM32DecompileUnsupported if IncludeBody is requested on ARM32.
 func DiffStaged(oldPath, newPath string, opts StagedDiffOptions) (*StagedReport, error) {
-	oldCtx, err := analysis.LoadContext(oldPath)
+	// Same strict parse as plain diff (loadStrict), so the base report equals
+	// what `diff` reports for the same inputs.
+	oldSC, oldCtx, err := loadStrict(oldPath)
 	if err != nil {
-		return nil, fmt.Errorf("funcdiff staged: %s: %w", oldPath, err)
+		return nil, err
 	}
-	defer func() { _ = oldCtx.Close() }()
+	defer func() { _ = oldSC.Close() }()
 
-	newCtx, err := analysis.LoadContext(newPath)
+	newSC, newCtx, err := loadStrict(newPath)
 	if err != nil {
-		return nil, fmt.Errorf("funcdiff staged: %s: %w", newPath, err)
+		return nil, err
 	}
-	defer func() { _ = newCtx.Close() }()
+	defer func() { _ = newSC.Close() }()
 
 	rep, err := DiffStagedContexts(oldCtx, newCtx, opts)
 	if err != nil {
@@ -292,8 +290,8 @@ func DiffStagedContexts(oldCtx, newCtx *analysis.AnalysisContext, opts StagedDif
 
 	rep := &StagedReport{
 		Base:          baseRep,
-		ObfuscatedOld: obfuscatedBuild(oldCtx),
-		ObfuscatedNew: obfuscatedBuild(newCtx),
+		ObfuscatedOld: baseRep.ObfuscatedOld,
+		ObfuscatedNew: baseRep.ObfuscatedNew,
 		StagesUsed: []string{
 			"exact_descriptor",
 			"exact_bytes",

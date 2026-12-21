@@ -590,6 +590,10 @@ func cmdDiff(args []string) error {
 	fmt.Printf("old: %s (%s, %s)  resolved=%d/%d\n", *oldPath, rep.OldVersion, rep.OldMachine, rep.OldIdentity.ResolvedFunctions, rep.OldIdentity.FunctionObjects)
 	fmt.Printf("new: %s (%s, %s)  resolved=%d/%d\n", *newPath, rep.NewVersion, rep.NewMachine, rep.NewIdentity.ResolvedFunctions, rep.NewIdentity.FunctionObjects)
 	fmt.Printf("identity: matched=%d added=%d removed=%d\n", rep.MatchedIdentityTotal, rep.IdentityAddedTotal, rep.IdentityRemovedTotal)
+	if rep.ObfuscatedOld || rep.ObfuscatedNew {
+		fmt.Printf("obfuscated: old=%v new=%v; obfuscator-shaped names not compared: old=%d new=%d (use --stages to pair them by code)\n",
+			rep.ObfuscatedOld, rep.ObfuscatedNew, rep.IdentityUnprovenOldTotal, rep.IdentityUnprovenNewTotal)
+	}
 	fmt.Printf("code: equal=%d semantic_equal=%d different=%d indeterminate=%d\n",
 		rep.InstructionBytesEqualTotal, rep.SemanticBytesEqualTotal, rep.InstructionBytesDifferentTotal, rep.InstructionBytesIndeterminateTotal)
 	return nil
