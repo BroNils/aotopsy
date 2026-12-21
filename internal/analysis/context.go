@@ -305,12 +305,7 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 	if err != nil {
 		return nil, err
 	}
-	var entryOffsets, entryAliases map[uint64]uint64
-	if sc.Arch != binfmt.ArchARM32 {
-		entryOffsets, entryAliases = buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.IsARM64)
-	} else {
-		entryOffsets, entryAliases = map[uint64]uint64{}, map[uint64]uint64{}
-	}
+	entryOffsets, entryAliases := buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.Arch)
 
 	return &AnalysisContext{
 		Bin:               sc.Bin,
@@ -363,8 +358,9 @@ func (c *AnalysisContext) SymbolLookup(va uint64) (string, bool) {
 // buildCodeEntries finds, for every Code whose entry is not its payload start,
 // the entry offset (EntryOffsets, by payload start) and the addresses calls may
 // target -- entry and unchecked entry -- mapped back to the payload start
-// (EntryAliases). From each Code's payload_info (sdk.CodeEntryOffsets).
-func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result *cluster.Result, dartVersion string, isARM64 bool) (offsets map[uint64]uint64, aliases map[uint64]uint64) {
+// (EntryAliases). From each Code's payload_info (sdk.CodeEntryOffsets,
+// sdk.ARM32CodeEntryOffsets).
+func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result *cluster.Result, dartVersion string, arch binfmt.Arch) (offsets map[uint64]uint64, aliases map[uint64]uint64) {
 	offsets, aliases = map[uint64]uint64{}, map[uint64]uint64{}
 	payloadInfo := make(map[int]int64, len(result.Codes))
 	for _, ce := range result.Codes {
@@ -379,7 +375,10 @@ func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result 
 		if !ok {
 			continue
 		}
-		entry, unchecked := sdk.CodeEntryOffsets(dartVersion, isARM64, pi)
+		entry, unchecked := sdk.CodeEntryOffsets(dartVersion, arch == binfmt.ArchARM64, pi)
+		if arch == binfmt.ArchARM32 {
+			entry, unchecked = sdk.ARM32CodeEntryOffsets(dartVersion, pi)
+		}
 		if entry > 0 && entry < int64(r.Size) {
 			offsets[start] = uint64(entry)
 			aliases[start+uint64(entry)] = start
@@ -503,19 +502,35 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 								vmDoubleCID = int(c.Pool.CT.Double)
 							}
 							isDoubles := c.Enrichment.TypeParams.ParamNonNullDoubles(*ft, c.Enrichment.DoubleClassID, vmDoubleCID)
-							// Align FunctionType parameter types with FixedParamsWithReceiver
-							// (instance methods prepend implicit receiver at slot 0 when not in isDoubles).
-							offset := 0
-							if len(isDoubles)+1 == ci.FixedParamsWithReceiver {
-								offset = 1
+							// Only fixed positional parameters can be unboxed (flow_graph.cc:100
+							// @3.12.2 boxes every optional one). The type list starts with the
+							// implicit receiver exactly when HasImplicit, as the callee side
+							// reads it (enrichSignatureAndAsync); num_fixed_parameters counts
+							// the receiver too, so the first fixed positional parameter is
+							// slot FixedParamsWithReceiver - NumFixed.
+							first := 0
+							if ft.HasImplicit {
+								first = 1
 							}
-							if len(isDoubles) > 0 && len(isDoubles)+offset == ci.FixedParamsWithReceiver {
-								for pi, isD := range isDoubles {
-									if isD {
-										fpuParamMask |= uint64(1) << (pi + offset)
+							lead := ci.FixedParamsWithReceiver - ft.NumFixed
+							if lead >= 0 && first+ft.NumFixed <= len(isDoubles) {
+								for pi := 0; pi < ft.NumFixed; pi++ {
+									if isDoubles[first+pi] {
+										fpuParamMask |= uint64(1) << (lead + pi)
 										fpuParamCount++
 									}
 								}
+							}
+							// The declared type only says which parameters MAY be unboxed: the
+							// SDK decides from TFA's inferred-type unboxing metadata
+							// (dart_calling_conventions.cc:70-99, flow_graph.cc:105-118
+							// @3.12.2), which the AOT snapshot does not carry, and boxes a
+							// declared double for natives, entry points, dynamically
+							// extendable classes and selector partitions that see other
+							// values. Only the callee's own code proves the FPU lane.
+							returnsDouble := ft.ResultTypeRefID > cluster.RefNull && c.Pool.ExactTypeName(ft.ResultTypeRefID) == "double"
+							if fpuParamCount > 0 && !c.calleeReadsFpuArgs(r, fpuParamCount, returnsDouble) {
+								fpuParamMask, fpuParamCount = 0, 0
 							}
 						}
 					}
@@ -575,6 +590,50 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		}
 	}
 	return out
+}
+
+// calleeReadsFpuArgs reports whether r's own code, built with the version's
+// register calling convention, reads exactly the first n FPU argument
+// registers on entry. A boxed-double callee is never given those registers,
+// so its code never reads them before writing them. Code that cannot be
+// decoded proves nothing, and the caller then binds the parameter as boxed.
+func (c *AnalysisContext) calleeReadsFpuArgs(r cluster.CodeRange, n int, returnsDouble bool) bool {
+	cc, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64)
+	if !ok {
+		return false
+	}
+	fs, ok := c.Slice(r)
+	if !ok || len(fs.Code) == 0 {
+		return false
+	}
+	if off := c.EntryOffsets[fs.VA]; off > 0 && off < uint64(len(fs.Code)) {
+		fs.VA += off
+		fs.Code = fs.Code[off:]
+	}
+	compressed := c.Info != nil && c.Info.Version != nil && c.Info.Version.CompressedPointers
+	var fir *decompiler.FuncIR
+	if c.IsARM64 {
+		fir = decompiler.BuildARM64IR(fs.Name, c.DartVersion, compressed, disasm.Disassemble(fs.Code, disasm.Options{BaseAddr: fs.VA}), cc)
+	} else {
+		xinsts, err := decompiler.DecodeX86Range(fs.Code, fs.VA)
+		if err != nil {
+			return false
+		}
+		fir = decompiler.BuildX86IR(fs.Name, c.DartVersion, compressed, xinsts, cc)
+	}
+	if returnsDouble {
+		fir.ReturnType = "double"
+	}
+	live := decompiler.LiveInFpuArgIndices(fir)
+	if len(live) != n {
+		return false
+	}
+	for i, idx := range live {
+		if idx != i {
+			return false
+		}
+	}
+	return true
 }
 
 // EnsureDecompileMaps eagerly initializes lazy decompilation enrichment maps

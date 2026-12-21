@@ -29,6 +29,9 @@ type DecodedConstant struct {
 // elements (0 = all elements).
 func FormatTypedData(td cluster.TypedDataPayload, ct *snapshot.CIDTable, maxElems int) string {
 	typeName := typedDataDartTypeName(td.CID, ct)
+	if td.Omitted {
+		return fmt.Sprintf("%s(%d elements, %d bytes; over the capture cap, not decoded)", typeName, td.Length, td.Length*td.ElementSize)
+	}
 	if len(td.Data) == 0 || td.Length <= 0 || td.ElementSize <= 0 {
 		return fmt.Sprintf("%s[]", typeName)
 	}
@@ -264,7 +267,7 @@ func ExtractConstants(result *cluster.Result, pl *PoolLookups, fieldNamesByClass
 			Kind:      "typed_data",
 			TypeName:  typedDataDartTypeName(td.CID, pl.CT),
 			Length:    td.Length,
-			ByteLen:   len(td.Data),
+			ByteLen:   td.Length * td.ElementSize,
 			Preview:   FormatTypedData(td, pl.CT, maxPreviewElems),
 		})
 	}

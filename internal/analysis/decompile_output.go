@@ -34,9 +34,8 @@ func AggregateStats(agg *decompiler.Stats, s decompiler.Stats) {
 }
 
 // EmitSingleFuncFrida generates and writes a Frida script for the
-// single-function (--func) mode.
-func EmitSingleFuncFrida(libPath string, isARM64 bool, fir *decompiler.FuncIR, art decompiler.Artifact, targetVA uint64, genFridaOut string, opts frida.FridaOptions) error {
-	hook := frida.FridaHook{VA: targetVA, Name: art.FunctionName, ArgRegs: frida.RealArgRegs(fir)}
+// single-function (--func) mode. hook comes from AnalysisContext.FridaHook.
+func EmitSingleFuncFrida(libPath string, isARM64 bool, fir *decompiler.FuncIR, hook frida.FridaHook, genFridaOut string, opts frida.FridaOptions) error {
 	probes := frida.CollectIndirectCallProbes(fir)
 	if genFridaOut == "" {
 		script := frida.GenerateFridaScriptWithOptions(libPath, isARM64, []frida.FridaHook{hook}, probes, opts)

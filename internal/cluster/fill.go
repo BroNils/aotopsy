@@ -1055,11 +1055,12 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 		objStart := dataImageObjStart(len(data), snapshotSize, profile)
 		if objStart > 0 {
 			for _, cm := range rodataStringClusters {
-				strs, err := extractRODataStrings(data, cm, ct, objStart, profile, roBudget)
+				strs, unreadable, err := extractRODataStrings(data, cm, ct, objStart, profile, roBudget)
 				if err != nil {
 					return err
 				}
 				result.Strings = append(result.Strings, strs...)
+				result.RODataStringsUnreadable += unreadable
 			}
 		}
 	}
@@ -1166,6 +1167,9 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 		return sum, nil
 	}
 	ct := profile.CIDs
+	// What is left of the aggregate typed-data capture (maxTypedDataTotalBytes)
+	// shared by the TypedData and ExternalTypedData readers of one ReadFill.
+	typedBudget := int64(maxTypedDataTotalBytes)
 	for i := range result.Clusters {
 		cm := &result.Clusters[i]
 		spec := GetFillSpec(cm.CID, cm, profile)
@@ -1264,18 +1268,47 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 				return 0, err
 			}
 		case FillTypedData:
-			if ct != nil && cm.CID == typedDataInt32ArrayCid(ct) {
-				sum, err := sumLengths(cm, 0)
+			// readFillTypedData retains every payload within
+			// maxTypedDataCaptureBytes (sharing the slice with an Int32Array
+			// jump table) and every Int32Array whatever its size.
+			if ct == nil {
+				break
+			}
+			elem := int64(typedDataElementSize(cm.CID, ct))
+			isInt32 := cm.CID == typedDataInt32ArrayCid(ct)
+			var eligible, all int64
+			for _, length := range cm.Lengths {
+				nb, err := mul(length, elem)
 				if err != nil {
 					return 0, err
 				}
-				n, err := mul(sum, 4)
-				if err != nil {
-					return 0, err
+				if all > math.MaxInt64-nb {
+					return 0, fmt.Errorf("CID %d typed data byte sum overflow", cm.CID)
 				}
-				if err := add(n); err != nil {
-					return 0, err
+				all += nb
+				if nb <= maxTypedDataCaptureBytes {
+					eligible += nb
 				}
+			}
+			captured := min(eligible, typedBudget)
+			typedBudget -= captured
+			if isInt32 {
+				captured = all
+			}
+			if err := add(captured); err != nil {
+				return 0, err
+			}
+		case FillExternalTypedData:
+			// Lengths are not in the alloc section; any object may be retained
+			// up to the per-object cap.
+			n, err := mul(count, maxTypedDataCaptureBytes)
+			if err != nil {
+				return 0, err
+			}
+			captured := min(n, typedBudget)
+			typedBudget -= captured
+			if err := add(captured); err != nil {
+				return 0, err
 			}
 		case FillRefs:
 			if spec.VarLenRefs {

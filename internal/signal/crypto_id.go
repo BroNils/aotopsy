@@ -22,6 +22,7 @@ import (
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/elfx"
 	"aotopsy/internal/jsonutil"
+	"aotopsy/internal/machox"
 )
 
 // CryptoAlgorithmID identifies crypto algorithms from pool immediate values.
@@ -298,14 +299,69 @@ func IdentifyCryptoFromELF(ef *elfx.File) ([]CryptoFinding, error) {
 		if sec.Offset > maxInt {
 			return nil, fmt.Errorf("ELF executable section %q offset is not addressable", sec.Name)
 		}
-		start := int(sec.Offset)
-		if ef.IsARM64() {
-			identifyCryptoFromARM64Code(sec.Data, start, patterns, acc)
-		} else {
-			identifyCryptoFromRawBytes(sec.Data, start, patterns, acc)
-		}
+		identifyCryptoInCode(sec.Data, int(sec.Offset), ef.IsARM64(), patterns, acc)
 	}
 	return acc.finish(), nil
+}
+
+// maxCryptoScanBytes bounds the executable bytes one binary scan reads, the
+// same budget IdentifyCryptoFromELF gives elfx.ExecutableSections.
+const maxCryptoScanBytes = uint64(256 << 20)
+
+// IdentifyCryptoFromMachO is IdentifyCryptoFromELF for a validated Mach-O:
+// it scans the sections flagged as holding instructions that lie in an
+// executable segment, so data that merely claims to be code is not evidence.
+func IdentifyCryptoFromMachO(mf *machox.File) ([]CryptoFinding, error) {
+	if mf == nil {
+		return nil, fmt.Errorf("crypto scan: nil Mach-O source")
+	}
+	patterns := cryptoPatterns()
+	acc := newCryptoAccumulator()
+	segs := mf.Segments()
+	var total uint64
+	maxInt := uint64(^uint(0) >> 1)
+	for _, s := range mf.Sections() {
+		if !s.HasFileBytes() || !s.HasInstructions() || !inExecutableSegment(segs, s) {
+			continue
+		}
+		if s.Size > maxCryptoScanBytes-total {
+			return nil, fmt.Errorf("crypto scan: Mach-O executable data exceeds %d-byte budget", maxCryptoScanBytes)
+		}
+		off, err := mf.VAToFileOffset(s.Addr)
+		if err != nil {
+			return nil, fmt.Errorf("crypto scan section %s,%s: %w", s.Segment, s.Name, err)
+		}
+		if off > maxInt {
+			return nil, fmt.Errorf("Mach-O section %s,%s offset is not addressable", s.Segment, s.Name)
+		}
+		data, err := mf.ReadBytesAtVA(s.Addr, int(s.Size))
+		if err != nil {
+			return nil, fmt.Errorf("crypto scan section %s,%s: %w", s.Segment, s.Name, err)
+		}
+		total += s.Size
+		identifyCryptoInCode(data, int(off), mf.IsARM64(), patterns, acc)
+	}
+	return acc.finish(), nil
+}
+
+// inExecutableSegment reports whether s lies wholly inside the file-backed
+// part of the executable segment it names.
+func inExecutableSegment(segs []machox.Segment, s machox.Section) bool {
+	for _, seg := range segs {
+		if seg.Name == s.Segment && seg.IsExecutable() &&
+			s.Addr >= seg.Vaddr && s.Addr-seg.Vaddr <= seg.Filesz && s.Size <= seg.Filesz-(s.Addr-seg.Vaddr) {
+			return true
+		}
+	}
+	return false
+}
+
+func identifyCryptoInCode(data []byte, fileOffset int, isARM64 bool, patterns []cryptoPattern, acc *cryptoAccumulator) {
+	if isARM64 {
+		identifyCryptoFromARM64Code(data, fileOffset, patterns, acc)
+	} else {
+		identifyCryptoFromRawBytes(data, fileOffset, patterns, acc)
+	}
 }
 
 func identifyCryptoFromRawBytes(data []byte, baseOffset int, patterns []cryptoPattern, acc *cryptoAccumulator) {

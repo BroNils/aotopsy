@@ -1,7 +1,7 @@
 package main
 
 import (
-	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,6 +24,16 @@ func isStdoutTTY() bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
+// requireMatches is the single rule behind exit code 3 for query commands: a
+// query that carries an explicit filter and yields no rows is "not found",
+// while an unfiltered empty result is a valid empty answer.
+func requireMatches(filtered bool, n int, format string, args ...any) error {
+	if filtered && n == 0 {
+		return fmt.Errorf("%w: %s", query.ErrNotFound, fmt.Sprintf(format, args...))
+	}
+	return nil
+}
+
 func bindJSONFlags(fs *flag.FlagSet) *bool {
 	jsonMode := new(bool)
 	fs.BoolVar(jsonMode, "json", false, "emit structured JSON (compact 1-line when non-TTY, indented on TTY)")
@@ -40,19 +50,29 @@ func resolveServerSocket(flagVal string) string {
 
 // withQueryTarget executes rpcFn against a matching Unix-socket daemon when
 // --server or AOTOPSY_SERVER is set and verified by SHA-256, otherwise falls
-// back automatically to opening inputPath locally.
+// back automatically to opening inputPath locally. A daemon that turns out to
+// be unusable after the digest matched (the channel broke, or the answer was
+// over its size limit) also falls back, since the same query works locally.
 func withQueryTarget(inputPath, serverFlag string, abi *abiFlag, rpcFn func(*query.Client) error, localFn func(*query.Engine) error) error {
 	sock := resolveServerSocket(serverFlag)
 	if sock != "" {
 		c := query.NewUnixClient(sock)
 		if inputPath == "" {
-			if _, err := c.Meta(); err != nil {
+			meta, err := c.Meta()
+			if err != nil {
 				return fmt.Errorf("connect to daemon %s: %w", sock, err)
 			}
+			// No input to compare against: say which binary answered.
+			cli.Errf("note: answered by daemon %s serving %s (sha256 %s)\n", sock, meta.InputPath, meta.SHA256)
 			return rpcFn(c)
 		}
 		if c.MatchesInputWith(inputPath, abi.openOptions()) {
-			return rpcFn(c)
+			err := rpcFn(c)
+			var transport *query.TransportError
+			if !errors.As(err, &transport) {
+				return err
+			}
+			cli.Errf("warning: %v; running locally\n", err)
 		}
 	}
 	if inputPath == "" {
@@ -134,15 +154,15 @@ func cmdClasses(args []string) error {
 	if out == nil {
 		out = make([]query.ClassSummary, 0)
 	}
-	if *filter != "" && len(out) == 0 {
-		return fmt.Errorf("%w: no classes matched %q", query.ErrNotFound, *filter)
+	if err := requireMatches(*filter != "" || *appOnly, len(out), "no classes matched the filter"); err != nil {
+		return err
 	}
 	if *jsonMode {
 		return query.WriteJSON(os.Stdout, out, isStdoutTTY())
 	}
 	for _, c := range out {
 		fmt.Printf("cid=%-5d size=%-4d %-4s %-40s %s (%d fields)\n",
-			c.ClassID, c.InstanceSize, c.Origin, c.Name, c.Library, len(c.Fields))
+			c.ClassID, c.InstanceSize, c.Origin, cli.SafeLine(c.Name), cli.SafeLine(c.Library), len(c.Fields))
 	}
 	return nil
 }
@@ -196,19 +216,20 @@ func cmdFunctions(args []string) error {
 	if out == nil {
 		out = make([]query.FunctionSummary, 0)
 	}
-	if (*filter != "" || *classFilter != "") && len(out) == 0 {
-		return fmt.Errorf("%w: no functions matched filter", query.ErrNotFound)
+	if err := requireMatches(*filter != "" || *classFilter != "" || *origin != "", len(out), "no functions matched the filter"); err != nil {
+		return err
 	}
 	if *jsonMode {
 		return query.WriteJSON(os.Stdout, out, isStdoutTTY())
 	}
 	for _, fn := range out {
-		line := fmt.Sprintf("%-12s size=%-5d %-4s %s", fn.VA, fn.Size, fn.Origin, fn.Name)
+		line := fmt.Sprintf("%-12s size=%-5d %-4s %s", fn.VA, fn.Size, fn.Origin, cli.SafeLine(fn.Name))
 		if len(fn.Aliases) > 1 {
 			line += fmt.Sprintf(" [+%d aliases]", len(fn.Aliases)-1)
 		}
 		if *withGraph {
-			line += fmt.Sprintf(" (callers=%d callees=%d)", len(fn.Callers), len(fn.Callees))
+			line += fmt.Sprintf(" (callers=%d callees=%d virtual_callers=%d virtual_callees=%d)",
+				len(fn.Callers), len(fn.Callees), len(fn.VirtualCallers), len(fn.VirtualCallees))
 		}
 		fmt.Println(line)
 	}
@@ -250,8 +271,8 @@ func cmdQueryStrings(args []string) error {
 	if out == nil {
 		out = make([]query.StringSummary, 0)
 	}
-	if *filter != "" && len(out) == 0 {
-		return fmt.Errorf("%w: no strings matched %q", query.ErrNotFound, *filter)
+	if err := requireMatches(*filter != "", len(out), "no strings matched the filter"); err != nil {
+		return err
 	}
 	if *jsonMode {
 		return query.WriteJSON(os.Stdout, out, isStdoutTTY())
@@ -317,14 +338,14 @@ func cmdConstants(args []string) error {
 	if out == nil {
 		out = make([]naming.DecodedConstant, 0)
 	}
-	if (*poolIdx >= 0 || *refID >= 0 || *filter != "") && len(out) == 0 {
-		return fmt.Errorf("%w: no constants matched filter", query.ErrNotFound)
+	if err := requireMatches(*poolIdx >= 0 || *refID >= 0 || *kind != "" || *filter != "", len(out), "no constants matched the filter"); err != nil {
+		return err
 	}
 	if *jsonMode {
 		return query.WriteJSON(os.Stdout, out, isStdoutTTY())
 	}
 	for _, c := range out {
-		fmt.Printf("ref=%-6d pp=%-5d %-15s %-24s %s\n", c.RefID, c.PoolIndex, c.Kind, c.TypeName, c.Preview)
+		fmt.Printf("ref=%-6d pp=%-5d %-15s %-24s %s\n", c.RefID, c.PoolIndex, c.Kind, cli.SafeLine(c.TypeName), cli.SafeLine(c.Preview))
 	}
 	return nil
 }
@@ -402,31 +423,63 @@ func cmdXrefs(args []string) error {
 	}
 	if *dot && res.DOT != "" {
 		fmt.Print(res.DOT)
+		// stdout is pure DOT; caveats go to stderr.
+		if res.Ambiguous {
+			cli.Errf("warning: %q matched %d functions; the graph is for %s (%s)\n", res.Pattern, res.CandidateCount, res.TargetName, res.TargetVA)
+		}
+		if res.Truncated {
+			cli.Errf("warning: the graph hit its edge cap; edges are missing\n")
+		}
 		return nil
 	}
 	switch res.Kind {
 	case "string", "pool":
 		for _, r := range res.PoolRefs {
-			fmt.Printf("0x%x  %s (0x%x)  PP[%d]\n", r.InstrAddr, r.FuncName, r.FuncVA, r.PoolIndex)
+			fmt.Printf("0x%x  %s (0x%x)  PP[%d]\n", r.InstrAddr, cli.SafeLine(r.FuncName), r.FuncVA, r.PoolIndex)
+		}
+		if res.Truncated {
+			cli.Errf("warning: reference scan hit its cap; more references may exist (raise --limit)\n")
 		}
 	case "function":
-		fmt.Printf("target: %s @ %s\n", res.TargetName, res.TargetVA)
-		fmt.Printf("callers (%d):\n", len(res.Callers))
-		for _, c := range res.Callers {
-			fmt.Printf("  <- %s\n", c)
+		if res.Ambiguous {
+			fmt.Printf("ambiguous: %q matched %d functions; showing the lowest VA (pass one of these VAs to choose):\n", cli.SafeLine(res.Pattern), res.CandidateCount)
+			for _, c := range res.Candidates {
+				fmt.Printf("  %s  %s\n", c.VA, cli.SafeLine(c.Name))
+			}
+			if res.CandidateCount > len(res.Candidates) {
+				fmt.Printf("  ... and %d more\n", res.CandidateCount-len(res.Candidates))
+			}
 		}
-		fmt.Printf("callees (%d):\n", len(res.Callees))
-		for _, c := range res.Callees {
-			fmt.Printf("  -> %s\n", c)
+		fmt.Printf("target: %s @ %s\n", cli.SafeLine(res.TargetName), res.TargetVA)
+		printEdgeList("callers", "<-", res.Callers)
+		printEdgeList("callees", "->", res.Callees)
+		printEdgeList("virtual callers (inferred indirect calls)", "<-", res.VirtualCallers)
+		printEdgeList("virtual callees (inferred indirect calls)", "->", res.VirtualCallees)
+		if res.VirtualNote != "" {
+			fmt.Printf("note: %s\n", cli.SafeLine(res.VirtualNote))
 		}
 		if len(res.GraphEdges) > 0 {
 			fmt.Printf("graph edges (%d):\n", len(res.GraphEdges))
 			for _, ed := range res.GraphEdges {
-				fmt.Printf("  %s -> %s\n", ed.From, ed.To)
+				mark := ""
+				if ed.Virtual {
+					mark = "  (virtual)"
+				}
+				fmt.Printf("  %s -> %s%s\n", cli.SafeLine(ed.From), cli.SafeLine(ed.To), mark)
 			}
+		}
+		if res.Truncated {
+			fmt.Println("truncated: the graph hit its edge cap; edges are missing")
 		}
 	}
 	return nil
+}
+
+func printEdgeList(label, arrow string, names []string) {
+	fmt.Printf("%s (%d):\n", label, len(names))
+	for _, n := range names {
+		fmt.Printf("  %s %s\n", arrow, cli.SafeLine(n))
+	}
 }
 
 // cmdDiff implements top-level "aotopsy diff <old> <new> [--stages] [--body] [--body-limit N] [--filter <pat>] [--top N] [--out <file>] [-j]".
@@ -437,7 +490,7 @@ func cmdDiff(args []string) error {
 	topN := fs.Int("top", 200, "max entries per diff category (0 = unlimited)")
 	stages := fs.Bool("stages", false, "run 6-stage obfuscation-resilient matching (descriptor, bytes, semantic norm, strings, callgraph, CFG shape)")
 	body := fs.Bool("body", false, "emit unified decompiled Dart diffs for modified/matched functions (implies --stages)")
-	bodyLimit := fs.Int("body-limit", 20, "max functions to decompile and diff with --body")
+	bodyLimit := fs.Int("body-limit", 20, "with --body, max function pairs given a body diff (0 = unlimited); at most 3x this many pairs are decompiled")
 	filter := fs.String("filter", "", "filter staged/body diff matches by function name or VA substring (implies --stages)")
 	out := fs.String("out", "", "write JSON report to file instead of stdout")
 	jsonMode := bindJSONFlags(fs)
@@ -460,7 +513,10 @@ func cmdDiff(args []string) error {
 		pos = pos[1:]
 	}
 	if len(pos) > 0 || *oldPath == "" || *newPath == "" {
-		return usageErrorf("usage: aotopsy diff <old> <new> [--stages] [--body] [--filter <pat>] [--top N] [--out <file>] [-j]")
+		return usageErrorf("usage: aotopsy diff <old> <new> [--stages] [--body [--body-limit N]] [--filter <pat>] [--top N] [--out <file>] [-j]")
+	}
+	if flagWasSet(fs, "body-limit") && !*body {
+		return usageErrorf("--body-limit requires --body")
 	}
 	if *out != "" {
 		for _, p := range []string{*oldPath, *newPath} {
@@ -484,6 +540,11 @@ func cmdDiff(args []string) error {
 		if err != nil {
 			return err
 		}
+		// Same contract as the other query commands: a filter that selects
+		// nothing is "not found" (exit 3), not an empty success.
+		if strings.TrimSpace(*filter) != "" && srep.MatchesTotal == 0 {
+			return fmt.Errorf("%w: no matched function pairs for --filter %q", query.ErrNotFound, *filter)
+		}
 		if *out != "" {
 			if err := output.WriteAtomic(*out, 0o644, func(w io.Writer) error {
 				return query.WriteJSON(w, srep, true)
@@ -496,8 +557,14 @@ func cmdDiff(args []string) error {
 		if *jsonMode {
 			return query.WriteJSON(os.Stdout, srep, isStdoutTTY())
 		}
-		fmt.Printf("staged diff: matched=%d unmatched_old=%d unmatched_new=%d body_diffs=%d\n",
-			srep.TotalMatched, srep.UnmatchedOldCount, srep.UnmatchedNewCount, srep.ModifiedWithDiff)
+		fmt.Printf("staged diff: matched=%d unmatched_old=%d unmatched_new=%d ambiguous_old=%d ambiguous_new=%d body_diffs=%d\n",
+			srep.TotalMatched, srep.UnmatchedOldCount, srep.UnmatchedNewCount, srep.AmbiguousOldCount, srep.AmbiguousNewCount, srep.ModifiedWithDiff)
+		if srep.ObfuscatedOld || srep.ObfuscatedNew {
+			fmt.Printf("obfuscated: old=%v new=%v (exact_descriptor limited to names the obfuscator cannot produce)\n", srep.ObfuscatedOld, srep.ObfuscatedNew)
+		}
+		if srep.Truncated {
+			fmt.Printf("showing %d of %d pairs (--top)\n", len(srep.Matches), srep.MatchesTotal)
+		}
 		for _, st := range srep.StagesUsed {
 			if c := srep.ByStage[st]; c > 0 {
 				fmt.Printf("  stage %-22s %d\n", st, c)
@@ -531,6 +598,10 @@ func cmdDiff(args []string) error {
 	fmt.Printf("old: %s (%s, %s)  resolved=%d/%d\n", *oldPath, rep.OldVersion, rep.OldMachine, rep.OldIdentity.ResolvedFunctions, rep.OldIdentity.FunctionObjects)
 	fmt.Printf("new: %s (%s, %s)  resolved=%d/%d\n", *newPath, rep.NewVersion, rep.NewMachine, rep.NewIdentity.ResolvedFunctions, rep.NewIdentity.FunctionObjects)
 	fmt.Printf("identity: matched=%d added=%d removed=%d\n", rep.MatchedIdentityTotal, rep.IdentityAddedTotal, rep.IdentityRemovedTotal)
+	if rep.ObfuscatedOld || rep.ObfuscatedNew {
+		fmt.Printf("obfuscated: old=%v new=%v; obfuscator-shaped names not compared: old=%d new=%d (use --stages to pair them by code)\n",
+			rep.ObfuscatedOld, rep.ObfuscatedNew, rep.IdentityUnprovenOldTotal, rep.IdentityUnprovenNewTotal)
+	}
 	fmt.Printf("code: equal=%d semantic_equal=%d different=%d indeterminate=%d\n",
 		rep.InstructionBytesEqualTotal, rep.SemanticBytesEqualTotal, rep.InstructionBytesDifferentTotal, rep.InstructionBytesIndeterminateTotal)
 	return nil
@@ -616,6 +687,9 @@ func cmdBehavior(args []string) error {
 	if len(pos) > 0 {
 		return usageErrorf("unexpected positional arguments: %v", pos)
 	}
+	if *category != "" && !query.KnownBehaviorCategory(*category) {
+		return usageErrorf("behavior: unknown --category %q (e.g. ffi, tls_pinning, platform_channel, process_exec, crypto, network, storage, url, location)", *category)
+	}
 	req := query.BehaviorReq{Category: *category, Limit: *limit}
 	var res query.BehaviorResult
 	err := withQueryTarget(*libPath, *serverFlag, abi,
@@ -631,31 +705,51 @@ func cmdBehavior(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *category != "" && len(res.Findings) == 0 {
-		return fmt.Errorf("%w: no behavioral findings in category %q", query.ErrNotFound, *category)
+	if err := requireMatches(*category != "", len(res.Findings), "no behavioral findings in category %q", *category); err != nil {
+		return err
 	}
 	if *jsonMode {
 		return query.WriteJSON(os.Stdout, res, isStdoutTTY())
 	}
 	fmt.Printf("behavior findings: %d\n", res.Total)
 	for _, f := range res.Findings {
-		if f.CallerName != "" {
-			fmt.Printf("[%-16s] %-12s %-36s (%s) -> %s\n", f.Category, f.CallerVA, f.CallerName, f.LibraryURL, f.Indicator)
-		} else {
-			fmt.Printf("[%-16s] %s\n", f.Category, f.Indicator)
+		indicator := cli.SafeLine(f.Indicator)
+		switch {
+		case f.CallerName != "":
+			virtual := ""
+			if f.CallerVirtual {
+				virtual = " (virtual)"
+			}
+			fmt.Printf("[%-16s] %-12s %-36s (%s)%s -> %s\n", f.Category, f.CallerVA, cli.SafeLine(f.CallerName), cli.SafeLine(f.LibraryURL), virtual, indicator)
+		case f.FunctionVA != "":
+			fmt.Printf("[%-16s] %-12s no caller found -> %s (%s)\n", f.Category, f.FunctionVA, indicator, cli.SafeLine(f.LibraryURL))
+		default:
+			fmt.Printf("[%-16s] %s\n", f.Category, indicator)
 		}
 	}
 	return nil
 }
 
-// hasJSONFlag scans raw CLI args for -j or --json so main() can emit structured
-// JSON errors even when flag parsing itself fails.
+// hasJSONFlag scans raw CLI args for the json flag so main() can emit
+// structured JSON errors even when flag parsing itself fails. It accepts every
+// spelling the flag package does for a bool: -j, --json, -json and the =value
+// forms (--json=1, -j=true; a value that parses false switches it off).
 func hasJSONFlag(args []string) bool {
 	for _, a := range args {
 		if a == "--" {
 			return false
 		}
-		if a == "-j" || a == "--json" || a == "-json" || a == "--json=true" || a == "-j=true" {
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		name, val, hasVal := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if name != "j" && name != "json" {
+			continue
+		}
+		if !hasVal {
+			return true
+		}
+		if on, err := strconv.ParseBool(val); err == nil && on {
 			return true
 		}
 	}
@@ -664,12 +758,12 @@ func hasJSONFlag(args []string) bool {
 
 func emitStructuredCLIError(err error, code int, jsonMode bool) {
 	if jsonMode {
-		raw, mErr := json.Marshal(struct {
+		var sb strings.Builder
+		if wErr := query.WriteJSON(&sb, struct {
 			Error string `json:"error"`
 			Code  int    `json:"code"`
-		}{Error: err.Error(), Code: code})
-		if mErr == nil {
-			_, _ = fmt.Fprintln(os.Stderr, string(raw))
+		}{Error: err.Error(), Code: code}, false); wErr == nil {
+			_, _ = fmt.Fprint(os.Stderr, sb.String())
 			return
 		}
 	}

@@ -954,9 +954,16 @@ func (r *TypeParamResolver) ParamNonNullBools(ft cluster.FuncTypeInfo, boolClass
 
 // ParamNonNullDoubles returns, aligned with ParamTypeNames(ft), whether each
 // parameter has exact non-nullable `dart:core.double` (or `_Double`) type.
-// Nullable `double?` and legacy `double*` return false because Dart AOT passes
-// them as kTagged in CPU registers rather than unboxed in FPU registers
-// (SDK @3.12.2 runtime/vm/compiler/backend/dart_calling_conventions.cc:89-99).
+//
+// This is the declared type only, a hint for which parameters an AOT callee
+// may take unboxed in FPU registers, not the SDK's rule. ComputeCallingConvention
+// (SDK @3.12.2 runtime/vm/compiler/backend/dart_calling_conventions.cc:70-99)
+// uses FlowGraph::ParameterRepresentationAt (flow_graph.cc:105-118), i.e. TFA's
+// unboxing metadata built from INFERRED types (pkg/vm/lib/transformations/
+// type_flow/unboxing_info.dart), which the AOT snapshot does not carry. A
+// declared `double` is boxed for natives, entry points and dynamically
+// extendable classes, and a `num` inferred as double may be unboxed. Callers
+// that bind arguments must corroborate it from the callee's code.
 func (r *TypeParamResolver) ParamNonNullDoubles(ft cluster.FuncTypeInfo, doubleClassID, vmDoubleCID int) []bool {
 	if (doubleClassID <= 0 && vmDoubleCID <= 0) || ft.ParamTypesArrayRefID < 0 {
 		return nil

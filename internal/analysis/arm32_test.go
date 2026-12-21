@@ -344,3 +344,29 @@ func TestARM32ProvenanceRoundTripAndCompressedPointersRefusal(t *testing.T) {
 		t.Fatal("expected snapshot.Extract to reject compressed-pointers on 32-bit ARM32")
 	}
 }
+
+// D-F-08: `run --decompile` on ARM32 reaches Step 12 after the Tier 0-2
+// outputs are staged. Failing there aborted the run's transaction and
+// published nothing; the step must instead skip with a warning on the log and
+// in the result's diagnostics, and let the run succeed.
+func TestDecompileStepSkipsARM32WithWarning(t *testing.T) {
+	var log strings.Builder
+	outDir := t.TempDir()
+	opts := &Opts{OutDir: outDir, Decompile: true, Quiet: true, Log: &log}
+	result := &Result{}
+	if err := runDecompileStep(opts, result, &SnapshotContext{Arch: binfmt.ArchARM32}, nil); err != nil {
+		t.Fatalf("ARM32 --decompile must not fail the run: %v", err)
+	}
+	if result.DecompiledCount != 0 {
+		t.Fatalf("DecompiledCount = %d, want 0", result.DecompiledCount)
+	}
+	if len(result.Diags) != 1 || !strings.Contains(result.Diags[0], "ARM32") {
+		t.Fatalf("result diagnostics = %q, want one ARM32 decompile warning", result.Diags)
+	}
+	if !strings.Contains(log.String(), "warning:") || !strings.Contains(log.String(), "ARM32") {
+		t.Fatalf("log = %q, want an ARM32 decompile warning", log.String())
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "dart")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ARM32 skip must not create %s/dart (stat err = %v)", outDir, err)
+	}
+}

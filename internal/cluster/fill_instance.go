@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"aotopsy/internal/dartfmt"
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 )
 
@@ -72,8 +73,8 @@ func readFillInstance(s *dartfmt.Stream, cm *ClusterMeta, profile *snapshot.Vers
 		// On 32-bit targets (TARGET_ARCH_ARM), sizeof(UntaggedInstance) = 4
 		// (1 machine word) and kBitsPerWord / kBitsPerInt32 == 1, so
 		// ReadWordWith32BitReads performs a single ReadTagged32 per unboxed slot.
-		headerWords = 1
 		wordSize = 4
+		headerWords = sdk.ARM32InstanceSize / wordSize
 	} else if compressedPointers {
 		headerWords = 2
 		wordSize = 4

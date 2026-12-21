@@ -192,6 +192,110 @@ func TestSemanticOracleARM64Patterns(t *testing.T) {
 			t.Fatalf("DIVERGENCE: Unicorn=0x%x != DecompilerAST=0x%x\nsource:\n%s", ucRes.ReturnVal, uint64(astVal), src)
 		}
 	})
+
+	// sdiv truncates toward zero; Dart spells that `~/`. Rendering it as `/`
+	// (a double in Dart) must fail the evaluator instead of matching.
+	t.Run("sdiv_truncating_division", func(t *testing.T) {
+		code := wordsToBytes(
+			0x9AC20C20, // sdiv x0, x1, x2
+			0xD65F03C0, // ret
+		)
+		src := decompileARM64(t, "tdiv", baseVA, false, code)
+		t.Logf("decompiled:\n%s", src)
+		for _, tc := range [][2]int64{{7, 2}, {-7, 2}, {7, -2}, {-7, -2}, {100, 7}} {
+			assertARM64Agrees(t, code, src, tc[0], tc[1])
+		}
+	})
+
+	// LSLV/ASRV/LSRV reduce the count modulo 64 in hardware; Dart does not.
+	// Counts below 64 agree; the rendering of counts >= 64 is the emitter's
+	// responsibility and is not asserted here.
+	t.Run("register_shifts_below_64", func(t *testing.T) {
+		for name, word := range map[string]uint32{
+			"lslv": 0x9AC22020, // lsl x0, x1, x2
+			"asrv": 0x9AC22820, // asr x0, x1, x2
+			"lsrv": 0x9AC22420, // lsr x0, x1, x2
+		} {
+			code := wordsToBytes(word, 0xD65F03C0)
+			src := decompileARM64(t, name, baseVA, false, code)
+			for _, n := range []int64{0, 1, 31, 63} {
+				assertARM64Agrees(t, code, src, -12345, n)
+			}
+		}
+	})
+
+	// LoadCompressed (SDK @3.12.2 assembler_arm64.cc:1147-1150): a 32-bit load
+	// followed by `add dest, dest, HEAP_BITS, LSL #32`. With the heap mapped
+	// above 4 GiB the CPU result must carry the heap base in its upper half;
+	// a zero HEAP_BITS seed would make the add a no-op and this check vacuous.
+	t.Run("compressed_pointer_heap_base", func(t *testing.T) {
+		code := wordsToBytes(
+			0xB840F020, // ldur w0, [x1, #15]
+			0x8B1C8000, // add x0, x0, x28, lsl #32
+			0xD65F03C0, // ret
+		)
+		src := decompileARM64(t, "getCompressed", baseVA, true, code)
+		t.Logf("decompiled:\n%s", src)
+
+		objBase := HeapBaseVA + 0x400
+		objMem := make([]byte, 0x40)
+		const slot = 0x30000561 // compressed tagged pointer (low 32 bits)
+		binary.LittleEndian.PutUint32(objMem[0x10:0x14], slot)
+		taggedPtr := objBase | 1
+
+		ucRes, err := Emulate(RunConfig{
+			Arch:       ArchARM64,
+			Code:       code,
+			BaseVA:     baseVA,
+			Regs:       map[string]uint64{"x1": taggedPtr},
+			HeapWrites: map[uint64][]byte{objBase: objMem},
+		})
+		if err != nil {
+			t.Fatalf("Unicorn: %v", err)
+		}
+		if want := HeapBaseVA&^0xFFFFFFFF | slot; want>>32 == 0 || ucRes.ReturnVal != want {
+			t.Fatalf("decompressed pointer = 0x%x, want 0x%x (heap base not reconstructed)", ucRes.ReturnVal, want)
+		}
+		astVal, err := EvalDartSource(src, EvalConfig{
+			Args:               []int64{int64(taggedPtr)},
+			Named:              map[string]int64{"x1": int64(taggedPtr)},
+			Heap:               map[uint64][]byte{objBase: objMem},
+			CompressedPointers: true,
+		})
+		if err != nil {
+			t.Fatalf("EvalDartSource: %v\nsource:\n%s", err, src)
+		}
+		// The rendered field load denotes the decompressed object; the
+		// evaluator reads the 32-bit slot, so only the low half is comparable.
+		if uint64(astVal) != ucRes.ReturnVal&0xFFFFFFFF {
+			t.Fatalf("DIVERGENCE: Unicorn=0x%x != DecompilerAST=0x%x\nsource:\n%s", ucRes.ReturnVal, uint64(astVal), src)
+		}
+	})
+}
+
+// assertARM64Agrees runs code with x1=a, x2=b in Unicorn and src in the
+// evaluator with the same arguments, failing on any divergence.
+func assertARM64Agrees(t *testing.T, code []byte, src string, a, b int64) {
+	t.Helper()
+	ucRes, err := Emulate(RunConfig{
+		Arch:   ArchARM64,
+		Code:   code,
+		BaseVA: 0x100000,
+		Regs:   map[string]uint64{"x1": uint64(a), "x2": uint64(b)},
+	})
+	if err != nil {
+		t.Fatalf("Unicorn(%d, %d): %v", a, b, err)
+	}
+	astVal, err := EvalDartSource(src, EvalConfig{
+		Args:  []int64{a, b},
+		Named: map[string]int64{"x1": a, "x2": b},
+	})
+	if err != nil {
+		t.Fatalf("EvalDartSource(%d, %d): %v\nsource:\n%s", a, b, err, src)
+	}
+	if int64(ucRes.ReturnVal) != astVal {
+		t.Fatalf("DIVERGENCE for (%d, %d): Unicorn=%d != DecompilerAST=%d\nsource:\n%s", a, b, int64(ucRes.ReturnVal), astVal, src)
+	}
 }
 
 // TestSemanticOracleX64Patterns differentially compares real Unicorn 2.x x86_64
@@ -346,6 +450,34 @@ func TestSemanticOracleX64Patterns(t *testing.T) {
 		}
 		if uint64(astVal) != ucRes.ReturnVal {
 			t.Fatalf("DIVERGENCE: Unicorn=0x%x != DecompilerAST=0x%x\nsource:\n%s", ucRes.ReturnVal, uint64(astVal), src)
+		}
+	})
+
+	t.Run("idiv_truncating_division", func(t *testing.T) {
+		// mov rax, rdi (48 89 f8); cqo (48 99); idiv rsi (48 f7 fe); ret (c3)
+		code := []byte{0x48, 0x89, 0xf8, 0x48, 0x99, 0x48, 0xf7, 0xfe, 0xc3}
+		src := decompileX64(t, "tdivX64", baseVA, false, code)
+		t.Logf("decompiled:\n%s", src)
+		for _, tc := range [][2]int64{{7, 2}, {-7, 2}, {7, -2}, {-7, -2}} {
+			ucRes, err := Emulate(RunConfig{
+				Arch:   ArchX64,
+				Code:   code,
+				BaseVA: baseVA,
+				Regs:   map[string]uint64{"rdi": uint64(tc[0]), "rsi": uint64(tc[1])},
+			})
+			if err != nil {
+				t.Fatalf("Unicorn(%v): %v", tc, err)
+			}
+			astVal, err := EvalDartSource(src, EvalConfig{
+				Args:  []int64{tc[0], tc[1]},
+				Named: map[string]int64{"rdi": tc[0], "rsi": tc[1]},
+			})
+			if err != nil {
+				t.Fatalf("EvalDartSource(%v): %v\nsource:\n%s", tc, err, src)
+			}
+			if int64(ucRes.ReturnVal) != astVal {
+				t.Fatalf("DIVERGENCE for %v: Unicorn=%d != DecompilerAST=%d\nsource:\n%s", tc, int64(ucRes.ReturnVal), astVal, src)
+			}
 		}
 	})
 }
@@ -595,35 +727,10 @@ func TestSemanticOracleRealCorpusLeafGetters(t *testing.T) {
 	}
 }
 
-func TestEvalDartSemanticsAndEmulateBounds(t *testing.T) {
-	// 1. Dart precedence: bitwise `&` binds tighter than `==` (`x & 1 == 0` -> `(x & 1) == 0`).
-	srcPrec := "int f(Map<String, int> m, int x) {\n  if (x & 1 == 0) {\n    return 10;\n  }\n  return 20;\n}"
-	if got, err := EvalDartSource(srcPrec, EvalConfig{Args: []int64{0, 4}}); err != nil || got != 10 {
-		t.Fatalf("Dart precedence x=4: got (%d, %v), want (10, nil)", got, err)
-	}
-	if got, err := EvalDartSource(srcPrec, EvalConfig{Args: []int64{0, 5}}); err != nil || got != 20 {
-		t.Fatalf("Dart precedence x=5: got (%d, %v), want (20, nil)", got, err)
-	}
-
-	// 2. Dart Euclidean modulo (`-7 % 3 == 2`), `>>>=`, and short-circuit `?:` & `&&`.
-	srcOps := `int f(int x, int p) {
-  var a = -7 % 3;
-  var b = -8;
-  b >>>= 1;
-  var c = x != 0 ? (10 ~/ x) : 0;
-  var d = (p != null && p.f15 == 1) ? 1 : 0;
-  return a + (b > 0 ? 1 : 0) + c + d;
-}`
-	if got, err := EvalDartSource(srcOps, EvalConfig{Args: []int64{0, 0}}); err != nil || got != 3 {
-		t.Fatalf("Euclidean mod / >>>= / short-circuit: got (%d, %v), want (3, nil)", got, err)
-	}
-
-	// 3. Reject non-identifier LHS (e.g. field store) rather than silently writing bogus env key.
-	if _, err := EvalDartSource("void f(dynamic a) {\n  a.f15 = 42;\n}", EvalConfig{Args: []int64{1}}); err == nil {
-		t.Fatalf("expected error on unsupported field-store assignment, got nil")
-	}
-
-	// 4. Emulate bounds checks: EntryOffset OOB, region overlap, HeapWrites OOB.
+// TestEmulateBounds covers Emulate's input validation; the evaluator half of
+// the former combined test lives in eval_test.go, which needs no libunicorn.
+func TestEmulateBounds(t *testing.T) {
+	// EntryOffset OOB, region overlap, HeapWrites OOB.
 	if _, err := Emulate(RunConfig{Arch: ArchARM64, Code: []byte{0xc0, 0x03, 0x5f, 0xd6}, BaseVA: 0x100000, EntryOffset: 4}); err == nil {
 		t.Fatalf("expected error for EntryOffset == len(Code)")
 	}

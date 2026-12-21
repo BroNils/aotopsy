@@ -188,6 +188,26 @@ func wrapIf(e Expr, need bool) string {
 	return printExpr(e)
 }
 
+// FormatBinaryText renders `left op right` from two already-rendered operand
+// texts with the parentheses Dart's grammar needs, so pasting a compound
+// operand cannot regroup the expression (`a.*(b + c)` must not print as
+// `a * b + c`). An operand the parser does not understand stays one
+// parenthesised group. ok is false for an operator this package does not
+// model.
+func FormatBinaryText(op, left, right string) (string, bool) {
+	if _, known := binaryPrec[op]; !known {
+		return "", false
+	}
+	return printExpr(&Binary{Op: op, L: operandExpr(left), R: operandExpr(right)}), true
+}
+
+func operandExpr(text string) Expr {
+	if e, ok := parseExpr(text); ok {
+		return e
+	}
+	return &Paren{X: &Atom{Text: text, P: precNone}}
+}
+
 // --- Parsing ---
 
 // parseExpr parses an expression, reporting ok=false when it contains

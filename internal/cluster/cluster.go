@@ -154,6 +154,10 @@ type TypedDataPayload struct {
 	Length      int
 	External    bool
 	Data        []byte
+	// Omitted marks a payload over the per-object (256 KB) or per-snapshot
+	// (32 MB) capture cap: the object exists, its bytes were not read, and
+	// Data is nil.
+	Omitted bool
 }
 
 // Result holds all parsed cluster data.
@@ -210,6 +214,11 @@ type Result struct {
 	// (naming.BuildRootStubSymbols).
 	RootsPrefixRefs []int
 	Diags           []dartfmt.Diag
+
+	// RODataStringsUnreadable counts RO-data string objects whose header or
+	// payload lies outside the data image (or whose length is invalid); they
+	// are missing from Strings or present with an empty Value.
+	RODataStringsUnreadable int
 
 	// unboxedByClassID memoizes classUnboxedBitmaps' index.
 	unboxedByClassID map[int32]uint64

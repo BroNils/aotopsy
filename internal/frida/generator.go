@@ -43,27 +43,33 @@ type FridaHook struct {
 //     kTrueOffsetFromNull=0x20, kFalseOffsetFromNull=0x30 (64-bit).
 //   - CoreVMObjectLayout (internal/sdk/corelayouts.go, SDK-drift-gated).
 type FridaDartLayout struct {
-	DartVersion        string
-	CompressedPointers bool
-	HeapBaseMode       string // "heap_bits" (ARM64 >=2.14), "heap_base_reg" (ARM64 2.13), "thr_heap_base" (x64 compressed), or "none"
-	HeaderBitOffset    int    // 12 (>= 2.19) or 16 (<= 2.18)
-	HeaderBitWidth     int    // 20 (>= 2.19) or 16 (<= 2.18)
-	StringLengthOff    int64
-	OneByteStringData  int64
-	TwoByteStringData  int64
-	MintValueOff       int64
-	DoubleValueOff     int64
-	THRObjectNullOff   int // THR offset of object_null (-1 if unavailable)
-	THRHeapBaseOff     int // THR offset of heap_base (-1 if unavailable)
-	OneByteStringCID   int
-	TwoByteStringCID   int
-	MintCID            int
-	DoubleCID          int
+	DartVersion        string `json:"dart_version"`
+	CompressedPointers bool   `json:"compressed_pointers"`
+	HeapBaseMode       string `json:"heap_base_mode"` // "heap_bits" (ARM64 >=2.14), "heap_base_reg" (ARM64 2.13), "thr_heap_base" (x64 compressed), or "none"
+	HeapReg            string `json:"heap_reg"`       // ARM64 register named by HeapBaseMode ("" otherwise)
+	NullReg            string `json:"null_reg"`       // ARM64 NULL_REG; "" on x86_64, which reads THR.object_null
+	THRReg             string `json:"thr_reg"`        // x86_64 THR register; "" on ARM64
+	HeaderBitOffset    int    `json:"header_bit_offset"`
+	HeaderBitWidth     int    `json:"header_bit_width"`
+	StringLengthOff    int64  `json:"string_length_off"`
+	OneByteStringData  int64  `json:"one_byte_string_data"`
+	TwoByteStringData  int64  `json:"two_byte_string_data"`
+	MintValueOff       int64  `json:"mint_value_off"`
+	DoubleValueOff     int64  `json:"double_value_off"`
+	THRObjectNullOff   int    `json:"thr_object_null_off"` // -1 if unavailable
+	THRHeapBaseOff     int    `json:"thr_heap_base_off"`   // -1 if unavailable
+	OneByteStringCID   int    `json:"one_byte_string_cid"`
+	TwoByteStringCID   int    `json:"two_byte_string_cid"`
+	MintCID            int    `json:"mint_cid"`
+	DoubleCID          int    `json:"double_cid"`
 }
 
-// BuildDartLayout constructs a FridaDartLayout from a parsed VersionProfile
-// using SDK-drift-gated CoreVMObjectLayout and vmtables.THRFields. Returns nil
-// if profile is nil or unsupported.
+// BuildDartLayout constructs a FridaDartLayout from a parsed VersionProfile.
+// Every fact comes from the repository's single, drift-gated source for it:
+// object offsets from sdk.CoreVMObjectLayout, the class-id tag field from
+// snapshot.ClassIdTagLayout, the ARM64 pointer-decompression register from
+// sdk.ARM64PointerDecompressionSpec, register names from sdk, THR offsets
+// from vmtables.THRFields. Returns nil if profile is nil or unsupported.
 func BuildDartLayout(profile *snapshot.VersionProfile, isARM64 bool) *FridaDartLayout {
 	if profile == nil || profile.DartVersion == "" {
 		return nil
@@ -72,9 +78,9 @@ func BuildDartLayout(profile *snapshot.VersionProfile, isARM64 bool) *FridaDartL
 	if !ok {
 		return nil
 	}
-	bitOff, bitWidth := 16, 16
-	if snapshot.VersionAtLeast(profile.DartVersion, "2.19.0") {
-		bitOff, bitWidth = 12, 20
+	bitOff, bitWidth, ok := snapshot.ClassIdTagLayout(profile.DartVersion)
+	if !ok {
+		return nil
 	}
 	thrNullOff := -1
 	thrHeapBaseOff := -1
@@ -88,14 +94,22 @@ func BuildDartLayout(profile *snapshot.VersionProfile, isARM64 bool) *FridaDartL
 			}
 		}
 	}
-	heapMode := "none"
+	heapMode, heapReg, nullReg, thrReg := "none", "", "", ""
+	if isARM64 {
+		nullReg = sdk.ARM64RegName(sdk.ARM64NullReg)
+	} else {
+		thrReg = sdk.X86ThreadRegStr
+	}
 	if profile.CompressedPointers {
-		switch {
-		case isARM64 && snapshot.VersionAtLeast(profile.DartVersion, "2.14.0"):
-			heapMode = "heap_bits"
-		case isARM64 && profile.DartVersion == "2.13.0":
-			heapMode = "heap_base_reg"
-		case !isARM64 && thrHeapBaseOff >= 0:
+		if isARM64 {
+			if reg, shift, okD := sdk.ARM64PointerDecompressionSpec(profile.DartVersion); okD {
+				heapReg = sdk.ARM64RegName(reg)
+				heapMode = "heap_base_reg"
+				if shift == 32 {
+					heapMode = "heap_bits"
+				}
+			}
+		} else if thrHeapBaseOff >= 0 {
 			heapMode = "thr_heap_base"
 		}
 	}
@@ -103,6 +117,9 @@ func BuildDartLayout(profile *snapshot.VersionProfile, isARM64 bool) *FridaDartL
 		DartVersion:        profile.DartVersion,
 		CompressedPointers: profile.CompressedPointers,
 		HeapBaseMode:       heapMode,
+		HeapReg:            heapReg,
+		NullReg:            nullReg,
+		THRReg:             thrReg,
 		HeaderBitOffset:    bitOff,
 		HeaderBitWidth:     bitWidth,
 		StringLengthOff:    core.StringLengthOff,
@@ -212,163 +229,17 @@ func GenerateFridaScriptWithOptions(libPath string, isARM64 bool, hooks []FridaH
 		fmt.Fprintf(&b, "//   reproducible crash on at least one real hardened app -- test cautiously\n")
 		fmt.Fprintf(&b, "//   (non-critical build/account first), and if the target dies right as a\n")
 		fmt.Fprintf(&b, "//   probe would fire, don't just retry: that's very likely this exact hazard,\n")
-		fmt.Fprintf(&b, "//   not a fluke. See generateFridaScript's doc comment in generator.go.\n")
+		fmt.Fprintf(&b, "//   not a fluke. Remedy: drop that probe and observe the site with a hardware\n")
+		fmt.Fprintf(&b, "//   breakpoint instead (Thread#setHardwareBreakpoint patches no code bytes).\n")
+		fmt.Fprintf(&b, "//   Handle its hits in Process.setExceptionHandler, which is process-wide (one\n")
+		fmt.Fprintf(&b, "//   handler per process, so it must dispatch every breakpoint), and arm it on\n")
+		fmt.Fprintf(&b, "//   each thread that can reach the site.\n")
 	}
 	fmt.Fprintf(&b, "\n")
 	fmt.Fprintf(&b, "const MODULE_NAME = %s;\n", jsString(moduleName))
 	fmt.Fprintf(&b, "const IS_ARM64 = %v;\n", isARM64)
-	if dl := opts.DartLayout; dl != nil {
-		fmt.Fprintf(&b, "const DART_LAYOUT = {\n")
-		fmt.Fprintf(&b, "  version: %s,\n", jsString(dl.DartVersion))
-		fmt.Fprintf(&b, "  compressed: %v,\n", dl.CompressedPointers)
-		fmt.Fprintf(&b, "  heapBaseMode: %s,\n", jsString(dl.HeapBaseMode))
-		fmt.Fprintf(&b, "  cidBitOffset: %d,\n", dl.HeaderBitOffset)
-		fmt.Fprintf(&b, "  cidBitWidth: %d,\n", dl.HeaderBitWidth)
-		fmt.Fprintf(&b, "  stringLenOff: %d,\n", dl.StringLengthOff)
-		fmt.Fprintf(&b, "  oneByteDataOff: %d,\n", dl.OneByteStringData)
-		fmt.Fprintf(&b, "  twoByteDataOff: %d,\n", dl.TwoByteStringData)
-		fmt.Fprintf(&b, "  mintValOff: %d,\n", dl.MintValueOff)
-		fmt.Fprintf(&b, "  doubleValOff: %d,\n", dl.DoubleValueOff)
-		fmt.Fprintf(&b, "  thrNullOff: %d,\n", dl.THRObjectNullOff)
-		fmt.Fprintf(&b, "  thrHeapBaseOff: %d,\n", dl.THRHeapBaseOff)
-		fmt.Fprintf(&b, "  oneByteStringCid: %d,\n", dl.OneByteStringCID)
-		fmt.Fprintf(&b, "  twoByteStringCid: %d,\n", dl.TwoByteStringCID)
-		fmt.Fprintf(&b, "  mintCid: %d,\n", dl.MintCID)
-		fmt.Fprintf(&b, "  doubleCid: %d,\n", dl.DoubleCID)
-		fmt.Fprintf(&b, "};\n")
-	} else {
-		fmt.Fprintf(&b, "const DART_LAYOUT = null;\n")
-	}
-	fmt.Fprintf(&b, "\n")
-	b.WriteString(`function hex(np) {
-  try { return np.toString(); } catch (e) { return String(np); }
-}
-
-function bytesToHex(buf) {
-  const arr = new Uint8Array(buf);
-  let out = "";
-  for (let i = 0; i < arr.length; i++) {
-    out += (arr[i] < 16 ? "0" : "") + arr[i].toString(16);
-  }
-  return out;
-}
-
-function verifyGuardBytes(target, expectedHex) {
-  if (!expectedHex) return true;
-  try {
-    const n = expectedHex.length / 2;
-    const actual = bytesToHex(target.readByteArray(n));
-    return actual === expectedHex;
-  } catch (e) {
-    return false;
-  }
-}
-
-function decodeSigned64Smi(rawHex, u) {
-  if (typeof BigInt === "function") {
-    return (BigInt.asIntN(64, BigInt(rawHex)) >> 1n).toString();
-  }
-  if (u.shr(63).equals(0)) {
-    return u.shr(1).toString();
-  }
-  // Two's complement magnitude for negative even 64-bit Smi.
-  return "-" + u.not().add(1).shr(1).toString();
-}
-
-function readLatin1(addr, n) {
-  const arr = new Uint8Array(addr.readByteArray(n));
-  let s = "";
-  for (let i = 0; i < arr.length; i++) {
-    s += String.fromCharCode(arr[i]);
-  }
-  return s;
-}
-
-function resolveCompressedHeapHi(ctx) {
-  if (!ctx || DART_LAYOUT === null || !DART_LAYOUT.compressed) return null;
-  if (DART_LAYOUT.heapBaseMode === "heap_bits" && ctx.x28 !== undefined) {
-    return uint64(hex(ctx.x28)).and(uint64("0xffffffff")).shl(32);
-  }
-  if (DART_LAYOUT.heapBaseMode === "heap_base_reg" && ctx.x23 !== undefined) {
-    return uint64(hex(ctx.x23)).and(uint64("0xffffffff00000000"));
-  }
-  if (DART_LAYOUT.heapBaseMode === "thr_heap_base" && DART_LAYOUT.thrHeapBaseOff >= 0 && ctx.r14 !== undefined) {
-    const hb = ptr(hex(ctx.r14)).add(DART_LAYOUT.thrHeapBaseOff).readPointer();
-    return uint64(hex(hb)).and(uint64("0xffffffff00000000"));
-  }
-  return null;
-}
-
-function decodeDartVal(val, ctx) {
-  if (val === undefined || val === null) return "undefined";
-  const rawHex = hex(val);
-  if (DART_LAYOUT === null) return rawHex;
-  try {
-    const u = uint64(rawHex);
-    // Smi: low bit == 0 (SDK pointer_tagging.h: kSmiTag=0, kSmiTagShift=1).
-    // Under DART_COMPRESSED_POINTERS (SDK tagged_pointer.h:452-464), LoadCompressed
-    // places heap_base>>32 in upper 32 bits even for Smis, so decode signed low 32 bits.
-    if (u.and(1).equals(0)) {
-      if (DART_LAYOUT.compressed) {
-        const smi32 = (u.and(0xffffffff).toNumber() | 0) >> 1;
-        return "Smi(" + smi32 + ")";
-      }
-      return "Smi(" + decodeSigned64Smi(rawHex, u) + ")";
-    }
-    // Reconstruct full 64-bit pointer under compressed pointers when upper 32 bits are 0.
-    let fullPtr = ptr(rawHex);
-    if (DART_LAYOUT.compressed && u.shr(32).equals(0)) {
-      const heapHi = resolveCompressedHeapHi(ctx);
-      if (heapHi !== null) {
-        fullPtr = ptr(heapHi.or(u).toString());
-      }
-    }
-    // Check null / true / false sentinels (kTrueOffsetFromNull=0x20, kFalseOffsetFromNull=0x30).
-    let nullObj = null;
-    if (IS_ARM64 && ctx && ctx.x22 !== undefined) {
-      nullObj = ptr(hex(ctx.x22));
-    } else if (!IS_ARM64 && DART_LAYOUT.thrNullOff >= 0 && ctx && ctx.r14 !== undefined) {
-      nullObj = ptr(hex(ctx.r14)).add(DART_LAYOUT.thrNullOff).readPointer();
-    }
-    if (nullObj !== null && !nullObj.isNull()) {
-      if (fullPtr.equals(nullObj)) return "null";
-      if (fullPtr.equals(nullObj.add(0x20))) return "true";
-      if (fullPtr.equals(nullObj.add(0x30))) return "false";
-    }
-    // Untag heap object pointer (kHeapObjectTag=1) and extract ClassID from tags header.
-    const obj = fullPtr.sub(1);
-    const tags = obj.readU32();
-    const cidMask = (1 << DART_LAYOUT.cidBitWidth) - 1;
-    const cid = (tags >>> DART_LAYOUT.cidBitOffset) & cidMask;
-    if (DART_LAYOUT.oneByteStringCid > 0 && cid === DART_LAYOUT.oneByteStringCid && DART_LAYOUT.stringLenOff >= 0 && DART_LAYOUT.oneByteDataOff >= 0) {
-      let strLen = -1;
-      if (DART_LAYOUT.compressed) {
-        const smi32 = obj.add(DART_LAYOUT.stringLenOff).readS32();
-        if ((smi32 & 1) === 0) strLen = smi32 >> 1;
-      } else {
-        const rawLen = obj.add(DART_LAYOUT.stringLenOff).readU64();
-        if (rawLen.and(1).equals(0) && rawLen.compare(uint64(8192)) <= 0) {
-          strLen = rawLen.shr(1).toNumber();
-        }
-      }
-      if (strLen >= 0 && strLen <= 4096) {
-        const take = Math.min(strLen, 128);
-        const s = readLatin1(obj.add(DART_LAYOUT.oneByteDataOff), take);
-        return JSON.stringify(take < strLen ? s + "..." : s);
-      }
-    }
-    if (DART_LAYOUT.mintCid > 0 && cid === DART_LAYOUT.mintCid && DART_LAYOUT.mintValOff >= 0) {
-      return "Mint(" + obj.add(DART_LAYOUT.mintValOff).readS64().toString() + ")";
-    }
-    if (DART_LAYOUT.doubleCid > 0 && cid === DART_LAYOUT.doubleCid && DART_LAYOUT.doubleValOff >= 0) {
-      return "Double(" + obj.add(DART_LAYOUT.doubleValOff).readDouble() + ")";
-    }
-    return "Obj(cid=" + cid + ")@" + rawHex;
-  } catch (e) {
-    return rawHex;
-  }
-}
-
+	writeDartDecoderJS(&b, opts.DartLayout)
+	b.WriteString(`
 function dumpArgs(ctx, regs) {
   const out = {};
   for (const r of regs) {
@@ -378,8 +249,7 @@ function dumpArgs(ctx, regs) {
 }
 
 `)
-	b.WriteString("let base = null;\nlet installed = false;\n\n")
-
+	b.WriteString("let base = null;\nlet installed = false;\nlet pollDelayMs = 0;\n\n")
 	b.WriteString("const hooks = [\n")
 	for _, h := range hooks {
 		if len(h.GuardBytes) > 0 {
@@ -493,8 +363,15 @@ function installHooksAndProbes() {
     }
     return;
   }
-  console.info("[aotopsy] waiting for " + MODULE_NAME + " to load...");
-  setTimeout(installHooksAndProbes, 250);
+  // Frida < 17 has no module observer: poll, saying so once and backing off
+  // to 2 s so a module that never loads does not flood the console.
+  if (pollDelayMs === 0) {
+    console.info("[aotopsy] waiting for " + MODULE_NAME + " to load (polling)...");
+    pollDelayMs = 250;
+  } else {
+    pollDelayMs = Math.min(pollDelayMs * 2, 2000);
+  }
+  setTimeout(installHooksAndProbes, pollDelayMs);
 }
 
 installHooksAndProbes();
@@ -663,3 +540,171 @@ func CollectIndirectCallProbes(fir *decompiler.FuncIR) []FridaProbe {
 	}
 	return out
 }
+
+// writeDartDecoderJS emits DART_LAYOUT (null when dl is nil, so values print
+// raw) and the shared helpers both script generators use: guard-byte check
+// (verifyGuardBytes) and the live Dart value decoder (decodeDartVal).
+func writeDartDecoderJS(b *strings.Builder, dl *FridaDartLayout) {
+	if dl == nil {
+		b.WriteString("const DART_LAYOUT = null;\n\n")
+	} else {
+		b.WriteString("const DART_LAYOUT = {\n")
+		fmt.Fprintf(b, "  version: %s,\n", jsString(dl.DartVersion))
+		fmt.Fprintf(b, "  compressed: %v,\n", dl.CompressedPointers)
+		fmt.Fprintf(b, "  heapBaseMode: %s,\n", jsString(dl.HeapBaseMode))
+		fmt.Fprintf(b, "  heapReg: %s,\n", jsString(dl.HeapReg))
+		fmt.Fprintf(b, "  nullReg: %s,\n", jsString(dl.NullReg))
+		fmt.Fprintf(b, "  thrReg: %s,\n", jsString(dl.THRReg))
+		fmt.Fprintf(b, "  cidBitOffset: %d,\n", dl.HeaderBitOffset)
+		fmt.Fprintf(b, "  cidBitWidth: %d,\n", dl.HeaderBitWidth)
+		fmt.Fprintf(b, "  stringLenOff: %d,\n", dl.StringLengthOff)
+		fmt.Fprintf(b, "  oneByteDataOff: %d,\n", dl.OneByteStringData)
+		fmt.Fprintf(b, "  twoByteDataOff: %d,\n", dl.TwoByteStringData)
+		fmt.Fprintf(b, "  mintValOff: %d,\n", dl.MintValueOff)
+		fmt.Fprintf(b, "  doubleValOff: %d,\n", dl.DoubleValueOff)
+		fmt.Fprintf(b, "  thrNullOff: %d,\n", dl.THRObjectNullOff)
+		fmt.Fprintf(b, "  thrHeapBaseOff: %d,\n", dl.THRHeapBaseOff)
+		fmt.Fprintf(b, "  oneByteStringCid: %d,\n", dl.OneByteStringCID)
+		fmt.Fprintf(b, "  twoByteStringCid: %d,\n", dl.TwoByteStringCID)
+		fmt.Fprintf(b, "  mintCid: %d,\n", dl.MintCID)
+		fmt.Fprintf(b, "  doubleCid: %d,\n", dl.DoubleCID)
+		b.WriteString("};\n\n")
+	}
+	b.WriteString(dartDecoderJS)
+}
+
+const dartDecoderJS = `function hex(np) {
+  try { return np.toString(); } catch (e) { return String(np); }
+}
+
+function bytesToHex(buf) {
+  const arr = new Uint8Array(buf);
+  let out = "";
+  for (let i = 0; i < arr.length; i++) {
+    out += (arr[i] < 16 ? "0" : "") + arr[i].toString(16);
+  }
+  return out;
+}
+
+function verifyGuardBytes(target, expectedHex) {
+  if (!expectedHex) return true;
+  try {
+    const n = expectedHex.length / 2;
+    const actual = bytesToHex(target.readByteArray(n));
+    return actual === expectedHex;
+  } catch (e) {
+    return false;
+  }
+}
+
+function decodeSigned64Smi(rawHex, u) {
+  if (typeof BigInt === "function") {
+    return (BigInt.asIntN(64, BigInt(rawHex)) >> 1n).toString();
+  }
+  if (u.shr(63).equals(0)) {
+    return u.shr(1).toString();
+  }
+  // Two's complement magnitude for negative even 64-bit Smi.
+  return "-" + u.not().add(1).shr(1).toString();
+}
+
+function readLatin1(addr, n) {
+  const arr = new Uint8Array(addr.readByteArray(n));
+  let s = "";
+  for (let i = 0; i < arr.length; i++) {
+    s += String.fromCharCode(arr[i]);
+  }
+  return s;
+}
+
+function resolveCompressedHeapHi(ctx) {
+  if (!ctx || DART_LAYOUT === null || !DART_LAYOUT.compressed) return null;
+  const heapVal = DART_LAYOUT.heapReg ? ctx[DART_LAYOUT.heapReg] : undefined;
+  if (DART_LAYOUT.heapBaseMode === "heap_bits" && heapVal !== undefined) {
+    return uint64(hex(heapVal)).and(uint64("0xffffffff")).shl(32);
+  }
+  if (DART_LAYOUT.heapBaseMode === "heap_base_reg" && heapVal !== undefined) {
+    return uint64(hex(heapVal)).and(uint64("0xffffffff00000000"));
+  }
+  const thr = DART_LAYOUT.thrReg ? ctx[DART_LAYOUT.thrReg] : undefined;
+  if (DART_LAYOUT.heapBaseMode === "thr_heap_base" && DART_LAYOUT.thrHeapBaseOff >= 0 && thr !== undefined) {
+    const hb = ptr(hex(thr)).add(DART_LAYOUT.thrHeapBaseOff).readPointer();
+    return uint64(hex(hb)).and(uint64("0xffffffff00000000"));
+  }
+  return null;
+}
+
+function decodeDartVal(val, ctx) {
+  if (val === undefined || val === null) return "undefined";
+  const rawHex = hex(val);
+  if (DART_LAYOUT === null) return rawHex;
+  try {
+    const u = uint64(rawHex);
+    // Smi: low bit == 0 (SDK pointer_tagging.h: kSmiTag=0, kSmiTagShift=1).
+    // Under DART_COMPRESSED_POINTERS (SDK tagged_pointer.h:452-464), LoadCompressed
+    // places heap_base>>32 in upper 32 bits even for Smis, so decode signed low 32 bits.
+    // An even value is a Smi only if it is a tagged Dart value at all: AOT may
+    // pass and return a non-nullable int unboxed in a CPU register (TFA
+    // unboxing, pkg/vm unboxing_info.dart), and the snapshot does not say which
+    // functions do. So the raw value leads and the Smi reading is marked "?".
+    if (u.and(1).equals(0)) {
+      if (DART_LAYOUT.compressed) {
+        const smi32 = (u.and(0xffffffff).toNumber() | 0) >> 1;
+        return rawHex + " (Smi? " + smi32 + ")";
+      }
+      return rawHex + " (Smi? " + decodeSigned64Smi(rawHex, u) + ")";
+    }
+    // Reconstruct full 64-bit pointer under compressed pointers when upper 32 bits are 0.
+    let fullPtr = ptr(rawHex);
+    if (DART_LAYOUT.compressed && u.shr(32).equals(0)) {
+      const heapHi = resolveCompressedHeapHi(ctx);
+      if (heapHi !== null) {
+        fullPtr = ptr(heapHi.or(u).toString());
+      }
+    }
+    // Check null / true / false sentinels (kTrueOffsetFromNull=0x20, kFalseOffsetFromNull=0x30).
+    let nullObj = null;
+    if (ctx && DART_LAYOUT.nullReg && ctx[DART_LAYOUT.nullReg] !== undefined) {
+      nullObj = ptr(hex(ctx[DART_LAYOUT.nullReg]));
+    } else if (ctx && DART_LAYOUT.thrReg && DART_LAYOUT.thrNullOff >= 0 && ctx[DART_LAYOUT.thrReg] !== undefined) {
+      nullObj = ptr(hex(ctx[DART_LAYOUT.thrReg])).add(DART_LAYOUT.thrNullOff).readPointer();
+    }
+    if (nullObj !== null && !nullObj.isNull()) {
+      if (fullPtr.equals(nullObj)) return "null";
+      if (fullPtr.equals(nullObj.add(0x20))) return "true";
+      if (fullPtr.equals(nullObj.add(0x30))) return "false";
+    }
+    // Untag heap object pointer (kHeapObjectTag=1) and extract ClassID from tags header.
+    const obj = fullPtr.sub(1);
+    const tags = obj.readU32();
+    const cidMask = (1 << DART_LAYOUT.cidBitWidth) - 1;
+    const cid = (tags >>> DART_LAYOUT.cidBitOffset) & cidMask;
+    if (DART_LAYOUT.oneByteStringCid > 0 && cid === DART_LAYOUT.oneByteStringCid && DART_LAYOUT.stringLenOff >= 0 && DART_LAYOUT.oneByteDataOff >= 0) {
+      let strLen = -1;
+      if (DART_LAYOUT.compressed) {
+        const smi32 = obj.add(DART_LAYOUT.stringLenOff).readS32();
+        if ((smi32 & 1) === 0) strLen = smi32 >> 1;
+      } else {
+        const rawLen = obj.add(DART_LAYOUT.stringLenOff).readU64();
+        if (rawLen.and(1).equals(0) && rawLen.compare(uint64(8192)) <= 0) {
+          strLen = rawLen.shr(1).toNumber();
+        }
+      }
+      if (strLen >= 0 && strLen <= 4096) {
+        const take = Math.min(strLen, 128);
+        const s = readLatin1(obj.add(DART_LAYOUT.oneByteDataOff), take);
+        return JSON.stringify(take < strLen ? s + "..." : s);
+      }
+    }
+    if (DART_LAYOUT.mintCid > 0 && cid === DART_LAYOUT.mintCid && DART_LAYOUT.mintValOff >= 0) {
+      return "Mint(" + obj.add(DART_LAYOUT.mintValOff).readS64().toString() + ")";
+    }
+    if (DART_LAYOUT.doubleCid > 0 && cid === DART_LAYOUT.doubleCid && DART_LAYOUT.doubleValOff >= 0) {
+      return "Double(" + obj.add(DART_LAYOUT.doubleValOff).readDouble() + ")";
+    }
+    return "Obj(cid=" + cid + ")@" + rawHex;
+  } catch (e) {
+    return rawHex;
+  }
+}
+`

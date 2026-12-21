@@ -64,11 +64,17 @@ func interruptStatus() int {
 	return 130
 }
 
-// interruptedExit turns the cancellation a requested shutdown produced into a
-// silent exit with the signal's status: Ctrl-C is not an error to report.
+// interruptedError ends the process with a signal's status without a message:
+// Ctrl-C is not an error to report. main exits on it before printing.
+type interruptedError struct{ code int }
+
+func (e *interruptedError) Error() string { return "interrupted" }
+
+// interruptedExit turns the cancellation a requested shutdown produced into an
+// interruptedError carrying the signal's status.
 func interruptedExit(err error) error {
 	if errors.Is(err, context.Canceled) && interruptedBy.Load() != 0 {
-		return &silentExitError{code: interruptStatus(), msg: "interrupted"}
+		return &interruptedError{code: interruptStatus()}
 	}
 	return err
 }

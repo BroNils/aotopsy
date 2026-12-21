@@ -35,9 +35,9 @@ func TestInterruptHelperProcess(t *testing.T) {
 		select {}
 	}
 	<-interruptContext().Done()
-	var silent *silentExitError
-	if errors.As(interruptedExit(context.Canceled), &silent) {
-		os.Exit(silent.code)
+	var interrupted *interruptedError
+	if errors.As(interruptedExit(context.Canceled), &interrupted) {
+		os.Exit(interrupted.code)
 	}
 	os.Exit(99)
 }

@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 )
 
@@ -71,12 +72,9 @@ func dataImageAlignment(profile *snapshot.VersionProfile) int64 {
 
 // oneByteStringHeaderSize is the size of a OneByteString object header in the
 // image. On 64-bit, WriteROData writes tags (8 bytes) + length (8 bytes via
-// WriteTargetWord) = 16 bytes. On 32-bit (TARGET_ARCH_ARM), tags (4) + hash (4)
-// + length (4) = 12 bytes (SDK @3.12.2 runtime_offsets_extracted.h:314).
-const (
-	oneByteStringHeaderSize   = 16
-	oneByteStringHeaderSize32 = 12
-)
+// WriteTargetWord) = 16 bytes. On 32-bit (TARGET_ARCH_ARM) it is tags, hash
+// and length, sdk.ARM32StringDataOffset.
+const oneByteStringHeaderSize = 16
 
 // instrTableDataHeaderSize is sizeof(UntaggedInstructionsTable::Data):
 // {canon_offset u32, length u32, first_entry_with_code u32, padding u32}.
@@ -132,7 +130,7 @@ func ParseInstructionsTable(data []byte, hdr *Header, profile *snapshot.VersionP
 
 	strHdrSize := int64(oneByteStringHeaderSize)
 	if profile.Is32Bit {
-		strHdrSize = oneByteStringHeaderSize32
+		strHdrSize = sdk.ARM32StringDataOffset
 	}
 
 	// Minimum: oneByteStringHeader + Data header + 0 entries

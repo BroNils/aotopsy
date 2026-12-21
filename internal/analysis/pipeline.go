@@ -23,6 +23,7 @@ import (
 	"aotopsy/internal/elfx"
 	"aotopsy/internal/evidence"
 	"aotopsy/internal/jsonutil"
+	"aotopsy/internal/machox"
 	"aotopsy/internal/naming"
 	"aotopsy/internal/output"
 	"aotopsy/internal/signal"
@@ -550,7 +551,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	//
 	// Confirmed empirically: 0 ICData/Context entries across 16 corpus samples
 	// (Dart 2.12.0 / 3.7.0 / 3.9.2 / 3.10.7 / 3.11.0 / 3.12.2, arm64 + x64).
-	if err := writeCapturedJSONL(&opts, info.Version.DartVersion, clResult, pl, classLayouts, table); err != nil {
+	if err := writeCapturedJSONL(&opts, info.Version.DartVersion, int64(sc.Arch.WordSize()), clResult, pl, classLayouts, table); err != nil {
 		return nil, err
 	}
 
@@ -636,7 +637,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	if tiOut != nil {
 		selectorTargets = tiOut.SelectorTargets
 	}
-	if err := writeXrefJSONL(opts.OutDir, clResult, pl, funcs, edges, stringRefs, selectorTargets, info.Version.CompressedPointers); err != nil {
+	if err := writeXrefJSONL(opts.OutDir, clResult, pl, funcs, edges, stringRefs, selectorTargets); err != nil {
 		return nil, fmt.Errorf("xref: %w", err)
 	}
 
@@ -661,22 +662,31 @@ func runPipeline(opts Opts) (*Result, error) {
 			return nil, err
 		}
 
-		// Step 5.1: High-entropy section observations (ELF sections).
+		// Step 5.1: High-entropy section observations.
+		// Step 5.1b: Crypto algorithm identification from binary scan.
+		// Dart AOT compiles integer constants to MOVZ/MOVK instructions,
+		// so crypto constants appear as raw bytes in executable code, not as
+		// pool immediates. Scan the code for known crypto constant patterns.
+		var entropyFindings []signal.EntropyFinding
 		var cryptoFromBinary []signal.CryptoFinding
-		if elfFile != nil {
-			if err := signal.WriteEntropyFindings(opts.OutDir, elfFile); err != nil {
-				return nil, fmt.Errorf("entropy: %w", err)
+		var scanErr error
+		switch b := unwrapBinary(bin).(type) {
+		case *elfx.File:
+			if entropyFindings, scanErr = signal.AnalyzeEntropy(b); scanErr == nil {
+				cryptoFromBinary, scanErr = signal.IdentifyCryptoFromELF(b)
 			}
-
-			// Step 5.1b: Crypto algorithm identification from binary scan.
-			// Dart AOT compiles integer constants to MOVZ/MOVK instructions,
-			// so crypto constants appear as raw bytes in .text, not as pool
-			// immediates. Scan the binary for known crypto constant patterns.
-			var err error
-			cryptoFromBinary, err = signal.IdentifyCryptoFromELF(elfFile)
-			if err != nil {
-				return nil, fmt.Errorf("crypto binary scan: %w", err)
+		case *machox.File:
+			if entropyFindings, scanErr = signal.AnalyzeEntropyMachO(b); scanErr == nil {
+				cryptoFromBinary, scanErr = signal.IdentifyCryptoFromMachO(b)
 			}
+		default:
+			scanErr = fmt.Errorf("no section scanner for %s input", bin.Format())
+		}
+		if scanErr != nil {
+			return nil, fmt.Errorf("binary scan: %w", scanErr)
+		}
+		if err := signal.WriteEntropyFindings(opts.OutDir, entropyFindings); err != nil {
+			return nil, fmt.Errorf("entropy: %w", err)
 		}
 		cryptoFromPool, err := signal.IdentifyCryptoFromPoolImmediates(opts.OutDir)
 		if err != nil {
@@ -789,25 +799,46 @@ func runPipeline(opts Opts) (*Result, error) {
 		return nil, fmt.Errorf("write deobfuscate_map.jsonl: %w", err)
 	}
 
-	// Step 12: Dart pseudocode. Off by default because it roughly triples
-	// the output directory; announced when off so it is discoverable.
-	if opts.Decompile {
-		decompileCtx, err := analysisContextFromSnapshot(sc)
-		if err != nil {
-			return nil, fmt.Errorf("decompile context: %w", err)
+	if err := runDecompileStep(&opts, result, sc, tiOut); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// runDecompileStep is Step 12, Dart pseudocode. Off by default because it
+// roughly triples the output directory; announced when off so it is
+// discoverable.
+//
+// ARM32 has no Tier-3 decompiler. Refusing at this point, after the whole
+// Tier 0-2 analysis has been staged, would abort the run and publish none of
+// it, so the request is skipped with a warning that also lands in the
+// result's diagnostics.
+func runDecompileStep(opts *Opts, result *Result, sc *SnapshotContext, tiOut *TypeInferenceOutput) error {
+	if !opts.Decompile {
+		if sc.Arch == binfmt.ArchARM32 {
+			return nil // no decompiler to advertise (ErrARM32DecompileUnsupported)
 		}
-		decompileCtx.SetTypeInference(tiOut)
-		count, err := RunDecompileStage(&opts, decompileCtx)
-		if err != nil {
-			return nil, fmt.Errorf("decompile: %w", err)
-		}
-		result.DecompiledCount = count
-	} else {
 		opts.logf("  %sdecompile:%s skipped -- pass --decompile to write per-function Dart pseudocode to %s/dart/\n",
 			cli.Muted, cli.Reset, opts.OutDir)
+		return nil
 	}
-
-	return result, nil
+	if sc.Arch == binfmt.ArchARM32 {
+		msg := "decompile: skipped -- " + ErrARM32DecompileUnsupported.Error()
+		result.Diags = append(result.Diags, msg)
+		opts.warnf("%s", msg)
+		return nil
+	}
+	decompileCtx, err := analysisContextFromSnapshot(sc)
+	if err != nil {
+		return fmt.Errorf("decompile context: %w", err)
+	}
+	decompileCtx.SetTypeInference(tiOut)
+	count, err := RunDecompileStage(opts, decompileCtx)
+	if err != nil {
+		return fmt.Errorf("decompile: %w", err)
+	}
+	result.DecompiledCount = count
+	return nil
 }
 
 func prepareFuncSymbols(
@@ -846,7 +877,7 @@ func prepareFuncSymbols(
 // capture layer. Each file is written only if the corresponding data slice is
 // non-empty. Any write failure is fatal: a pipeline result is not complete when
 // one advertised artifact silently stayed stale or was omitted.
-func writeCapturedJSONL(opts *Opts, dartVersion string, clResult *cluster.Result, pl *naming.PoolLookups, layouts []DartClassLayout, table *cluster.InstructionsTable) error {
+func writeCapturedJSONL(opts *Opts, dartVersion string, wordSize int64, clResult *cluster.Result, pl *naming.PoolLookups, layouts []DartClassLayout, table *cluster.InstructionsTable) error {
 	// Build all records first, then write each non-empty slice.
 	scripts := BuildScripts(clResult, pl)
 	loadingUnits := BuildLoadingUnits(clResult)
@@ -858,7 +889,7 @@ func writeCapturedJSONL(opts *Opts, dartVersion string, clResult *cluster.Result
 	if err != nil {
 		return fmt.Errorf("decode stack maps: %w", err)
 	}
-	stackMaps := BuildStackMaps(decodedStackMaps)
+	stackMaps := BuildStackMaps(decodedStackMaps, wordSize)
 	icdata := BuildICData(clResult)
 	closureData := BuildClosureData(clResult)
 	libFuncs := BuildLibraryFunctions(clResult, pl)

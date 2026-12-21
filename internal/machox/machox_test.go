@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"aotopsy/internal/elfx"
 	"aotopsy/internal/machox"
 	"aotopsy/internal/samplecorpus"
+	"aotopsy/internal/signal"
 	"aotopsy/internal/snapshot"
 )
 
@@ -34,6 +36,8 @@ type synthMachOSegment struct {
 	initProt uint32
 	maxProt  uint32
 	data     []byte
+	// sectFlags is the section_64 flags word (type and attributes).
+	sectFlags uint32
 }
 
 // buildSyntheticMachO64 builds a minimal valid 64-bit little-endian Mach-O
@@ -100,6 +104,7 @@ func buildSyntheticMachO64(cpu macho.Cpu, subtype uint32, segs []synthMachOSegme
 		binary.LittleEndian.PutUint64(buf[off+32:off+40], s.vaddr)
 		binary.LittleEndian.PutUint64(buf[off+40:off+48], uint64(len(s.data)))
 		binary.LittleEndian.PutUint32(buf[off+48:off+52], uint32(segOffsets[i]))
+		binary.LittleEndian.PutUint32(buf[off+64:off+68], s.sectFlags)
 		off += 80
 
 		copy(buf[segOffsets[i]:], s.data)
@@ -611,5 +616,75 @@ func TestFairPlayEncryptedMachORefused(t *testing.T) {
 			}
 			_ = mf.Close()
 		})
+	}
+}
+
+// D-F-09: a Mach-O input gets the same section scans an ELF does: entropy
+// over every section with file bytes, crypto constants over instruction
+// sections in an executable segment.
+func TestMachOSectionScans(t *testing.T) {
+	const pureAndSomeInstructions = 0x80000400 // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+	// SHA-256 K[0] = 0x428a2f98 as AArch64 builds it: movz w3, #0x2f98;
+	// movk w3, #0x428a, lsl #16.
+	code := make([]byte, 8)
+	binary.LittleEndian.PutUint32(code[0:4], 0x52800000|0x2f98<<5|3)
+	binary.LittleEndian.PutUint32(code[4:8], 0x72800000|1<<21|0x428a<<5|3)
+	// 4 KiB of SHA-256 chained output: entropy close to 8 bits per byte.
+	random := make([]byte, 0, 4096)
+	for h := sha256.Sum256([]byte("seed")); len(random) < 4096; h = sha256.Sum256(h[:]) {
+		random = append(random, h[:]...)
+	}
+	bin := buildSyntheticMachO64(macho.CpuArm64, 0, []synthMachOSegment{
+		// Claims to hold instructions, but its segment is not executable. It
+		// comes first: the scan keeps the first offset of each constant.
+		{name: "__DATA", sectName: "__fake", vaddr: 0x8000, initProt: 3, maxProt: 3, data: code, sectFlags: pureAndSomeInstructions},
+		{name: "__TEXT", sectName: "__text", vaddr: 0x10000, initProt: 5, maxProt: 5, data: code, sectFlags: pureAndSomeInstructions},
+		{name: "__RAND", sectName: "__const", vaddr: 0x20000, initProt: 1, maxProt: 1, data: random},
+	}, nil)
+	p := filepath.Join(t.TempDir(), "scan")
+	if err := os.WriteFile(p, bin, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mf, err := machox.Open(p)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = mf.Close() }()
+
+	sects := mf.Sections()
+	if len(sects) != 3 || sects[1].Name != "__text" || sects[1].Segment != "__TEXT" || sects[1].Addr != 0x10000 ||
+		sects[1].Size != 8 || !sects[1].HasInstructions() || !sects[1].HasFileBytes() || sects[2].HasInstructions() {
+		t.Fatalf("Sections() = %+v", sects)
+	}
+	textOff, err := mf.VAToFileOffset(0x10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	randOff, err := mf.VAToFileOffset(0x20000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entropy, err := signal.AnalyzeEntropyMachO(mf)
+	if err != nil {
+		t.Fatalf("AnalyzeEntropyMachO: %v", err)
+	}
+	if len(entropy) != 1 || entropy[0].Section != "__RAND,__const" || entropy[0].Offset != randOff || entropy[0].Size != 4096 {
+		t.Fatalf("entropy findings = %+v, want one for __RAND,__const at file offset 0x%x", entropy, randOff)
+	}
+
+	crypto, err := signal.IdentifyCryptoFromMachO(mf)
+	if err != nil {
+		t.Fatalf("IdentifyCryptoFromMachO: %v", err)
+	}
+	want := fmt.Sprintf("binary_offset=0x%x", textOff)
+	var hits []string
+	for _, f := range crypto {
+		if f.Constant == "0x428a2f98" {
+			hits = append(hits, f.Value)
+		}
+	}
+	if len(hits) != 1 || hits[0] != want {
+		t.Fatalf("SHA-256 K[0] findings at %v, want exactly %s (the __text section only): %+v", hits, want, crypto)
 	}
 }

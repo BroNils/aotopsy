@@ -507,11 +507,14 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	prevBoolStackSlots := fir.boolStackSlots
 	prevRecvSlot, prevHasRecvSlot := fir.receiverStackSlot, fir.hasReceiverStackSlot
 	prevCloSlot, prevHasCloSlot := fir.closureParamSlot, fir.hasClosureParamSlot
+	// Tail duplication below reassigns fir to its copy; the restore belongs to
+	// the caller's FuncIR, so it must not follow that reassignment.
+	callerFir := fir
 	defer func() {
-		fir.stackParamBase, fir.stackParamSlots = prevStackBase, prevStackSlots
-		fir.boolStackSlots = prevBoolStackSlots
-		fir.receiverStackSlot, fir.hasReceiverStackSlot = prevRecvSlot, prevHasRecvSlot
-		fir.closureParamSlot, fir.hasClosureParamSlot = prevCloSlot, prevHasCloSlot
+		callerFir.stackParamBase, callerFir.stackParamSlots = prevStackBase, prevStackSlots
+		callerFir.boolStackSlots = prevBoolStackSlots
+		callerFir.receiverStackSlot, callerFir.hasReceiverStackSlot = prevRecvSlot, prevHasRecvSlot
+		callerFir.closureParamSlot, callerFir.hasClosureParamSlot = prevCloSlot, prevHasCloSlot
 	}()
 	if spBase, spSlots, spParams, recvSlot, hasRecv := resolveStackParams(fir, totalRegParams); len(spParams) > 0 {
 		fir.stackParamBase = spBase

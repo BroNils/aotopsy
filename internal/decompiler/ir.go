@@ -121,8 +121,10 @@ type DispatchSelectorInfo struct {
 	IsGetter      bool
 	IsSetter      bool
 	ReturnsBool   bool // true when every corroborated implementation returns non-nullable bool
-	ReturnsDouble bool // true when every corroborated implementation returns non-nullable double
 	ReturnClassID int  // shared unimplemented concrete return ClassID across implementations (0 if heterogeneous)
+	// A declared `double` return is deliberately not carried: whether the
+	// result comes back unboxed in the FPU return register is TFA metadata the
+	// snapshot does not carry (see CalleeInfo.FpuParamMask).
 }
 
 // CalleeInfo is what a call site needs to know about the Function it calls to
@@ -158,10 +160,14 @@ type CalleeInfo struct {
 	// CalleeExitTypes), or 0 when unknown.
 	ReturnClassID int
 	// FpuParamMask has bit i set when fixed parameter i (0-indexed, including
-	// implicit receiver) has exact declared type "double" (non-nullable) and
-	// FpuParamCount is the number of set bits. Used by Dart >= 3.4 callers to
-	// interleave FpuArgRegs with CallArgRegs per ComputeCallingConvention
-	// (SDK @3.12.2 runtime/vm/compiler/backend/dart_calling_conventions.cc:49).
+	// implicit receiver) is passed unboxed in an FPU register, and
+	// FpuParamCount is the number of set bits. Set only when proven: a
+	// non-nullable declared `double` names the candidates, and the callee's
+	// own code reading exactly that many FPU argument registers on entry is
+	// the proof (the SDK's unboxing metadata is not in the snapshot). Used by
+	// Dart >= 3.4 callers to interleave FpuArgRegs with CallArgRegs per
+	// ComputeCallingConvention (SDK @3.12.2 runtime/vm/compiler/backend/
+	// dart_calling_conventions.cc:49).
 	FpuParamMask  uint64
 	FpuParamCount int
 }

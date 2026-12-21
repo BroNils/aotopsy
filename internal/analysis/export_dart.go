@@ -243,6 +243,14 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		return "", false
 	}
 
+	var mainURLs []string
+	for _, r := range ranges {
+		if va, ok := (cluster.CodeImage{CodeVA: codeVA, CodeOff: codeOff}).FuncVA(r); ok && IsMainSymbol(symbolNames[va]) {
+			mainURLs = append(mainURLs, codeRefToLibURL[r.RefID])
+		}
+	}
+	rootPkg := RootPackage(mainURLs)
+
 	var items []exportWorkItem
 	for _, r := range ranges {
 		if opts.MaxFuncs > 0 && len(items) >= opts.MaxFuncs {
@@ -284,7 +292,7 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 				libURL = "package:app/app.dart"
 			}
 		}
-		if opts.AppOnly && IsFrameworkLibraryURL(libURL) {
+		if opts.AppOnly && ClassifyLibraryOrigin(libURL, rootPkg) != "app" {
 			continue
 		}
 		ownerClass, methodName := SplitExportOwnerAndMethod(funcName, ci)
@@ -396,27 +404,8 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		totalFiles++
 	}
 	if ctx.Container != nil && (ctx.Container.Kind != "binary" || len(ctx.Container.Dependencies) > 0 || len(ctx.Container.Assets) > 0) {
-		var cb strings.Builder
-		fmt.Fprintf(&cb, "kind: %s\n", ctx.Container.Kind)
-		fmt.Fprintf(&cb, "input: %s\n", ctx.Container.InputPath)
-		if ctx.Container.InnerPath != "" {
-			fmt.Fprintf(&cb, "inner_path: %s\n", ctx.Container.InnerPath)
-		}
-		if ctx.Container.ABI != "" {
-			fmt.Fprintf(&cb, "abi: %s\n", ctx.Container.ABI)
-		}
-		fmt.Fprintf(&cb, "format: %s\n", ctx.Container.Format.String())
-		fmt.Fprintf(&cb, "arch: %s\n", archLabel)
-		fmt.Fprintf(&cb, "dart_version: %s\n", info.Version.DartVersion)
-		if ctx.Container.BinarySHA256 != "" {
-			fmt.Fprintf(&cb, "binary_sha256: %s\n", ctx.Container.BinarySHA256)
-		}
-		fmt.Fprintf(&cb, "dependencies: %d\n", len(ctx.Container.Dependencies))
-		fmt.Fprintf(&cb, "assets: %d\n", len(ctx.Container.Assets))
-		for _, w := range ctx.Container.MetadataWarnings {
-			fmt.Fprintf(&cb, "warning: %s\n", w)
-		}
-		if err := output.WriteArtifactFile(stageOutDir, "container.txt", []byte(cb.String()), 0o644); err != nil {
+		manifest := containerManifest(ctx.Container, archLabel, info.Version.DartVersion)
+		if err := output.WriteArtifactFile(stageOutDir, "container.txt", []byte(manifest), 0o644); err != nil {
 			return nil, fmt.Errorf("writing container.txt: %w", err)
 		}
 		if len(ctx.Container.Dependencies) > 0 {
@@ -456,6 +445,33 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		Files:   totalFiles,
 		OutDir:  opts.OutDir,
 	}, nil
+}
+
+// containerManifest renders export-dart's container.txt. The export tree is
+// meant to be shared, so the input is recorded by file name only: the full
+// path would publish the user's local directory layout.
+func containerManifest(c *ContainerMetadata, arch, dartVersion string) string {
+	var cb strings.Builder
+	fmt.Fprintf(&cb, "kind: %s\n", c.Kind)
+	fmt.Fprintf(&cb, "input: %s\n", filepath.Base(c.InputPath))
+	if c.InnerPath != "" {
+		fmt.Fprintf(&cb, "inner_path: %s\n", c.InnerPath)
+	}
+	if c.ABI != "" {
+		fmt.Fprintf(&cb, "abi: %s\n", c.ABI)
+	}
+	fmt.Fprintf(&cb, "format: %s\n", c.Format.String())
+	fmt.Fprintf(&cb, "arch: %s\n", arch)
+	fmt.Fprintf(&cb, "dart_version: %s\n", dartVersion)
+	if c.BinarySHA256 != "" {
+		fmt.Fprintf(&cb, "binary_sha256: %s\n", c.BinarySHA256)
+	}
+	fmt.Fprintf(&cb, "dependencies: %d\n", len(c.Dependencies))
+	fmt.Fprintf(&cb, "assets: %d\n", len(c.Assets))
+	for _, w := range c.MetadataWarnings {
+		fmt.Fprintf(&cb, "warning: %s\n", w)
+	}
+	return cb.String()
 }
 
 // decompileExportItem lifts, emits, and extracts a compact MethodDecl inside

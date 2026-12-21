@@ -26,7 +26,9 @@ import (
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
+	"aotopsy/internal/disasm"
 	"aotopsy/internal/naming"
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/signal"
 	"aotopsy/internal/strxref"
 
@@ -51,11 +53,27 @@ type Engine struct {
 	layouts       []analysis.DartClassLayout
 	libByClassRef map[int]string
 	libByCodeRef  map[int]string
+	// rootPackage is the package that owns main(); "" when unknown.
+	rootPackage string
+
+	// funcs holds one entry per distinct function start VA, sorted by VA.
+	funcsOnce sync.Once
+	funcs     []funcEntry
+	funcByVA  map[uint64]int
 
 	callGraphOnce sync.Once
 	validFuncVAs  map[uint64]bool
 	callersByVA   map[uint64][]uint64
 	calleesByVA   map[uint64][]uint64
+	// virtualCallersByVA / virtualCalleesByVA hold edges the type-inference
+	// engine resolved through dispatch-table, pool-Code and polymorphic calls.
+	// They are kept apart from the direct edges: they are inferred, not decoded.
+	virtualCallersByVA map[uint64][]uint64
+	virtualCalleesByVA map[uint64][]uint64
+	// virtualNote is non-empty when virtual edges could not be computed.
+	virtualNote string
+	// indirectCalls overrides Ctx.ResolveIndirectCalls (tests only).
+	indirectCalls func() ([]analysis.IndirectCallEdge, error)
 
 	constantsOnce sync.Once
 	constants     []naming.DecodedConstant
@@ -129,13 +147,14 @@ func (e *Engine) Close() error {
 
 // Meta returns the immutable identity summary of the loaded binary.
 func (e *Engine) Meta() BinarySummary {
+	e.ensureFuncs()
 	s := BinarySummary{
 		InputPath:   e.InputPath,
 		InputStamp:  e.InputStamp,
 		SHA256:      e.BinarySHA256,
 		Arch:        e.Ctx.Arch.String(),
 		DartVersion: e.Ctx.DartVersion,
-		Functions:   len(e.Ctx.Ranges),
+		Functions:   len(e.funcs),
 	}
 	if e.Ctx.Bin != nil {
 		s.Format = e.Ctx.Bin.Format().String()
@@ -155,26 +174,96 @@ func (e *Engine) Meta() BinarySummary {
 	return s
 }
 
-func classifyOrigin(libURL string) string {
-	switch {
-	case libURL == "":
-		return "unknown"
-	case strings.HasPrefix(libURL, "dart:"):
-		return "sdk"
-	case strings.HasPrefix(libURL, "package:flutter/") ||
-		strings.HasPrefix(libURL, "package:flutter_") ||
-		strings.HasPrefix(libURL, "package:vector_math/") ||
-		strings.HasPrefix(libURL, "package:collection/") ||
-		strings.HasPrefix(libURL, "package:meta/") ||
-		strings.HasPrefix(libURL, "package:typed_data/") ||
-		strings.HasPrefix(libURL, "package:characters/") ||
-		strings.HasPrefix(libURL, "package:material_color_utilities/"):
-		return "pkg"
-	case strings.HasPrefix(libURL, "package:"):
-		return "app"
-	default:
-		return "app"
+// classifyOrigin is only valid after ensureLayouts, which resolves rootPackage.
+func (e *Engine) classifyOrigin(libURL string) string {
+	return analysis.ClassifyLibraryOrigin(libURL, e.rootPackage)
+}
+
+// funcEntry is one function start VA. DedupInstructions makes several Code
+// objects share one payload, so several CodeRanges map to one VA; the row keeps
+// the range whose owner supplied the canonical name (SymbolNames[va]) so name,
+// owner and library always describe the same function.
+type funcEntry struct {
+	va uint64
+	r  cluster.CodeRange
+	// owners is every distinct owner class name of the ranges at va.
+	owners []string
+}
+
+func (e *Engine) ensureFuncs() {
+	e.funcsOnce.Do(func() {
+		ctx := e.Ctx
+		type group struct {
+			va     uint64
+			ranges []cluster.CodeRange
+		}
+		groups := make(map[uint64]*group, len(ctx.Ranges))
+		order := make([]uint64, 0, len(ctx.Ranges))
+		for _, r := range ctx.Ranges {
+			fs, ok := ctx.Slice(r)
+			if !ok {
+				continue
+			}
+			g := groups[fs.VA]
+			if g == nil {
+				g = &group{va: fs.VA}
+				groups[fs.VA] = g
+				order = append(order, fs.VA)
+			}
+			g.ranges = append(g.ranges, r)
+		}
+		slices.Sort(order)
+		e.funcs = make([]funcEntry, 0, len(order))
+		e.funcByVA = make(map[uint64]int, len(order))
+		for _, va := range order {
+			g := groups[va]
+			canon := e.canonicalRange(va, g.ranges)
+			var owners []string
+			for _, r := range g.ranges {
+				if r.RefID < 0 {
+					continue
+				}
+				if o := ctx.Pool.CodeNames[r.RefID].OwnerName; o != "" && !slices.Contains(owners, o) {
+					owners = append(owners, o)
+				}
+			}
+			e.funcByVA[va] = len(e.funcs)
+			e.funcs = append(e.funcs, funcEntry{va: va, r: canon, owners: owners})
+		}
+	})
+}
+
+// canonicalRange picks, among the ranges sharing va, the one that names it:
+// SymbolNames[va] is that Code's qualified (or display) name. Without a match
+// (stubs, discarded-code names) the last named range wins, mirroring how
+// BuildSymbolNames overwrites Names while walking Ranges.
+func (e *Engine) canonicalRange(va uint64, ranges []cluster.CodeRange) cluster.CodeRange {
+	name := e.Ctx.SymbolNames[va]
+	for i := len(ranges) - 1; i >= 0; i-- {
+		r := ranges[i]
+		if r.RefID < 0 {
+			continue
+		}
+		ci := e.Ctx.Pool.CodeNames[r.RefID]
+		if name != "" && (name == ci.Qualified(r.PCOffset) || name == ci.DisplayName()) {
+			return r
+		}
 	}
+	for i := len(ranges) - 1; i >= 0; i-- {
+		if ranges[i].RefID >= 0 {
+			return ranges[i]
+		}
+	}
+	return ranges[len(ranges)-1]
+}
+
+// libraryOf returns the library URL of the function at va ("" when unknown).
+func (e *Engine) libraryOf(va uint64) string {
+	i, ok := e.funcByVA[va]
+	if !ok || e.funcs[i].r.RefID < 0 {
+		return ""
+	}
+	return e.libByCodeRef[e.funcs[i].r.RefID]
 }
 
 func (e *Engine) ensureLayouts() {
@@ -192,13 +281,18 @@ func (e *Engine) ensureLayouts() {
 				e.libByClassRef[ci.RefID] = url
 			}
 		}
+		var mainURLs []string
 		for _, r := range ctx.Ranges {
 			if r.RefID >= 0 {
 				if url := e.Deps.LibraryURLForCodeRef(r.RefID); url != "" {
 					e.libByCodeRef[r.RefID] = url
+					if fs, ok := ctx.Slice(r); ok && analysis.IsMainSymbol(ctx.SymbolNames[fs.VA]) {
+						mainURLs = append(mainURLs, url)
+					}
 				}
 			}
 		}
+		e.rootPackage = analysis.RootPackage(mainURLs)
 	})
 }
 
@@ -209,16 +303,43 @@ func (e *Engine) displayNameForVA(va uint64) string {
 	return fmt.Sprintf("sub_%x", va)
 }
 
+// edgeNamer renders function VAs as display names. Two distinct functions can
+// share one display name (the same private class name in two libraries), and
+// merging them would hide a caller, so a name that is not unique among the VAs
+// being rendered gets an "@0x<va>" suffix.
+func (e *Engine) edgeNamer(vas []uint64) func(uint64) string {
+	count := make(map[string]int, len(vas))
+	seen := make(map[uint64]bool, len(vas))
+	for _, va := range vas {
+		if !seen[va] {
+			seen[va] = true
+			count[e.displayNameForVA(va)]++
+		}
+	}
+	return func(va uint64) string {
+		name := e.displayNameForVA(va)
+		if count[name] > 1 {
+			return fmt.Sprintf("%s @0x%x", name, va)
+		}
+		return name
+	}
+}
+
 func (e *Engine) formatVAEdges(vas []uint64) []string {
 	if len(vas) == 0 {
 		return nil
 	}
+	name := e.edgeNamer(vas)
 	out := make([]string, 0, len(vas))
+	seen := make(map[uint64]bool, len(vas))
 	for _, va := range vas {
-		out = append(out, e.displayNameForVA(va))
+		if !seen[va] {
+			seen[va] = true
+			out = append(out, name(va))
+		}
 	}
 	sort.Strings(out)
-	return dedupSorted(out)
+	return out
 }
 
 func (e *Engine) ensureCallGraph() {
@@ -297,14 +418,14 @@ func (e *Engine) ensureCallGraph() {
 						for off := 0; off+4 <= len(fs.Code); off += 4 {
 							raw := binary.LittleEndian.Uint32(fs.Code[off : off+4])
 							pc := fromVA + uint64(off)
-							cond := (raw >> 28) & 0xf
-							if cond != 0xf && ((raw>>24)&0xf) == 0xb {
-								imm24 := int32(raw&0x00ffffff) << 8 >> 8
-								addTarget(uint64(uint32(int32(pc) + 8 + imm24*4)))
-							} else if cond == 0xf && ((raw>>25)&0x7) == 0x5 {
-								imm24 := int32(raw&0x00ffffff) << 8 >> 8
-								h := int32((raw >> 24) & 1)
-								addTarget(uint64(uint32(int32(pc) + 8 + imm24*4 + h*2)))
+							target, link, ok := disasm.ARM32Branch(raw, pc)
+							switch {
+							case !ok:
+							case link:
+								addTarget(target)
+							case target < fromVA || target >= fromVA+uint64(len(fs.Code)):
+								// Tail-call branch outside current function.
+								addTarget(target)
 							}
 						}
 					default: // x86_64
@@ -346,6 +467,31 @@ func (e *Engine) ensureCallGraph() {
 		}
 		e.callersByVA = callers
 		e.calleesByVA = callees
+
+		resolve := e.indirectCalls
+		if resolve == nil {
+			resolve = ctx.ResolveIndirectCalls
+		}
+		vedges, err := resolve()
+		if err != nil {
+			e.virtualNote = fmt.Sprintf("virtual (dispatch-table, pool-Code, polymorphic) calls not resolved: %v", err)
+			return
+		}
+		e.virtualCallersByVA = make(map[uint64][]uint64)
+		e.virtualCalleesByVA = make(map[uint64][]uint64)
+		for _, ed := range vedges {
+			if _, direct := slices.BinarySearch(callees[ed.From], ed.To); direct {
+				continue
+			}
+			e.virtualCalleesByVA[ed.From] = append(e.virtualCalleesByVA[ed.From], ed.To)
+			e.virtualCallersByVA[ed.To] = append(e.virtualCallersByVA[ed.To], ed.From)
+		}
+		for _, m := range []map[uint64][]uint64{e.virtualCallersByVA, e.virtualCalleesByVA} {
+			for va, list := range m {
+				slices.Sort(list)
+				m[va] = slices.Compact(list)
+			}
+		}
 	})
 }
 
@@ -423,7 +569,7 @@ func (e *Engine) Classes(req ClassesReq) []ClassSummary {
 	out := make([]ClassSummary, 0)
 	for _, l := range e.layouts {
 		lib := e.libByClassRef[refByCID[l.ClassID]]
-		origin := classifyOrigin(lib)
+		origin := e.classifyOrigin(lib)
 		if req.AppOnly && origin != "app" {
 			continue
 		}
@@ -462,23 +608,31 @@ type FunctionsReq struct {
 
 // FunctionSummary describes one function with optional callgraph edges.
 type FunctionSummary struct {
-	VA             string   `json:"va"`
-	VAInt          uint64   `json:"va_int"`
-	Size           uint32   `json:"size"`
-	Name           string   `json:"name"`
-	Aliases        []string `json:"aliases,omitempty"`
-	Owner          string   `json:"owner,omitempty"`
-	Library        string   `json:"library,omitempty"`
-	Origin         string   `json:"origin"`
-	IsStub         bool     `json:"is_stub,omitempty"`
+	VA      string   `json:"va"`
+	VAInt   uint64   `json:"va_int"`
+	Size    uint32   `json:"size"`
+	Name    string   `json:"name"`
+	Aliases []string `json:"aliases,omitempty"`
+	Owner   string   `json:"owner,omitempty"`
+	Library string   `json:"library,omitempty"`
+	Origin  string   `json:"origin"`
+	IsStub  bool     `json:"is_stub,omitempty"`
+	// Callers and Callees are direct BL/CALL/tail-call edges decoded from the
+	// instruction bytes. VirtualCallers and VirtualCallees are edges the
+	// type-inference engine resolved through dispatch-table, pool-Code and
+	// polymorphic calls: they are inferred, and a polymorphic site lists every
+	// candidate.
 	Callers        []string `json:"callers,omitempty"`
 	Callees        []string `json:"callees,omitempty"`
 	VirtualCallers []string `json:"virtual_callers,omitempty"`
+	VirtualCallees []string `json:"virtual_callees,omitempty"`
 }
 
-// Functions returns recovered functions matching req.
+// Functions returns recovered functions matching req, one row per distinct
+// function start VA.
 func (e *Engine) Functions(req FunctionsReq) []FunctionSummary {
 	e.ensureLayouts()
+	e.ensureFuncs()
 	if req.WithGraph {
 		e.ensureCallGraph()
 	}
@@ -488,26 +642,23 @@ func (e *Engine) Functions(req FunctionsReq) []FunctionSummary {
 	originFilter := strings.ToLower(req.Origin)
 
 	out := make([]FunctionSummary, 0)
-	for _, r := range ctx.Ranges {
-		fs, ok := ctx.Slice(r)
-		if !ok {
-			continue
-		}
-		va := fs.VA
+	for _, fe := range e.funcs {
+		r, va := fe.r, fe.va
 		name := e.displayNameForVA(va)
 		owner := ""
-		if r.RefID >= 0 {
-			owner = ctx.Pool.CodeNames[r.RefID].OwnerName
-		}
 		lib := ""
 		if r.RefID >= 0 {
+			owner = ctx.Pool.CodeNames[r.RefID].OwnerName
 			lib = e.libByCodeRef[r.RefID]
 		}
-		origin := classifyOrigin(lib)
+		origin := e.classifyOrigin(lib)
 		if originFilter != "" && origin != originFilter {
 			continue
 		}
-		if classNeedle != "" && !strings.Contains(strings.ToLower(owner), classNeedle) {
+		// A deduplicated payload has several owners; --class matches any of them.
+		if classNeedle != "" && !slices.ContainsFunc(fe.owners, func(o string) bool {
+			return strings.Contains(strings.ToLower(o), classNeedle)
+		}) {
 			continue
 		}
 		if needle != "" {
@@ -538,14 +689,13 @@ func (e *Engine) Functions(req FunctionsReq) []FunctionSummary {
 		if req.WithGraph {
 			rec.Callers = e.formatVAEdges(e.callersByVA[va])
 			rec.Callees = e.formatVAEdges(e.calleesByVA[va])
+			rec.VirtualCallers = e.formatVAEdges(e.virtualCallersByVA[va])
+			rec.VirtualCallees = e.formatVAEdges(e.virtualCalleesByVA[va])
 		}
 		out = append(out, rec)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].VAInt < out[j].VAInt
-	})
-	if req.Limit > 0 && len(out) > req.Limit {
-		out = out[:req.Limit]
+		if req.Limit > 0 && len(out) >= req.Limit {
+			break
+		}
 	}
 	return out
 }
@@ -629,43 +779,70 @@ type XrefsReq struct {
 }
 
 // XrefEdge represents one directed caller -> callee edge in a callgraph slice.
+// Virtual marks an edge the type-inference engine resolved (dispatch table,
+// pool Code, polymorphic call) rather than one decoded from a direct call.
 type XrefEdge struct {
-	From string `json:"from"`
-	To   string `json:"to"`
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Virtual bool   `json:"virtual,omitempty"`
+}
+
+// maxXrefCandidates caps the candidate list of an ambiguous function pattern;
+// CandidateCount always carries the real total.
+const maxXrefCandidates = 50
+
+// XrefCandidate is one function an ambiguous pattern could have meant.
+type XrefCandidate struct {
+	VA   string `json:"va"`
+	Name string `json:"name"`
 }
 
 // XrefsResult holds cross-reference results for string, pool, or function queries.
+//
+// Truncated is set when a string/pool reference scan or the function graph hit
+// its cap. For function queries, Ambiguous is set when the pattern matched
+// more than one function: the result describes the lowest-VA match and
+// Candidates (capped at maxXrefCandidates, CandidateCount is the total) lists
+// the others; pass one of their VAs as the pattern to pick it.
+// VirtualCallers/VirtualCallees are the inferred indirect edges; when they
+// could not be computed VirtualNote says why and they are empty, which then
+// means "unknown", not "none".
 type XrefsResult struct {
-	Kind       string              `json:"kind"`
-	Pattern    string              `json:"pattern"`
-	PoolRefs   []strxref.Reference `json:"pool_refs,omitempty"`
-	Truncated  bool                `json:"truncated,omitempty"`
-	TargetVA   string              `json:"target_va,omitempty"`
-	TargetName string              `json:"target_name,omitempty"`
-	Callers    []string            `json:"callers,omitempty"`
-	Callees    []string            `json:"callees,omitempty"`
-	GraphEdges []XrefEdge          `json:"graph_edges,omitempty"`
-	DOT        string              `json:"dot,omitempty"`
+	Kind           string              `json:"kind"`
+	Pattern        string              `json:"pattern"`
+	PoolRefs       []strxref.Reference `json:"pool_refs,omitempty"`
+	Truncated      bool                `json:"truncated,omitempty"`
+	TargetVA       string              `json:"target_va,omitempty"`
+	TargetName     string              `json:"target_name,omitempty"`
+	Ambiguous      bool                `json:"ambiguous,omitempty"`
+	CandidateCount int                 `json:"candidate_count,omitempty"`
+	Candidates     []XrefCandidate     `json:"candidates,omitempty"`
+	Callers        []string            `json:"callers,omitempty"`
+	Callees        []string            `json:"callees,omitempty"`
+	VirtualCallers []string            `json:"virtual_callers,omitempty"`
+	VirtualCallees []string            `json:"virtual_callees,omitempty"`
+	VirtualNote    string              `json:"virtual_note,omitempty"`
+	GraphEdges     []XrefEdge          `json:"graph_edges,omitempty"`
+	DOT            string              `json:"dot,omitempty"`
 }
 
-func (e *Engine) resolveFunctionPattern(pattern string) (uint64, string, bool) {
+// resolveFunctionPattern returns the VAs a function pattern can mean, lowest
+// first: one for an explicit address, otherwise every exact (then
+// case-insensitive exact, then substring) match on canonical name or alias.
+func (e *Engine) resolveFunctionPattern(pattern string) []uint64 {
 	// 1. Explicit hex VA (`0x...`) or `sub_<hex>`.
 	p := strings.TrimSpace(pattern)
-	if strings.HasPrefix(p, "sub_") {
-		if va, ok := parseOptionalHexVA(p[4:]); ok {
-			if found := cluster.FindRangeContainingVA(e.Ctx.Ranges, e.Ctx.CodeVA, e.Ctx.CodeOff, va); found != nil {
-				if fs, okS := e.Ctx.Slice(*found); okS {
-					return fs.VA, e.displayNameForVA(fs.VA), true
-				}
-			}
-		}
+	hex := ""
+	switch {
+	case strings.HasPrefix(p, "sub_"):
+		hex = p[4:]
+	case strings.HasPrefix(p, "0x"), strings.HasPrefix(p, "0X"):
+		hex = p
 	}
-	if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
-		if va, ok := parseOptionalHexVA(p); ok {
-			if found := cluster.FindRangeContainingVA(e.Ctx.Ranges, e.Ctx.CodeVA, e.Ctx.CodeOff, va); found != nil {
-				if fs, okS := e.Ctx.Slice(*found); okS {
-					return fs.VA, e.displayNameForVA(fs.VA), true
-				}
+	if va, ok := parseOptionalHexVA(hex); ok {
+		if found := cluster.FindRangeContainingVA(e.Ctx.Ranges, e.Ctx.CodeVA, e.Ctx.CodeOff, va); found != nil {
+			if fs, okS := e.Ctx.Slice(*found); okS {
+				return []uint64{fs.VA}
 			}
 		}
 	}
@@ -695,19 +872,15 @@ func (e *Engine) resolveFunctionPattern(pattern string) (uint64, string, bool) {
 	}
 	if len(exactVAs) > 0 {
 		slices.Sort(exactVAs)
-		return exactVAs[0], e.displayNameForVA(exactVAs[0]), true
+		return exactVAs
 	}
 	if len(ciExactVAs) > 0 {
 		slices.Sort(ciExactVAs)
-		return ciExactVAs[0], e.displayNameForVA(ciExactVAs[0]), true
+		return ciExactVAs
 	}
 
 	// 3. Substring fallback.
-	matched := analysis.MatchFunctionsByName(e.Ctx.SymbolNames, e.Ctx.SymbolAliases, p)
-	if len(matched) == 0 {
-		return 0, "", false
-	}
-	return matched[0], e.displayNameForVA(matched[0]), true
+	return analysis.MatchFunctionsByName(e.Ctx.SymbolNames, e.Ctx.SymbolAliases, p)
 }
 
 // Xrefs resolves cross-references for string/pool/function queries.
@@ -762,14 +935,26 @@ func (e *Engine) Xrefs(req XrefsReq) (*XrefsResult, error) {
 		return res, nil
 	case "function":
 		e.ensureCallGraph()
-		targetVA, targetName, ok := e.resolveFunctionPattern(req.Pattern)
-		if !ok {
+		candidates := e.resolveFunctionPattern(req.Pattern)
+		if len(candidates) == 0 {
 			return res, fmt.Errorf("%w: no function matching %q", ErrNotFound, req.Pattern)
+		}
+		targetVA := candidates[0]
+		targetName := e.displayNameForVA(targetVA)
+		if len(candidates) > 1 {
+			res.Ambiguous = true
+			res.CandidateCount = len(candidates)
+			for _, va := range candidates[:min(len(candidates), maxXrefCandidates)] {
+				res.Candidates = append(res.Candidates, XrefCandidate{VA: fmt.Sprintf("0x%x", va), Name: e.displayNameForVA(va)})
+			}
 		}
 		res.TargetVA = fmt.Sprintf("0x%x", targetVA)
 		res.TargetName = targetName
 		res.Callers = e.formatVAEdges(e.callersByVA[targetVA])
 		res.Callees = e.formatVAEdges(e.calleesByVA[targetVA])
+		res.VirtualCallers = e.formatVAEdges(e.virtualCallersByVA[targetVA])
+		res.VirtualCallees = e.formatVAEdges(e.virtualCalleesByVA[targetVA])
+		res.VirtualNote = e.virtualNote
 
 		if req.Graph || req.DOT {
 			depth := req.Depth
@@ -779,10 +964,11 @@ func (e *Engine) Xrefs(req XrefsReq) (*XrefsResult, error) {
 			if depth > 6 {
 				depth = 6
 			}
-			edges := e.bfsFunctionGraph(targetVA, depth, 250)
-			res.GraphEdges = edges
+			g := e.bfsFunctionGraph(targetVA, depth, maxGraphEdges)
+			res.GraphEdges = g.edges
+			res.Truncated = g.truncated
 			if req.DOT {
-				res.DOT = renderXrefDOT(targetName, edges)
+				res.DOT = renderXrefDOT(g.root, g.edges)
 			}
 		}
 		return res, nil
@@ -791,19 +977,38 @@ func (e *Engine) Xrefs(req XrefsReq) (*XrefsResult, error) {
 	}
 }
 
-func (e *Engine) bfsFunctionGraph(rootVA uint64, maxDepth, maxEdges int) []XrefEdge {
+// maxGraphEdges caps the subgraph of an xrefs --graph/--dot query.
+const maxGraphEdges = 250
+
+// callGraphSlice is a bounded caller/callee neighbourhood of one function.
+type callGraphSlice struct {
+	edges []XrefEdge
+	// root is the display name of the queried function inside edges.
+	root      string
+	truncated bool
+}
+
+// bfsFunctionGraph walks callees and callers of rootVA breadth-first by exact
+// VA, over direct and inferred (virtual) edges, up to maxDepth hops and
+// maxEdges edges. truncated reports that the cap dropped at least one edge.
+func (e *Engine) bfsFunctionGraph(rootVA uint64, maxDepth, maxEdges int) callGraphSlice {
 	type qitem struct {
 		va    uint64
 		depth int
 	}
-	seenEdge := make(map[XrefEdge]bool)
-	var edges []XrefEdge
-	addEdge := func(from, to string) bool {
-		ed := XrefEdge{From: from, To: to}
+	type vaEdge struct {
+		from, to uint64
+		virtual  bool
+	}
+	seenEdge := make(map[vaEdge]bool)
+	var edges []vaEdge
+	truncated := false
+	addEdge := func(ed vaEdge) bool {
 		if seenEdge[ed] {
 			return true
 		}
 		if len(edges) >= maxEdges {
+			truncated = true
 			return false
 		}
 		seenEdge[ed] = true
@@ -811,55 +1016,59 @@ func (e *Engine) bfsFunctionGraph(rootVA uint64, maxDepth, maxEdges int) []XrefE
 		return true
 	}
 
-	// Outgoing BFS (callees) by exact VA (no name collision or sub_<hex> drop).
-	visitedOut := map[uint64]bool{rootVA: true}
-	qOut := []qitem{{va: rootVA, depth: 0}}
-	for len(qOut) > 0 && len(edges) < maxEdges {
-		cur := qOut[0]
-		qOut = qOut[1:]
-		if cur.depth >= maxDepth {
-			continue
-		}
-		fromName := e.displayNameForVA(cur.va)
-		for _, nextVA := range e.calleesByVA[cur.va] {
-			if !addEdge(fromName, e.displayNameForVA(nextVA)) {
-				break
+	// walk expands outward from rootVA over the direct and virtual adjacency
+	// maps; edgeOf orients an (expanded, neighbour) pair as a caller -> callee edge.
+	walk := func(direct, virtual map[uint64][]uint64, edgeOf func(cur, other uint64, virtual bool) vaEdge) {
+		visited := map[uint64]bool{rootVA: true}
+		queue := []qitem{{va: rootVA}}
+		for len(queue) > 0 && !truncated {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur.depth >= maxDepth {
+				continue
 			}
-			if !visitedOut[nextVA] {
-				visitedOut[nextVA] = true
-				qOut = append(qOut, qitem{va: nextVA, depth: cur.depth + 1})
-			}
-		}
-	}
-
-	// Incoming BFS (callers) by exact VA.
-	visitedIn := map[uint64]bool{rootVA: true}
-	qIn := []qitem{{va: rootVA, depth: 0}}
-	for len(qIn) > 0 && len(edges) < maxEdges {
-		cur := qIn[0]
-		qIn = qIn[1:]
-		if cur.depth >= maxDepth {
-			continue
-		}
-		toName := e.displayNameForVA(cur.va)
-		for _, prevVA := range e.callersByVA[cur.va] {
-			if !addEdge(e.displayNameForVA(prevVA), toName) {
-				break
-			}
-			if !visitedIn[prevVA] {
-				visitedIn[prevVA] = true
-				qIn = append(qIn, qitem{va: prevVA, depth: cur.depth + 1})
+			for _, adj := range []struct {
+				m       map[uint64][]uint64
+				virtual bool
+			}{{direct, false}, {virtual, true}} {
+				for _, other := range adj.m[cur.va] {
+					if !addEdge(edgeOf(cur.va, other, adj.virtual)) {
+						break
+					}
+					if !visited[other] {
+						visited[other] = true
+						queue = append(queue, qitem{va: other, depth: cur.depth + 1})
+					}
+				}
 			}
 		}
 	}
-
-	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].From != edges[j].From {
-			return edges[i].From < edges[j].From
-		}
-		return edges[i].To < edges[j].To
+	walk(e.calleesByVA, e.virtualCalleesByVA, func(cur, other uint64, virtual bool) vaEdge {
+		return vaEdge{from: cur, to: other, virtual: virtual}
 	})
-	return edges
+	walk(e.callersByVA, e.virtualCallersByVA, func(cur, other uint64, virtual bool) vaEdge {
+		return vaEdge{from: other, to: cur, virtual: virtual}
+	})
+
+	vas := []uint64{rootVA}
+	for _, ed := range edges {
+		vas = append(vas, ed.from, ed.to)
+	}
+	name := e.edgeNamer(vas)
+	out := make([]XrefEdge, 0, len(edges))
+	for _, ed := range edges {
+		out = append(out, XrefEdge{From: name(ed.from), To: name(ed.to), Virtual: ed.virtual})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].From != out[j].From {
+			return out[i].From < out[j].From
+		}
+		if out[i].To != out[j].To {
+			return out[i].To < out[j].To
+		}
+		return !out[i].Virtual && out[j].Virtual
+	})
+	return callGraphSlice{edges: out, root: name(rootVA), truncated: truncated}
 }
 
 func renderXrefDOT(root string, edges []XrefEdge) string {
@@ -880,15 +1089,24 @@ type BehaviorReq struct {
 	Limit    int    `json:"limit,omitempty"`
 }
 
-// BehaviorFinding ties a classified security/API indicator to its exact caller
-// VA, function name, and Dart library URI.
+// BehaviorFinding ties a classified security/API indicator to a caller.
+//
+// For a function indicator, FunctionVA is the indicator function's own start
+// address. CallerVA/CallerName name one function that calls it, and LibraryURL
+// and Origin describe that caller; CallerVirtual marks a caller found only
+// through an inferred indirect call. When no caller is known CallerVA and
+// CallerName are empty and LibraryURL/Origin describe the indicator function
+// itself: an empty caller means "no caller found", never "calls itself".
+// Pool-string indicators carry no function fields.
 type BehaviorFinding struct {
-	Category   string `json:"category"`
-	Indicator  string `json:"indicator"`
-	CallerVA   string `json:"caller_va,omitempty"`
-	CallerName string `json:"caller_name,omitempty"`
-	LibraryURL string `json:"library_url,omitempty"`
-	Origin     string `json:"origin,omitempty"`
+	Category      string `json:"category"`
+	Indicator     string `json:"indicator"`
+	FunctionVA    string `json:"function_va,omitempty"`
+	CallerVA      string `json:"caller_va,omitempty"`
+	CallerName    string `json:"caller_name,omitempty"`
+	CallerVirtual bool   `json:"caller_virtual,omitempty"`
+	LibraryURL    string `json:"library_url,omitempty"`
+	Origin        string `json:"origin,omitempty"`
 }
 
 // BehaviorResult summarizes behavioral indicators across the loaded binary.
@@ -909,21 +1127,43 @@ func normalizeBehaviorCategory(cat string) string {
 	}
 }
 
+// behaviorCategories is every category Behavior can emit after normalization:
+// the function classifier's own, the string classifier's (internal/signal) and
+// the VM native-namespace table's (internal/sdk).
+var behaviorCategories = func() map[string]bool {
+	set := make(map[string]bool)
+	for _, c := range []string{
+		"ffi", "tls_pinning", "platform_channel", "process_exec", "crypto", "network", "storage",
+		signal.CatURL, signal.CatHost, signal.CatEncryption, signal.CatAuth, signal.CatNet, signal.CatFileExt,
+		signal.CatBase64Key, signal.CatSIM, signal.CatSMS, signal.CatContacts, signal.CatLocation,
+		signal.CatDeviceInfo, signal.CatCloaking, signal.CatDataCollect, signal.CatCamera, signal.CatWebView,
+		signal.CatBlockchain, signal.CatGambling, signal.CatAttribution, signal.CatRooting, signal.CatAntiAnalysis,
+		signal.CatSSLPinning, signal.CatAccessibility, signal.CatFraud, signal.CatDynamicLoad, signal.CatIPC,
+		signal.CatCovertChannel, signal.CatDRM, signal.CatObfuscation, signal.CatCryptoConst, signal.CatAsync,
+		signal.CatGenerator, signal.CatMethodChannel, signal.CatPlugin,
+		sdk.NativeCatFFI, sdk.NativeCatDynamicLoad, sdk.NativeCatFile, sdk.NativeCatNet, sdk.NativeCatTLS,
+		sdk.NativeCatProcess, sdk.NativeCatIsolate, sdk.NativeCatEncryption, sdk.NativeCatDeviceInfo,
+		sdk.NativeCatVMService, sdk.NativeCatCompression,
+	} {
+		set[normalizeBehaviorCategory(c)] = true
+	}
+	return set
+}()
+
+// KnownBehaviorCategory reports whether cat (after the same normalization
+// Behavior applies) names a category the classifiers can produce.
+func KnownBehaviorCategory(cat string) bool {
+	return behaviorCategories[normalizeBehaviorCategory(cat)]
+}
+
 // Behavior scans recovered snapshot symbols and pool strings using
 // internal/signal's classifier and resolves exact caller VAs and Library URIs.
 func (e *Engine) Behavior(req BehaviorReq) (*BehaviorResult, error) {
 	e.ensureLayouts()
+	e.ensureFuncs()
 	e.ensureCallGraph()
 	ctx := e.Ctx
 	catFilter := normalizeBehaviorCategory(req.Category)
-
-	// Build a fast VA -> CodeRange RefID lookup for library URI resolution.
-	refByVA := make(map[uint64]int, len(ctx.Ranges))
-	for _, r := range ctx.Ranges {
-		if fs, ok := ctx.Slice(r); ok && r.RefID >= 0 {
-			refByVA[fs.VA] = r.RefID
-		}
-	}
 
 	seen := make(map[BehaviorFinding]bool)
 	findings := make([]BehaviorFinding, 0)
@@ -944,51 +1184,43 @@ func (e *Engine) Behavior(req BehaviorReq) (*BehaviorResult, error) {
 
 	// 1. Classify functions whose names/libraries match security-sensitive APIs
 	// and report their exact caller VAs and Library URIs.
-	for _, r := range ctx.Ranges {
-		fs, ok := ctx.Slice(r)
-		if !ok {
-			continue
-		}
-		va := fs.VA
+	for _, fe := range e.funcs {
+		va := fe.va
 		name := ctx.SymbolNames[va]
 		if name == "" {
 			continue
 		}
-		lib := ""
-		if r.RefID >= 0 {
-			lib = e.libByCodeRef[r.RefID]
-		}
-		cats := classifyBehaviorFunction(name, lib)
+		lib := e.libraryOf(va)
+		cats := classifyBehaviorFunction(name, lib, e.classifyOrigin(lib))
 		if len(cats) == 0 {
 			continue
 		}
-		callerVAs := e.callersByVA[va]
-		if len(callerVAs) == 0 {
+		fva := fmt.Sprintf("0x%x", va)
+		direct, virtual := e.callersByVA[va], e.virtualCallersByVA[va]
+		if len(direct) == 0 && len(virtual) == 0 {
 			for _, cat := range cats {
 				add(BehaviorFinding{
 					Category:   cat,
 					Indicator:  name,
-					CallerVA:   fmt.Sprintf("0x%x", va),
-					CallerName: name,
+					FunctionVA: fva,
 					LibraryURL: lib,
-					Origin:     classifyOrigin(lib),
+					Origin:     e.classifyOrigin(lib),
 				})
 			}
 			continue
 		}
-		for _, cva := range callerVAs {
-			clib := ""
-			if cref, ok := refByVA[cva]; ok {
-				clib = e.libByCodeRef[cref]
-			}
+		for i, cva := range slices.Concat(direct, virtual) {
+			clib := e.libraryOf(cva)
 			for _, cat := range cats {
 				add(BehaviorFinding{
-					Category:   cat,
-					Indicator:  name,
-					CallerVA:   fmt.Sprintf("0x%x", cva),
-					CallerName: e.displayNameForVA(cva),
-					LibraryURL: clib,
-					Origin:     classifyOrigin(clib),
+					Category:      cat,
+					Indicator:     name,
+					FunctionVA:    fva,
+					CallerVA:      fmt.Sprintf("0x%x", cva),
+					CallerName:    e.displayNameForVA(cva),
+					CallerVirtual: i >= len(direct),
+					LibraryURL:    clib,
+					Origin:        e.classifyOrigin(clib),
 				})
 			}
 		}
@@ -1018,7 +1250,10 @@ func (e *Engine) Behavior(req BehaviorReq) (*BehaviorResult, error) {
 		if findings[i].CallerVA != findings[j].CallerVA {
 			return findings[i].CallerVA < findings[j].CallerVA
 		}
-		return findings[i].Indicator < findings[j].Indicator
+		if findings[i].Indicator != findings[j].Indicator {
+			return findings[i].Indicator < findings[j].Indicator
+		}
+		return findings[i].FunctionVA < findings[j].FunctionVA
 	})
 	total := len(findings)
 	if req.Limit > 0 && len(findings) > req.Limit {
@@ -1063,7 +1298,7 @@ func hasIdentifierToken(name, tok string) bool {
 	return false
 }
 
-func classifyBehaviorFunction(name, lib string) []string {
+func classifyBehaviorFunction(name, lib, origin string) []string {
 	lowName := strings.ToLower(name)
 	lowLib := strings.ToLower(lib)
 	var cats []string
@@ -1079,7 +1314,7 @@ func classifyBehaviorFunction(name, lib string) []string {
 	case strings.Contains(lowName, "encrypt") || strings.Contains(lowName, "decrypt") ||
 		hasIdentifierToken(name, "hmac") || hasIdentifierToken(name, "aes") || hasIdentifierToken(name, "rsa") ||
 		hasIdentifierToken(name, "sha256") || hasIdentifierToken(name, "pbkdf2"):
-		if classifyOrigin(lib) == "app" {
+		if origin == "app" {
 			cats = append(cats, "crypto")
 		}
 	case strings.Contains(lowName, "httpclient") || strings.Contains(lowName, "websocket.connect") || strings.Contains(lowName, "securesocket.connect"):
@@ -1120,6 +1355,7 @@ type InspectItem struct {
 	Disasm          string           `json:"disasm,omitempty"`
 	Decompiled      string           `json:"decompiled,omitempty"`
 	Callers         []string         `json:"callers,omitempty"`
+	VirtualCallers  []string         `json:"virtual_callers,omitempty"`
 	Callees         []string         `json:"callees,omitempty"`
 	StringRefs      []string         `json:"string_refs,omitempty"`
 	Stats           decompiler.Stats `json:"stats,omitempty"`
@@ -1127,10 +1363,13 @@ type InspectItem struct {
 	DartFormatError string           `json:"dart_format_error,omitempty"`
 }
 
-// InspectResult holds one or more inspected functions.
+// InspectResult holds one or more inspected functions. Matches is how many
+// functions matched before the MaxMatches cap; Truncated is set when the cap
+// left some of them out of Items.
 type InspectResult struct {
-	Matches int           `json:"matches"`
-	Items   []InspectItem `json:"items"`
+	Matches   int           `json:"matches"`
+	Truncated bool          `json:"truncated,omitempty"`
+	Items     []InspectItem `json:"items"`
 }
 
 // Inspect resolves target functions and returns structured disassembly,
@@ -1147,18 +1386,29 @@ func (e *Engine) Inspect(req InspectReq) (*InspectResult, error) {
 		wantDecomp = true
 	}
 
+	if req.StrictDart {
+		// Strict means verified: without a dart binary nothing can be, so fail
+		// before decompiling instead of reporting every function unverified.
+		if _, err := dartBinary(); err != nil {
+			return nil, err
+		}
+	}
+
 	var targetVAs []uint64
+	totalMatches := 0
 	if req.FuncVA != "" {
 		va, ok := parseOptionalHexVA(req.FuncVA)
 		if !ok {
 			return nil, fmt.Errorf("inspect: invalid hex VA %q", req.FuncVA)
 		}
 		targetVAs = []uint64{va}
+		totalMatches = 1
 	} else {
 		matched := analysis.MatchFunctionsByName(e.Deps.SymbolNames, e.Deps.SymbolAliases, req.Find)
 		if len(matched) == 0 {
 			return nil, fmt.Errorf("%w: no functions matched %q", ErrNotFound, req.Find)
 		}
+		totalMatches = len(matched)
 		maxM := req.MaxMatches
 		if maxM <= 0 {
 			maxM = 5
@@ -1192,7 +1442,11 @@ func (e *Engine) Inspect(req InspectReq) (*InspectResult, error) {
 		}
 	}
 
-	out := &InspectResult{Matches: len(targetVAs), Items: make([]InspectItem, 0, len(targetVAs))}
+	out := &InspectResult{
+		Matches:   totalMatches,
+		Truncated: totalMatches > len(targetVAs),
+		Items:     make([]InspectItem, 0, len(targetVAs)),
+	}
 	for _, va := range targetVAs {
 		found := cluster.FindRangeContainingVA(e.Ctx.Ranges, e.Ctx.CodeVA, e.Ctx.CodeOff, va)
 		if found == nil {
@@ -1217,16 +1471,21 @@ func (e *Engine) Inspect(req InspectReq) (*InspectResult, error) {
 		}
 		if wantXrefs {
 			item.Callers = e.formatVAEdges(e.callersByVA[res.VA])
+			item.VirtualCallers = e.formatVAEdges(e.virtualCallersByVA[res.VA])
 		}
 		if req.StrictDart && item.Decompiled != "" {
 			formatted, fmtErr := FormatStrictDart(item.Decompiled)
 			ok := fmtErr == nil
 			item.DartFormatOK = &ok
-			if ok {
-				item.Decompiled = formatted
-			} else {
+			if !ok {
 				item.DartFormatError = fmtErr.Error()
+				out.Items = append(out.Items, item)
+				// The partial result names the failing function; the error makes
+				// the command exit non-zero, since an unverified --dart output
+				// is not what was asked for.
+				return out, fmt.Errorf("inspect --dart: %s (%s): %w", item.Name, item.VA, fmtErr)
 			}
+			item.Decompiled = formatted
 		}
 		out.Items = append(out.Items, item)
 	}
@@ -1254,17 +1513,24 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// dartBinary locates the Dart SDK CLI used for --dart strict verification.
+func dartBinary() (string, error) {
+	if p, err := exec.LookPath("dart"); err == nil {
+		return p, nil
+	}
+	if p, err := exec.LookPath("/opt/flutter/bin/dart"); err == nil {
+		return p, nil
+	}
+	return "", fmt.Errorf("dart CLI not found on PATH (or /opt/flutter/bin/dart); --dart verification needs the Dart SDK")
+}
+
 // FormatStrictDart runs `dart format` (when available on PATH or /opt/flutter/bin/dart)
 // over a reconstructed Dart function/file snippet to verify strict Dart parser
 // acceptance and canonical formatting.
 func FormatStrictDart(src string) (string, error) {
-	dartBin, err := exec.LookPath("dart")
+	dartBin, err := dartBinary()
 	if err != nil {
-		if alt, err2 := exec.LookPath("/opt/flutter/bin/dart"); err2 == nil {
-			dartBin = alt
-		} else {
-			return "", fmt.Errorf("dart CLI not found on PATH for --dart strict verification")
-		}
+		return "", err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1302,30 +1568,20 @@ type SymbolEntry struct {
 // Symbols returns all recovered symbols sorted deterministically by VA.
 func (e *Engine) Symbols() []SymbolEntry {
 	e.ensureLayouts()
+	e.ensureFuncs()
 	ctx := e.Ctx
-	out := make([]SymbolEntry, 0, len(ctx.Ranges))
-	seen := make(map[uint64]bool, len(ctx.Ranges))
-	for _, r := range ctx.Ranges {
-		fs, ok := ctx.Slice(r)
-		if !ok || seen[fs.VA] {
-			continue
-		}
-		seen[fs.VA] = true
-		lib := ""
-		if r.RefID >= 0 {
-			lib = e.libByCodeRef[r.RefID]
-		}
+	out := make([]SymbolEntry, 0, len(e.funcs))
+	for _, fe := range e.funcs {
 		out = append(out, SymbolEntry{
-			VA:      fmt.Sprintf("0x%x", fs.VA),
-			VAInt:   fs.VA,
-			Size:    r.Size,
-			Name:    e.displayNameForVA(fs.VA),
-			Aliases: slices.Clone(ctx.SymbolAliases[fs.VA]),
-			Library: lib,
-			IsStub:  ctx.StubVAs[fs.VA],
+			VA:      fmt.Sprintf("0x%x", fe.va),
+			VAInt:   fe.va,
+			Size:    fe.r.Size,
+			Name:    e.displayNameForVA(fe.va),
+			Aliases: slices.Clone(ctx.SymbolAliases[fe.va]),
+			Library: e.libraryOf(fe.va),
+			IsStub:  ctx.StubVAs[fe.va],
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].VAInt < out[j].VAInt })
 	return out
 }
 
@@ -1353,17 +1609,4 @@ func parseOptionalHexVA(raw string) (uint64, bool) {
 	}
 	v, err := strconv.ParseUint(s, 16, 64)
 	return v, err == nil && v != 0
-}
-
-func dedupSorted(in []string) []string {
-	if len(in) <= 1 {
-		return in
-	}
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if len(out) == 0 || out[len(out)-1] != s {
-			out = append(out, s)
-		}
-	}
-	return out
 }

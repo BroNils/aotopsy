@@ -49,7 +49,7 @@ type AddressCallersXref struct {
 }
 
 // writeXrefJSONL writes cross-referencing JSONL files.
-func writeXrefJSONL(outDir string, clResult *cluster.Result, pl *naming.PoolLookups, funcs []disasm.FuncRecord, edges []disasm.CallEdgeRecord, stringRefs []disasm.StringRefRecord, selectorTargets map[int][]string, compressedPtrs bool) error {
+func writeXrefJSONL(outDir string, clResult *cluster.Result, pl *naming.PoolLookups, funcs []disasm.FuncRecord, edges []disasm.CallEdgeRecord, stringRefs []disasm.StringRefRecord, selectorTargets map[int][]string) error {
 	// 1. string_value_xref.jsonl — string value → functions
 	// Also build from pool string entries if stringRefs is empty.
 	stringFuncs := map[string]map[string]bool{}

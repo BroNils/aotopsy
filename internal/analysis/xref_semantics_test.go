@@ -23,7 +23,6 @@ func TestWriteXrefUsesProvidedSelectorCoordinate(t *testing.T) {
 		nil,
 		nil,
 		selectorTargets,
-		false,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +48,7 @@ func TestWriteXrefFallbackIncludesVMOnlyPoolStrings(t *testing.T) {
 		VmRefToStr:   map[int]string{41: "vm-shared-string"},
 		BaseObjLimit: 100,
 	}
-	if err := writeXrefJSONL(dir, cl, pl, nil, nil, nil, nil, false); err != nil {
+	if err := writeXrefJSONL(dir, cl, pl, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	recs, err := jsonutil.ReadJSONL[StringValueXref](filepath.Join(dir, "string_value_xref.jsonl"), jsonutil.StandardLimits)
@@ -70,7 +69,7 @@ func TestWriteXrefIncludesPolymorphicCandidatesWithoutInventingSingleCallee(t *t
 		Targets:    []string{"A.paint", "B.paint"},
 		Candidates: 2,
 	}}
-	if err := writeXrefJSONL(dir, &cluster.Result{}, &naming.PoolLookups{}, nil, edges, nil, nil, false); err != nil {
+	if err := writeXrefJSONL(dir, &cluster.Result{}, &naming.PoolLookups{}, nil, edges, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	recs, err := jsonutil.ReadJSONL[AddressCallersXref](filepath.Join(dir, "address_callers_xref.jsonl"), jsonutil.StandardLimits)
@@ -92,7 +91,7 @@ func TestWriteXrefResolvesDirectTargetAddressThroughFunctions(t *testing.T) {
 	edges := []disasm.CallEdgeRecord{{
 		FromFunc: "Caller", FromPC: "0x1000", Kind: "bl", TargetAddress: "0x2000",
 	}}
-	if err := writeXrefJSONL(dir, &cluster.Result{}, &naming.PoolLookups{}, funcs, edges, nil, nil, false); err != nil {
+	if err := writeXrefJSONL(dir, &cluster.Result{}, &naming.PoolLookups{}, funcs, edges, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	recs, err := jsonutil.ReadJSONL[AddressCallersXref](filepath.Join(dir, "address_callers_xref.jsonl"), jsonutil.StandardLimits)
@@ -110,7 +109,7 @@ func TestWriteXrefPreservesUnresolvedDirectTargetAddress(t *testing.T) {
 	edges := []disasm.CallEdgeRecord{{
 		FromFunc: "Caller", FromPC: "0x1000", Kind: "bl", TargetAddress: "0x9000",
 	}}
-	if err := writeXrefJSONL(dir, &cluster.Result{}, &naming.PoolLookups{}, nil, edges, nil, nil, false); err != nil {
+	if err := writeXrefJSONL(dir, &cluster.Result{}, &naming.PoolLookups{}, nil, edges, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	recs, err := jsonutil.ReadJSONL[AddressCallersXref](filepath.Join(dir, "address_callers_xref.jsonl"), jsonutil.StandardLimits)

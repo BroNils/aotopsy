@@ -15,7 +15,7 @@ import (
 func main() {
 	if len(os.Args) < 2 {
 		printPrimaryUsage()
-		os.Exit(1)
+		os.Exit(2)
 	}
 	installInterruptHandler()
 
@@ -51,9 +51,9 @@ func main() {
 			return
 		}
 		if err != nil {
-			var silentErr *silentExitError
-			if errors.As(err, &silentErr) {
-				os.Exit(silentErr.code)
+			var interrupted *interruptedError
+			if errors.As(err, &interrupted) {
+				os.Exit(interrupted.code)
 			}
 			code := commandErrorExitCode(err)
 			emitStructuredCLIError(err, code, jsonMode)
@@ -62,8 +62,9 @@ func main() {
 		return
 	}
 
-	// Default: if the first arg is a file on disk, treat as "aotopsy <libapp.so>".
-	if resolvePositionalLib(cmd) != "" {
+	// Default: if the first arg is a file or an unpacked app directory on
+	// disk, treat as "aotopsy <input>".
+	if resolveInputPath(cmd) != "" {
 		err := cmdRun(os.Args[1:])
 		if errors.Is(err, flag.ErrHelp) {
 			return
@@ -96,25 +97,12 @@ func main() {
 	}
 	cli.Errf("unknown command: %s\n", cmd)
 	printPrimaryUsage()
-	os.Exit(1)
+	os.Exit(2)
 }
-
-// silentExitError signals a non-zero exit code when the command has already
-// written its full structured output (e.g. `aotopsy verify -j` with failed gates).
-type silentExitError struct {
-	code int
-	msg  string
-}
-
-func (e *silentExitError) Error() string { return e.msg }
 
 func commandErrorExitCode(err error) int {
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
-	}
-	var silentErr *silentExitError
-	if errors.As(err, &silentErr) {
-		return silentErr.code
 	}
 	if errors.Is(err, context.Canceled) {
 		return interruptStatus()

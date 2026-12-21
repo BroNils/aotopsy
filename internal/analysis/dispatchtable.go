@@ -248,36 +248,8 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 		return nil
 	}
 
-	// Concrete subclasses for every CID (including self when concrete).
-	// Iterate over known concrete CIDs directly (bounded by class count, never
-	// sized or looped by maxCID to prevent OOM on crafted snapshots).
-	concreteCIDs := make([]int, 0, len(isConcrete))
-	for cid, concrete := range isConcrete {
-		if concrete {
-			concreteCIDs = append(concreteCIDs, cid)
-		}
-	}
-	sort.Ints(concreteCIDs)
-	concreteSubclasses := make(map[int][]int, len(concreteCIDs))
-	for _, sub := range concreteCIDs {
-		cur := sub
-		for steps := 0; cur > 0 && steps < 64; steps++ {
-			concreteSubclasses[cur] = append(concreteSubclasses[cur], sub)
-			cur = parentCID[cur]
-		}
-	}
-
 	// 2. Map DispatchTable target (ClusterIndex / CodeRef) -> owning Function's
 	// clean selector info + declaring class CID.
-	type targetMeta struct {
-		selName       string
-		isGetter      bool
-		isSetter      bool
-		declCID       int
-		returnsBool   bool
-		returnsDouble bool
-		returnCID     int
-	}
 	effectiveClassRef := func(owner *cluster.NamedObject) int {
 		ref := owner.OwnerRefID
 		if o, ok := pl.RefToNamed[ref]; ok && ct != nil && ct.PatchClass != 0 && o.CID == ct.PatchClass {
@@ -287,21 +259,17 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 	}
 	var paramTypeByCodeIndex map[int]*cluster.NamedObject
 	var funcTypeByRef map[int]*cluster.FuncTypeInfo
-	var boolCID, doubleCID, vmDoubleCID int
+	var boolCID int
 	var classImpl map[int]bool
 	if ctx.Enrichment != nil {
 		paramTypeByCodeIndex = ctx.Enrichment.ParamTypeByCodeIndex
 		funcTypeByRef = ctx.Enrichment.ParamFuncTypeByRef
 		boolCID = ctx.Enrichment.BoolClassID
-		doubleCID = ctx.Enrichment.DoubleClassID
 		classImpl = ctx.Enrichment.ClassIsImplemented
 	}
-	if ct != nil {
-		vmDoubleCID = int(ct.Double)
-	}
 
-	metaByClusterIdx := make(map[int]targetMeta, len(ctx.Ranges))
-	metaByCodeRef := make(map[int]targetMeta, len(ctx.Ranges))
+	metaByClusterIdx := make(map[int]dispatchTargetMeta, len(ctx.Ranges))
+	metaByCodeRef := make(map[int]dispatchTargetMeta, len(ctx.Ranges))
 	for _, r := range ctx.Ranges {
 		if r.RefID < 0 {
 			continue
@@ -336,10 +304,9 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 		if clean == "" {
 			continue
 		}
-		// Return type properties: require proven non-nullable bool/double so
-		// `bool?` is never misclassified as non-nullable bool (null has bit 4 == 0).
+		// Return type properties: require proven non-nullable bool so `bool?`
+		// is never misclassified as non-nullable bool (null has bit 4 == 0).
 		retBool := clean == "=="
-		retDouble := false
 		retCID := 0
 		resRef := owner.ResultTypeRefID
 		if owner.SignatureRefID > 0 && funcTypeByRef != nil {
@@ -350,30 +317,67 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 		if resRef > cluster.RefNull {
 			if te, okT := typeByRef[resRef]; okT && te.cid > 0 {
 				rcid := int(te.cid)
-				if te.nullability == cluster.TypeNullabilityNonNullable {
-					if boolCID > 0 && rcid == boolCID {
-						retBool = true
-					}
-					if (doubleCID > 0 && rcid == doubleCID) || (vmDoubleCID > 0 && rcid == vmDoubleCID) {
-						retDouble = true
-					}
+				if te.nullability == cluster.TypeNullabilityNonNullable && boolCID > 0 && rcid == boolCID {
+					retBool = true
 				}
 				if !classImpl[rcid] {
 					retCID = rcid
 				}
 			}
 		}
-		tm := targetMeta{
-			selName:       clean,
-			isGetter:      isGetter,
-			isSetter:      isSetter,
-			declCID:       int(ci.ClassID),
-			returnsBool:   retBool,
-			returnsDouble: retDouble,
-			returnCID:     retCID,
+		tm := dispatchTargetMeta{
+			selName:     clean,
+			isGetter:    isGetter,
+			isSetter:    isSetter,
+			declCID:     int(ci.ClassID),
+			returnsBool: retBool,
+			returnCID:   retCID,
 		}
 		metaByClusterIdx[r.Index] = tm
 		metaByCodeRef[r.RefID] = tm
+	}
+	return invertDispatchTable(raw, metaByClusterIdx, metaByCodeRef, parentCID, isConcrete)
+}
+
+// dispatchTargetMeta is what the inversion knows about one DispatchTable
+// target Code: its Function's clean selector and declaring class, and the
+// return facts a call site may use.
+type dispatchTargetMeta struct {
+	selName     string
+	isGetter    bool
+	isSetter    bool
+	declCID     int
+	returnsBool bool
+	returnCID   int
+}
+
+// invertDispatchTable inverts SelectorRow::FillTable over the parsed entries:
+// raw is the table, the two meta maps name each target Code (by ClusterIndex
+// and by CodeRef), and parentCID/isConcrete are the class hierarchy.
+//
+// Step 4 tests, per run of a target's occurrences, one candidate offset per
+// concrete subclass of the declaring class and validates each against every
+// subclass slot, so it costs O(runs x subclasses x subclasses) per target --
+// bounded by the `tested` set, but not linear in the table for selectors
+// declared high in the hierarchy (Object members).
+func invertDispatchTable(raw []cluster.DispatchTableEntry, metaByClusterIdx, metaByCodeRef map[int]dispatchTargetMeta, parentCID map[int]int, isConcrete map[int]bool) *DispatchSelectorTable {
+	// Concrete subclasses for every CID (including self when concrete).
+	// Iterate over known concrete CIDs directly (bounded by class count, never
+	// sized or looped by maxCID to prevent OOM on crafted snapshots).
+	concreteCIDs := make([]int, 0, len(isConcrete))
+	for cid, concrete := range isConcrete {
+		if concrete {
+			concreteCIDs = append(concreteCIDs, cid)
+		}
+	}
+	sort.Ints(concreteCIDs)
+	concreteSubclasses := make(map[int][]int, len(concreteCIDs))
+	for _, sub := range concreteCIDs {
+		cur := sub
+		for steps := 0; cur > 0 && steps < 64; steps++ {
+			concreteSubclasses[cur] = append(concreteSubclasses[cur], sub)
+			cur = parentCID[cur]
+		}
 	}
 
 	// 3. Index DispatchTable by slot index (dense slice for O(1) invariant checks)
@@ -387,12 +391,12 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 	type slotInfo struct {
 		present  bool
 		targetID int // stable ID for the Code (CodeRef if >0 else ^ClusterIndex)
-		meta     targetMeta
+		meta     dispatchTargetMeta
 	}
 	slots := make([]slotInfo, maxSlot+1)
 	bySlot := make(map[int]dispatchSlotEntry, len(raw))
 	targetSlots := make(map[int][]int)
-	targetMetaByID := make(map[int]targetMeta)
+	targetMetaByID := make(map[int]dispatchTargetMeta)
 
 	for _, e := range raw {
 		if e.Index < 0 || e.Index > maxSlot {
@@ -405,7 +409,7 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 		if e.Kind != cluster.DispatchCode {
 			continue
 		}
-		var tm targetMeta
+		var tm dispatchTargetMeta
 		var ok bool
 		targetID := ^e.ClusterIndex
 		if e.CodeRef > 0 {
@@ -429,7 +433,6 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 				IsGetter:      tm.isGetter,
 				IsSetter:      tm.isSetter,
 				ReturnsBool:   tm.returnsBool,
-				ReturnsDouble: tm.returnsDouble,
 				ReturnClassID: tm.returnCID,
 			},
 			declCID: tm.declCID,
@@ -462,11 +465,10 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 		classes      map[int]struct{}
 		directMatch  bool
 		allBool      bool
-		allDouble    bool
 		sharedRetCID int
 	}
 	votes := make(map[int]map[selKey]*selAgg)
-	recordVote := func(off int, sk selKey, tm targetMeta, subCIDs []int, direct bool) {
+	recordVote := func(off int, sk selKey, tm dispatchTargetMeta, subCIDs []int, direct bool) {
 		m := votes[off]
 		if m == nil {
 			m = make(map[selKey]*selAgg, 2)
@@ -477,13 +479,11 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 			agg = &selAgg{
 				classes:      make(map[int]struct{}, len(subCIDs)),
 				allBool:      tm.returnsBool,
-				allDouble:    tm.returnsDouble,
 				sharedRetCID: tm.returnCID,
 			}
 			m[sk] = agg
 		} else {
 			agg.allBool = agg.allBool && tm.returnsBool
-			agg.allDouble = agg.allDouble && tm.returnsDouble
 			if agg.sharedRetCID != tm.returnCID {
 				agg.sharedRetCID = 0
 			}
@@ -516,6 +516,10 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 		// Non-leaf declaring class: check candidate offsets from run starts
 		// and verify the top-down FillTable invariant across every concrete subclass.
 		minSub, maxSub := subs[0], subs[len(subs)-1]
+		isSub := make(map[int]bool, len(subs))
+		for _, d := range subs {
+			isSub[d] = true
+		}
 		tested := make(map[int]bool, 8)
 		for oi, k := range occs {
 			if oi > 0 && k == occs[oi-1]+1 {
@@ -550,6 +554,16 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 					namedMatched = append(namedMatched, d)
 					if d == tm.declCID && si.targetID == tid {
 						matchedAnyDirect = true
+					}
+				}
+				// FillTable writes Code(F) only in F's own row, at offset + a
+				// concrete subclass of F's class. A candidate that puts any
+				// occurrence of this Code on another class is a shifted offset,
+				// however neutral the unnamed slots it covers look.
+				for _, k2 := range occs {
+					if !isSub[k2-off] {
+						valid = false
+						break
 					}
 				}
 				if valid && (len(namedMatched) >= 2 || matchedAnyDirect) {
@@ -591,7 +605,6 @@ func BuildDispatchSelectorTable(ctx *AnalysisContext) *DispatchSelectorTable {
 			IsGetter:      winner.isGetter,
 			IsSetter:      winner.isSetter,
 			ReturnsBool:   winnerAgg.allBool,
-			ReturnsDouble: winnerAgg.allDouble,
 			ReturnClassID: winnerAgg.sharedRetCID,
 		}
 	}

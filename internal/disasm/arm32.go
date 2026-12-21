@@ -16,6 +16,7 @@ type ARM32ScanResult struct {
 	Insts      []Inst
 	Edges      []CallEdge
 	StringRefs []StringRefRecord
+	PoolLoads  map[uint64]int // load PC -> ObjectPool index (ScanARM32PoolLoads)
 }
 
 var arm32CondSuffix = [16]string{
@@ -82,76 +83,73 @@ func DisassembleARM32(data []byte, opts Options) []Inst {
 type ARM32PoolLoadCallback func(pc uint64, poolIdx int) bool
 
 // ScanARM32PoolLoads walks an ARM32 A32 instruction slice and invokes cb for
-// every statically-resolved ObjectPool access:
-//   - direct pre-indexed non-writeback `ldr rt, [r5, #imm12]`
-//   - split high-index load `add rd, r5, #imm_hi` followed by `ldr rt, [rd, #imm_lo]`
-//     (SDK runtime/vm/compiler/assembler/assembler_arm.cc:1575-1587 for indices >= 1023)
+// every statically-resolved ObjectPool access. It covers the three shapes of
+// Assembler::LoadWordFromPoolIndex (assembler_arm.cc:1603-1628 @3.14.0; the
+// same code is LoadWordFromPoolOffset @2.10.0):
+//   - `ldr rt, [r5, #imm12]` (pre-indexed, no writeback)
+//   - `add rd, r5, #imm_hi` then `ldr rt, [rd, #imm_lo]`
+//   - `movw rd, #lo16; movt rd, #hi16; add rd, r5, rd` then `ldr rt, [rd, #imm_lo]`
+//     when imm_hi is not an ARM modified immediate (pool index above ~263k)
 func ScanARM32PoolLoads(data []byte, baseAddr uint64, cb ARM32PoolLoadCallback) {
 	if cb == nil {
 		return
 	}
-	// Pre-scan intra-function branch targets so split ADD+LDR pool bases never
-	// bleed across control-flow joins.
-	fnEnd := baseAddr + uint64(len(data))
-	joinTargets := make(map[uint64]bool)
-	for off := 0; off+4 <= len(data); off += 4 {
-		raw := binary.LittleEndian.Uint32(data[off : off+4])
-		pc := baseAddr + uint64(off)
-		fi := arm32FlowInfo(raw, pc)
-		if fi.HasTarget && fi.Target >= baseAddr && fi.Target < fnEnd {
-			joinTargets[fi.Target] = true
-		}
-	}
+	// Split ADD+LDR pool bases never bleed across control-flow joins.
+	joinTargets := arm32JoinTargets(data, baseAddr)
 
-	var ppBase [16]int32
-	var ppValid [16]bool
-	clearBases := func() {
-		ppValid = [16]bool{}
-	}
+	// ppBase[r] is valid when r holds PP + ppBase[r]; imm[r] is valid when r
+	// holds the constant a movw (and optional movt) loaded into it.
+	var ppBase, imm [16]uint32
+	var ppValid, immValid uint16
+	clearAll := func() { ppValid, immValid = 0, 0 }
 
 	for off := 0; off+4 <= len(data); off += 4 {
 		raw := binary.LittleEndian.Uint32(data[off : off+4])
 		pc := baseAddr + uint64(off)
 		if joinTargets[pc] {
-			clearBases()
+			clearAll()
 		}
 		cond := (raw >> 28) & 0xf
-		if cond == 0xf {
-			if ((raw >> 25) & 0x7) == 0x5 {
-				clearBases() // BLX imm clobbers caller-saved temps
-			}
+		// Calls and branches (B/BL/BLX imm/BX/BLX reg) reset local tracking.
+		if ((raw>>25)&0x7) == 0x5 || (cond != 0xf && ((raw&0x0ffffff0) == 0x012fff10 || (raw&0x0ffffff0) == 0x012fff30)) {
+			clearAll()
 			continue
 		}
-		// Calls and branches reset local base tracking.
-		if ((raw >> 25) & 0x7) == 0x5 {
-			clearBases()
-			continue
-		}
-		if (raw&0x0ffffff0) == 0x012fff10 || (raw&0x0ffffff0) == 0x012fff30 {
-			clearBases()
-			continue
-		}
+		rd := (raw >> 12) & 0xf
+		rdBit := uint16(1) << rd
 
-		// Split pool base: `add rd, r5, #imm` (unconditional DP imm, opcode=4 ADD, Rn=R5).
-		if cond == 0xe && ((raw>>26)&0x3) == 0x0 && ((raw>>25)&1) == 1 && ((raw>>21)&0xf) == 4 {
-			rn := int((raw >> 16) & 0xf)
-			rd := int((raw >> 12) & 0xf)
-			rot := int((raw>>8)&0xf) * 2
-			imm := int32(bits.RotateLeft32(raw&0xff, -rot))
-			if rn == sdk.ARM32PoolReg && rd != sdk.ARM32PoolReg && rd != sdk.ARM32PCReg {
-				ppBase[rd] = imm
-				ppValid[rd] = true
+		// The tracked forms are only followed unconditionally: a conditional
+		// write leaves the register's value path-dependent, and falls through
+		// to the generic invalidation below.
+		if cond == 0xe {
+			switch {
+			case (raw & 0x0ff00000) == 0x03000000: // movw rd, #imm16
+				imm[rd] = ((raw >> 4) & 0xf000) | (raw & 0xfff)
+				immValid |= rdBit
+				ppValid &^= rdBit
+				continue
+			case (raw&0x0ff00000) == 0x03400000 && immValid&rdBit != 0: // movt rd, #imm16
+				imm[rd] = imm[rd]&0xffff | (((raw>>4)&0xf000)|(raw&0xfff))<<16
+				ppValid &^= rdBit
+				continue
+			case (raw&0x0ff00000) == 0x02800000 && (raw>>16)&0xf == sdk.ARM32PoolReg &&
+				rd != sdk.ARM32PoolReg && rd != sdk.ARM32PCReg: // add rd, r5, #imm
+				ppBase[rd] = bits.RotateLeft32(raw&0xff, -int((raw>>8)&0xf)*2)
+				ppValid |= rdBit
+				immValid &^= rdBit
+				continue
+			case (raw&0x0ff00ff0) == 0x00800000 && (raw>>16)&0xf == sdk.ARM32PoolReg &&
+				rd != sdk.ARM32PoolReg && rd != sdk.ARM32PCReg && immValid&(1<<(raw&0xf)) != 0: // add rd, r5, rm
+				ppBase[rd] = imm[raw&0xf]
+				ppValid |= rdBit
+				immValid &^= rdBit
 				continue
 			}
-			ppValid[rd] = false
-			continue
 		}
 
 		// Pre-indexed non-writeback LDR word: bits[27:26]=01, I=0, P=1, B=0, W=0, L=1.
-		if ((raw>>26)&0x3) == 0x1 && ((raw>>25)&1) == 0 && ((raw>>24)&1) == 1 &&
-			((raw>>22)&1) == 0 && ((raw>>21)&1) == 0 && ((raw>>20)&1) == 1 {
-			rn := int((raw >> 16) & 0xf)
-			rt := int((raw >> 12) & 0xf)
+		if cond != 0xf && (raw&0x0f700000) == 0x05100000 {
+			rn := (raw >> 16) & 0xf
 			imm12 := int32(raw & 0xfff)
 			if ((raw >> 23) & 1) == 0 {
 				imm12 = -imm12
@@ -161,12 +159,10 @@ func ScanARM32PoolLoads(data []byte, baseAddr uint64, cb ARM32PoolLoadCallback) 
 			if rn == sdk.ARM32PoolReg {
 				totalOff = imm12
 				matched = true
-			} else if ppValid[rn] {
-				totalOff = ppBase[rn] + imm12
+			} else if ppValid&(1<<rn) != 0 {
+				totalOff = int32(ppBase[rn]) + imm12
 				matched = true
 			}
-			// Loading into rt overwrites any base held in rt.
-			ppValid[rt] = false
 			if matched {
 				if poolIdx, ok := sdk.ARM32PoolIndexFromOffset(totalOff); ok {
 					if !cb(pc, poolIdx) {
@@ -174,41 +170,173 @@ func ScanARM32PoolLoads(data []byte, baseAddr uint64, cb ARM32PoolLoadCallback) 
 					}
 				}
 			}
-			continue
 		}
 
-		// Any other instruction that writes a GPR invalidates its tracked base.
-		if dst := arm32WrittenReg(raw); dst >= 0 && dst < 16 {
-			ppValid[dst] = false
-		}
+		written := arm32WrittenRegs(raw)
+		ppValid &^= written
+		immValid &^= written
 	}
 }
 
-func arm32WrittenReg(raw uint32) int {
+// arm32JoinTargets returns the in-function targets of direct branches: the
+// points where a register value tracked along straight-line code may have
+// been set differently on another path.
+func arm32JoinTargets(data []byte, baseAddr uint64) map[uint64]bool {
+	fnEnd := baseAddr + uint64(len(data))
+	out := make(map[uint64]bool)
+	for off := 0; off+4 <= len(data); off += 4 {
+		fi := arm32FlowInfo(binary.LittleEndian.Uint32(data[off:off+4]), baseAddr+uint64(off))
+		if fi.HasTarget && fi.Target >= baseAddr && fi.Target < fnEnd {
+			out[fi.Target] = true
+		}
+	}
+	return out
+}
+
+// arm32IndirectCallVia names where the target register of the `blx rX` at
+// insts[call] came from, following its definitions back through
+// straight-line code (no join, no branch in between):
+//   - `ldr rX, [r10, #off]`: a Thread slot. No ARM32 Thread offset table
+//     exists, so the slot is reported as "THR+0x<off>", as x86 does for
+//     offsets its table lacks.
+//   - EmitDispatchTableCall: "dispatch_table".
+//
+// Anything else returns "": an unproven provenance is not reported.
+func arm32IndirectCallVia(insts []Inst, call int, joins map[uint64]bool) string {
+	rx := insts[call].Raw & 0xf
+	sawLoad := false
+	for i := call - 1; i >= 0 && i >= call-8; i-- {
+		if joins[insts[i+1].Addr] {
+			return ""
+		}
+		in := insts[i]
+		raw := in.Raw
+		if in.Bad || raw>>28 == 0xf {
+			return ""
+		}
+		if _, _, isBranch := ARM32Branch(raw, in.Addr); isBranch || raw&0x0fffffd0 == 0x012fff10 {
+			return "" // B/BL/BX/BLX: a call clobbers rX, a branch leaves the path
+		}
+		if arm32WrittenRegs(raw)&(1<<rx) == 0 {
+			continue
+		}
+		rn := (raw >> 16) & 0xf
+		switch {
+		case raw>>28 != 0xe || (raw>>12)&0xf != rx:
+			return "" // conditional, or rX written as a side effect
+		case raw&0x0f700000 == 0x05100000: // ldr rX, [rn, #±imm] (pre-indexed, no writeback)
+			if sawLoad && rn != rx {
+				return ""
+			}
+			switch {
+			case !sawLoad && rn == sdk.ARM32ThreadReg && (raw>>23)&1 == 1:
+				return fmt.Sprintf("THR+0x%x", raw&0xfff)
+			case rn != rx:
+				return ""
+			}
+			sawLoad = true // ldr lr, [lr, #off]: continue to the base
+		case raw&0x0ff00ff0 == 0x07900100 && rn == sdk.ARM32DispatchTableReg: // ldr rX, [r7, rC, lsl #2]
+			if sawLoad {
+				return ""
+			}
+			return "dispatch_table"
+		case !sawLoad:
+			return ""
+		case raw&0x0ff00ff0 == 0x00800100 && rn == sdk.ARM32DispatchTableReg: // add rX, r7, rC, lsl #2
+			return "dispatch_table"
+		case (raw&0x0de00000 == 0x00800000 || raw&0x0de00000 == 0x00400000) && rn == rx && (raw>>20)&1 == 0 &&
+			!((raw>>25)&1 == 0 && raw&0x90 == 0x90):
+			// add/sub rX, rX, op2: AddImmediate(lr, lr, adjust) on the way to the base
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// arm32WrittenRegs returns the set of core registers an A32 instruction may
+// write (branches excluded; the pool scanner resets on them). It errs towards
+// too many: a spurious bit only drops a pool annotation, a missing one lets a
+// clobbered base register be read as a pool pointer.
+func arm32WrittenRegs(raw uint32) uint16 {
+	const all = 0xffff
 	cond := (raw >> 28) & 0xf
+	rd := uint16(1) << ((raw >> 12) & 0xf)
+	rn := uint16(1) << ((raw >> 16) & 0xf)
+	pre := (raw>>24)&1 != 0
+	wb := (raw>>21)&1 != 0
+	load := (raw>>20)&1 != 0
 	if cond == 0xf {
-		return -1
-	}
-	// MOVW / MOVT
-	if (raw & 0x0fb00000) == 0x03000000 {
-		return int((raw >> 12) & 0xf)
-	}
-	// Data processing (non-test)
-	if ((raw >> 26) & 0x3) == 0x0 {
-		isImm := ((raw >> 25) & 1) != 0
-		if !isImm && (raw&0x90) == 0x90 {
-			return int((raw >> 16) & 0xf)
+		switch {
+		case raw&0xfffffff0 == 0xf57ff040, raw&0xfffffff0 == 0xf57ff050, raw&0xfffffff0 == 0xf57ff060:
+			return 0 // DSB / DMB / ISB
+		case (raw>>25)&0x7 == 0x1:
+			return 0 // Advanced SIMD data processing
+		case (raw>>24)&0xf == 0x4 || (raw>>24)&0xf == 0x5:
+			return 0 // Advanced SIMD element load/store, PLD/PLI (no core writeback in Dart code)
 		}
-		op := (raw >> 21) & 0xf
-		if op < 8 || op > 11 {
-			return int((raw >> 12) & 0xf)
+		return all
+	}
+	switch {
+	case (raw & 0x0fffffff) == 0x0320f000:
+		return 0 // NOP
+	case (raw & 0x0fb00000) == 0x03000000:
+		return rd // MOVW / MOVT
+	case (raw>>25)&0x7 == 0 && (raw>>4)&0xf == 0x9:
+		// Multiply (Rd at 19:16), long multiply (RdHi 19:16, RdLo 15:12),
+		// LDREX[D] (Rt, Rt+1), STREX status (15:12), SWP.
+		return rd | rn | rd<<1
+	case (raw>>25)&0x7 == 0 && raw&0x90 == 0x90:
+		// Extra load/store: LDRH/LDRSB/LDRSH write Rt, LDRD (L=0, S=1, H=0) Rt and Rt+1.
+		var w uint16
+		s, h := (raw>>6)&1 != 0, (raw>>5)&1 != 0
+		switch {
+		case load:
+			w = rd
+		case s && !h:
+			w = rd | rd<<1
 		}
+		if !pre || wb {
+			w |= rn
+		}
+		return w
+	case (raw>>26)&0x3 == 0:
+		// Data processing; S=0 forms of the test opcodes are the misc space
+		// (MRS, CLZ, ...), which writes Rd as well.
+		if op := (raw >> 21) & 0xf; op >= 8 && op <= 11 && (raw>>20)&1 != 0 {
+			return 0
+		}
+		return rd
+	case (raw>>26)&0x3 == 1:
+		if (raw>>25)&1 != 0 && (raw>>4)&1 != 0 {
+			return rd | rn // media: UBFX writes 15:12, SDIV/UDIV/SMMUL write 19:16
+		}
+		var w uint16
+		if load {
+			w = rd
+		}
+		if !pre || wb {
+			w |= rn
+		}
+		return w
+	case (raw>>25)&0x7 == 0x4: // LDM / STM
+		var w uint16
+		if load {
+			w = uint16(raw & 0xffff)
+		}
+		if wb {
+			w |= rn
+		}
+		return w
+	case (raw>>25)&0x7 == 0x6:
+		return rd | rn // LDC/STC, VLDR/VSTR/VLDM/VSTM (base writeback), VMOV two core regs
+	case (raw>>24)&0xf == 0xe:
+		if (raw>>4)&1 != 0 && load {
+			return rd // MRC / VMOV core <- single / VMRS
+		}
+		return 0
 	}
-	// Load
-	if ((raw>>26)&0x3) == 0x1 && ((raw>>20)&1) == 1 {
-		return int((raw >> 12) & 0xf)
-	}
-	return -1
+	return all
 }
 
 // ScanARM32Function decodes one ARM32 A32 function and extracts direct/indirect
@@ -225,7 +353,9 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 		poolByPC[pc] = poolIdx
 		return true
 	})
+	res.PoolLoads = poolByPC
 
+	var joins map[uint64]bool // computed on the first indirect call
 	for i := range insts {
 		inst := &insts[i]
 		if inst.Bad {
@@ -234,9 +364,8 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 		raw := inst.Raw
 		cond := (raw >> 28) & 0xf
 
-		// Direct BL (cond != 0xf, bits 27..24 == 1011) or unconditional BLX imm (cond == 0xf, bits 27..25 == 101).
-		if cond != 0xf && ((raw>>24)&0xf) == 0xb {
-			target := arm32BranchTarget(inst.Addr, raw)
+		// Direct BL / BLX imm.
+		if target, link, ok := ARM32Branch(raw, inst.Addr); ok && link {
 			tname := ""
 			if lookup != nil {
 				tname, _ = lookup(target)
@@ -250,28 +379,18 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 			})
 			continue
 		}
-		if cond == 0xf && ((raw>>25)&0x7) == 0x5 {
-			target := arm32BLXImmTarget(inst.Addr, raw)
-			tname := ""
-			if lookup != nil {
-				tname, _ = lookup(target)
-			}
-			res.Edges = append(res.Edges, CallEdge{
-				FromPC:      inst.Addr,
-				Kind:        "bl",
-				TargetPC:    target,
-				TargetValid: true,
-				TargetName:  tname,
-			})
-			continue
-		}
-		// Indirect BLX reg: cond != 0xf, bits 27..4 == 0x12fff3
+		// Indirect BLX reg: cond != 0xf, bits 27..4 == 0x12fff3. Kind is the
+		// shared indirect-call class ("blr"), not the A32 mnemonic: render,
+		// signal and evidence accept only bl/blr/call/call_indirect.
 		if cond != 0xf && (raw&0x0ffffff0) == 0x012fff30 {
-			rm := int(raw & 0xf)
+			if joins == nil {
+				joins = arm32JoinTargets(data, baseAddr)
+			}
 			res.Edges = append(res.Edges, CallEdge{
 				FromPC: inst.Addr,
-				Kind:   "blx",
-				Reg:    arm32RegNames[rm],
+				Kind:   "blr",
+				Reg:    arm32RegNames[raw&0xf],
+				Via:    arm32IndirectCallVia(insts, i, joins),
 			})
 			continue
 		}
@@ -317,51 +436,127 @@ func BuildARM32CFG(name string, insts []Inst) FuncCFG {
 	}
 }
 
+// WireARM32JumpTables gives each IndirectGotoInstr dispatch block in cfg the
+// blocks of its switch cases as successors. The dispatch tail is
+// `mov rT, pc; AddImmediate(rT, -(CodeSize()+8)); add rT, rT, rO; bx rT`
+// (il_arm.cc:7231-7253 @3.14.0, the same tail since 2.10.0), so rT is the
+// payload start plus offsets_[index], and offsets_ is a pool-loaded
+// Int32Array: case i starts at payload start + offsets_[i].
+//
+// poolLoads is ARM32ScanResult.PoolLoads; int32Array returns the captured
+// payload of the Int32Array at a pool index. A table with any offset that is
+// not a block start is ignored as a whole: a partially wired switch would
+// renumber the cases after the gap.
+func WireARM32JumpTables(cfg *FuncCFG, poolLoads map[uint64]int, int32Array func(poolIdx int) ([]byte, bool)) {
+	if len(cfg.Insts) == 0 || len(poolLoads) == 0 || int32Array == nil {
+		return
+	}
+	payloadStart := cfg.Insts[0].Addr
+	blockAt := make(map[uint64]int, len(cfg.Blocks))
+	for _, b := range cfg.Blocks {
+		blockAt[cfg.Insts[b.Start].Addr] = b.ID
+	}
+	for bi := range cfg.Blocks {
+		blk := &cfg.Blocks[bi]
+		last := blk.End - 1
+		raw := cfg.Insts[last].Raw
+		if cfg.Insts[last].Bad || raw&0xfffffff0 != 0xe12fff10 || raw&0xf == sdk.ARM32LinkReg {
+			continue // not an unconditional `bx rT`
+		}
+		movPC := uint32(0xe1a0000f) | (raw&0xf)<<12 // mov rT, pc
+		movIdx := -1
+		// AddImmediate takes one to three instructions, then the add.
+		for i := last - 1; i >= blk.Start && i >= last-5; i-- {
+			if cfg.Insts[i].Raw == movPC {
+				movIdx = i
+				break
+			}
+		}
+		if movIdx < 0 {
+			continue
+		}
+		// offsets_ is the nearest Int32Array pool load before the PC read:
+		// from 2.14.0 IndirectGotoInstr loads it itself, in 2.10-2.13 a
+		// separate Constant(offsets) may sit in an earlier block.
+		var table []byte
+		for i := movIdx - 1; i >= 0 && table == nil; i-- {
+			if idx, ok := poolLoads[cfg.Insts[i].Addr]; ok {
+				if t, ok := int32Array(idx); ok && len(t) >= 8 && len(t)%4 == 0 {
+					table = t
+				}
+			}
+		}
+		var succs []Succ
+		seen := make(map[int]bool)
+		for i := 0; i+4 <= len(table); i += 4 {
+			target := payloadStart + uint64(int64(int32(binary.LittleEndian.Uint32(table[i:]))))
+			id, ok := blockAt[target]
+			if !ok {
+				succs = nil
+				break
+			}
+			if !seen[id] {
+				seen[id] = true
+				succs = append(succs, Succ{BlockID: id, Cond: fmt.Sprintf("case %d", i/4)})
+			}
+		}
+		if len(succs) > 0 {
+			blk.Succs = succs
+			blk.IsTerm = false
+		}
+	}
+}
+
 func arm32FlowInfo(raw uint32, addr uint64) FlowInfo {
 	cond := (raw >> 28) & 0xf
 	if cond == 0xf {
 		// Unconditional instructions (BLX imm, DMB/DSB/ISB, NEON) fall through.
 		return FlowInfo{Kind: FlowNormal}
 	}
-	// B (bits 27..24 == 1010)
-	if ((raw >> 24) & 0xf) == 0xa {
-		target := arm32BranchTarget(addr, raw)
+	if target, link, ok := ARM32Branch(raw, addr); ok && !link {
 		if cond == 0xe {
 			return FlowInfo{Kind: FlowJump, Target: target, HasTarget: true}
 		}
 		return FlowInfo{Kind: FlowCondJump, Target: target, HasTarget: true}
 	}
+	// A conditional exit (`bx<cc> lr` in asm intrinsics, `ldrne pc, [THR, ...]`
+	// at monomorphic checked entries) ends the block but falls through when
+	// the condition fails: a conditional jump with no in-function target.
+	exit := func(kind FlowKind) FlowInfo {
+		if cond != 0xe {
+			return FlowInfo{Kind: FlowCondJump}
+		}
+		return FlowInfo{Kind: kind}
+	}
+	rd := (raw >> 12) & 0xf
 	// BX reg (bits 27..4 == 0x12fff1)
 	if (raw & 0x0ffffff0) == 0x012fff10 {
-		rm := raw & 0xf
-		if cond == 0xe {
-			if rm == sdk.ARM32LinkReg {
-				return FlowInfo{Kind: FlowRet}
-			}
-			return FlowInfo{Kind: FlowIndirect}
+		if raw&0xf == sdk.ARM32LinkReg {
+			return exit(FlowRet)
 		}
-		return FlowInfo{Kind: FlowNormal}
+		return exit(FlowIndirect)
 	}
-	// POP {..., pc} / LDMIA ..., {..., pc}: bits 27..25=100, L=1(bit20), bit15(pc)=1
+	// POP {..., pc} / LDM ..., {..., pc}: bits 27..25=100, L=1(bit20), bit15(pc)=1
 	if ((raw>>25)&0x7) == 0x4 && ((raw>>20)&1) == 1 && ((raw>>15)&1) == 1 {
-		if cond == 0xe {
-			return FlowInfo{Kind: FlowRet}
-		}
-		return FlowInfo{Kind: FlowNormal}
+		return exit(FlowRet)
 	}
-	// Unconditional MOV pc, rm: cond=0xe, bits[27:12]=0x01a0f, bit[4]=0
-	if cond == 0xe && (raw&0x0ffffff0) == 0x01a0f000 {
-		if (raw & 0xf) == sdk.ARM32LinkReg {
-			return FlowInfo{Kind: FlowRet}
+	// Data processing with Rd = pc (`mov pc, lr`, `add pc, ...`). Test opcodes
+	// never write Rd (S=1) or are the misc space (S=0, BX handled above);
+	// bit7&bit4 with I=0 is the multiply / extra load-store space.
+	if ((raw>>26)&0x3) == 0 && rd == sdk.ARM32PCReg && !((raw>>25)&1 == 0 && raw&0x90 == 0x90) {
+		if op := (raw >> 21) & 0xf; op < 8 || op > 11 {
+			if (raw & 0x0ffffff0) == (0x01a0f000 | sdk.ARM32LinkReg) {
+				return exit(FlowRet)
+			}
+			return exit(FlowIndirect)
 		}
-		return FlowInfo{Kind: FlowIndirect}
 	}
-	// Unconditional LDR pc, [...] (includes single-reg `pop {pc}` = `ldr pc, [sp], #4` = 0xe49df004)
-	if cond == 0xe && ((raw>>26)&0x3) == 0x1 && ((raw>>20)&1) == 1 && ((raw>>12)&0xf) == sdk.ARM32PCReg {
-		if raw == 0xe49df004 {
-			return FlowInfo{Kind: FlowRet}
+	// LDR pc, [...] (includes single-reg `pop {pc}` = `ldr pc, [sp], #4` = 0xe49df004)
+	if ((raw>>26)&0x3) == 0x1 && ((raw>>20)&1) == 1 && rd == sdk.ARM32PCReg && !((raw>>25)&1 == 1 && (raw>>4)&1 == 1) {
+		if (raw & 0x0fffffff) == 0x049df004 {
+			return exit(FlowRet)
 		}
-		return FlowInfo{Kind: FlowIndirect}
+		return exit(FlowIndirect)
 	}
 	// BKPT is only architecturally defined with cond == 0xe.
 	if cond == 0xe && (raw&0x0ff000f0) == 0x01200070 {
@@ -370,15 +565,22 @@ func arm32FlowInfo(raw uint32, addr uint64) FlowInfo {
 	return FlowInfo{Kind: FlowNormal}
 }
 
-func arm32BranchTarget(addr uint64, raw uint32) uint64 {
+// ARM32Branch decodes an A32 immediate branch at pc: B<cc>/BL<cc>
+// (cond != 0xf, bits 27..25 = 101, L = bit 24) or BLX imm (cond = 0xf).
+// The target is PC + 8 + sext(imm24) * 4, plus H * 2 for BLX imm, wrapped to
+// 32 bits. link reports BL / BLX imm; ok is false for any other instruction.
+// Dart's ARM assembler never emits Thumb, so a BLX imm target is reported as
+// decoded and not given special meaning.
+func ARM32Branch(raw uint32, pc uint64) (target uint64, link, ok bool) {
+	if (raw>>25)&0x7 != 0x5 {
+		return 0, false, false
+	}
 	imm24 := int32(raw&0x00ffffff) << 8 >> 8 // sign-extend 24-bit
-	return uint64(uint32(int32(addr) + 8 + imm24*4))
-}
-
-func arm32BLXImmTarget(addr uint64, raw uint32) uint64 {
-	imm24 := int32(raw&0x00ffffff) << 8 >> 8
-	h := int32((raw >> 24) & 1)
-	return uint64(uint32(int32(addr) + 8 + imm24*4 + h*2))
+	t := int32(pc) + 8 + imm24*4
+	if raw>>28 == 0xf {
+		return uint64(uint32(t + int32((raw>>24)&1)*2)), true, true
+	}
+	return uint64(uint32(t)), (raw>>24)&1 != 0, true
 }
 
 func decodeARM32Inst(raw uint32, addr uint64, lookup SymbolLookup) Inst {
@@ -399,9 +601,7 @@ func decodeARM32Inst(raw uint32, addr uint64, lookup SymbolLookup) Inst {
 
 	// Unconditional (0xF) encodings
 	if cond == 0xf {
-		// BLX imm
-		if ((raw >> 25) & 0x7) == 0x5 {
-			target := arm32BLXImmTarget(addr, raw)
+		if target, _, ok := ARM32Branch(raw, addr); ok { // BLX imm
 			ops := fmt.Sprintf("0x%x", target)
 			if lookup != nil {
 				if sym, ok := lookup(target); ok && sym != "" {
@@ -449,13 +649,11 @@ func decodeARM32Inst(raw uint32, addr uint64, lookup SymbolLookup) Inst {
 	}
 
 	// B / BL: cond 101 L imm24
-	if ((raw >> 25) & 0x7) == 0x5 {
-		isLink := ((raw >> 24) & 1) != 0
+	if target, isLink, ok := ARM32Branch(raw, addr); ok {
 		mnem := "b" + cs
 		if isLink {
 			mnem = "bl" + cs
 		}
-		target := arm32BranchTarget(addr, raw)
 		ops := fmt.Sprintf("0x%x", target)
 		if lookup != nil {
 			if sym, ok := lookup(target); ok && sym != "" {

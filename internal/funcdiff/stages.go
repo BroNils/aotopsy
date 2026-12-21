@@ -34,25 +34,42 @@ type StagedMatch struct {
 	OldSize     int64   `json:"old_size"`
 	NewSize     int64   `json:"new_size"`
 	UnifiedDiff string  `json:"unified_diff,omitempty"`
+
+	oldVA uint64 // OldVA as a number, for ordering
 }
 
 // StagedReport extends the descriptor-level Report with 6-stage obfuscation-
 // resilient pairing and optional decompiled Dart unified diffs.
 type StagedReport struct {
-	Base              *Report        `json:"base"`
+	Base *Report `json:"base"`
+	// ObfuscatedOld/ObfuscatedNew say whether the precompiler renamed that
+	// build's identifiers (obfuscatedBuild). When either is set, Stage 1 pairs
+	// only descriptors made entirely of names the obfuscator cannot emit.
+	ObfuscatedOld     bool           `json:"obfuscated_old"`
+	ObfuscatedNew     bool           `json:"obfuscated_new"`
 	StagesUsed        []string       `json:"stages_used"`
 	ByStage           map[string]int `json:"by_stage"`
 	TotalMatched      int            `json:"total_matched"`
 	ModifiedWithDiff  int            `json:"modified_with_diff"`
 	UnmatchedOldCount int            `json:"unmatched_old_count"`
 	UnmatchedNewCount int            `json:"unmatched_new_count"`
-	Matches           []StagedMatch  `json:"matches"`
+	// AmbiguousOldCount/AmbiguousNewCount count unmatched functions that shared
+	// a stage key with another candidate, so no unique pairing existed.
+	AmbiguousOldCount int `json:"ambiguous_old_count"`
+	AmbiguousNewCount int `json:"ambiguous_new_count"`
+	// MatchesTotal counts the pairs left after --filter; Truncated says --top
+	// then cut Matches below it. TotalMatched and ByStage ignore both.
+	MatchesTotal int           `json:"matches_total"`
+	Truncated    bool          `json:"truncated"`
+	Matches      []StagedMatch `json:"matches"`
 }
 
 type stagedFunc struct {
 	VA    uint64
-	Name  string // portable address-independent name ("" if unnamed/obfuscated)
-	Label string // display name (falls back to sub_<hex>)
+	Label string // portable display name (falls back to sub_<hex>)
+	// Desc is the source identity of the one Function this code implements;
+	// nil when the code carries none or several (shared code).
+	Desc  *FuncDescriptor
 	Range cluster.CodeRange
 	Feat  FunctionFeatures
 }
@@ -64,8 +81,7 @@ func collectStagedFuncs(ctx *analysis.AnalysisContext, norm *SemanticNormalizer)
 
 	for _, it := range items {
 		r, fs := it.Range, it.Slice
-		pname := portableFuncName(ctx, r, fs.VA)
-		label := pname
+		label := portableFuncName(ctx, r, fs.VA)
 		if label == "" {
 			label = fmt.Sprintf("sub_%x", fs.VA)
 		}
@@ -73,7 +89,6 @@ func collectStagedFuncs(ctx *analysis.AnalysisContext, norm *SemanticNormalizer)
 		idx := len(out)
 		out = append(out, stagedFunc{
 			VA:    fs.VA,
-			Name:  pname,
 			Label: label,
 			Range: r,
 			Feat:  feat,
@@ -88,33 +103,139 @@ func collectStagedFuncs(ctx *analysis.AnalysisContext, norm *SemanticNormalizer)
 	return out, vaToIdx
 }
 
-func buildBaseReportFromContexts(oldPath string, oldCtx *analysis.AnalysisContext, oldNorm *SemanticNormalizer,
-	newPath string, newCtx *analysis.AnalysisContext, newNorm *SemanticNormalizer, topN int) *Report {
-	oldBuilt := BuildWithNormalizer(oldCtx.Result, oldCtx.Pool, oldCtx.Info.Version, oldCtx.InstrTable, oldCtx.Ranges, oldCtx.Code, oldCtx.CodeOff, oldNorm)
-	newBuilt := BuildWithNormalizer(newCtx.Result, newCtx.Pool, newCtx.Info.Version, newCtx.InstrTable, newCtx.Ranges, newCtx.Code, newCtx.CodeOff, newNorm)
-	oldMachine := oldCtx.Bin.MachineName()
-	newMachine := newCtx.Bin.MachineName()
-	bytesComparable := oldMachine == newMachine
-	rep := diffDescriptors(oldBuilt.Functions, newBuilt.Functions, topN, bytesComparable)
-	rep.OldPath = oldPath
-	rep.NewPath = newPath
-	rep.OldVersion = oldCtx.DartVersion
-	rep.NewVersion = newCtx.DartVersion
-	rep.SameDartVersion = oldCtx.DartVersion != "" && oldCtx.DartVersion == newCtx.DartVersion
-	rep.OldMachine = oldMachine
-	rep.NewMachine = newMachine
-	rep.OldIdentity = oldBuilt.Stats
-	rep.NewIdentity = newBuilt.Stats
-	rep.InstructionBytesComparable = bytesComparable
-	if !bytesComparable {
-		rep.InstructionBytesIncomparableReason = fmt.Sprintf("instruction bytes use different machines (%s vs %s)", oldMachine, newMachine)
+// knownNormHashes indexes the NormHashes collectStagedFuncs already computed,
+// so the base report does not hash every function a second time.
+func knownNormHashes(funcs []stagedFunc) map[normHashKey]string {
+	out := make(map[normHashKey]string, len(funcs))
+	for _, f := range funcs {
+		if f.Feat.CodeSize > 0 {
+			out[normHashKey{f.VA, int(f.Feat.CodeSize)}] = f.Feat.NormHash
+		}
 	}
-	return rep
+	return out
+}
+
+// attachDescriptors gives each staged function the descriptor of the single
+// Function its code implements, when that descriptor is unique in the build.
+func attachDescriptors(funcs []stagedFunc, vaToIdx map[uint64]int, built FuncSet) {
+	descsAt := make(map[uint64][]FuncDescriptor)
+	for d, infos := range built {
+		if len(infos) == 1 && infos[0].va != 0 {
+			descsAt[infos[0].va] = append(descsAt[infos[0].va], d)
+		}
+	}
+	for va, descs := range descsAt {
+		if idx, ok := vaToIdx[va]; ok && len(descs) == 1 && funcs[idx].VA == va {
+			d := descs[0]
+			funcs[idx].Desc = &d
+		}
+	}
+}
+
+func buildBaseReportFromContexts(oldCtx *analysis.AnalysisContext, oldNorm *SemanticNormalizer, oldFuncs []stagedFunc,
+	newCtx *analysis.AnalysisContext, newNorm *SemanticNormalizer, newFuncs []stagedFunc, topN int) (rep *Report, oldBuilt, newBuilt BuildResult) {
+	oldBuilt = buildFuncSet(oldCtx.Result, oldCtx.Pool, oldCtx.Info.Version, oldCtx.InstrTable, oldCtx.Ranges, oldCtx.Code, oldCtx.CodeOff, oldNorm, knownNormHashes(oldFuncs))
+	newBuilt = buildFuncSet(newCtx.Result, newCtx.Pool, newCtx.Info.Version, newCtx.InstrTable, newCtx.Ranges, newCtx.Code, newCtx.CodeOff, newNorm, knownNormHashes(newFuncs))
+	rep = diffLoadedSets(loadedSetOf(oldCtx, oldBuilt), loadedSetOf(newCtx, newBuilt), topN)
+	return rep, oldBuilt, newBuilt
+}
+
+func loadedSetOf(ctx *analysis.AnalysisContext, built BuildResult) *LoadedSet {
+	return &LoadedSet{
+		Descriptors: built.Functions,
+		Identity:    built.Stats,
+		DartVersion: ctx.DartVersion,
+		Machine:     ctx.Bin.MachineName(),
+		Obfuscated:  obfuscatedBuild(ctx),
+	}
+}
+
+// obfuscatedBuild reports whether the precompiler renamed ctx's identifiers.
+// Precompiler::Obfuscate replaces the URL of every library whose scheme is not
+// dart: with an atomic rename, which is letters only (precompiler.cc
+// @2.10.0:2440-2448, @3.9.2:3387-3399, @3.14.0:3375-3383). Every library URL of
+// an unobfuscated build has a scheme ("package:", "file:", "dart:"), so a URL
+// without ':' exists only in an obfuscated build. No other marker survives:
+// the obfuscation map is dropped before the snapshot is written (@3.9.2:3407).
+func obfuscatedBuild(ctx *analysis.AnalysisContext) bool {
+	if ctx.Result == nil || ctx.Pool == nil || ctx.Info == nil || ctx.Info.Version == nil || ctx.Info.Version.CIDs == nil {
+		return false
+	}
+	libCID := ctx.Info.Version.CIDs.Library
+	if libCID == 0 {
+		return false
+	}
+	for i := range ctx.Result.Named {
+		if ctx.Result.Named[i].CID != libCID {
+			continue
+		}
+		if url := ctx.Pool.ResolveObjectName(ctx.Result.Named[i].RefID); url != "" && !strings.Contains(url, ":") {
+			return true
+		}
+	}
+	return false
+}
+
+// obfuscatorCouldEmit reports whether identifier s has the shape of an
+// obfuscator rename. NewAtomicRename emits an optional '_' followed by the
+// letters NextName cycles through (a..z, A..Z, with carry); BuildRename only
+// adds get:/set: prefixes and the private @key suffix, which portable names
+// have already dropped (precompiler.cc @3.9.2:3905-4001, same scheme
+// @2.10.0 and @3.14.0).
+func obfuscatorCouldEmit(s string) bool {
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "get:"), "set:")
+	s = strings.TrimPrefix(s, "_")
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+// survivesObfuscation reports whether d names the same declaration in any
+// build, obfuscated or not. In an obfuscated build an identifier the
+// obfuscator could have emitted is ambiguous: names are handed out in
+// encounter order, so adding one declaration shifts every later name, and a
+// kept original name can look the same as a rename. An identifier it cannot
+// emit was never renamed (PreventRenaming, record field names), and a library
+// URL with a scheme was not renamed either.
+func survivesObfuscation(d FuncDescriptor) bool {
+	if !strings.Contains(d.LibraryURI, ":") {
+		return false
+	}
+	for _, part := range []string{d.Owner, d.Name, d.Enclosing} {
+		for _, ident := range strings.FieldsFunc(part, func(r rune) bool { return r == '.' || r == ' ' }) {
+			if obfuscatorCouldEmit(ident) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// stage1Key is the exact_descriptor key: the full source identity (library
+// URI, owner, name, kind, enclosing closure), and only one that cannot have
+// been produced by the obfuscator when either build is obfuscated.
+func stage1Key(f stagedFunc, obfuscated bool) string {
+	if f.Desc == nil || f.Desc.LibraryURI == "" {
+		return ""
+	}
+	if obfuscated && !survivesObfuscation(*f.Desc) {
+		return ""
+	}
+	d := f.Desc
+	return d.LibraryURI + "\x00" + d.Owner + "\x00" + d.Name + "\x00" + d.Kind + "\x00" + d.Enclosing
 }
 
 // DiffStaged runs 6-stage obfuscation-resilient function matching between
 // oldPath and newPath using a single load per binary:
-//   - Stage 1: exact_descriptor (portable canonical Dart function identity)
+//   - Stage 1: exact_descriptor (unique library URI + owner + name + kind +
+//     enclosing; in obfuscated builds only identities the obfuscator cannot
+//     have produced, see stage1Key)
 //   - Stage 2: exact_bytes (unique raw machine-code SHA-256, same ISA)
 //   - Stage 3: semantic_norm (unique relocation/pool/THR-normalized SHA-256, same ISA)
 //   - Stage 4: string_anchors (unique non-trivial pool string multiset)
@@ -125,35 +246,52 @@ func buildBaseReportFromContexts(oldPath string, oldCtx *analysis.AnalysisContex
 // and bounded by opts.BodyLimit) include unified decompiled Dart diffs. Returns
 // analysis.ErrARM32DecompileUnsupported if IncludeBody is requested on ARM32.
 func DiffStaged(oldPath, newPath string, opts StagedDiffOptions) (*StagedReport, error) {
-	oldCtx, err := analysis.LoadContext(oldPath)
+	// Same strict parse as plain diff (loadStrict), so the base report equals
+	// what `diff` reports for the same inputs.
+	oldSC, oldCtx, err := loadStrict(oldPath)
 	if err != nil {
-		return nil, fmt.Errorf("funcdiff staged: %s: %w", oldPath, err)
+		return nil, err
 	}
-	defer func() { _ = oldCtx.Close() }()
+	defer func() { _ = oldSC.Close() }()
 
-	newCtx, err := analysis.LoadContext(newPath)
+	newSC, newCtx, err := loadStrict(newPath)
 	if err != nil {
-		return nil, fmt.Errorf("funcdiff staged: %s: %w", newPath, err)
+		return nil, err
 	}
-	defer func() { _ = newCtx.Close() }()
+	defer func() { _ = newSC.Close() }()
 
+	rep, err := DiffStagedContexts(oldCtx, newCtx, opts)
+	if err != nil {
+		return nil, err
+	}
+	rep.Base.OldPath = oldPath
+	rep.Base.NewPath = newPath
+	return rep, nil
+}
+
+// DiffStagedContexts is DiffStaged on two already-loaded builds. The base
+// report's paths are left empty.
+func DiffStagedContexts(oldCtx, newCtx *analysis.AnalysisContext, opts StagedDiffOptions) (*StagedReport, error) {
 	if opts.IncludeBody && (oldCtx.Arch == binfmt.ArchARM32 || newCtx.Arch == binfmt.ArchARM32) {
 		return nil, fmt.Errorf("diff --body: %w", analysis.ErrARM32DecompileUnsupported)
 	}
 
-	oldNorm := buildSemanticNormalizerFromCtx(oldCtx)
-	newNorm := buildSemanticNormalizerFromCtx(newCtx)
-	baseRep := buildBaseReportFromContexts(oldPath, oldCtx, oldNorm, newPath, newCtx, newNorm, opts.TopN)
-
+	oldNorm := buildSemanticNormalizer(oldCtx)
+	newNorm := buildSemanticNormalizer(newCtx)
 	oldFuncs, oldVAToIdx := collectStagedFuncs(oldCtx, oldNorm)
 	newFuncs, newVAToIdx := collectStagedFuncs(newCtx, newNorm)
+	baseRep, oldBuilt, newBuilt := buildBaseReportFromContexts(oldCtx, oldNorm, oldFuncs, newCtx, newNorm, newFuncs, opts.TopN)
+	attachDescriptors(oldFuncs, oldVAToIdx, oldBuilt.Functions)
+	attachDescriptors(newFuncs, newVAToIdx, newBuilt.Functions)
 	sameArch := oldCtx.Arch == newCtx.Arch
 
 	matchedOld := make(map[int]int) // oldIdx -> newIdx
 	matchedNew := make(map[int]int) // newIdx -> oldIdx
 
 	rep := &StagedReport{
-		Base: baseRep,
+		Base:          baseRep,
+		ObfuscatedOld: baseRep.ObfuscatedOld,
+		ObfuscatedNew: baseRep.ObfuscatedNew,
 		StagesUsed: []string{
 			"exact_descriptor",
 			"exact_bytes",
@@ -190,9 +328,12 @@ func DiffStaged(oldPath, newPath string, opts StagedDiffOptions) (*StagedReport,
 			Status:     classifyStatus(oi, ni),
 			OldSize:    oldFuncs[oi].Feat.CodeSize,
 			NewSize:    newFuncs[ni].Feat.CodeSize,
+			oldVA:      oldFuncs[oi].VA,
 		})
 	}
 
+	ambiguousOld := make(map[int]bool)
+	ambiguousNew := make(map[int]bool)
 	matchStage := func(stage string, conf float64, oldKey func(int) string, newKey func(int) string) {
 		oMap := make(map[string][]int)
 		for oi := range oldFuncs {
@@ -220,16 +361,26 @@ func DiffStaged(oldPath, newPath string, opts StagedDiffOptions) (*StagedReport,
 		for _, k := range keys {
 			os := oMap[k]
 			ns := nMap[k]
-			if len(os) == 1 && len(ns) == 1 {
+			switch {
+			case len(os) == 1 && len(ns) == 1:
 				addPair(os[0], ns[0], stage, conf)
+			case len(ns) > 0:
+				for _, oi := range os {
+					ambiguousOld[oi] = true
+				}
+				for _, ni := range ns {
+					ambiguousNew[ni] = true
+				}
 			}
 		}
 	}
 
-	// Stage 1: exact portable canonical symbol name (without build-local PC suffix).
+	// Stage 1: exact source identity, never a name the obfuscator could have
+	// produced when either build is obfuscated (stage1Key).
+	obfuscated := rep.ObfuscatedOld || rep.ObfuscatedNew
 	matchStage("exact_descriptor", 1.0,
-		func(i int) string { return oldFuncs[i].Name },
-		func(i int) string { return newFuncs[i].Name },
+		func(i int) string { return stage1Key(oldFuncs[i], obfuscated) },
+		func(i int) string { return stage1Key(newFuncs[i], obfuscated) },
 	)
 
 	// Stage 2: exact raw instruction bytes (same ISA).
@@ -326,6 +477,16 @@ func DiffStaged(oldPath, newPath string, opts StagedDiffOptions) (*StagedReport,
 	rep.TotalMatched = len(rep.Matches)
 	rep.UnmatchedOldCount = len(oldFuncs) - len(matchedOld)
 	rep.UnmatchedNewCount = len(newFuncs) - len(matchedNew)
+	for oi := range ambiguousOld {
+		if _, ok := matchedOld[oi]; !ok {
+			rep.AmbiguousOldCount++
+		}
+	}
+	for ni := range ambiguousNew {
+		if _, ok := matchedNew[ni]; !ok {
+			rep.AmbiguousNewCount++
+		}
+	}
 
 	filterLower := strings.ToLower(strings.TrimSpace(opts.Filter))
 	if filterLower != "" {
@@ -355,13 +516,15 @@ func DiffStaged(oldPath, newPath string, opts StagedDiffOptions) (*StagedReport,
 		if a.OldName != b.OldName {
 			return a.OldName < b.OldName
 		}
-		return a.OldVA < b.OldVA
+		return a.oldVA < b.oldVA
 	})
+	rep.MatchesTotal = len(rep.Matches)
 
 	// Apply TopN truncation BEFORE `--body` so we never waste decompilations on
 	// entries that would be truncated and ModifiedWithDiff always matches Matches.
 	if opts.TopN > 0 && len(rep.Matches) > opts.TopN {
 		rep.Matches = rep.Matches[:opts.TopN]
+		rep.Truncated = true
 	}
 
 	if opts.IncludeBody {
@@ -485,21 +648,72 @@ func UnifiedDiff(oldLabel, newLabel, oldText, newText string) string {
 			ops = append(ops, diffOp{' ', a[i]})
 			i++
 			j++
-		} else if j < n && (i == m || dp[i][j+1] >= dp[i+1][j]) {
-			ops = append(ops, diffOp{'+', b[j]})
-			j++
-		} else {
+		} else if i < m && (j == n || dp[i+1][j] >= dp[i][j+1]) {
+			// Deletions before insertions, as diff(1) prints a replaced line.
 			ops = append(ops, diffOp{'-', a[i]})
 			i++
+		} else {
+			ops = append(ops, diffOp{'+', b[j]})
+			j++
 		}
 	}
 
+	// Group changes into hunks with diffContext unchanged lines around them;
+	// changes separated by at most 2*diffContext unchanged lines share a hunk.
+	const diffContext = 3
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "--- %s\n+++ %s\n@@ -%d,%d +%d,%d @@\n", oldLabel, newLabel, oldStart, m, newStart, n)
-	for _, op := range ops {
-		sb.WriteByte(op.kind)
-		sb.WriteString(op.line)
-		sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "--- %s\n+++ %s\n", oldLabel, newLabel)
+	oldLine, newLine := 0, 0 // lines consumed before ops[pos]
+	pos := 0
+	for idx := 0; idx < len(ops); idx++ {
+		if ops[idx].kind == ' ' {
+			continue
+		}
+		start := max(pos, idx-diffContext)
+		end := idx + 1
+		for {
+			next := end
+			for next < len(ops) && ops[next].kind == ' ' {
+				next++
+			}
+			if next == len(ops) || next-end > 2*diffContext {
+				break
+			}
+			end = next + 1
+		}
+		stop := min(len(ops), end+diffContext)
+		for ; pos < start; pos++ {
+			oldLine++
+			newLine++
+		}
+		oldCount, newCount := 0, 0
+		for _, op := range ops[start:stop] {
+			if op.kind != '+' {
+				oldCount++
+			}
+			if op.kind != '-' {
+				newCount++
+			}
+		}
+		fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", hunkStart(oldLine, oldCount), oldCount, hunkStart(newLine, newCount), newCount)
+		for _, op := range ops[start:stop] {
+			sb.WriteByte(op.kind)
+			sb.WriteString(op.line)
+			sb.WriteByte('\n')
+		}
+		oldLine += oldCount
+		newLine += newCount
+		pos = stop
+		idx = stop - 1
 	}
 	return sb.String()
+}
+
+// hunkStart is the unified-diff start line of a hunk that follows `before`
+// lines: the first line it covers, or the line it follows when it covers none.
+func hunkStart(before, count int) int {
+	if count == 0 {
+		return before
+	}
+	return before + 1
 }

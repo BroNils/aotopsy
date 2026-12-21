@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"aotopsy/internal/analysis"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/naming"
 	"aotopsy/internal/snapshot"
@@ -822,10 +823,15 @@ func TestBuildSemanticNormalizerMapsMonomorphicAndUncheckedEntrypoints(t *testin
 	// PayloadInfo = (unchecked_offset << 1) | has_monomorphic_entrypoint.
 	// On Dart 3.9.2 ARM64, PolymorphicEntryOffsetAOT is 24 (0x18), so checked
 	// entry = va + 0x18 and unchecked entry = va + 0x18 + 0x10 = va + 0x28.
+	// The plain-diff path (Load) and the staged/signature paths build their
+	// normalizer the same way: snapshot -> AnalysisContext -> normalizer.
 	sc := &analysis.SnapshotContext{
+		Bin:     unusedBinary{},
+		Arch:    binfmt.ArchARM64,
 		IsARM64: true,
 		CodeVA:  0x1000,
 		CodeOff: 0,
+		Code:    make([]byte, 0x40),
 		Info:    &snapshot.Info{Version: prof},
 		Result: &cluster.Result{
 			Codes: []cluster.CodeEntry{{RefID: 50, PayloadInfo: (0x10 << 1) | 1}},
@@ -837,7 +843,11 @@ func TestBuildSemanticNormalizerMapsMonomorphicAndUncheckedEntrypoints(t *testin
 			},
 		},
 	}
-	norm := buildSemanticNormalizer(sc)
+	ctx, err := analysis.AnalysisContextFromSnapshot(sc)
+	if err != nil {
+		t.Fatalf("AnalysisContextFromSnapshot: %v", err)
+	}
+	norm := buildSemanticNormalizer(ctx)
 	if norm == nil {
 		t.Fatal("buildSemanticNormalizer returned nil")
 	}
@@ -847,3 +857,7 @@ func TestBuildSemanticNormalizerMapsMonomorphicAndUncheckedEntrypoints(t *testin
 		}
 	}
 }
+
+// unusedBinary satisfies binfmt.Binary for fixtures whose code under test
+// never touches the binary; any call panics on the nil embedded interface.
+type unusedBinary struct{ binfmt.Binary }

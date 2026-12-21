@@ -2,6 +2,7 @@ package decompiler
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -19,17 +20,43 @@ type ASTVerification struct {
 	Throws               int
 	SwitchCases          int
 	TryBlocks            int
-	DanglingGotos        []string
-	UnreferencedLabels   []string
+	// UnreachableAfterReturn counts statements that follow an unconditional
+	// return/throw/rethrow at the same block level (e.g. `return;return;`).
+	UnreachableAfterReturn int
+	DanglingGotos          []string
+	// UnreferencedLabels lists labels no goto references, except labels the
+	// emitter declared as orphan-block entries (`// orphan block N @ ...`),
+	// which it keeps on purpose (emit.go orphanBlocks).
+	UnreferencedLabels []string
 }
 
 // stripDartCommentsAndStrings removes `//` line comments, `/* ... */` block
 // comments, raw strings (`r"..."`, `r'...'`), triple-quoted strings, and
-// regular string literal contents (preserving `${...}` interpolation code and
-// newlines) so structural AST checks never fire on comments or string data.
-func stripDartCommentsAndStrings(src string) string {
+// regular string literal contents (preserving `${...}` interpolation code) so
+// structural AST checks never fire on comments or string data. Newlines inside
+// block comments are kept; a multi-line string collapses onto its opening line
+// so its quotes never end up on separate lines.
+//
+// It follows the Dart scanner (SDK @3.12.2
+// pkg/_fe_analyzer_shared/lib/src/scanner/abstract_scanner.dart): block
+// comments nest (tokenizeMultiLineComment :1902-1961), and a single-line
+// string ends unterminated at the first CR/LF, even right after a backslash
+// (tokenizeSingleLineString :2146-2174, tokenizeSingleLineRawString
+// :2246-2268). The second result counts unterminated strings and comments,
+// which the Dart scanner reports as errors.
+//
+// When fragment is non-nil it receives the source text of every literal run
+// of every string, split at `$ident` / `${...}` interpolations (escapes kept
+// as written, possibly empty).
+func stripDartCommentsAndStrings(src string, fragment func(string)) (string, int) {
 	var b strings.Builder
 	b.Grow(len(src))
+	unterminated := 0
+	emit := func(s string) {
+		if fragment != nil {
+			fragment(s)
+		}
+	}
 
 	var scanCode func(i int, stopAtBrace bool) int
 	scanString := func(i int, raw bool) int {
@@ -41,19 +68,31 @@ func stripDartCommentsAndStrings(src string) string {
 			i++
 		}
 		b.WriteByte(q)
+		closed := false
+		fragStart := i
+		fragEnd := -1
 		for i < len(src) {
 			if triple {
 				if i+2 < len(src) && src[i] == q && src[i+1] == q && src[i+2] == q {
+					fragEnd = i
 					i += 3
+					closed = true
 					break
 				}
 			} else if src[i] == q {
+				fragEnd = i
 				i++
+				closed = true
+				break
+			}
+			if !triple && (src[i] == '\n' || src[i] == '\r') {
+				// Leave the line break to the code scanner.
 				break
 			}
 			if !raw && src[i] == '\\' && i+1 < len(src) {
-				if src[i+1] == '\n' {
-					b.WriteByte('\n')
+				if !triple && (src[i+1] == '\n' || src[i+1] == '\r') {
+					i++
+					break
 				}
 				i += 2
 				continue
@@ -61,19 +100,35 @@ func stripDartCommentsAndStrings(src string) string {
 			if !raw && src[i] == '$' && i+1 < len(src) && src[i+1] == '{' {
 				// Preserve balanced Dart interpolation expression as code (separated by spaces),
 				// without counting its `${` / `}` as statement-block braces.
+				emit(src[fragStart:i])
 				b.WriteByte(q)
 				b.WriteByte(' ')
 				i = scanCode(i+2, true)
 				b.WriteByte(' ')
 				b.WriteByte(q)
+				fragStart = i
 				continue
 			}
-			if src[i] == '\n' {
-				b.WriteByte('\n')
+			if !raw && src[i] == '$' && i+1 < len(src) && isDartIdentStart(src[i+1]) {
+				// `$ident` interpolation (abstract_scanner.dart:2220-2225).
+				emit(src[fragStart:i])
+				i++
+				for i < len(src) && isASTIdentByte(src[i]) && src[i] != '$' {
+					i++
+				}
+				fragStart = i
+				continue
 			}
 			i++
 		}
+		if fragEnd < 0 {
+			fragEnd = min(i, len(src))
+		}
+		emit(src[fragStart:max(fragStart, fragEnd)])
 		b.WriteByte(q)
+		if !closed {
+			unterminated++
+		}
 		return i
 	}
 
@@ -89,19 +144,28 @@ func stripDartCommentsAndStrings(src string) string {
 				}
 				continue
 			}
-			// Block comment: `/* ... */` (preserve newlines)
+			// Block comment: `/* ... */`, nesting (preserve newlines)
 			if c == '/' && i+1 < len(src) && src[i+1] == '*' {
 				b.WriteByte(' ')
 				i += 2
-				for i < len(src) {
-					if src[i] == '*' && i+1 < len(src) && src[i+1] == '/' {
+				nesting := 1
+				for i < len(src) && nesting > 0 {
+					switch {
+					case src[i] == '*' && i+1 < len(src) && src[i+1] == '/':
+						nesting--
 						i += 2
-						break
+					case src[i] == '/' && i+1 < len(src) && src[i+1] == '*':
+						nesting++
+						i += 2
+					default:
+						if src[i] == '\n' {
+							b.WriteByte('\n')
+						}
+						i++
 					}
-					if src[i] == '\n' {
-						b.WriteByte('\n')
-					}
-					i++
+				}
+				if nesting > 0 {
+					unterminated++
 				}
 				b.WriteByte(' ')
 				continue
@@ -133,8 +197,89 @@ func stripDartCommentsAndStrings(src string) string {
 	}
 
 	scanCode(0, false)
-	return b.String()
+	return b.String(), unterminated
 }
+
+// StringLiteralFragments returns the literal runs of every string literal in
+// rendered Dart source (comments skipped), split at interpolations and kept in
+// source spelling (escapes as written). Empty runs are dropped.
+func StringLiteralFragments(src string) []string {
+	var out []string
+	stripDartCommentsAndStrings(src, func(s string) {
+		if s != "" {
+			out = append(out, s)
+		}
+	})
+	return out
+}
+
+// PoolStringLiteralText returns how the emitter spells an object-pool string
+// inside a Dart literal (dartPoolDisplay: the Go-quoted pool display with bare
+// `$` escaped), and false when display is not a string literal.
+func PoolStringLiteralText(display string) (string, bool) {
+	if len(display) < 2 || (display[0] != '"' && display[0] != '\'') || display[len(display)-1] != display[0] {
+		return "", false
+	}
+	d := dartPoolDisplay(display)
+	return d[1 : len(d)-1], true
+}
+
+var (
+	leadingLabelRe = regexp.MustCompile(`^block_\d+:;`)
+	// orphanMarkerRe matches the comment emit_walk.go writes above an orphan
+	// block's label.
+	orphanMarkerRe = regexp.MustCompile(`(?m)^\s*// orphan block (\d+) @ 0x[0-9a-f]+$`)
+)
+
+// deadStatementFollows reports whether the jump statement whose keyword spans
+// code[start:end] is an unconditional statement of its block (it starts a
+// statement, not the body of an unbraced if/else/loop) and is followed, at the
+// same block level, by another statement rather than the block's `}`, a
+// label, or the next switch case.
+func deadStatementFollows(code string, start, end int) bool {
+	prev := start - 1
+	for prev >= 0 && isASTSpace(code[prev]) {
+		prev--
+	}
+	if prev >= 0 && !strings.ContainsRune("{};:", rune(code[prev])) {
+		return false
+	}
+	depth := 0
+	i := end
+	for ; i < len(code); i++ {
+		switch code[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+		if code[i] == ';' && depth == 0 {
+			break
+		}
+	}
+	if i >= len(code) {
+		return false
+	}
+	rest := strings.TrimLeft(code[i+1:], " \t\r\n")
+	if rest == "" || rest[0] == '}' || leadingLabelRe.MatchString(rest) {
+		return false
+	}
+	for _, kw := range []string{"case", "default"} {
+		if strings.HasPrefix(rest, kw) && (len(rest) == len(kw) || !isASTIdentByte(rest[len(kw)])) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDartIdentStart(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASTSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\r' || b == '\n' }
 
 func isASTIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
@@ -150,7 +295,7 @@ func VerifySourceAST(src string) ASTVerification {
 		return out
 	}
 
-	stripped := stripDartCommentsAndStrings(src)
+	stripped, unterminatedLexemes := stripDartCommentsAndStrings(src, nil)
 
 	// Per-character running brace balance catches both unterminated `{` AND
 	// intra-line brace underflow such as `} {` at depth 0.
@@ -240,6 +385,12 @@ func VerifySourceAST(src string) ASTVerification {
 			nextCh = stripped[next]
 		}
 		switch tok {
+		case "return", "throw", "rethrow":
+			if deadStatementFollows(stripped, start, i) {
+				out.UnreachableAfterReturn++
+			}
+		}
+		switch tok {
 		case "if":
 			if nextCh == '(' {
 				out.Branches++
@@ -272,14 +423,18 @@ func VerifySourceAST(src string) ASTVerification {
 		}
 	}
 
-	out.UnbalancedConstructs = max(braceImbalance, unterminated)
+	out.UnbalancedConstructs = max(braceImbalance, unterminated) + unterminatedLexemes
 	for lbl := range referenced {
 		if !declared[lbl] {
 			out.DanglingGotos = append(out.DanglingGotos, lbl)
 		}
 	}
+	orphans := make(map[string]bool)
+	for _, m := range orphanMarkerRe.FindAllStringSubmatch(src, -1) {
+		orphans["block_"+m[1]] = true
+	}
 	for lbl := range declared {
-		if !referenced[lbl] {
+		if !referenced[lbl] && !orphans[lbl] {
 			out.UnreferencedLabels = append(out.UnreferencedLabels, lbl)
 		}
 	}
@@ -316,15 +471,24 @@ type CFGVerification struct {
 	CoveragePct float64
 
 	// Rendered statement-tree AST metrics from VerifySourceAST.
-	ASTUnbalancedConstructs int
-	ASTBranches             int
-	ASTLoops                int
-	ASTReturns              int
-	ASTThrows               int
-	ASTSwitchCases          int
-	ASTTryBlocks            int
-	ASTDanglingGotos        []string
-	ASTUnreferencedLabels   []string
+	ASTUnbalancedConstructs   int
+	ASTBranches               int
+	ASTLoops                  int
+	ASTReturns                int
+	ASTThrows                 int
+	ASTSwitchCases            int
+	ASTTryBlocks              int
+	ASTUnreachableAfterReturn int
+	ASTDanglingGotos          []string
+	ASTUnreferencedLabels     []string
+}
+
+// HasASTDefects reports whether the rendered source itself is malformed:
+// unbalanced constructs, gotos without a label, labels without a goto, or
+// dead statements after an unconditional return/throw.
+func (v CFGVerification) HasASTDefects() bool {
+	return v.ASTUnbalancedConstructs > 0 || len(v.ASTDanglingGotos) > 0 ||
+		len(v.ASTUnreferencedLabels) > 0 || v.ASTUnreachableAfterReturn > 0
 }
 
 // VerifyCFG compares the pseudocode artifact's control flow structure
@@ -364,6 +528,7 @@ func VerifyCFG(fir *FuncIR, artifact Artifact) CFGVerification {
 	v.ASTThrows = ast.Throws
 	v.ASTSwitchCases = ast.SwitchCases
 	v.ASTTryBlocks = ast.TryBlocks
+	v.ASTUnreachableAfterReturn = ast.UnreachableAfterReturn
 	v.ASTDanglingGotos = ast.DanglingGotos
 	v.ASTUnreferencedLabels = ast.UnreferencedLabels
 
@@ -467,7 +632,7 @@ func VerifyCFG(fir *FuncIR, artifact Artifact) CFGVerification {
 
 // Summary renders a one-line verification summary.
 func (v CFGVerification) Summary() string {
-	return fmt.Sprintf("blocks=%d coverage=%.1f%% branches=%d/%d edges=%d/%d returns=%d/%d loops=%d ast_unbal=%d dangling_gotos=%d",
+	s := fmt.Sprintf("blocks=%d coverage=%.1f%% branches=%d/%d edges=%d/%d returns=%d/%d loops=%d ast_unbal=%d dangling_gotos=%d",
 		v.TotalBlocks, v.CoveragePct,
 		v.MatchedBranches, v.TotalBranches,
 		v.MatchedEdges, v.TotalEdges,
@@ -475,6 +640,15 @@ func (v CFGVerification) Summary() string {
 		v.TotalLoops,
 		v.ASTUnbalancedConstructs,
 		len(v.ASTDanglingGotos))
+	// Appended only when set, so the `// CFG verification:` annotations that
+	// already exist in decompile output keep their exact text.
+	if n := len(v.ASTUnreferencedLabels); n > 0 {
+		s += fmt.Sprintf(" unreferenced_labels=%d", n)
+	}
+	if v.ASTUnreachableAfterReturn > 0 {
+		s += fmt.Sprintf(" dead_after_return=%d", v.ASTUnreachableAfterReturn)
+	}
+	return s
 }
 
 func abs(x int) int {
