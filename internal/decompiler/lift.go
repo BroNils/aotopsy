@@ -1431,7 +1431,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				lhs = operandExpr(fir, s, ops[1])
 				idx = 2
 			}
-			amt := operandExpr(fir, s, ops[idx])
+			amt := cpuShiftCount(fir, ins, dst, ops[idx], operandExpr(fir, s, ops[idx]))
 			res := ir.Simplify(&ir.Binary{Op: ir.BinShl, L: lhs, R: amt, ValType: intVT})
 			s.setReg(dst, res)
 			if fir != nil && fir.ThreadReg == sdk.X86ThreadRegStr && mnemonic == "shl" {
@@ -1453,7 +1453,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				lhs = operandExpr(fir, s, ops[1])
 				idx = 2
 			}
-			amount := operandExpr(fir, s, ops[idx])
+			amount := cpuShiftCount(fir, ins, dst, ops[idx], operandExpr(fir, s, ops[idx]))
 			if obj, ok := tagWordClassID(fir, mnemonic, lhs, amount, regBits(dst)); ok {
 				s.setReg(dst, ir.NewClassID(obj))
 				break
