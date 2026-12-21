@@ -16,6 +16,7 @@ func TestEveryCommittedTHRTableHasTarget(t *testing.T) {
 	files := []string{
 		filepath.Join(root, "internal", "vmtables", "thrfields.go"),
 		filepath.Join(root, "internal", "vmtables", "thrfieldsx86.go"),
+		filepath.Join(root, "internal", "vmtables", "thrfieldsarm32.go"),
 	}
 	committed, err := parseCommittedTables(files)
 	if err != nil {
@@ -48,7 +49,7 @@ func TestEverySupportedVersionHasProductTHRTargets(t *testing.T) {
 				seen[profile.Architecture] = true
 			}
 		}
-		for _, arch := range []vmtables.Architecture{vmtables.ArchitectureARM64, vmtables.ArchitectureX64} {
+		for _, arch := range []vmtables.Architecture{vmtables.ArchitectureARM64, vmtables.ArchitectureX64, vmtables.ArchitectureARM32} {
 			if !seen[arch] {
 				t.Errorf("supported Dart %s has no committed PRODUCT THR target for architecture %v", version, arch)
 			}
@@ -113,6 +114,73 @@ func TestFillCachedConstantFieldsUsesAnchorsAndDeclarationCount(t *testing.T) {
 	}
 	if err := fillCachedConstantFields(bad, tag, "x64"); err == nil {
 		t.Fatal("cached constant conflict with exported table fact was silently overwritten")
+	}
+}
+
+// D-C-05: ARM32 Thread slots are 4 bytes. The derived-field fillers used to
+// demand an 8-byte stride, so no TARGET_ARCH_ARM table could be generated.
+func TestARM32TargetsUseFourByteThreadSlots(t *testing.T) {
+	if got := mapName("3.14.0", "arm", false, true); got != "thrV3140_arm" {
+		t.Errorf("mapName(3.14.0 arm) = %q, want thrV3140_arm", got)
+	}
+	if got := vmTargetProfile(extractTarget{"3.14.0", "arm", false, true}).Architecture; got != vmtables.ArchitectureARM32 {
+		t.Errorf("vmTargetProfile(arm).Architecture = %v, want ARM32", got)
+	}
+
+	const tag = "unit-arm32-slots"
+	cachedConstantFieldCache[tag] = struct {
+		names []string
+		err   error
+	}{names: []string{"object_null", "bool_true", "empty_array", "double_nan_address"}}
+	defer delete(cachedConstantFieldCache, tag)
+	runtimeEntryCache[tag] = struct {
+		runtime, leaf []string
+		contiguous    bool
+		err           error
+	}{runtime: []string{"AllocateArray", "AllocateMint"}, leaf: []string{"DeoptimizeCopyFrame"}, contiguous: true}
+	defer delete(runtimeEntryCache, tag)
+
+	// Offsets shaped like the PRODUCT TARGET_ARCH_ARM block: object_null at
+	// 0x40, AllocateArray_entry_point four declarations later.
+	m := map[int]string{
+		0x40: "object_null",
+		0x44: "bool_true",
+		0x50: "AllocateArray_entry_point",
+	}
+	if err := fillCachedConstantFields(m, tag, "arm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fillRuntimeEntries(m, tag, "arm"); err != nil {
+		t.Fatal(err)
+	}
+	for off, want := range map[int]string{
+		0x48: "empty_array",
+		0x4c: "double_nan_address",
+		0x54: "AllocateMint_entry_point",
+		0x58: "DeoptimizeCopyFrame_entry_point",
+	} {
+		if got := m[off]; got != want {
+			t.Errorf("derived arm THR[%#x] = %q, want %q", off, got, want)
+		}
+	}
+
+	// SDK @3.14.0 runtime_offsets_extracted.h PRODUCT TARGET_ARCH_ARM:
+	// AOT_Thread_new_marking_stack_block_offset = 0x354, vm_tag = 0x35c.
+	const src = `
+  MarkingStackBlock* new_marking_stack_block_ = nullptr;
+  MarkingStackBlock* deferred_marking_stack_block_ = nullptr;
+  uword volatile vm_tag_ = 0;
+`
+	marking := map[int]string{0x354: "new_marking_stack_block", 0x35c: "vm_tag"}
+	if err := fillDeferredMarkingStackBlockFromSource(marking, "3.14.0", "arm", src); err != nil {
+		t.Fatal(err)
+	}
+	if got := marking[0x358]; got != "deferred_marking_stack_block" {
+		t.Errorf("derived arm 0x358 = %q, want deferred_marking_stack_block", got)
+	}
+	wide := map[int]string{0x354: "new_marking_stack_block", 0x364: "vm_tag"}
+	if err := fillDeferredMarkingStackBlockFromSource(wide, "3.14.0", "arm", src); err == nil {
+		t.Error("arm deferred marking derivation accepted a 64-bit anchor span")
 	}
 }
 

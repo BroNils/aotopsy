@@ -25,6 +25,10 @@ func THRFields(target TargetProfile) map[int]string {
 		return nil
 	}
 
+	if target.Architecture == ArchitectureARM32 {
+		return thrFieldsARM32(target.DartVersion)
+	}
+
 	if target.Architecture == ArchitectureX64 {
 		if !target.CompressedPointers {
 			switch target.DartVersion {

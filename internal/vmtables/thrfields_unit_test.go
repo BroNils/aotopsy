@@ -31,6 +31,48 @@ func TestDart392CachedConstantFieldsPresentOnBothArchitectures(t *testing.T) {
 	}
 }
 
+// D-C-05: ARM32 had no Thread table, so every `ldr rX, [r10, #off]; blx rX`
+// was reported as a raw THR+0x<off>. Spot offsets from the PRODUCT
+// TARGET_ARCH_ARM AOT_Thread_* block of runtime_offsets_extracted.h @3.14.0
+// (stack_limit, object_null, call_to_runtime_entry_point, AllocateArray and
+// vm_tag exported; empty_array and deferred_marking_stack_block derived from
+// thread.h).
+func TestARM32ThreadTables(t *testing.T) {
+	arm32 := func(v string) TargetProfile {
+		return TargetProfile{DartVersion: v, Architecture: ArchitectureARM32, BuildMode: snapshot.BuildProduct}
+	}
+	for _, v := range snapshot.SupportedVersions() {
+		if len(THRFields(arm32(v))) == 0 {
+			t.Errorf("%s arm32: no Thread table", v)
+		}
+		if len(ThreadStubOffsets(arm32(v))) == 0 {
+			t.Errorf("%s arm32: no Thread stub offsets", v)
+		}
+	}
+	fields := THRFields(arm32("3.14.0"))
+	for off, want := range map[int]string{
+		0x24:  "stack_limit",
+		0x40:  "object_null",
+		0x50:  "empty_array",
+		0x104: "call_to_runtime_entry_point",
+		0x174: "AllocateArray_entry_point",
+		0x358: "deferred_marking_stack_block",
+		0x35c: "vm_tag",
+	} {
+		if got := fields[off]; got != want {
+			t.Errorf("3.14.0 arm32 THR[%#x] = %q, want %q", off, got, want)
+		}
+	}
+	if got := ThreadStubOffsets(arm32("3.14.0"))[0x104]; got != "CallToRuntime" {
+		t.Errorf("3.14.0 arm32 stub at 0x104 = %q, want CallToRuntime", got)
+	}
+	compressed := arm32("3.14.0")
+	compressed.CompressedPointers = true
+	if THRFields(compressed) != nil {
+		t.Error("arm32 with compressed pointers returned a table; no such target exists")
+	}
+}
+
 func TestDeferredMarkingStackBlockIsCanonicalSDKDerivedField(t *testing.T) {
 	for _, tc := range []struct {
 		version string
