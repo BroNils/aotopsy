@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/disasm"
@@ -123,6 +124,19 @@ func TestARM32StageWiresJumpTableCases(t *testing.T) {
 		if !strings.Contains(string(dot), edge) {
 			t.Fatalf("cfg dot lacks case edge %q:\n%s", edge, dot)
 		}
+	}
+}
+
+// Handoff (EntryAliases on ARM32): a Code with a monomorphic entry is entered
+// at payload start + kPolymorphicEntryOffsetAOT, which is 16 on ARM from
+// 2.19.0 (object.h). Without the alias a call landing there names nothing.
+func TestBuildCodeEntriesARM32(t *testing.T) {
+	img := cluster.CodeImage{Code: make([]byte, 0x100), CodeVA: 0x1000}
+	ranges := []cluster.CodeRange{{RefID: 1, PCOffset: 0, Size: 0x40}}
+	result := &cluster.Result{Codes: []cluster.CodeEntry{{RefID: 1, PayloadInfo: 0x8<<1 | 1}}}
+	offsets, aliases := buildCodeEntries(ranges, img, result, "3.14.0", binfmt.ArchARM32)
+	if offsets[0x1000] != 16 || aliases[0x1010] != 0x1000 || aliases[0x1018] != 0x1000 {
+		t.Fatalf("offsets=%v aliases=%v; want entry 16, aliases 0x1010 and 0x1018 -> 0x1000", offsets, aliases)
 	}
 }
 

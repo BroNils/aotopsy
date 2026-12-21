@@ -1,5 +1,7 @@
 package sdk
 
+import "aotopsy/internal/snapshot"
+
 // ARM32 (TARGET_ARCH_ARM) VM ABI constants verified directly against Dart SDK
 // runtime/vm/constants_arm.h, runtime/vm/dispatch_table.h, and
 // runtime/vm/compiler/runtime_offsets_extracted.h.
@@ -59,6 +61,24 @@ const (
 	// AOT_Instance_InstanceSize: the one-word object header.
 	ARM32InstanceSize = 4
 )
+
+// ARM32PolymorphicEntryOffsetAOT returns Instructions::kPolymorphicEntryOffsetAOT
+// for TARGET_ARCH_ARM: 12 up to 2.18.0 and 16 from 2.19.0, when the receiver
+// class id load of the monomorphic checked entry grew from one `ldrh` to
+// `ldr` + `ubfx` (object.h; TestARM32PolymorphicEntryOffsetMatchesSDK).
+// kMonomorphicEntryOffsetAOT is 0 on ARM, so a Code's payload start is its
+// monomorphic entry.
+func ARM32PolymorphicEntryOffsetAOT(dartVersion string) int {
+	if snapshot.VersionAtLeast(dartVersion, "2.19.0") {
+		return 16
+	}
+	return 12
+}
+
+// ARM32CodeEntryOffsets is CodeEntryOffsets for TARGET_ARCH_ARM.
+func ARM32CodeEntryOffsets(dartVersion string, payloadInfo int64) (entry, unchecked int64) {
+	return codeEntryOffsets(int64(ARM32PolymorphicEntryOffsetAOT(dartVersion)), payloadInfo)
+}
 
 // ARM32PoolIndexFromOffset converts a byte offset from the tagged ARM32 PP
 // register (R5 = ObjectPoolPtr | kHeapObjectTag) into a zero-based ObjectPool

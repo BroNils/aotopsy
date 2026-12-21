@@ -192,6 +192,47 @@ func extractTargetArchARMBlock(src string) string {
 	}
 }
 
+// TestARM32PolymorphicEntryOffsetMatchesSDK re-derives
+// ARM32PolymorphicEntryOffsetAOT from the TARGET_ARCH_ARM block of
+// Instructions in runtime/vm/object.h at every supported tag.
+func TestARM32PolymorphicEntryOffsetMatchesSDK(t *testing.T) {
+	sdktest.SkipIfNoSDKTools(t)
+	for _, tag := range snapshot.SupportedVersions() {
+		t.Run(tag, func(t *testing.T) {
+			src, err := sdktest.SDKFileAtTag("runtime/vm/object.h", tag)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, ok := polymorphicEntryOffsets(src)["arm"]
+			if !ok {
+				t.Fatalf("%s: no kPolymorphicEntryOffsetAOT for TARGET_ARCH_ARM", tag)
+			}
+			if want := ARM32PolymorphicEntryOffsetAOT(tag); v != want {
+				t.Errorf("%s: SDK kPolymorphicEntryOffsetAOT = %d, table says %d", tag, v, want)
+			}
+		})
+	}
+}
+
+func TestARM32CodeEntryOffsets(t *testing.T) {
+	for _, tc := range []struct {
+		version          string
+		payloadInfo      int64
+		entry, unchecked int64
+	}{
+		{"2.18.0", 0, 0, 0},
+		{"2.18.0", 1, 12, 12},
+		{"2.19.0", 1, 16, 16},
+		{"3.14.0", 0x20<<1 | 1, 16, 16 + 0x20},
+		{"3.14.0", 0x8 << 1, 0, 0x8},
+	} {
+		e, u := ARM32CodeEntryOffsets(tc.version, tc.payloadInfo)
+		if e != tc.entry || u != tc.unchecked {
+			t.Errorf("ARM32CodeEntryOffsets(%s, %#x) = %d, %d; want %d, %d", tc.version, tc.payloadInfo, e, u, tc.entry, tc.unchecked)
+		}
+	}
+}
+
 func TestARM32PoolIndexFromOffset(t *testing.T) {
 	if idx, ok := ARM32PoolIndexFromOffset(7); !ok || idx != 0 {
 		t.Fatalf("offset 7 = (%d, %v), want (0, true)", idx, ok)

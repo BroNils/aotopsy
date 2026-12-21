@@ -33,8 +33,12 @@ func PolymorphicEntryOffsetAOT(dartVersion string, isARM64 bool) int {
 // CodeEntryOffsets returns the entry point and the unchecked entry point of a
 // Code relative to its payload start, from its serialized payload_info.
 func CodeEntryOffsets(dartVersion string, isARM64 bool, payloadInfo int64) (entry, unchecked int64) {
+	return codeEntryOffsets(int64(PolymorphicEntryOffsetAOT(dartVersion, isARM64)), payloadInfo)
+}
+
+func codeEntryOffsets(polymorphicEntryOffset, payloadInfo int64) (entry, unchecked int64) {
 	if payloadInfo&1 == 1 {
-		entry = int64(PolymorphicEntryOffsetAOT(dartVersion, isARM64))
+		entry = polymorphicEntryOffset
 	}
 	return entry, entry + payloadInfo>>1
 }

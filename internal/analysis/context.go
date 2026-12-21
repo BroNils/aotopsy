@@ -300,12 +300,7 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 	if err != nil {
 		return nil, err
 	}
-	var entryOffsets, entryAliases map[uint64]uint64
-	if sc.Arch != binfmt.ArchARM32 {
-		entryOffsets, entryAliases = buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.IsARM64)
-	} else {
-		entryOffsets, entryAliases = map[uint64]uint64{}, map[uint64]uint64{}
-	}
+	entryOffsets, entryAliases := buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.Arch)
 
 	return &AnalysisContext{
 		Bin:               sc.Bin,
@@ -358,8 +353,9 @@ func (c *AnalysisContext) SymbolLookup(va uint64) (string, bool) {
 // buildCodeEntries finds, for every Code whose entry is not its payload start,
 // the entry offset (EntryOffsets, by payload start) and the addresses calls may
 // target -- entry and unchecked entry -- mapped back to the payload start
-// (EntryAliases). From each Code's payload_info (sdk.CodeEntryOffsets).
-func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result *cluster.Result, dartVersion string, isARM64 bool) (offsets map[uint64]uint64, aliases map[uint64]uint64) {
+// (EntryAliases). From each Code's payload_info (sdk.CodeEntryOffsets,
+// sdk.ARM32CodeEntryOffsets).
+func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result *cluster.Result, dartVersion string, arch binfmt.Arch) (offsets map[uint64]uint64, aliases map[uint64]uint64) {
 	offsets, aliases = map[uint64]uint64{}, map[uint64]uint64{}
 	payloadInfo := make(map[int]int64, len(result.Codes))
 	for _, ce := range result.Codes {
@@ -374,7 +370,10 @@ func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result 
 		if !ok {
 			continue
 		}
-		entry, unchecked := sdk.CodeEntryOffsets(dartVersion, isARM64, pi)
+		entry, unchecked := sdk.CodeEntryOffsets(dartVersion, arch == binfmt.ArchARM64, pi)
+		if arch == binfmt.ArchARM32 {
+			entry, unchecked = sdk.ARM32CodeEntryOffsets(dartVersion, pi)
+		}
 		if entry > 0 && entry < int64(r.Size) {
 			offsets[start] = uint64(entry)
 			aliases[start+uint64(entry)] = start
