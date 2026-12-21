@@ -1,7 +1,26 @@
-// Package verify implements runtime self-verification gates (G3-G17) for
-// `aotopsy verify <input>`. Every gate validates concrete structural, snapshot,
-// symbol, machine-code, or decompiler invariants against the actual binary
-// rather than trusting parser heuristics.
+// Package verify implements the runtime self-verification gates G3..G17 of
+// `aotopsy verify <input>`. The IDs are stable public identifiers; there is no
+// G1/G2.
+//
+//	G3  binary_integrity                   architecture known, file and code image non-empty
+//	G4  snapshot_profile                   exact supported profile, no 32-bit compressed pointers, isolate header
+//	G5  cluster_alloc_complete             alloc finished, cluster count = header (--strict: no parser diagnostics)
+//	G6  rodata_strings_bounds              string RefIDs in range and unique, no RO-data string outside the data image
+//	G7  instructions_table_monotonic       table length/order, every CodeRange inside the instructions image
+//	G8  class_layout_alignment             field offsets past the header, word-aligned, inside InstanceSize
+//	G9  object_pool_ref_closure            pool indices dense, tagged entries name objects in range
+//	G10 code_function_ref_integrity        every CodeRange names a parsed Code, Function refs in range
+//	G11 dispatch_table_bounds              every dispatch entry names a code slot / stub inside the table
+//	G12 symbol_alias_integrity             no empty or duplicate alias per address
+//	G13 thr_offset_table                   prologue stack checks read the offset the THR table names stack_limit
+//	G14 implicit_getter_disasm_crosscheck  getter machine code loads the snapshot's field offset
+//	G15 implicit_setter_disasm_crosscheck  setter machine code stores to the snapshot's field offset
+//	G16 cfg_soundness_and_determinism      sampled decompiles: exact CFG edges, coverage, well-formed source, deterministic
+//	G17 zero_fabrication_honesty           every string literal in sampled decompiles is built from object-pool strings
+//
+// G3 and G4 mostly re-check what analysis.LoadContext already enforces; they
+// matter for contexts handed to VerifyContext directly. A gate with nothing
+// to check skips; Options.Strict turns such skips into failures.
 package verify
 
 import (
