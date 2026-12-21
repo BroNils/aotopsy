@@ -162,6 +162,32 @@ func TestVerifyGrammarPerturbations(t *testing.T) {
 				}
 			}
 
+			// 5b. Perturb G10: a CodeRange whose Code ref is not a parsed Code -> MUST FAIL.
+			for i := range ctx.Ranges {
+				if ctx.Ranges[i].RefID >= 0 {
+					origRef := ctx.Ranges[i].RefID
+					ctx.Ranges[i].RefID = int(ctx.Result.Header.NumObjects) + 999
+					if g := gateG10CodeAndFunctionRefs(ctx); g.Status != StatusFail {
+						t.Errorf("G10 failed to detect a CodeRange with no Code object: %+v", g)
+					}
+					ctx.Ranges[i].RefID = origRef
+					break
+				}
+			}
+
+			// 5c. Perturb G11: the InstructionsTable shrinks below the slots the
+			// dispatch table references -> MUST FAIL.
+			if g := gateG11DispatchTable(ctx); ctx.InstrTable == nil || g.Status != StatusPass || g.Checked == 0 {
+				t.Errorf("G11 baseline = %+v (InstructionsTable present: %v), want pass with entries checked", g, ctx.InstrTable != nil)
+			} else {
+				origLen := ctx.InstrTable.Length
+				ctx.InstrTable.Length = ctx.InstrTable.FirstEntryWithCode + 1
+				if g := gateG11DispatchTable(ctx); g.Status != StatusFail {
+					t.Errorf("G11 failed to detect dispatch ClusterIndex past the InstructionsTable: %+v", g)
+				}
+				ctx.InstrTable.Length = origLen
+			}
+
 			// 6. Perturb G12: alias duplicates canonical symbol name -> MUST FAIL.
 			for va, name := range ctx.SymbolNames {
 				if name != "" {
@@ -557,6 +583,52 @@ func TestG16FailsOnUnreferencedLabelAndDeadReturn(t *testing.T) {
 	clean := sampledArtifact{Name: "g", VA: 0x1000, Art: decompiler.Artifact{FunctionName: "g", Source: "void g() {\n  return;\n}"}}
 	if g, _ := verifyArtifacts([]sampledArtifact{clean}, newPoolStrings(nil), nil, nil); g.Status != StatusPass {
 		t.Errorf("clean artifact: G16 = %+v, want pass", g)
+	}
+}
+
+// TestG10FailsOnDanglingCodeRange is the corpus-free counterpart of the G10
+// perturbation above.
+func TestG10FailsOnDanglingCodeRange(t *testing.T) {
+	ctx := syntheticCtx()
+	ctx.Info.Version.CIDs = &snapshot.CIDTable{Function: 7}
+	ctx.Result.Header.NumObjects = 10
+	ctx.Result.Codes = []cluster.CodeEntry{{RefID: 3}}
+	ctx.Ranges = []cluster.CodeRange{{RefID: 3, Size: 4}}
+	if g := gateG10CodeAndFunctionRefs(ctx); g.Status != StatusPass {
+		t.Fatalf("G10 baseline = %+v, want pass", g)
+	}
+	ctx.Ranges[0].RefID = 4
+	if g := gateG10CodeAndFunctionRefs(ctx); g.Status != StatusFail {
+		t.Errorf("G10 with a CodeRange naming no Code = %+v, want fail", g)
+	}
+}
+
+// TestAccessorExtractorsOtherSDKForms covers the forms
+// TestARM64LargeOffsetAndPRFUMDecoding does not: PrepareLargeOffset's ADD
+// path (SDK @3.12.2 assembler_arm64.cc:1038-1044, `add TMP2, base, #upper;
+// ldur [TMP2, #lower]`) and the x86_64 load/store forms.
+func TestAccessorExtractorsOtherSDKForms(t *testing.T) {
+	addHi := uint32(0x91400000) | 1<<10 | 1<<5 | 17 // add x17, x1, #0x1, lsl #12
+	ldur := uint32(0xF8400000) | 7<<12 | 17<<5      // ldur x0, [x17, #7]  -> tagged 0x1007
+	if got := extractARM64FieldOffsets(armWords(addHi, ldur), false); len(got) != 1 || got[0] != 0x1008 {
+		t.Errorf("ARM64 ADD+LDUR large offset = %v, want [0x1008]", got)
+	}
+	for _, c := range []struct {
+		name     string
+		code     []byte
+		isSetter bool
+	}{
+		{"mov rax, [rdi+0xf]", []byte{0x48, 0x8b, 0x47, 0x0f, 0xc3}, false},
+		{"mov [rdi+0xf], rsi", []byte{0x48, 0x89, 0x77, 0x0f, 0xc3}, true},
+		{"mov qword [rdi+0xf], 0", []byte{0x48, 0xc7, 0x47, 0x0f, 0, 0, 0, 0, 0xc3}, true},
+	} {
+		if got := extractX64FieldOffsets(c.code, 0x1000, c.isSetter); len(got) != 1 || got[0] != 16 {
+			t.Errorf("x64 %s = %v, want [16]", c.name, got)
+		}
+	}
+	// A load through the pool register is not a receiver field access.
+	if got := extractX64FieldOffsets([]byte{0x49, 0x8b, 0x47, 0x0f, 0xc3}, 0x1000, false); len(got) != 0 {
+		t.Errorf("x64 mov rax, [r15+0xf] = %v, want none (PP base)", got)
 	}
 }
 
