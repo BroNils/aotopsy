@@ -184,30 +184,23 @@ func FindPoolReferences(ctx *analysis.AnalysisContext, poolIndices []int, opts O
 			scanComplete bool
 			err          error
 		)
-		switch ctx.Arch {
-		case binfmt.ArchARM64:
-			scanComplete, err = scanARM64(fs.Code, fs.VA, func(pc uint64, idx int) bool {
-				return emit(name, fs.VA, pc, idx)
-			})
-		case binfmt.ArchARM32:
+		emitHere := func(pc uint64, idx int) bool { return emit(name, fs.VA, pc, idx) }
+		// Arch names ARM32/ARM64; otherwise IsARM64 picks ARM64 over x64
+		// (contexts built without binfmt leave Arch unset).
+		switch {
+		case ctx.Arch == binfmt.ArchARM32:
 			scanComplete = true
 			disasm.ScanARM32PoolLoads(fs.Code, fs.VA, func(pc uint64, idx int) bool {
-				if !emit(name, fs.VA, pc, idx) {
+				if !emitHere(pc, idx) {
 					scanComplete = false
 					return false
 				}
 				return true
 			})
+		case ctx.Arch == binfmt.ArchARM64 || ctx.IsARM64:
+			scanComplete, err = scanARM64(fs.Code, fs.VA, emitHere)
 		default:
-			if ctx.IsARM64 {
-				scanComplete, err = scanARM64(fs.Code, fs.VA, func(pc uint64, idx int) bool {
-					return emit(name, fs.VA, pc, idx)
-				})
-			} else {
-				scanComplete, err = scanX64(fs.Code, fs.VA, func(pc uint64, idx int) bool {
-					return emit(name, fs.VA, pc, idx)
-				})
-			}
+			scanComplete, err = scanX64(fs.Code, fs.VA, emitHere)
 		}
 		if err != nil {
 			return result, fmt.Errorf("strxref: scan %s @ 0x%x: %w", name, fs.VA, err)
