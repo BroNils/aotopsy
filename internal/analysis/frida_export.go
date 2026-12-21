@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"debug/elf"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math/bits"
@@ -28,6 +29,11 @@ import (
 )
 
 var fridaHexOffsetRE = regexp.MustCompile(`^0x[0-9A-Fa-f]+$`)
+
+// ErrFridaExportARM32Unsupported: the frida-export metadata contract
+// (registers, pointer decompression, probe recipes) is defined for arm64 and
+// x86_64 only.
+var ErrFridaExportARM32Unsupported = errors.New("ARM32 (armeabi-v7a) is not supported; frida-export covers arm64 and x86_64 builds")
 
 // FridaModuleName is the default runtime module name for generated Frida
 // scripts: the file name of the binary OpenInput selected inside a container
@@ -96,6 +102,9 @@ type fridaDispatchRecord struct {
 func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) (frida.FridaMetadata, error) {
 	if ctx == nil || ctx.Info == nil || ctx.Info.Version == nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: missing analysis context/version")
+	}
+	if ctx.Arch == binfmt.ArchARM32 {
+		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: %w", ErrFridaExportARM32Unsupported)
 	}
 	provBytes, provDigest, err := readFridaGenerationArtifact(filepath.Join(dir, ProvenanceFileName), ProvenanceFileName, maxMetadataArtifactBytes, true)
 	if err != nil {

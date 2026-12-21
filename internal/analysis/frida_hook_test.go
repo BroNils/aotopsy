@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
 	"aotopsy/internal/frida"
+	"aotopsy/internal/snapshot"
 )
 
 func fridaHookContext(isARM64 bool) *AnalysisContext {
@@ -72,6 +74,22 @@ func TestEmitSingleFuncFridaHooksEntryNotTypedVA(t *testing.T) {
 	}
 	if !strings.Contains(string(b), "va: 0x1018,") || strings.Contains(string(b), "va: 0x1010,") {
 		t.Fatalf("script does not hook the entry 0x1018:\n%s", b)
+	}
+}
+
+// frida-export's runtime contract has arm64 and x64 shapes only; an ARM32
+// build used to be labelled "x64" and fail on a misleading provenance
+// mismatch.
+func TestBuildFridaMetadataRefusesARM32(t *testing.T) {
+	ctx := &AnalysisContext{
+		Info:        &snapshot.Info{Version: snapshot.ProfileForVersion("3.9.2")},
+		Arch:        binfmt.ArchARM32,
+		DartVersion: "3.9.2",
+	}
+	// The directory is empty: the refusal must come before any artifact is read.
+	_, err := BuildFridaMetadata(ctx, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "armeabi-v7a") {
+		t.Fatalf("err = %v, want an explicit ARM32 refusal", err)
 	}
 }
 
