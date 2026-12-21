@@ -272,6 +272,9 @@ func paramIsNonNullDouble(fir *FuncIR, idx int, typeName string) bool {
 }
 
 func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact {
+	// x64 suspend wiring and tail duplication below each reassign fir to a
+	// copy; state that belongs to the caller's FuncIR must not follow them.
+	callerFir := fir
 	fir = wireX64SuspendResumeEdges(fir, symbols)
 	fir.ComputePreds()         // A3: compute predecessors for if/else inlining
 	annotateDispatchCalls(fir) // mark DispatchTable calls and recover their selector
@@ -507,14 +510,15 @@ func EmitPseudocode(fir *FuncIR, symbols SymbolLookup, pool PoolLookup) Artifact
 	prevBoolStackSlots := fir.boolStackSlots
 	prevRecvSlot, prevHasRecvSlot := fir.receiverStackSlot, fir.hasReceiverStackSlot
 	prevCloSlot, prevHasCloSlot := fir.closureParamSlot, fir.hasClosureParamSlot
-	// Tail duplication below reassigns fir to its copy; the restore belongs to
-	// the caller's FuncIR, so it must not follow that reassignment.
-	callerFir := fir
 	defer func() {
 		callerFir.stackParamBase, callerFir.stackParamSlots = prevStackBase, prevStackSlots
 		callerFir.boolStackSlots = prevBoolStackSlots
 		callerFir.receiverStackSlot, callerFir.hasReceiverStackSlot = prevRecvSlot, prevHasRecvSlot
 		callerFir.closureParamSlot, callerFir.hasClosureParamSlot = prevCloSlot, prevHasCloSlot
+		// The suspend modifier a stub call proved during the walk is a fact
+		// about the function, read back by callers (export_dart's MethodDecl);
+		// fir is the copy the walk marked by the time this runs.
+		callerFir.IsAsync, callerFir.IsAsyncStar, callerFir.IsSyncStar = fir.IsAsync, fir.IsAsyncStar, fir.IsSyncStar
 	}()
 	if spBase, spSlots, spParams, recvSlot, hasRecv := resolveStackParams(fir, totalRegParams); len(spParams) > 0 {
 		fir.stackParamBase = spBase

@@ -824,7 +824,7 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	// Field TYPE by (ownerClassID, byteOffset) -> the field's declared type's
 	// class ID, for typing field-load chains (`this.a.b`). Shared helper so the
 	// cmd decompile path types chains identically.
-	c.Enrichment.FieldTypeByClassOffset = BuildFieldTypeByClassOffset(result, pl, c.Info.Version.CompressedPointers)
+	c.Enrichment.FieldTypeByClassOffset = BuildFieldTypeByClassOffset(result, pl, c.Info.Version.CompressedPointers, cidImplemented)
 	if len(coreVMFields) > 0 {
 		if c.Enrichment.FieldTypeByClassOffset == nil {
 			c.Enrichment.FieldTypeByClassOffset = make(map[int]map[int64]int, len(coreVMFields))

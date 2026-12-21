@@ -233,6 +233,45 @@ func TestEmitPseudocodeRestoresStackParamStateAfterTailDuplication(t *testing.T)
 	}
 }
 
+// The suspend modifier found from a stub call during emission is a fact about
+// the function: callers (export_dart's MethodDecl) read it from the FuncIR they
+// passed in, with or without tail duplication swapping in a copy.
+func TestEmitPseudocodeKeepsSuspendModifierAfterTailDuplication(t *testing.T) {
+	fir := newBoolTestARM64IR("asyncTail")
+	fir.DartVersion = "2.19.0"
+	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{
+		{Op: OpCall, Src: "bl 0x9000", Target: "0x9000"},
+		{Op: OpOther, Src: "cmp x1, #0"},
+		{Op: OpBranch, Src: "b.eq 0x1020", CondKind: "cmp", CondCode: "eq"},
+	}, Succs: []Succ{{BlockID: 1, Cond: "F"}, {BlockID: 2, Cond: "T"}}})
+	fir.addBlock(Block{ID: 1, StartVA: 0x1014, Instrs: []Instr{
+		{Op: OpOther, Src: "cmp x1, #1"},
+		{Op: OpBranch, Src: "b.eq 0x1040", CondKind: "cmp", CondCode: "eq"},
+	}, Succs: []Succ{{BlockID: 3, Cond: "F"}, {BlockID: 4, Cond: "T"}}})
+	fir.addBlock(Block{ID: 2, StartVA: 0x1020, Instrs: []Instr{
+		{Op: OpOther, Src: "cmp x1, #2"},
+		{Op: OpBranch, Src: "b.eq 0x1040", CondKind: "cmp", CondCode: "eq"},
+	}, Succs: []Succ{{BlockID: 5, Cond: "F"}, {BlockID: 4, Cond: "T"}}})
+	fir.addBlock(Block{ID: 3, StartVA: 0x1030, IsTerm: true, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, #0x1", DefRegs: []string{"x0"}}, {Op: OpReturn, Src: "ret"}}})
+	fir.addBlock(Block{ID: 4, StartVA: 0x1040, IsTerm: true, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, #0x2a", DefRegs: []string{"x0"}}, {Op: OpReturn, Src: "ret"}}})
+	fir.addBlock(Block{ID: 5, StartVA: 0x1050, IsTerm: true, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, #0x2", DefRegs: []string{"x0"}}, {Op: OpReturn, Src: "ret"}}})
+
+	symbols := func(va uint64) (string, bool) { return "InitAsync", va == 0x9000 }
+	art := EmitPseudocode(fir, symbols, nil)
+	if art.VerifiedIR == nil {
+		t.Fatalf("fixture no longer triggers tail duplication; the test does not exercise the swap:\n%s", art.Source)
+	}
+	if !strings.Contains(art.Source, ") async {") {
+		t.Fatalf("fixture no longer detects the async stub:\n%s", art.Source)
+	}
+	if !fir.IsAsync {
+		t.Fatalf("caller FuncIR lost the async modifier found during emission")
+	}
+}
+
 func TestFormatDispatchSelectorCallFailsClosedOnBadArityAndInvalidIdent(t *testing.T) {
 	if _, ok := formatDispatchSelectorCall(DispatchSelectorInfo{Name: "[]"}, []string{"a"}); ok {
 		t.Fatalf("expected [] with 1 arg to fail closed")

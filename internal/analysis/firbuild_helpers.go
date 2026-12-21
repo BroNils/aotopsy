@@ -12,10 +12,14 @@ import (
 // declared type, so the next `.b` resolves. Only populated where the type
 // resolves to a concrete class; elsewhere it stays unknown (honest).
 //
+// A field whose declared class is in implemented (ClassIsImplemented: VM and
+// isolate classes another class implements) stays untyped, since the value may
+// be an implementing class.
+//
 // Shared by Context.ensureDecompileMaps and the cmd funcIRBuilder so both the
 // pipeline and cmd decompile paths type field chains identically instead of one
 // silently lacking it.
-func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups, compressedPtrs bool) map[int]map[int64]int {
+func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups, compressedPtrs bool, implemented map[int]bool) map[int]map[int64]int {
 	wordSize := int64(8)
 	if compressedPtrs {
 		wordSize = 4
@@ -28,12 +32,6 @@ func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups,
 	for i := range result.Types {
 		if result.Types[i].ClassID > 0 {
 			typeClassByRef[result.Types[i].RefID] = result.Types[i].ClassID
-		}
-	}
-	implementedByCID := make(map[int32]bool)
-	for i := range result.Classes {
-		if result.Classes[i].ClassID > 0 && result.Classes[i].IsImplemented() {
-			implementedByCID[result.Classes[i].ClassID] = true
 		}
 	}
 	out := map[int]map[int64]int{}
@@ -52,7 +50,7 @@ func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups,
 			continue
 		}
 		tc, ok := typeClassByRef[f.TypeRefID]
-		if !ok || tc <= 0 || implementedByCID[tc] {
+		if !ok || tc <= 0 || implemented[int(tc)] {
 			continue
 		}
 		ownerClass, ok := classByRef[owners.EffectiveClassRef(f.OwnerRefID)]
