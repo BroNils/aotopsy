@@ -467,6 +467,59 @@ func TestG13ChecksTHRTableAgainstPrologueStackChecks(t *testing.T) {
 	}
 }
 
+// arm32THRCtx is a 3.12.2 product ARM32 context whose single function is code.
+func arm32THRCtx(t *testing.T, code []byte) (*analysis.AnalysisContext, map[int]string) {
+	t.Helper()
+	p := snapshot.ProfileForVersion("3.12.2")
+	p.BuildMode = snapshot.BuildProduct
+	p.Is32Bit = true
+	ctx := syntheticCtx()
+	ctx.Info.Version = p
+	ctx.Arch, ctx.IsARM64 = binfmt.ArchARM32, false
+	ctx.Code, ctx.CodeVA = code, 0x10000
+	ctx.Ranges = []cluster.CodeRange{{RefID: 1, Size: uint32(len(code))}}
+	target, ok := vmtables.TargetProfileFromVersion(p, false)
+	if !ok {
+		t.Fatal("no 3.12.2 ARM32 THR target profile")
+	}
+	return ctx, vmtables.THRFields(target)
+}
+
+// TestG13ChecksARM32THRTableAgainstPrologueStackChecks: on ARM32
+// CheckStackOverflowInstr is `ldr IP, [THR, #stack_limit_offset]; cmp SP, IP;
+// bls slow` (SDK @3.12.2 il_arm.cc:3402-3404,3431; THR=R10, IP=R12, SP=R13 in
+// constants_arm.h). The words below are llvm-mc encodings of exactly that.
+func TestG13ChecksARM32THRTableAgainstPrologueStackChecks(t *testing.T) {
+	const (
+		cmpSPip = 0xE15D000C // cmp sp, ip
+		bls     = 0x9A000002 // bls +8
+		bxLR    = 0xE12FFF1E
+	)
+	ldrIPTHR := func(off int) uint32 { return 0xE59AC000 | uint32(off) } // ldr ip, [r10, #off]
+
+	_, fields := arm32THRCtx(t, nil)
+	limit := offsetOf(t, fields, "stack_limit")
+	ctx, fields := arm32THRCtx(t, armWords(ldrIPTHR(limit), cmpSPip, bls, bxLR))
+	if g := checkTHRStackLimit(ctx, fields); g.Status != StatusPass || g.Checked != 1 {
+		t.Errorf("ARM32 real table: G13 = %+v, want pass with 1 check", g)
+	}
+	if g := gateG13THROffsets(ctx); g.Status != StatusPass || g.Checked != 1 {
+		t.Errorf("ARM32 gate: G13 = %+v, want pass with 1 check", g)
+	}
+	if g := checkTHRStackLimit(ctx, shifted(fields, 4)); g.Status != StatusFail {
+		t.Errorf("ARM32 table shifted by 4: G13 = %+v, want fail", g)
+	}
+	wrong, _ := arm32THRCtx(t, armWords(ldrIPTHR(limit+4), cmpSPip, bls, bxLR))
+	if g := checkTHRStackLimit(wrong, fields); g.Status != StatusFail {
+		t.Errorf("ARM32 code reading THR+0x%x: G13 = %+v, want fail", limit+4, g)
+	}
+	// The same load without the following cmp sp is not a stack check.
+	other, _ := arm32THRCtx(t, armWords(ldrIPTHR(limit+4), 0xE1500000|0xC<<16|0xD, bxLR))
+	if g := checkTHRStackLimit(other, fields); g.Status != StatusSkip {
+		t.Errorf("ldr without cmp sp: G13 = %+v, want skip", g)
+	}
+}
+
 // TestG6FailsOnUnreadableRODataStrings: G6 is named for RO-data string
 // bounds, so a string the parser could not read inside the data image must
 // fail it (it passed before: such strings became "" and were counted as

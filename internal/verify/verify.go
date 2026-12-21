@@ -685,11 +685,6 @@ func gateG12SymbolUniqueness(ctx *analysis.AnalysisContext) GateResult {
 
 func gateG13THROffsets(ctx *analysis.AnalysisContext) GateResult {
 	g := GateResult{ID: "G13", Name: "thr_offset_table", Status: StatusPass}
-	if ctx.Arch == binfmt.ArchARM32 {
-		g.Status = StatusSkip
-		g.Detail = "ARM32 THR offset table verification skipped (Tier 0-2)"
-		return g
-	}
 	if ctx.Info == nil || ctx.Info.Version == nil {
 		g.Status = StatusFail
 		g.Failed = 1
@@ -713,7 +708,8 @@ const stackCheckWindow = 16
 // checkTHRStackLimit cross-checks the THR table against the binary: every
 // CheckStackOverflowInstr (SDK @3.12.2 il_arm64.cc:3036-3039
 // `ldr TMP, [THR, #stack_limit_offset]; cmp SP, TMP; b.ls slow`, il_x64.cc:
-// 3006-3007 `cmpq RSP, [THR + stack_limit_offset]; jbe slow`) reads
+// 3006-3007 `cmpq RSP, [THR + stack_limit_offset]; jbe slow`, il_arm.cc:
+// 3402-3404 `ldr IP, [THR, #stack_limit_offset]; cmp SP, IP; bls slow`) reads
 // Thread::stack_limit_offset(), so each such offset found in a function's
 // prologue must be the one the table names stack_limit. A table shifted by a
 // slot, or one for the wrong version or pointer compression, names another
@@ -742,9 +738,12 @@ func checkTHRStackLimit(ctx *analysis.AnalysisContext, fields map[int]string) Ga
 		scanned++
 		var off int64
 		var found bool
-		if ctx.IsARM64 {
+		switch ctx.Arch {
+		case binfmt.ArchARM64:
 			off, found = arm64StackLimitOffset(code)
-		} else {
+		case binfmt.ArchARM32:
+			off, found = arm32StackLimitOffset(code)
+		case binfmt.ArchX86_64:
 			off, found = x64StackLimitOffset(code, va)
 		}
 		if !found {
@@ -785,6 +784,29 @@ func arm64StackLimitOffset(code []byte) (int64, bool) {
 		next := binary.LittleEndian.Uint32(code[4*i+4:])
 		if next&0xFFE0FC1F == 0xEB00001F && int(next>>5)&0x1F == sdk.ARM64SPReg && int(next>>16)&0x1F == m.Reg {
 			return int64(m.ByteOffset), true
+		}
+	}
+	return 0, false
+}
+
+// arm32StackLimitOffset finds `ldr Rt, [r10, #off]` immediately followed by
+// `cmp sp, Rt` among the leading instructions and returns off (SDK @3.12.2
+// il_arm.cc:3402-3404 emits it with Rt = IP; both are unconditional, and
+// stack_limit_offset is a positive imm12 offset).
+func arm32StackLimitOffset(code []byte) (int64, bool) {
+	const (
+		ldrImmThread = 0xE5900000 | sdk.ARM32ThreadReg<<16 // ldr Rt, [r10, #+imm12], AL, no writeback
+		cmpSP        = 0xE1500000 | sdk.ARM32StackPtrReg<<16
+	)
+	n := min(len(code)/4, stackCheckWindow)
+	for i := 0; i+1 < n; i++ {
+		w := binary.LittleEndian.Uint32(code[4*i:])
+		if w&0xFFFF0000 != ldrImmThread {
+			continue
+		}
+		rt := w >> 12 & 0xF
+		if binary.LittleEndian.Uint32(code[4*i+4:]) == cmpSP|rt {
+			return int64(w & 0xFFF), true
 		}
 	}
 	return 0, false
