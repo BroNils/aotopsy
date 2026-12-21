@@ -705,21 +705,26 @@ func gateG14ImplicitGetters(ctx *analysis.AnalysisContext, layouts []analysis.Da
 		g.Detail = "ARM32 implicit getter cross-check skipped"
 		return g
 	}
-	res := verifyImplicitAccessors(ctx, layouts, false)
+	return accessorGate(g, verifyImplicitAccessors(ctx, layouts, false), "ImplicitGetter")
+}
+
+// accessorGate turns a G14/G15 accessor check into a verdict. A run that
+// checked nothing is a skip (and so a failure under --strict); its Detail
+// says where every candidate went instead.
+func accessorGate(g GateResult, res accessorCheckResult, kind string) GateResult {
 	g.Checked = res.Checked
 	g.Failed = res.Mismatched
 	g.Evidence = res.Mismatches
-	if res.Mismatched > 0 {
+	switch {
+	case res.Mismatched > 0:
 		g.Status = StatusFail
-		g.Detail = fmt.Sprintf("%d/%d ImplicitGetter machine-code offset mismatch(es) (%d const-folded)", res.Mismatched, res.Checked, res.ConstFolded)
-		return g
-	}
-	if res.Checked == 0 {
+		g.Detail = fmt.Sprintf("%d/%d %s machine-code offset mismatch(es) (%s)", res.Mismatched, res.Checked, kind, res.counts())
+	case res.Checked == 0:
 		g.Status = StatusSkip
-		g.Detail = fmt.Sprintf("no non-folded ImplicitGetter functions with surviving Field metadata (%d const-folded)", res.ConstFolded)
-		return g
+		g.Detail = fmt.Sprintf("no %s field access checked against machine code (%s)", kind, res.counts())
+	default:
+		g.Detail = fmt.Sprintf("%d/%d %s field offsets match machine code (%s)", res.Matched, res.Checked, kind, res.counts())
 	}
-	g.Detail = fmt.Sprintf("%d/%d ImplicitGetter field offsets match machine code (%d const-folded)", res.Matched, res.Checked, res.ConstFolded)
 	return g
 }
 
@@ -730,22 +735,7 @@ func gateG15ImplicitSetters(ctx *analysis.AnalysisContext, layouts []analysis.Da
 		g.Detail = "ARM32 implicit setter cross-check skipped"
 		return g
 	}
-	res := verifyImplicitAccessors(ctx, layouts, true)
-	g.Checked = res.Checked
-	g.Failed = res.Mismatched
-	g.Evidence = res.Mismatches
-	if res.Mismatched > 0 {
-		g.Status = StatusFail
-		g.Detail = fmt.Sprintf("%d/%d ImplicitSetter machine-code offset mismatch(es) (%d folded)", res.Mismatched, res.Checked, res.ConstFolded)
-		return g
-	}
-	if res.Checked == 0 {
-		g.Status = StatusSkip
-		g.Detail = fmt.Sprintf("no non-folded ImplicitSetter functions with surviving Field metadata (%d folded)", res.ConstFolded)
-		return g
-	}
-	g.Detail = fmt.Sprintf("%d/%d ImplicitSetter field offsets match machine code (%d folded)", res.Matched, res.Checked, res.ConstFolded)
-	return g
+	return accessorGate(g, verifyImplicitAccessors(ctx, layouts, true), "ImplicitSetter")
 }
 
 // sampledArtifact is one decompiled function sampled by G16/G17.

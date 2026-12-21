@@ -53,6 +53,11 @@ func TestVerifyRealCorpusBinariesARM64AndX64(t *testing.T) {
 			}
 			// On Dart 3.12.2 / 3.9.2 / 3.13.0, G14 ImplicitGetter machine-code
 			// cross-check must actually inspect real getters and pass with 0 mismatches.
+			// 2.12.0 is exempt because G14 checks no getter there, and why is not
+			// traced: no SDK fact establishes that 2.12 getters are uncheckable.
+			// The G14 Detail now says where its candidates went
+			// (no_code/unmapped/const_folded/undecoded); read it before removing
+			// this exemption or claiming G14 coverage for 2.12.
 			if name != "dart-2.12.0-arm64.so" {
 				g14 := findGate(t, rep, "G14")
 				if g14.Status != StatusPass || g14.Checked == 0 || g14.Failed != 0 {
@@ -284,6 +289,67 @@ func TestMaxDecompileIsNotAnAllocationHint(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	if grew := after.TotalAlloc - before.TotalAlloc; grew > 1<<20 {
 		t.Fatalf("VerifyContext allocated %d bytes for MaxDecompile=1<<22 on an empty context", grew)
+	}
+}
+
+func armWords(ws ...uint32) []byte {
+	b := make([]byte, 4*len(ws))
+	for i, w := range ws {
+		binary.LittleEndian.PutUint32(b[4*i:], w)
+	}
+	return b
+}
+
+// accessorCtx is a one-getter snapshot: Field 20 sits at word 2 (byte 16,
+// uncompressed) and the ImplicitGetter's code_index is codeIndex (1-based
+// InstructionsTable slot; the only code range is slot 1).
+func accessorCtx(code []byte, codeIndex int) *analysis.AnalysisContext {
+	ctx := syntheticCtx()
+	ctx.Info.Version.CIDs = &snapshot.CIDTable{Function: 7}
+	ctx.Info.Version.CodeIndexOneBased = true
+	ctx.InstrTable = &cluster.InstructionsTable{Length: 1}
+	ctx.Code, ctx.CodeVA = code, 0x10000
+	ctx.Ranges = []cluster.CodeRange{{RefID: 1, Index: 0, Size: uint32(len(code))}}
+	ctx.Result.Fields = []cluster.FieldInfo{{RefID: 20, HostOffset: 30}}
+	ctx.Result.MintValues = map[int]int64{30: 2}
+	ctx.Result.Named = []cluster.NamedObject{{
+		CID: 7, RefID: 10, NameRefID: -1, OwnerRefID: -1, DataRefID: 20, CodeIndex: codeIndex,
+		HasKindTag: true, FuncKind: cluster.FunctionKindImplicitGetter,
+	}}
+	return ctx
+}
+
+// TestG14AccountsForEveryCandidate: a getter whose code cannot be located or
+// decoded used to vanish (no range) or be called "const-folded" (any load the
+// extractors do not know), so a broken mapping read as "nothing to check".
+func TestG14AccountsForEveryCandidate(t *testing.T) {
+	const ret = 0xD65F03C0
+	ldur := uint32(0xF8400000) | 15<<12 | 1<<5 // ldur x0, [x1, #15] -> untagged 16
+	ldrScaled := uint32(0xF9400820)            // ldr x0, [x1, #16]: an access the extractor does not decode
+	ppLoad := ldrPP(3)                         // ldr x0, [x27, #..]: constant from the pool, no receiver access
+
+	cases := []struct {
+		name       string
+		code       []byte
+		codeIndex  int
+		wantStatus GateStatus
+		wantDetail string
+	}{
+		{"matched", armWords(ldur, ret), 1, StatusPass, "candidates=1 "},
+		{"no_code", armWords(ldur, ret), 0, StatusSkip, "no_code=1 "},
+		{"unmapped", armWords(ldur, ret), 9, StatusSkip, "unmapped=1 "},
+		{"undecoded", armWords(ldrScaled, ret), 1, StatusSkip, "undecoded=1"},
+		{"const_folded", armWords(ppLoad, ret), 1, StatusSkip, "const_folded=1 "},
+	}
+	for _, c := range cases {
+		g := gateG14ImplicitGetters(accessorCtx(c.code, c.codeIndex), nil)
+		if g.Status != c.wantStatus || !strings.Contains(g.Detail, c.wantDetail) {
+			t.Errorf("%s: G14 = %+v, want status %s with %q in detail", c.name, g, c.wantStatus, c.wantDetail)
+		}
+		strict := VerifyContext(accessorCtx(c.code, c.codeIndex), Options{Strict: true, MaxDecompile: -1})
+		if g14 := findGate(t, strict, "G14"); c.wantStatus == StatusSkip && g14.Status != StatusFail {
+			t.Errorf("%s: strict G14 = %+v, want fail (candidates but nothing checked)", c.name, g14)
+		}
 	}
 }
 
