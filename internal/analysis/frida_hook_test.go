@@ -77,6 +77,27 @@ func TestEmitSingleFuncFridaHooksEntryNotTypedVA(t *testing.T) {
 	}
 }
 
+// frida-export attaches each installed function at the same entry point and
+// guard as every other generator (AnalysisContext.FridaHook), and refuses an
+// installed function the analysed binary has no code for.
+func TestFridaHookSitesUseSharedHookBuilder(t *testing.T) {
+	ctx := fridaHookContext(true)
+	sites, err := fridaHookSites(ctx, []frida.FridaFunction{{VA: "0x1000", Name: "A.f"}, {VA: "0x1020", Name: "B.g"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []frida.FridaHookSite{
+		{VA: "0x1000", EntryVA: "0x1018", Guard: "18191a1b"},
+		{VA: "0x1020", EntryVA: "0x1020", Guard: "20212223"},
+	}
+	if len(sites) != 2 || sites[0] != want[0] || sites[1] != want[1] {
+		t.Fatalf("sites = %+v, want %+v", sites, want)
+	}
+	if _, err := fridaHookSites(ctx, []frida.FridaFunction{{VA: "0x5000", Name: "X.y"}}); err == nil {
+		t.Fatal("installed function without code accepted")
+	}
+}
+
 // frida-export's runtime contract has arm64 and x64 shapes only; an ARM32
 // build used to be labelled "x64" and fail on a misleading provenance
 // mismatch.

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"aotopsy/internal/binfmt"
@@ -51,6 +52,46 @@ func FridaModuleName(ctx *AnalysisContext, fallback string) string {
 		return fallback
 	}
 	return inner
+}
+
+// fridaHookSites places frida-export's installed function hooks with the same
+// builder as every other generator. The installed VAs come from
+// functions.jsonl of this same binary (provenance-checked), so a VA without
+// code here means the artifacts and the binary disagree.
+func fridaHookSites(ctx *AnalysisContext, installed []frida.FridaFunction) ([]frida.FridaHookSite, error) {
+	img := ctx.Image()
+	rangeByVA := make(map[uint64]cluster.CodeRange, len(ctx.Ranges))
+	for _, r := range ctx.Ranges {
+		va, ok := img.FuncVA(r)
+		if !ok || r.Size == 0 {
+			continue
+		}
+		if prev, seen := rangeByVA[va]; seen && (prev.RefID >= 0 || r.RefID < 0) {
+			continue
+		}
+		rangeByVA[va] = r
+	}
+	sites := make([]frida.FridaHookSite, 0, len(installed))
+	for _, f := range installed {
+		va, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(f.VA), "0x"), 16, 64)
+		if err != nil {
+			return nil, fmt.Errorf("installed function %s has invalid VA %q", f.Name, f.VA)
+		}
+		r, ok := rangeByVA[va]
+		if !ok {
+			return nil, fmt.Errorf("installed function %s at %s has no code range in the analysed binary", f.Name, f.VA)
+		}
+		hook, ok := ctx.FridaHook(r, f.Name, nil)
+		if !ok {
+			return nil, fmt.Errorf("installed function %s at %s has no code bytes", f.Name, f.VA)
+		}
+		sites = append(sites, frida.FridaHookSite{
+			VA:      f.VA,
+			EntryVA: fmt.Sprintf("0x%x", hook.VA),
+			Guard:   hex.EncodeToString(hook.GuardBytes),
+		})
+	}
+	return sites, nil
 }
 
 // FridaHook is the one place a generated Frida script's function hook is
@@ -306,6 +347,15 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 
 	meta.Artifacts = []frida.ArtifactDigest{provDigest, funcDigest, edgeDigest, dispatchDigest, refDigest, evidenceDigest}
 	if err := frida.FinalizeMetadata(&meta); err != nil {
+		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: semantic validation: %w", err)
+	}
+	// The installed set is fixed by FinalizeMetadata; place its hooks and
+	// validate the result as a whole.
+	if meta.HookSites, err = fridaHookSites(ctx, meta.InstalledFunctions); err != nil {
+		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: %w", err)
+	}
+	meta.DartLayout = frida.BuildDartLayout(ctx.Info.Version, isARM64)
+	if err := frida.ValidateMetadata(meta); err != nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: semantic validation: %w", err)
 	}
 	return meta, nil
