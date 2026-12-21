@@ -228,7 +228,8 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 				ref++
 				continue
 			}
-			if err := budget.charge(48 + strLen); err != nil {
+			// Latin-1 bytes >= 0x80 decode to two UTF-8 bytes each.
+			if err := budget.charge(48 + 2*strLen); err != nil {
 				return nil, err
 			}
 			value = decodeLatin1(data[dataStart : dataStart+strLen])
