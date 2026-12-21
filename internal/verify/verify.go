@@ -816,11 +816,19 @@ func VerifyArtifactsG16(sampled []sampledArtifact, sym decompiler.SymbolLookup, 
 	}
 	g.Checked = len(sampled)
 	detChecked := 0
+	returnDiffs := 0
 	for i, s := range sampled {
 		if s.FIR != nil {
 			v := decompiler.VerifyCFG(s.FIR, s.Art)
-			if v.MismatchedEdges > 0 || (len(s.FIR.Blocks) > 0 && v.CoveragePct == 0) ||
-				v.ASTUnbalancedConstructs > 0 || len(v.ASTDanglingGotos) > 0 {
+			// MismatchedReturns is reported, not failed: the emitter legitimately
+			// renders tail calls/jumps as `return f();` with no OpReturn in the
+			// IR and drops the returns of elided runtime slow-path blocks, so the
+			// return count differs on correct output. Every edge into a return
+			// block is still checked exactly by MismatchedEdges.
+			if v.MismatchedReturns > 0 {
+				returnDiffs++
+			}
+			if v.MismatchedEdges > 0 || (len(s.FIR.Blocks) > 0 && v.CoveragePct == 0) || v.HasASTDefects() {
 				g.Failed++
 				if len(g.Evidence) < 10 {
 					g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: CFG/AST verification failed (%s)", s.Name, s.VA, v.Summary()))
@@ -828,11 +836,11 @@ func VerifyArtifactsG16(sampled []sampledArtifact, sym decompiler.SymbolLookup, 
 			}
 		} else {
 			ast := decompiler.VerifySourceAST(s.Art.Source)
-			if ast.UnbalancedConstructs > 0 || len(ast.DanglingGotos) > 0 {
+			if ast.UnbalancedConstructs > 0 || len(ast.DanglingGotos) > 0 || len(ast.UnreferencedLabels) > 0 || ast.UnreachableAfterReturn > 0 {
 				g.Failed++
 				if len(g.Evidence) < 10 {
-					g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: AST verification failed (unbalanced=%d dangling_gotos=%v)",
-						s.Name, s.VA, ast.UnbalancedConstructs, ast.DanglingGotos))
+					g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: AST verification failed (unbalanced=%d dangling_gotos=%v unreferenced_labels=%v dead_after_return=%d)",
+						s.Name, s.VA, ast.UnbalancedConstructs, ast.DanglingGotos, ast.UnreferencedLabels, ast.UnreachableAfterReturn))
 				}
 			}
 		}
@@ -852,7 +860,7 @@ func VerifyArtifactsG16(sampled []sampledArtifact, sym decompiler.SymbolLookup, 
 		g.Status = StatusFail
 		g.Detail = fmt.Sprintf("%d CFG/determinism violation(s) across %d functions", g.Failed, g.Checked)
 	} else {
-		g.Detail = fmt.Sprintf("%d functions CFG-verified, %d determinism double-checked (0 mismatches)", g.Checked, detChecked)
+		g.Detail = fmt.Sprintf("%d functions CFG-verified, %d determinism double-checked (0 mismatches), %d with a return-count difference (informational)", g.Checked, detChecked, returnDiffs)
 	}
 	return g
 }

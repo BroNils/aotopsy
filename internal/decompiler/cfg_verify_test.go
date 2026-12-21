@@ -133,6 +133,57 @@ func TestVerifySourceASTCatchesDanglingGotosAndUnbalancedConstructs(t *testing.T
 	}
 }
 
+// TestVerifySourceASTFlagsDeadCodeAndOrphanFreeLabels pins the two claims
+// VerifySourceAST makes beyond brace balance: a statement after an
+// unconditional return/throw at the same block level is dead code, and a
+// label no goto references is a defect unless the emitter declared it as an
+// orphan-block entry (`// orphan block N @ 0x...`, emit_walk.go), whose label
+// it keeps on purpose (emit.go orphanBlocks).
+func TestVerifySourceASTFlagsDeadCodeAndOrphanFreeLabels(t *testing.T) {
+	dead := []struct {
+		name string
+		src  string
+		want int
+	}{
+		{"adjacent_returns", "void f() {\n  return;\n  return;\n}", 1},
+		{"adjacent_returns_one_line", "void f() { if (a) { return(1); } else { return;return; } }", 1},
+		{"statement_after_throw", "void f() {\n  throw x;\n  y = 1;\n}", 1},
+		{"statement_after_rethrow", "void f() {\n  try {\n  } catch (e) {\n    rethrow;\n    y = 1;\n  }\n}", 1},
+		{"return_then_close", "void f() {\n  if (a) {\n    return 1;\n  }\n  return 2;\n}", 0},
+		{"return_then_label", "void f() {\n  return;\n  block_3:;\n  x = 1;\n}", 0},
+		{"return_then_case", "void f() {\n  switch (x) {\n    case 1:\n      return 1;\n    default:\n      return 2;\n  }\n}", 0},
+		{"unbraced_if_return", "void f() {\n  if (a) return;\n  y = 1;\n}", 0},
+		{"else_return", "void f() {\n  if (a) { x = 1; } else return;\n  y = 1;\n}", 0},
+		{"return_closure", "void f() {\n  return () { return 1; };\n}", 0},
+		{"return_in_string", "void f() {\n  x = 'return; y';\n  return;\n}", 0},
+	}
+	for _, c := range dead {
+		if got := VerifySourceAST(c.src).UnreachableAfterReturn; got != c.want {
+			t.Errorf("%s: UnreachableAfterReturn=%d, want %d\nsource: %q", c.name, got, c.want, c.src)
+		}
+	}
+
+	orphan := "void f() {\n  return;\n  // --- code omitted by the structured walk, shown verbatim ---\n  // orphan block 4 @ 0x1040\n  block_4:;\n  return;\n}"
+	if got := VerifySourceAST(orphan); len(got.UnreferencedLabels) != 0 || got.UnreachableAfterReturn != 0 {
+		t.Errorf("declared orphan label flagged: %+v", got)
+	}
+	fir := newFuncIR("f", 0x1000)
+	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{{Op: OpReturn}}})
+	for _, src := range []string{"void f() {\n  block_4:;\n  return;\n}", "void f() {\n  return;\n  return;\n}"} {
+		if v := VerifyCFG(fir, Artifact{Source: src, VisitedBlocks: map[int]bool{0: true}}); !v.HasASTDefects() {
+			t.Errorf("HasASTDefects()=false for %q: %+v", src, v)
+		}
+	}
+	if v := VerifyCFG(fir, Artifact{Source: "void f() {\n  return;\n}", VisitedBlocks: map[int]bool{0: true}}); v.HasASTDefects() {
+		t.Errorf("HasASTDefects()=true for clean source: %+v", v)
+	}
+
+	stray := "void f() {\n  // orphan block 5 @ 0x1050\n  block_4:;\n  return;\n}"
+	if got := VerifySourceAST(stray); len(got.UnreferencedLabels) != 1 || got.UnreferencedLabels[0] != "block_4" {
+		t.Errorf("orphan marker for another block hid block_4: %+v", got)
+	}
+}
+
 // TestVerifySourceASTFollowsDartLexicalRules replays the lexer cases of the
 // D-D-07 probe. Ground truth is the Dart scanner (SDK @3.12.2
 // pkg/_fe_analyzer_shared/lib/src/scanner/abstract_scanner.dart):

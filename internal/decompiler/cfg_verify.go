@@ -2,6 +2,7 @@ package decompiler
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -19,8 +20,14 @@ type ASTVerification struct {
 	Throws               int
 	SwitchCases          int
 	TryBlocks            int
-	DanglingGotos        []string
-	UnreferencedLabels   []string
+	// UnreachableAfterReturn counts statements that follow an unconditional
+	// return/throw/rethrow at the same block level (e.g. `return;return;`).
+	UnreachableAfterReturn int
+	DanglingGotos          []string
+	// UnreferencedLabels lists labels no goto references, except labels the
+	// emitter declared as orphan-block entries (`// orphan block N @ ...`),
+	// which it keeps on purpose (emit.go orphanBlocks).
+	UnreferencedLabels []string
 }
 
 // stripDartCommentsAndStrings removes `//` line comments, `/* ... */` block
@@ -164,6 +171,59 @@ func stripDartCommentsAndStrings(src string) (string, int) {
 	return b.String(), unterminated
 }
 
+var (
+	leadingLabelRe = regexp.MustCompile(`^block_\d+:;`)
+	// orphanMarkerRe matches the comment emit_walk.go writes above an orphan
+	// block's label.
+	orphanMarkerRe = regexp.MustCompile(`(?m)^\s*// orphan block (\d+) @ 0x[0-9a-f]+$`)
+)
+
+// deadStatementFollows reports whether the jump statement whose keyword spans
+// code[start:end] is an unconditional statement of its block (it starts a
+// statement, not the body of an unbraced if/else/loop) and is followed, at the
+// same block level, by another statement rather than the block's `}`, a
+// label, or the next switch case.
+func deadStatementFollows(code string, start, end int) bool {
+	prev := start - 1
+	for prev >= 0 && isASTSpace(code[prev]) {
+		prev--
+	}
+	if prev >= 0 && !strings.ContainsRune("{};:", rune(code[prev])) {
+		return false
+	}
+	depth := 0
+	i := end
+	for ; i < len(code); i++ {
+		switch code[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+		if code[i] == ';' && depth == 0 {
+			break
+		}
+	}
+	if i >= len(code) {
+		return false
+	}
+	rest := strings.TrimLeft(code[i+1:], " \t\r\n")
+	if rest == "" || rest[0] == '}' || leadingLabelRe.MatchString(rest) {
+		return false
+	}
+	for _, kw := range []string{"case", "default"} {
+		if strings.HasPrefix(rest, kw) && (len(rest) == len(kw) || !isASTIdentByte(rest[len(kw)])) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASTSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
 func isASTIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 }
@@ -268,6 +328,12 @@ func VerifySourceAST(src string) ASTVerification {
 			nextCh = stripped[next]
 		}
 		switch tok {
+		case "return", "throw", "rethrow":
+			if deadStatementFollows(stripped, start, i) {
+				out.UnreachableAfterReturn++
+			}
+		}
+		switch tok {
 		case "if":
 			if nextCh == '(' {
 				out.Branches++
@@ -306,8 +372,12 @@ func VerifySourceAST(src string) ASTVerification {
 			out.DanglingGotos = append(out.DanglingGotos, lbl)
 		}
 	}
+	orphans := make(map[string]bool)
+	for _, m := range orphanMarkerRe.FindAllStringSubmatch(src, -1) {
+		orphans["block_"+m[1]] = true
+	}
 	for lbl := range declared {
-		if !referenced[lbl] {
+		if !referenced[lbl] && !orphans[lbl] {
 			out.UnreferencedLabels = append(out.UnreferencedLabels, lbl)
 		}
 	}
@@ -344,15 +414,24 @@ type CFGVerification struct {
 	CoveragePct float64
 
 	// Rendered statement-tree AST metrics from VerifySourceAST.
-	ASTUnbalancedConstructs int
-	ASTBranches             int
-	ASTLoops                int
-	ASTReturns              int
-	ASTThrows               int
-	ASTSwitchCases          int
-	ASTTryBlocks            int
-	ASTDanglingGotos        []string
-	ASTUnreferencedLabels   []string
+	ASTUnbalancedConstructs   int
+	ASTBranches               int
+	ASTLoops                  int
+	ASTReturns                int
+	ASTThrows                 int
+	ASTSwitchCases            int
+	ASTTryBlocks              int
+	ASTUnreachableAfterReturn int
+	ASTDanglingGotos          []string
+	ASTUnreferencedLabels     []string
+}
+
+// HasASTDefects reports whether the rendered source itself is malformed:
+// unbalanced constructs, gotos without a label, labels without a goto, or
+// dead statements after an unconditional return/throw.
+func (v CFGVerification) HasASTDefects() bool {
+	return v.ASTUnbalancedConstructs > 0 || len(v.ASTDanglingGotos) > 0 ||
+		len(v.ASTUnreferencedLabels) > 0 || v.ASTUnreachableAfterReturn > 0
 }
 
 // VerifyCFG compares the pseudocode artifact's control flow structure
@@ -392,6 +471,7 @@ func VerifyCFG(fir *FuncIR, artifact Artifact) CFGVerification {
 	v.ASTThrows = ast.Throws
 	v.ASTSwitchCases = ast.SwitchCases
 	v.ASTTryBlocks = ast.TryBlocks
+	v.ASTUnreachableAfterReturn = ast.UnreachableAfterReturn
 	v.ASTDanglingGotos = ast.DanglingGotos
 	v.ASTUnreferencedLabels = ast.UnreferencedLabels
 
@@ -495,7 +575,7 @@ func VerifyCFG(fir *FuncIR, artifact Artifact) CFGVerification {
 
 // Summary renders a one-line verification summary.
 func (v CFGVerification) Summary() string {
-	return fmt.Sprintf("blocks=%d coverage=%.1f%% branches=%d/%d edges=%d/%d returns=%d/%d loops=%d ast_unbal=%d dangling_gotos=%d",
+	s := fmt.Sprintf("blocks=%d coverage=%.1f%% branches=%d/%d edges=%d/%d returns=%d/%d loops=%d ast_unbal=%d dangling_gotos=%d",
 		v.TotalBlocks, v.CoveragePct,
 		v.MatchedBranches, v.TotalBranches,
 		v.MatchedEdges, v.TotalEdges,
@@ -503,6 +583,15 @@ func (v CFGVerification) Summary() string {
 		v.TotalLoops,
 		v.ASTUnbalancedConstructs,
 		len(v.ASTDanglingGotos))
+	// Appended only when set, so the `// CFG verification:` annotations that
+	// already exist in decompile output keep their exact text.
+	if n := len(v.ASTUnreferencedLabels); n > 0 {
+		s += fmt.Sprintf(" unreferenced_labels=%d", n)
+	}
+	if v.ASTUnreachableAfterReturn > 0 {
+		s += fmt.Sprintf(" dead_after_return=%d", v.ASTUnreachableAfterReturn)
+	}
+	return s
 }
 
 func abs(x int) int {

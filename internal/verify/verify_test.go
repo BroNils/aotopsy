@@ -225,6 +225,26 @@ func TestVerifyGrammarPerturbations(t *testing.T) {
 	}
 }
 
+// TestG16FailsOnUnreferencedLabelAndDeadReturn: the two source-level defects
+// VerifySourceAST claims to detect must fail the gate. (The IR path goes
+// through CFGVerification.HasASTDefects, covered in the decompiler package;
+// with IR a hand-written source would fail the determinism re-emit first.)
+func TestG16FailsOnUnreferencedLabelAndDeadReturn(t *testing.T) {
+	for name, src := range map[string]string{
+		"unreferenced_label": "void g() {\n  block_4:;\n  return;\n}",
+		"dead_after_return":  "void g() {\n  return;\n  return;\n}",
+	} {
+		s := sampledArtifact{Name: "g", VA: 0x1000, Art: decompiler.Artifact{FunctionName: "g", Source: src}}
+		if g := VerifyArtifactsG16([]sampledArtifact{s}, nil, nil); g.Status != StatusFail {
+			t.Errorf("%s: G16 = %+v, want fail", name, g)
+		}
+	}
+	clean := sampledArtifact{Name: "g", VA: 0x1000, Art: decompiler.Artifact{FunctionName: "g", Source: "void g() {\n  return;\n}"}}
+	if g := VerifyArtifactsG16([]sampledArtifact{clean}, nil, nil); g.Status != StatusPass {
+		t.Errorf("clean artifact: G16 = %+v, want pass", g)
+	}
+}
+
 func TestARM64LargeOffsetAndPRFUMDecoding(t *testing.T) {
 	// SDK @3.12.2 assembler_arm64.cc:1046-1048 PrepareLargeOffset:
 	//   MOVZ X17, #0x137  (field offset 0x138 - kHeapObjectTag(1) = 0x137)
