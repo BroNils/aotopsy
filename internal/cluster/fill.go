@@ -1055,11 +1055,12 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 		objStart := dataImageObjStart(len(data), snapshotSize, profile)
 		if objStart > 0 {
 			for _, cm := range rodataStringClusters {
-				strs, err := extractRODataStrings(data, cm, ct, objStart, profile, roBudget)
+				strs, unreadable, err := extractRODataStrings(data, cm, ct, objStart, profile, roBudget)
 				if err != nil {
 					return err
 				}
 				result.Strings = append(result.Strings, strs...)
+				result.RODataStringsUnreadable += unreadable
 			}
 		}
 	}

@@ -353,6 +353,23 @@ func TestG14AccountsForEveryCandidate(t *testing.T) {
 	}
 }
 
+// TestG6FailsOnUnreadableRODataStrings: G6 is named for RO-data string
+// bounds, so a string the parser could not read inside the data image must
+// fail it (it passed before: such strings became "" and were counted as
+// verified).
+func TestG6FailsOnUnreadableRODataStrings(t *testing.T) {
+	ctx := syntheticCtx()
+	ctx.Result.Header.NumObjects = 10
+	ctx.Result.Strings = []cluster.ParsedString{{RefID: 1, Value: "a"}, {RefID: 2, Value: ""}}
+	if g := gateG6RODataStrings(ctx); g.Status != StatusPass {
+		t.Fatalf("clean strings: G6 = %+v, want pass", g)
+	}
+	ctx.Result.RODataStringsUnreadable = 1
+	if g := gateG6RODataStrings(ctx); g.Status != StatusFail || g.Failed == 0 {
+		t.Errorf("one unreadable RO-data string: G6 = %+v, want fail", g)
+	}
+}
+
 // emitARM64 lifts real ARM64 machine code and emits it the way G16 does.
 func emitARM64(t *testing.T, words []uint32, pool decompiler.PoolLookup) sampledArtifact {
 	t.Helper()

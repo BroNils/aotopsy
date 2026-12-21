@@ -211,6 +211,11 @@ type Result struct {
 	RootsPrefixRefs []int
 	Diags           []dartfmt.Diag
 
+	// RODataStringsUnreadable counts RO-data string objects whose header or
+	// payload lies outside the data image (or whose length is invalid); they
+	// are missing from Strings or present with an empty Value.
+	RODataStringsUnreadable int
+
 	// unboxedByClassID memoizes classUnboxedBitmaps' index.
 	unboxedByClassID map[int32]uint64
 

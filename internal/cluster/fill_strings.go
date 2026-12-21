@@ -105,13 +105,18 @@ func readFillStrings(s *dartfmt.Stream, cm *ClusterMeta, oldFormat bool, ct *sna
 //     (was hardcoded << 5 = 32, matching NEITHER — P0-3/D-001)
 //   - CID decode: uses DecodeTags (bits 12-31, 20-bit mask) for v3.x+
 //     (was hardcoded >> 16 & 0xFFFF, wrong for CIDs > 65535 — P0-4/D-002)
-func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) ([]ParsedString, error) {
+//
+// unreadable counts the objects whose offset overflows, whose header or
+// payload lies outside data, or whose length is invalid: each is dropped or
+// recorded with an empty Value, and Result.RODataStringsUnreadable carries the
+// total so `aotopsy verify` (G6) can report it.
+func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, dataImageObjStart int64, profile *snapshot.VersionProfile, budget *rodataBudget) (parsed []ParsedString, unreadable int, err error) {
 	classIDTagPos, classIDTagSize, ok := snapshot.ClassIdTagLayout(profile.DartVersion)
 	if !ok {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if len(cm.Lengths) == 0 || dataImageObjStart <= 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 
 	// The ROData running_offset delta is encoded in units of kObjectAlignment
@@ -140,25 +145,28 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 
 	runningOffset := int64(0)
 	ref := cm.StartRef
-	var parsed []ParsedString
 
 	for i := 0; i < len(cm.Lengths); i++ {
 		nextOffset, ok := advanceRODataOffset(runningOffset, cm.Lengths[i], alignShift)
 		if !ok {
+			unreadable += len(cm.Lengths) - i
 			break
 		}
 		runningOffset = nextOffset
 		objPos, ok := checkedAddNonnegativeInt64(dataImageObjStart, runningOffset)
 		if !ok {
+			unreadable += len(cm.Lengths) - i
 			break
 		}
 		objPos, ok = checkedAddNonnegativeInt64(objPos, headerAdjust)
 		if !ok {
+			unreadable += len(cm.Lengths) - i
 			break
 		}
 
 		// Need at least hdrBytes (16 on 64-bit, 12 on 32-bit) for object header.
 		if int64(len(data)) < hdrBytes || objPos > int64(len(data))-hdrBytes {
+			unreadable++
 			ref++
 			continue
 		}
@@ -191,8 +199,9 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 
 		if strLen < 0 || strLen > 1<<20 {
 			if err := budget.charge(48); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
+			unreadable++
 			parsed = append(parsed, ParsedString{RefID: ref, Value: "", IsOneByte: isOneByte})
 			ref++
 			continue
@@ -204,14 +213,15 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 			nbytes := strLen * 2
 			if dataStart < 0 || dataStart > int64(len(data)) || nbytes > int64(len(data))-dataStart {
 				if err := budget.charge(48); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
+				unreadable++
 				parsed = append(parsed, ParsedString{RefID: ref, Value: "", IsOneByte: false})
 				ref++
 				continue
 			}
 			if err := budget.charge(48 + strLen*8); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			runes := make([]rune, strLen)
 			for j := int64(0); j < strLen; j++ {
@@ -222,14 +232,15 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 		} else {
 			if dataStart < 0 || dataStart > int64(len(data)) || strLen > int64(len(data))-dataStart {
 				if err := budget.charge(48); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
+				unreadable++
 				parsed = append(parsed, ParsedString{RefID: ref, Value: "", IsOneByte: true})
 				ref++
 				continue
 			}
 			if err := budget.charge(48 + strLen); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			value = decodeLatin1(data[dataStart : dataStart+strLen])
 		}
@@ -242,5 +253,5 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 		ref++
 	}
 
-	return parsed, nil
+	return parsed, unreadable, nil
 }

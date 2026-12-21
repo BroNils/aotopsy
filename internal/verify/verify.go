@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"aotopsy/internal/analysis"
 	"aotopsy/internal/binfmt"
@@ -287,18 +286,19 @@ func gateG6RODataStrings(ctx *analysis.AnalysisContext) GateResult {
 			}
 		}
 		seen[s.RefID] = true
-		if !utf8.ValidString(s.Value) {
-			g.Failed++
-			if len(g.Evidence) < 10 {
-				g.Evidence = append(g.Evidence, fmt.Sprintf("string ref %d contains invalid UTF-8", s.RefID))
-			}
-		}
+	}
+	// The parser cannot fail on a string that lies outside the data image: it
+	// drops it or records it as "". It counts them instead, and any is a
+	// bounds violation of the image this gate is named for.
+	if n := ctx.Result.RODataStringsUnreadable; n > 0 {
+		g.Failed += n
+		g.Evidence = append(g.Evidence, fmt.Sprintf("%d RO-data string object(s) with header or payload outside the data image (or an invalid length)", n))
 	}
 	if g.Failed > 0 {
 		g.Status = StatusFail
 		g.Detail = fmt.Sprintf("%d string invariant violation(s)", g.Failed)
 	} else {
-		g.Detail = fmt.Sprintf("%d strings verified (unique RefIDs, valid UTF-8)", g.Checked)
+		g.Detail = fmt.Sprintf("%d strings verified (RefIDs in range and unique, every RO-data string inside the data image)", g.Checked)
 	}
 	return g
 }
