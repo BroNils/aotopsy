@@ -1419,7 +1419,7 @@ func (e *Engine) Inspect(req InspectReq) (*InspectResult, error) {
 			fir.MaxSteps = maxSteps
 			artifact := decompiler.EmitPseudocode(fir, e.Deps.SymbolLookup, e.Deps.PoolLookup)
 			verification := decompiler.VerifyCFG(fir, artifact)
-			if verification.MismatchedBranches > 0 || verification.MismatchedReturns > 0 {
+			if verification.NeedsAnnotation() {
 				artifact.Source += fmt.Sprintf("\n// CFG verification: %s\n", verification.Summary())
 			}
 			return fir, artifact, nil

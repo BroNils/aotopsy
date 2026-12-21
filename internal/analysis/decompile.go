@@ -116,10 +116,7 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		}
 		artifact := decompiler.EmitPseudocode(fir, symbolLookup, poolLookup)
 		verification := decompiler.VerifyCFG(fir, artifact)
-		// Malformed rendered source (unbalanced braces, goto/label mismatch,
-		// dead code after a return) is flagged as well as CFG mismatches, so the
-		// decompile output and `aotopsy verify` G16 report the same defects.
-		if verification.MismatchedBranches > 0 || verification.MismatchedReturns > 0 || verification.HasASTDefects() {
+		if verification.NeedsAnnotation() {
 			artifact.Source += fmt.Sprintf("\n// CFG verification: %s\n", verification.Summary())
 		}
 		return fir, artifact, nil

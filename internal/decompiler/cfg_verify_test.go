@@ -178,6 +178,19 @@ func TestVerifySourceASTFlagsDeadCodeAndOrphanFreeLabels(t *testing.T) {
 		t.Errorf("HasASTDefects()=true for clean source: %+v", v)
 	}
 
+	// Every decompile path (analysis pipeline, query engine with max_steps)
+	// annotates through the same predicate, so a source-only defect with a
+	// matching CFG still gets the note.
+	if v := VerifyCFG(fir, Artifact{Source: "void f() {\n  return;\n  return;\n}", VisitedBlocks: map[int]bool{0: true}}); !v.NeedsAnnotation() {
+		t.Errorf("NeedsAnnotation()=false for dead code after return: %+v", v)
+	}
+	if v := VerifyCFG(fir, Artifact{Source: "void f() {\n  return;\n}", VisitedBlocks: map[int]bool{0: true}}); v.NeedsAnnotation() {
+		t.Errorf("NeedsAnnotation()=true for clean source: %+v", v)
+	}
+	if !(CFGVerification{MismatchedReturns: 1}).NeedsAnnotation() || !(CFGVerification{MismatchedBranches: 1}).NeedsAnnotation() {
+		t.Errorf("NeedsAnnotation() must keep flagging CFG mismatches")
+	}
+
 	stray := "void f() {\n  // orphan block 5 @ 0x1050\n  block_4:;\n  return;\n}"
 	if got := VerifySourceAST(stray); len(got.UnreferencedLabels) != 1 || got.UnreferencedLabels[0] != "block_4" {
 		t.Errorf("orphan marker for another block hid block_4: %+v", got)

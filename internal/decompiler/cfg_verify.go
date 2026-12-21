@@ -491,6 +491,14 @@ func (v CFGVerification) HasASTDefects() bool {
 		len(v.ASTUnreferencedLabels) > 0 || v.ASTUnreachableAfterReturn > 0
 }
 
+// NeedsAnnotation reports whether decompile output gets the trailing
+// `// CFG verification:` note: a CFG branch/return mismatch or malformed
+// rendered source, so the decompile output and `aotopsy verify` G16 report the
+// same defects. Every decompile path uses it so the paths cannot drift apart.
+func (v CFGVerification) NeedsAnnotation() bool {
+	return v.MismatchedBranches > 0 || v.MismatchedReturns > 0 || v.HasASTDefects()
+}
+
 // VerifyCFG compares the pseudocode artifact's control flow structure
 // against the FuncIR's CFG and parses the rendered source into a statement
 // tree to catch unbalanced constructs and dangling gotos.
