@@ -18,6 +18,8 @@ import (
 	"aotopsy/internal/render"
 	"aotopsy/internal/snapshot"
 	"aotopsy/internal/strutil"
+	"aotopsy/internal/thraudit"
+	"aotopsy/internal/vmtables"
 )
 
 // RunDisasmStageARM32 is the Android ARM32 (armeabi-v7a) disassembly stage:
@@ -47,6 +49,10 @@ func RunDisasmStageARM32(
 	}
 	symbols := symbolSet.Names
 	lookup := disasm.PlaceholderLookup(symbols)
+	var thrFields map[int]string
+	if target, ok := vmtables.TargetProfileFromVersion(info.Version, false); ok {
+		thrFields = vmtables.THRFields(target)
+	}
 
 	opts.stagef("disasm", "%s%d%s functions (arm32), pool %s%d%s entries (%d resolved)",
 		cli.Gold, len(ranges), cli.Reset, cli.Gold, len(clResult.Pool), cli.Reset, len(poolDisplay))
@@ -146,6 +152,7 @@ func RunDisasmStageARM32(
 		name       string
 		edgeRecs   []disasm.CallEdgeRecord
 		stringRefs []disasm.StringRefRecord
+		thrRecs    []disasm.UnresolvedTHRRecord
 		cfgDot     string
 		cfgPath    string
 		err        error
@@ -164,7 +171,7 @@ func RunDisasmStageARM32(
 		out.name = name
 		out.key = funcKeyOf(*r)
 
-		scan := disasm.ScanARM32Function(funcCode, funcVA, name, lookup, poolDisplay)
+		scan := disasm.ScanARM32Function(funcCode, funcVA, name, lookup, poolDisplay, thrFields)
 
 		relName := naming.FuncRelPath(ownerName, funcName, r.PCOffset)
 		out.filename = relName
@@ -212,6 +219,15 @@ func RunDisasmStageARM32(
 			out.edgeRecs = append(out.edgeRecs, rec)
 		}
 		out.stringRefs = scan.StringRefs
+
+		// thraudit has no ARM32 context classifier, so an empty provenance
+		// leaves every record honestly unclassified and unresolved.
+		thrAccesses := disasm.ExtractARM32THRAccesses(scan.Insts, thrFields)
+		for _, a := range disasm.BuildAuditRecords(thrAccesses, scan.Insts, thraudit.Provenance{}, name) {
+			if !a.Resolved {
+				out.thrRecs = append(out.thrRecs, disasm.UnresolvedRecordFromAudit(a))
+			}
+		}
 
 		if opts.Graph {
 			dcfg := disasm.BuildARM32CFG(name, scan.Insts)
@@ -291,6 +307,12 @@ func RunDisasmStageARM32(
 					return nil, fmt.Errorf("write string_refs.jsonl: %w", err)
 				}
 				dr.TotalStringRefs++
+			}
+			for _, rec := range o.thrRecs {
+				if err := unresTHRWriter.Write(&rec); err != nil {
+					return nil, fmt.Errorf("write unresolved_thr.jsonl: %w", err)
+				}
+				dr.TotalUnresTHR++
 			}
 			dr.Written++
 		}
