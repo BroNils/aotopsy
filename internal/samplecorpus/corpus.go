@@ -837,9 +837,13 @@ type testRunner interface {
 	Fatalf(format string, args ...any)
 }
 
-// RequireSampleForTest resolves fileName from samples/, skipping only when the
-// checkout has no samples/ directory at all (CI / fresh clone) and failing hard
-// if samples/ is present but incomplete or drifted.
+// RequireSampleForTest resolves fileName from samples/. Missing samples are
+// treated two different ways on purpose. samples/ is gitignored, so a fresh clone
+// and every CI runner has no corpus at all and the test has nothing to assert
+// against: it skips. But when a corpus IS present and this one sample is not in
+// it, the corpus has drifted from the registry, and that fails. Silently skipping
+// is how roughly 25 test functions spent months reporting ok while running
+// nothing.
 func RequireSampleForTest(tb testRunner, fileName string) string {
 	tb.Helper()
 	p, err := RequireSample(fileName)
@@ -847,7 +851,9 @@ func RequireSampleForTest(tb testRunner, fileName string) string {
 		tb.Skipf("no samples/ directory in this checkout; %s cannot be resolved", fileName)
 	}
 	if err != nil {
-		tb.Fatalf("corpus sample %s cannot be used: %v", fileName, err)
+		tb.Fatalf("corpus sample %s cannot be used: %v\n"+
+			"  Restore/fix it rather than skipping: a regression test that cannot read its\n"+
+			"  input is not a passing test, and this suite spent months in that state.", fileName, err)
 	}
 	return p
 }
