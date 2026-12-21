@@ -359,3 +359,42 @@ func TestFPUOverflowStackArgOrdering(t *testing.T) {
 		t.Fatalf("expected stack overflow arg 42 BEFORE FPU arg farg0 + farg0, got:\n%s", src)
 	}
 }
+
+// D-F-01: a callee whose doubles are not proven unboxed (no FpuParamMask)
+// receives every fixed parameter in CPU registers. A double left in v0 by an
+// earlier computation is not an argument and must not displace x3.
+func TestUnprovenDoubleCalleeKeepsEveryCPUArgument(t *testing.T) {
+	fir := newFuncIR("caller", 0x1000)
+	fir.DartVersion = "3.12.2"
+	fir.CompressedPointers = true
+	fir.FrameReg = "x29"
+	fir.StackReg = "x15"
+	fir.ReturnReg = "x0"
+	fir.FpuReturnReg = "v0"
+	fir.LinkReg = "x30"
+	fir.ArgRegs = []string{"x1", "x2", "x3"}
+	fir.CallArgRegs = []string{"x1", "x2", "x3"}
+	fir.FpuArgRegs = []string{"v0", "v1"}
+	fir.ArgRegIndices = []int{0, 1, 2}
+	fir.CalleeAt = func(va uint64) (CalleeInfo, bool) {
+		if va == 0x2000 {
+			return CalleeInfo{FixedParams: 3}, true // f(int a, double b, int c), b boxed
+		}
+		return CalleeInfo{}, false
+	}
+	fir.addBlock(Block{ID: 0, StartVA: 0x1000, IsTerm: true, Instrs: []Instr{
+		{Addr: 0x1000, Op: OpOther, Src: "fadd d0, d0, d0", DefRegs: []string{"v0"}},
+		{Addr: 0x1004, Op: OpCall, Src: "bl 0x2000", Target: "0x2000"},
+		{Addr: 0x1008, Op: OpReturn, Src: "ret"},
+	}})
+	syms := func(va uint64) (string, bool) {
+		if va == 0x2000 {
+			return "f", true
+		}
+		return "", false
+	}
+	src := EmitPseudocode(fir, syms, nil).Source
+	if !strings.Contains(src, "f(arg0, arg1, arg2)") {
+		t.Fatalf("boxed-double callee must receive x1, x2, x3:\n%s", src)
+	}
+}

@@ -111,7 +111,7 @@ func (e *emitter) callRegValues(n int) []string {
 
 // knownCalleeRegArgs returns the full ordered argument list (register + stack)
 // for a known direct callee at calleeVA given observed stack arguments. When
-// the callee declares non-nullable `double` parameters (CalleeInfo.FpuParamCount > 0)
+// the callee is proven to take unboxed `double` parameters (CalleeInfo.FpuParamCount > 0)
 // and the caller has established non-speculative values in the corresponding
 // FpuArgRegs, CPU, FPU, and overflow stack arguments are placed in exact
 // declared parameter order matching ComputeCallingConvention
