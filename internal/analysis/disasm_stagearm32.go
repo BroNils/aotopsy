@@ -176,7 +176,7 @@ func RunDisasmStageARM32(
 		relName := naming.FuncRelPath(ownerName, funcName, r.PCOffset)
 		out.filename = relName
 		if claimArtifact(relName) {
-			if err := writeARM32ASMDecoded(opts.OutDir, relName, scan.Insts); err != nil {
+			if err := writeARM32ASMDecoded(opts.OutDir, relName, scan.Insts, thrFields); err != nil {
 				out.err = fmt.Errorf("write asm %s: %w", name, err)
 				return
 			}
@@ -348,13 +348,29 @@ func RunDisasmStageARM32(
 	return dr, nil
 }
 
-func writeARM32ASMDecoded(outDir, relName string, insts []disasm.Inst) error {
-	return output.WriteStagedArtifact(outDir, "asm/"+relName+".txt", 0o644, func(w io.Writer) error {
-		for _, inst := range insts {
-			if _, err := fmt.Fprintf(w, "0x%x %08x  %s\n", inst.Addr, inst.Raw, inst.Text); err != nil {
+// writeARM32Listing is the one ARM32 listing format, shared by the asm/*.txt
+// files and the inspect view: address, raw word, text and, for Thread-relative
+// accesses, a `; THR.<field>` comment.
+func writeARM32Listing(w io.Writer, insts []disasm.Inst, thrFields map[int]string) error {
+	thrAnn := disasm.ARM32THRAnnotator(insts, thrFields)
+	for _, inst := range insts {
+		if _, err := fmt.Fprintf(w, "0x%x %08x  %s", inst.Addr, inst.Raw, inst.Text); err != nil {
+			return err
+		}
+		if s := thrAnn(inst); s != "" {
+			if _, err := fmt.Fprintf(w, "  ; %s", s); err != nil {
 				return err
 			}
 		}
-		return nil
+		if _, err := io.WriteString(w, "\n"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeARM32ASMDecoded(outDir, relName string, insts []disasm.Inst, thrFields map[int]string) error {
+	return output.WriteStagedArtifact(outDir, "asm/"+relName+".txt", 0o644, func(w io.Writer) error {
+		return writeARM32Listing(w, insts, thrFields)
 	})
 }

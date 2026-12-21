@@ -40,9 +40,27 @@ func PPAnnotator(pool map[int]string) Annotator {
 // extractor used by the audit JSON. This keeps inline annotations from drifting
 // away from audit semantics and also covers paired LDP Thread reads.
 func THRContextAnnotator(insts []Inst, fields map[int]string) Annotator {
+	return thrAnnotator(insts, ExtractTHRAccesses(insts, fields), func(i int, access THRAccess) string {
+		rec := buildContextRecord(insts, i, access)
+		return thrAnnotationLabel(access.THROffset, access.Access, access.Width, thraudit.ClassifyFromContext(rec))
+	})
+}
+
+// ARM32THRAnnotator is THRContextAnnotator for A32 code. thraudit has no ARM32
+// context classifier, so an unresolved access is labelled UNRESOLVED, as in
+// unresolved_thr.jsonl.
+func ARM32THRAnnotator(insts []Inst, fields map[int]string) Annotator {
+	return thrAnnotator(insts, ExtractARM32THRAccesses(insts, fields), func(_ int, access THRAccess) string {
+		return thrAnnotationLabel(access.THROffset, access.Access, access.Width, "")
+	})
+}
+
+// thrAnnotator renders resolved accesses as THR.<field> and asks unresolved
+// for the label of the access made by insts[i].
+func thrAnnotator(insts []Inst, accesses []THRAccess, unresolved func(i int, access THRAccess) string) Annotator {
 	anns := make(map[uint64]string)
 	byPC := make(map[uint64][]THRAccess)
-	for _, access := range ExtractTHRAccesses(insts, fields) {
+	for _, access := range accesses {
 		byPC[access.PC] = append(byPC[access.PC], access)
 	}
 	for i, inst := range insts {
@@ -56,8 +74,7 @@ func THRContextAnnotator(insts []Inst, fields map[int]string) Annotator {
 				labels = append(labels, fmt.Sprintf("THR.%s", access.FieldName))
 				continue
 			}
-			rec := buildContextRecord(insts, i, access)
-			labels = append(labels, thrAnnotationLabel(access.THROffset, access.Access, access.Width, thraudit.ClassifyFromContext(rec)))
+			labels = append(labels, unresolved(i, access))
 		}
 		anns[inst.Addr] = strings.Join(labels, "; ")
 	}

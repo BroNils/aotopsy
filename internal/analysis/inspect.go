@@ -79,8 +79,8 @@ func InspectRange(deps *DecompileNativeDeps, r cluster.CodeRange, showDisasm, sh
 			scan := disasm.ScanARM32Function(fs.Code, funcVA, name, disasmLookup, ctx.PoolDisplay, thrFields)
 			if showDisasm {
 				var sb strings.Builder
-				for _, inst := range scan.Insts {
-					fmt.Fprintf(&sb, "0x%x %08x  %s\n", inst.Addr, inst.Raw, inst.Text)
+				if err := writeARM32Listing(&sb, scan.Insts, thrFields); err != nil {
+					return nil, err
 				}
 				out.Disasm = sb.String()
 			}
