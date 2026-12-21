@@ -84,6 +84,7 @@ func cmdFuncDiff(args []string) error {
 	newPath := fs.String("new", "", "path to the NEW build's libapp.so")
 	topN := fs.Int("top", 200, "max identity-added/removed and instruction-byte different/indeterminate entries to report each (0 = unlimited)")
 	out := fs.String("out", "", "write JSON report to this path (default: stdout)")
+	abi := bindABIFlag(fs)
 	if err := parseNoPositionals(fs, args); err != nil {
 		return err
 	}
@@ -108,7 +109,7 @@ func cmdFuncDiff(args []string) error {
 		}
 	}
 
-	rep, err := funcdiff.Diff(*oldPath, *newPath, *topN)
+	rep, err := funcdiff.DiffWith(*oldPath, *newPath, *topN, abi.openOptions())
 	if err != nil {
 		return err
 	}

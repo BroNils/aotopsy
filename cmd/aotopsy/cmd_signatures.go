@@ -40,6 +40,7 @@ func cmdSignaturesExtract(args []string) error {
 	fs := flag.NewFlagSet("signatures extract", flag.ContinueOnError)
 	libPath := fs.String("lib", "", "path to reference binary/container (or first positional arg)")
 	outPath := fs.String("out", "", "path to write JSON signature DB (default: stdout with -j)")
+	abi := bindABIFlag(fs)
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -65,7 +66,7 @@ func cmdSignaturesExtract(args []string) error {
 		}
 	}
 
-	db, err := funcdiff.ExtractSignatures(*libPath)
+	db, err := funcdiff.ExtractSignaturesWith(*libPath, abi.openOptions())
 	if err != nil {
 		return err
 	}
@@ -92,6 +93,7 @@ func cmdSignaturesMatch(args []string) error {
 	libPath := fs.String("lib", "", "path to obfuscated/target binary/container (or first positional arg)")
 	sigsPath := fs.String("sigs", "", "path to reference signature DB JSON")
 	limit := fs.Int("limit", 200, "max matches printed in text mode (0 = unlimited)")
+	abi := bindABIFlag(fs)
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -112,7 +114,7 @@ func cmdSignaturesMatch(args []string) error {
 	if err != nil {
 		return err
 	}
-	rep, err := funcdiff.MatchSignatures(*libPath, db)
+	rep, err := funcdiff.MatchSignaturesWith(*libPath, db, abi.openOptions())
 	if err != nil {
 		return err
 	}

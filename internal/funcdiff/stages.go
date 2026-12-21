@@ -20,6 +20,8 @@ type StagedDiffOptions struct {
 	// BodyLimit caps how many functions are decompiled & diffed when IncludeBody
 	// is true (0 = unlimited; CLI defaults to 20).
 	BodyLimit int
+	// OpenInput selects the entry of a multi-ABI container, for both builds.
+	OpenInput analysis.OpenInputOptions
 }
 
 // StagedMatch records one cross-build function pairing recovered by Stages 1..6.
@@ -248,13 +250,13 @@ func stage1Key(f stagedFunc, obfuscated bool) string {
 func DiffStaged(oldPath, newPath string, opts StagedDiffOptions) (*StagedReport, error) {
 	// Same strict parse as plain diff (loadStrict), so the base report equals
 	// what `diff` reports for the same inputs.
-	oldSC, oldCtx, err := loadStrict(oldPath)
+	oldSC, oldCtx, err := loadStrict(oldPath, opts.OpenInput)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = oldSC.Close() }()
 
-	newSC, newCtx, err := loadStrict(newPath)
+	newSC, newCtx, err := loadStrict(newPath, opts.OpenInput)
 	if err != nil {
 		return nil, err
 	}

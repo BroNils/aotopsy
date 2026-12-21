@@ -25,6 +25,7 @@ import (
 func cmdGraph(args []string) error {
 	fs := flag.NewFlagSet("graph", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so")
+	abi := bindABIFlag(fs)
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
 	which := fs.String("which", "isolate", "which snapshot: vm, isolate, or both")
 	outDir := fs.String("out", "", "output directory for JSONL files")
@@ -42,7 +43,7 @@ func cmdGraph(args []string) error {
 		return fmt.Errorf("--out is required")
 	}
 
-	return analysis.RunGraph(*libapp, *outDir, *which, *maxSteps)
+	return analysis.RunGraphWith(*libapp, abi.openOptions(), *outDir, *which, *maxSteps)
 }
 
 // cmdRender implements "aotopsy _debug render" for rendering DOT and HTML from JSONL output.

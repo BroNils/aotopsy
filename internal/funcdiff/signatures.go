@@ -395,7 +395,13 @@ func ExtractFunctionFeatures(norm *SemanticNormalizer, fnCode []byte, fnVA uint6
 // ExtractSignatures builds a portable SignatureDB from a Dart AOT binary or
 // container (ELF64, ELF32/ARM32, Mach-O 64, APK/AAB/IPA/XAPK/Dir).
 func ExtractSignatures(libPath string) (*SignatureDB, error) {
-	ctx, err := analysis.LoadContext(libPath)
+	return ExtractSignaturesWith(libPath, analysis.OpenInputOptions{})
+}
+
+// ExtractSignaturesWith is ExtractSignatures with explicit container
+// resolution options (the ABI of a multi-ABI container).
+func ExtractSignaturesWith(libPath string, in analysis.OpenInputOptions) (*SignatureDB, error) {
+	ctx, err := analysis.LoadContextWith(libPath, in)
 	if err != nil {
 		return nil, fmt.Errorf("signatures: %s: %w", libPath, err)
 	}
@@ -586,10 +592,16 @@ type targetFunc struct {
 // `string_anchors`, `callgraph_propagation`). Collisions are never guessed —
 // they are counted in AmbiguousCount and left unmatched.
 func MatchSignatures(targetPath string, db *SignatureDB) (*SignatureMatchReport, error) {
+	return MatchSignaturesWith(targetPath, db, analysis.OpenInputOptions{})
+}
+
+// MatchSignaturesWith is MatchSignatures with explicit container resolution
+// options (the ABI of a multi-ABI container).
+func MatchSignaturesWith(targetPath string, db *SignatureDB, in analysis.OpenInputOptions) (*SignatureMatchReport, error) {
 	if db == nil {
 		return nil, fmt.Errorf("signatures: nil DB")
 	}
-	ctx, err := analysis.LoadContext(targetPath)
+	ctx, err := analysis.LoadContextWith(targetPath, in)
 	if err != nil {
 		return nil, fmt.Errorf("signatures match: %s: %w", targetPath, err)
 	}

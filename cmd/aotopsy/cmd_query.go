@@ -493,6 +493,7 @@ func cmdDiff(args []string) error {
 	bodyLimit := fs.Int("body-limit", 20, "with --body, max function pairs given a body diff (0 = unlimited); at most 3x this many pairs are decompiled")
 	filter := fs.String("filter", "", "filter staged/body diff matches by function name or VA substring (implies --stages)")
 	out := fs.String("out", "", "write JSON report to file instead of stdout")
+	abi := bindABIFlag(fs)
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -536,6 +537,7 @@ func cmdDiff(args []string) error {
 			Filter:      *filter,
 			IncludeBody: *body,
 			BodyLimit:   *bodyLimit,
+			OpenInput:   abi.openOptions(),
 		})
 		if err != nil {
 			return err
@@ -579,7 +581,7 @@ func cmdDiff(args []string) error {
 		return nil
 	}
 
-	rep, err := funcdiff.Diff(*oldPath, *newPath, *topN)
+	rep, err := funcdiff.DiffWith(*oldPath, *newPath, *topN, abi.openOptions())
 	if err != nil {
 		return err
 	}

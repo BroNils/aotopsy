@@ -495,8 +495,8 @@ type LoadedSet struct {
 // additions/removals, so it fails at the first structural error. A
 // present-but-unparseable VM snapshot is fatal too: VM base object names
 // contribute to descriptor identity. Close the returned SnapshotContext.
-func loadStrict(libPath string) (*analysis.SnapshotContext, *analysis.AnalysisContext, error) {
-	sc, err := analysis.LoadSnapshot(libPath, dartfmt.Options{Mode: dartfmt.ModeStrict})
+func loadStrict(libPath string, in analysis.OpenInputOptions) (*analysis.SnapshotContext, *analysis.AnalysisContext, error) {
+	sc, err := analysis.LoadSnapshotWith(libPath, in, dartfmt.Options{Mode: dartfmt.ModeStrict})
 	if err != nil {
 		return nil, nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
 	}
@@ -514,7 +514,13 @@ func loadStrict(libPath string) (*analysis.SnapshotContext, *analysis.AnalysisCo
 
 // Load opens one build (loadStrict) and builds its descriptor set.
 func Load(libPath string) (*LoadedSet, error) {
-	sc, ctx, err := loadStrict(libPath)
+	return LoadWith(libPath, analysis.OpenInputOptions{})
+}
+
+// LoadWith is Load with explicit container resolution options (the ABI of a
+// multi-ABI container).
+func LoadWith(libPath string, in analysis.OpenInputOptions) (*LoadedSet, error) {
+	sc, ctx, err := loadStrict(libPath, in)
 	if err != nil {
 		return nil, err
 	}
@@ -602,11 +608,17 @@ type DiffEntry struct {
 // Diff loads both builds and computes descriptor-multiset identity differences
 // plus equal/different/indeterminate instruction-byte status for matched identity.
 func Diff(oldPath, newPath string, topN int) (*Report, error) {
-	oldBuild, err := Load(oldPath)
+	return DiffWith(oldPath, newPath, topN, analysis.OpenInputOptions{})
+}
+
+// DiffWith is Diff with explicit container resolution options, applied to both
+// builds.
+func DiffWith(oldPath, newPath string, topN int, in analysis.OpenInputOptions) (*Report, error) {
+	oldBuild, err := LoadWith(oldPath, in)
 	if err != nil {
 		return nil, err
 	}
-	newBuild, err := Load(newPath)
+	newBuild, err := LoadWith(newPath, in)
 	if err != nil {
 		return nil, err
 	}
