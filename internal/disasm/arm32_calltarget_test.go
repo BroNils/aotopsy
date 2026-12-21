@@ -23,13 +23,13 @@ func TestARM32DirectBranchTargets(t *testing.T) {
 		{"bx lr", 0xe12fff1e, 0, false, 0, false},
 	}
 	for _, tc := range cases {
-		got, ok := ARM32CallTarget(tc.raw, pc)
-		if ok != tc.isCall || (ok && got != tc.wantCall) {
-			t.Errorf("%s: ARM32CallTarget = (%#x, %v), want (%#x, %v)", tc.name, got, ok, tc.wantCall, tc.isCall)
+		target, link, ok := ARM32Branch(tc.raw, pc)
+		isCall, isB := ok && link, ok && !link
+		if isCall != tc.isCall || (isCall && target != tc.wantCall) {
+			t.Errorf("%s: call = (%#x, %v), want (%#x, %v)", tc.name, target, isCall, tc.wantCall, tc.isCall)
 		}
-		got, ok = ARM32BranchTarget(tc.raw, pc)
-		if ok != tc.isB || (ok && got != tc.wantB) {
-			t.Errorf("%s: ARM32BranchTarget = (%#x, %v), want (%#x, %v)", tc.name, got, ok, tc.wantB, tc.isB)
+		if isB != tc.isB || (isB && target != tc.wantB) {
+			t.Errorf("%s: branch = (%#x, %v), want (%#x, %v)", tc.name, target, isB, tc.wantB, tc.isB)
 		}
 	}
 }

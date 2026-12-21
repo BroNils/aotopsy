@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/dartfmt"
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 )
 
@@ -124,15 +125,14 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 	// 32-bit String header layout (!defined(HASH_IN_OBJECT_HEADER)):
 	//   SDK @2.18.0 runtime/vm/raw_object.h: +0 tags(4), +4 length(4), +8 hash(4), +12 data
 	//   SDK @2.19.0..3.14.0 runtime/vm/raw_object.h: +0 tags(4), +4 hash(4), +8 length(4), +12 data
-	//   OneByteString_data_offset = TwoByteString_data_offset = 12 (0xc) on all 32-bit versions.
 	alignShift := uint(4)
 	hdrBytes := int64(16)
-	lenOffset32 := int64(8) // >=2.19: hash at +4, length at +8
+	lenOffset32 := int64(sdk.ARM32StringLengthOffset)
 	if profile.Is32Bit {
 		alignShift = 3
-		hdrBytes = 12
+		hdrBytes = sdk.ARM32StringDataOffset
 		if !snapshot.VersionAtLeast(profile.DartVersion, "2.19.0") {
-			lenOffset32 = 4 // <=2.18: length at +4, hash at +8
+			lenOffset32 = sdk.ARM32StringLengthOffsetPre219
 		}
 	}
 
@@ -228,7 +228,8 @@ func extractRODataStrings(data []byte, cm *ClusterMeta, ct *snapshot.CIDTable, d
 				ref++
 				continue
 			}
-			if err := budget.charge(48 + strLen); err != nil {
+			// Latin-1 bytes >= 0x80 decode to two UTF-8 bytes each.
+			if err := budget.charge(48 + 2*strLen); err != nil {
 				return nil, err
 			}
 			value = decodeLatin1(data[dataStart : dataStart+strLen])

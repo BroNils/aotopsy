@@ -65,8 +65,10 @@ func TestDisassembleARM32AndScanFunction(t *testing.T) {
 	if res.Edges[0].Kind != "bl" || res.Edges[0].TargetPC != 0x1020 || res.Edges[0].TargetName != "MyClass.fetch" {
 		t.Errorf("edge[0] = %+v, want bl -> 0x1020 MyClass.fetch", res.Edges[0])
 	}
-	if res.Edges[1].Kind != "blx" || res.Edges[1].Reg != "ip" {
-		t.Errorf("edge[1] = %+v, want blx ip", res.Edges[1])
+	// The edge kind is the shared indirect-call class every consumer of
+	// call_edges.jsonl understands, not the A32 mnemonic (D-C-01).
+	if res.Edges[1].Kind != "blr" || res.Edges[1].Reg != "ip" {
+		t.Errorf("edge[1] = %+v, want indirect blr via ip", res.Edges[1])
 	}
 
 	if len(res.StringRefs) != 1 || res.StringRefs[0].PoolIdx != 1 || res.StringRefs[0].Value != "https://example.com" {
@@ -79,6 +81,202 @@ func TestDisassembleARM32AndScanFunction(t *testing.T) {
 	}
 	if !cfg.Blocks[2].IsTerm {
 		t.Errorf("return block (pop {r4, fp, pc}) not marked terminal")
+	}
+}
+
+// D-C-03: Assembler::LoadWordFromPoolIndex (assembler_arm.cc:1603-1628
+// @3.14.0, same shapes back to LoadWordFromPoolOffset @2.10.0) falls back to
+// `LoadImmediate(rd, offset_hi); add rd, pp, rd; ldr rd, [rd, #offset_lo]`
+// once offset_hi is not an ARM modified immediate, and LoadImmediate is then
+// `movw rd, #lo16; movt rd, #hi16` (LoadDecodableImmediate).
+func TestScanARM32PoolLoadsLoadImmediateShape(t *testing.T) {
+	// index 300000: element_offset(i) - kHeapObjectTag = 8 + 4*300000 - 1 =
+	// 0x124f87, so offset_hi = 0x124000 (not a modified immediate), offset_lo = 0xf87.
+	code := encodeARM32Words(
+		0xe3040000, // movw r0, #0x4000
+		0xe3400012, // movt r0, #0x12
+		0xe0850000, // add r0, r5, r0
+		0xe5900f87, // ldr r0, [r0, #0xf87]
+		0xe12fff1e, // bx lr
+	)
+	res := ScanARM32Function(code, 0x1000, "A.f", nil, map[int]string{300000: `"secret-endpoint"`})
+	if len(res.StringRefs) != 1 || res.StringRefs[0].PoolIdx != 300000 || res.StringRefs[0].PC != "0x100c" {
+		t.Fatalf("StringRefs = %+v, want PP[300000] at 0x100c", res.StringRefs)
+	}
+}
+
+// D-C-03: a tracked pool base must die when any instruction overwrites its
+// register, whatever encoding class writes it.
+func TestScanARM32PoolLoadsBaseClobbered(t *testing.T) {
+	const (
+		addR6Base = 0xe2856a01 // add r6, r5, #0x1000
+		ldrViaR6  = 0xe5961007 // ldr r1, [r6, #7] -> PP[1024] if r6 were still the base
+	)
+	for _, tc := range []struct {
+		name    string
+		clobber uint32
+	}{
+		{"ldrh r6, [r0]", 0xe1d060b0},
+		{"ldrsh r6, [r0]", 0xe1d060f0},
+		{"ldrd r6, r7, [r0]", 0xe1c060d0},
+		{"umull r6, r7, r0, r1 (RdLo)", 0xe0876190},
+		{"ldr r2, [r6], #4 (post-index writeback)", 0xe4962004},
+		{"ldr r2, [r6, #4]! (pre-index writeback)", 0xe5b62004},
+		{"ldm r0, {r6}", 0xe8900040},
+		{"vmov r6, s0", 0xee106a10},
+		{"udiv r6, r0, r1", 0xe736f110},
+	} {
+		code := encodeARM32Words(addR6Base, tc.clobber, ldrViaR6, 0xe12fff1e)
+		res := ScanARM32Function(code, 0x1000, "A.f", nil, map[int]string{1024: `"bogus"`})
+		if len(res.StringRefs) != 0 {
+			t.Errorf("%s: StringRefs = %+v, want none (base register overwritten)", tc.name, res.StringRefs)
+		}
+	}
+}
+
+// D-C-04: Dart's ARM backend exits conditionally -- `bx<cc> lr` in asm
+// intrinsics (asm_intrinsifier_arm.cc @3.14.0) and `ldrne pc, [THR, #miss]`
+// at every AOT monomorphic checked entry (assembler_arm.cc:3521-3535). Each
+// must end its block with only the fall-through successor.
+func TestBuildARM32CFGConditionalExits(t *testing.T) {
+	// 0x1000 cmp r0, #0 ; bxne lr | 0x1008 ldrne pc, [r10, #0x10] | 0x100c mov r0, #1 ; bx lr
+	insts := DisassembleARM32(encodeARM32Words(0xe3500000, 0x112fff1e, 0x159af010, 0xe3a00001, 0xe12fff1e), Options{BaseAddr: 0x1000})
+	cfg := BuildARM32CFG("A.f", insts)
+	if len(cfg.Blocks) != 3 {
+		t.Fatalf("blocks = %+v, want 3 (each conditional exit ends a block)", cfg.Blocks)
+	}
+	for i, b := range cfg.Blocks[:2] {
+		if b.IsTerm || len(b.Succs) != 1 || b.Succs[0].BlockID != i+1 || b.Succs[0].Cond != "F" {
+			t.Errorf("block %d = %+v, want only a fall-through edge to block %d", i, b, i+1)
+		}
+	}
+	if !cfg.Blocks[2].IsTerm {
+		t.Errorf("block 2 (bx lr) not terminal: %+v", cfg.Blocks[2])
+	}
+
+	// A data-processing write to PC is a computed jump: `add pc, r1, r2` ends
+	// the function's straight-line flow, `addne pc, r1, r2` ends the block.
+	for _, tc := range []struct {
+		raw      uint32
+		wantTerm bool
+	}{{0xe081f002, true}, {0x1081f002, false}} {
+		insts := DisassembleARM32(encodeARM32Words(tc.raw, 0xe12fff1e), Options{BaseAddr: 0x2000})
+		cfg := BuildARM32CFG("A.g", insts)
+		if len(cfg.Blocks) != 2 || cfg.Blocks[0].IsTerm != tc.wantTerm {
+			t.Errorf("%s: blocks = %+v, want 2 with first IsTerm=%v", insts[0].Text, cfg.Blocks, tc.wantTerm)
+		}
+	}
+}
+
+// D-C-04: IndirectGotoInstr (il_arm.cc:7231-7253 @3.14.0, same tail since
+// 2.10.0) computes `mov rT, pc; sub rT, rT, #(CodeSize()+8); add rT, rT, rO;
+// bx rT`, i.e. payload start + offsets_[index], where offsets_ is a
+// pool-loaded Int32Array.
+func TestWireARM32JumpTables(t *testing.T) {
+	code := encodeARM32Words(
+		0xe595200b, // 0x1000 ldr r2, [r5, #0xb]   PP[1] = offsets_
+		0xe0822080, // 0x1004 add r2, r2, r0, lsl #1
+		0xe5922007, // 0x1008 ldr r2, [r2, #7]
+		0xe1a0100f, // 0x100c mov r1, pc
+		0xe2411014, // 0x1010 sub r1, r1, #0x14
+		0xe0811002, // 0x1014 add r1, r1, r2
+		0xe12fff11, // 0x1018 bx r1
+		0xe3a00000, // 0x101c case 0: mov r0, #0
+		0xe12fff1e, // 0x1020 bx lr
+		0xe3a00001, // 0x1024 case 1: mov r0, #1
+		0xe12fff1e, // 0x1028 bx lr
+	)
+	res := ScanARM32Function(code, 0x1000, "A.f", nil, nil)
+	cfg := BuildARM32CFG("A.f", res.Insts)
+	tables := map[int][]byte{1: encodeARM32Words(0x24, 0x1c, 0x24)}
+	WireARM32JumpTables(&cfg, res.PoolLoads, func(poolIdx int) ([]byte, bool) {
+		b, ok := tables[poolIdx]
+		return b, ok
+	})
+	disp := cfg.Blocks[0]
+	if disp.IsTerm || len(disp.Succs) != 2 {
+		t.Fatalf("dispatch block = %+v, want 2 case successors", disp)
+	}
+	for i, want := range []uint64{0x1024, 0x101c} {
+		got := cfg.Insts[cfg.Blocks[disp.Succs[i].BlockID].Start].Addr
+		if got != want {
+			t.Errorf("succ %d -> 0x%x, want 0x%x", i, got, want)
+		}
+	}
+
+	// One offset off a block start invalidates the table: a partial switch
+	// would silently renumber the cases after the gap.
+	cfg = BuildARM32CFG("A.f", res.Insts)
+	WireARM32JumpTables(&cfg, res.PoolLoads, func(int) ([]byte, bool) { return encodeARM32Words(0x1c, 0x20), true })
+	if !cfg.Blocks[0].IsTerm || len(cfg.Blocks[0].Succs) != 0 {
+		t.Fatalf("dispatch block wired through a table with a mid-block target: %+v", cfg.Blocks[0])
+	}
+}
+
+// D-C-05: provenance of ARM32 indirect calls. Thread-slot calls are
+// `ldr lr, [THR=r10, #off]; blx lr`; dispatch-table calls are
+// FlowGraphCompiler::EmitDispatchTableCall (flow_graph_compiler_arm.cc:596-626
+// @3.14.0, same shape since 2.10.0): `ldr lr, [r7, cid, lsl #2]` or
+// `add lr, r7, cid, lsl #2; [AddImmediate(lr, lr, adj)]; ldr lr, [lr, #off]`,
+// then `blx lr`.
+func TestScanARM32IndirectCallProvenance(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		words []uint32
+		via   string
+	}{
+		{"THR slot", []uint32{0xe59ae1a4, 0xe12fff3e}, "THR+0x1a4"}, // ldr lr, [r10, #0x1a4] ; blx lr
+		{"dispatch, offset 0", []uint32{0xe797e100, 0xe12fff3e}, "dispatch_table"},
+		{"dispatch, adjusted offset", []uint32{
+			0xe087e100, // add lr, r7, r0, lsl #2
+			0xe28eea01, // add lr, lr, #0x1000
+			0xe59ee018, // ldr lr, [lr, #0x18]
+			0xe12fff3e,
+		}, "dispatch_table"},
+		{"object field load", []uint32{0xe590e004, 0xe12fff3e}, ""}, // ldr lr, [r0, #4]
+		{"no definition", []uint32{0xe12fff3c}, ""},                 // blx ip
+		{"definition on one path only", []uint32{
+			0xe3500000, // cmp r0, #0
+			0x0a000000, // beq 0x100c
+			0xe59ae008, // ldr lr, [r10, #8]
+			0xe12fff3e, // 0x100c: blx lr  (join)
+		}, ""},
+		{"definition clobbered", []uint32{0xe59ae008, 0xe1a0e000, 0xe12fff3e}, ""}, // ...; mov lr, r0; blx lr
+	} {
+		code := encodeARM32Words(append(tc.words, 0xe12fff1e)...)
+		res := ScanARM32Function(code, 0x1000, "A.f", nil, nil)
+		var edges []CallEdge
+		for _, e := range res.Edges {
+			if e.Kind == "blr" {
+				edges = append(edges, e)
+			}
+		}
+		if len(edges) != 1 || edges[0].Via != tc.via {
+			t.Errorf("%s: indirect edges = %+v, want one with Via %q", tc.name, edges, tc.via)
+		}
+	}
+}
+
+func TestARM32Branch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		raw        uint32
+		pc         uint64
+		target     uint64
+		link, isBr bool
+	}{
+		{"bl forward", 0xeb000004, 0x1008, 0x1020, true, true},
+		{"beq forward", 0x0a000001, 0x1010, 0x101c, false, true},
+		{"b backward", 0xeafffffe, 0x2000, 0x2000, false, true},
+		{"blx imm H=1", 0xfb000000, 0x1000, 0x100a, true, true},
+		{"wraps to 32 bits", 0xeb800000, 0x1000, 0xfe001008, true, true}, // 0x1008 - 0x2000000 mod 2^32
+		{"blx ip is not immediate", 0xe12fff3c, 0x1000, 0, false, false},
+	} {
+		target, link, ok := ARM32Branch(tc.raw, tc.pc)
+		if ok != tc.isBr || (ok && (target != tc.target || link != tc.link)) {
+			t.Errorf("%s: ARM32Branch(0x%08x, 0x%x) = 0x%x, %v, %v; want 0x%x, %v, %v",
+				tc.name, tc.raw, tc.pc, target, link, ok, tc.target, tc.link, tc.isBr)
+		}
 	}
 }
 

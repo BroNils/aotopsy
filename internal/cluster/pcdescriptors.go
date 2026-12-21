@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"aotopsy/internal/dartfmt"
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 )
 
@@ -236,10 +237,9 @@ func extractRODataPayloads(data []byte, cm *ClusterMeta, wantCID int, dataImageO
 	alignShift := uint(4)
 	hdrBytes := int64(16)
 	if profile.Is32Bit {
-		// SDK @3.12.2 runtime_offsets_extracted.h:673,730 (TARGET_ARCH_ARM):
-		// PcDescriptors_HeaderSize = CodeSourceMap_HeaderSize = 0x8 (tags u32 + length u32).
+		// PcDescriptors / CodeSourceMap header: tags u32 + length u32.
 		alignShift = 3
-		hdrBytes = 8
+		hdrBytes = sdk.ARM32PcDescriptorsHeaderSize
 	}
 	headerAdjust := int64(0)
 
@@ -313,11 +313,10 @@ func extractRODataCompressedStackMaps(data []byte, cm *ClusterMeta, dataImageObj
 	flagsOffset := int64(8)
 	headerSize := int64(16)
 	if profile.Is32Bit {
-		// SDK @3.12.2 runtime_offsets_extracted.h:675-677 (TARGET_ARCH_ARM):
-		// CompressedStackMaps_ObjectHeaderSize = 0x4, PayloadHeaderSize = 0x4 -> 8 bytes total.
+		// tags u32, then flags_and_size u32.
 		alignShift = 3
 		flagsOffset = 4
-		headerSize = 8
+		headerSize = sdk.ARM32CompressedStackMapsHeaderSize
 	} else if !snapshot.VersionAtLeast(profile.DartVersion, "2.12.0") {
 		headerSize = 12
 	}

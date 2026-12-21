@@ -402,13 +402,14 @@ func (e *Engine) ensureCallGraph() {
 						for off := 0; off+4 <= len(fs.Code); off += 4 {
 							raw := binary.LittleEndian.Uint32(fs.Code[off : off+4])
 							pc := fromVA + uint64(off)
-							if target, ok := disasm.ARM32CallTarget(raw, pc); ok {
+							target, link, ok := disasm.ARM32Branch(raw, pc)
+							switch {
+							case !ok:
+							case link:
 								addTarget(target)
-							} else if target, ok := disasm.ARM32BranchTarget(raw, pc); ok {
+							case target < fromVA || target >= fromVA+uint64(len(fs.Code)):
 								// Tail-call branch outside current function.
-								if target < fromVA || target >= fromVA+uint64(len(fs.Code)) {
-									addTarget(target)
-								}
+								addTarget(target)
 							}
 						}
 					default: // x86_64

@@ -543,7 +543,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	//
 	// Confirmed empirically: 0 ICData/Context entries across 16 corpus samples
 	// (Dart 2.12.0 / 3.7.0 / 3.9.2 / 3.10.7 / 3.11.0 / 3.12.2, arm64 + x64).
-	if err := writeCapturedJSONL(&opts, info.Version.DartVersion, clResult, pl, classLayouts, table); err != nil {
+	if err := writeCapturedJSONL(&opts, info.Version.DartVersion, int64(sc.Arch.WordSize()), clResult, pl, classLayouts, table); err != nil {
 		return nil, err
 	}
 
@@ -629,7 +629,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	if tiOut != nil {
 		selectorTargets = tiOut.SelectorTargets
 	}
-	if err := writeXrefJSONL(opts.OutDir, clResult, pl, funcs, edges, stringRefs, selectorTargets, info.Version.CompressedPointers); err != nil {
+	if err := writeXrefJSONL(opts.OutDir, clResult, pl, funcs, edges, stringRefs, selectorTargets); err != nil {
 		return nil, fmt.Errorf("xref: %w", err)
 	}
 
@@ -795,7 +795,7 @@ func runPipeline(opts Opts) (*Result, error) {
 			return nil, fmt.Errorf("decompile: %w", err)
 		}
 		result.DecompiledCount = count
-	} else {
+	} else if !isARM32 { // ARM32 has no decompiler (ErrARM32DecompileUnsupported): do not advertise one
 		opts.logf("  %sdecompile:%s skipped -- pass --decompile to write per-function Dart pseudocode to %s/dart/\n",
 			cli.Muted, cli.Reset, opts.OutDir)
 	}
@@ -839,7 +839,7 @@ func prepareFuncSymbols(
 // capture layer. Each file is written only if the corresponding data slice is
 // non-empty. Any write failure is fatal: a pipeline result is not complete when
 // one advertised artifact silently stayed stale or was omitted.
-func writeCapturedJSONL(opts *Opts, dartVersion string, clResult *cluster.Result, pl *naming.PoolLookups, layouts []DartClassLayout, table *cluster.InstructionsTable) error {
+func writeCapturedJSONL(opts *Opts, dartVersion string, wordSize int64, clResult *cluster.Result, pl *naming.PoolLookups, layouts []DartClassLayout, table *cluster.InstructionsTable) error {
 	// Build all records first, then write each non-empty slice.
 	scripts := BuildScripts(clResult, pl)
 	loadingUnits := BuildLoadingUnits(clResult)
@@ -851,7 +851,7 @@ func writeCapturedJSONL(opts *Opts, dartVersion string, clResult *cluster.Result
 	if err != nil {
 		return fmt.Errorf("decode stack maps: %w", err)
 	}
-	stackMaps := BuildStackMaps(decodedStackMaps)
+	stackMaps := BuildStackMaps(decodedStackMaps, wordSize)
 	icdata := BuildICData(clResult)
 	closureData := BuildClosureData(clResult)
 	libFuncs := BuildLibraryFunctions(clResult, pl)

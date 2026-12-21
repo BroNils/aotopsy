@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/analysis"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
 	"aotopsy/internal/naming"
@@ -132,6 +133,13 @@ func Trace(ctx *analysis.AnalysisContext, opts Options) (Result, error) {
 	var result Result
 	if ctx == nil {
 		return result, fmt.Errorf("ffi trace: nil analysis context")
+	}
+	// Both detectors read per-function IR (literal dataflow, FfiCallInstr THR
+	// sequences), which ARM32 does not build. Refuse up front: a scan that
+	// selects no function would otherwise report an empty inventory as if
+	// the binary had no FFI.
+	if ctx.Arch == binfmt.ArchARM32 {
+		return result, fmt.Errorf("ffi trace needs per-function IR: %w", analysis.ErrARM32DecompileUnsupported)
 	}
 	idx := buildFfiIndex(ctx)
 	scanOpts := analysis.ScanOptions{
