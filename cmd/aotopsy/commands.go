@@ -40,7 +40,7 @@ var primaryCommands = []Command{
 	{Name: "strings", Usage: "strings <input> [--filter <pat>] [--limit N] [-j]", Short: "Search snapshot strings and ObjectPool indices", Run: cmdQueryStrings},
 	{Name: "constants", Usage: "constants <input> [--pool N] [--kind K] [--filter <pat>] [-j]", Short: "Inspect embedded TypedData tables, const objects, and enums", Run: cmdConstants},
 	{Name: "xrefs", Usage: "xrefs <input> (string|pool|function) <pat> [--graph] [--dot] [-j]", Short: "Cross-reference strings, pool slots, and call graphs", Run: cmdXrefs},
-	{Name: "diff", Usage: "diff <old> <new> [--stages] [--body] [--filter <pat>] [--top N] [-j]", Short: "Diff two builds (6-stage obfuscation-resilient matching & --body Dart diff)", Run: cmdDiff},
+	{Name: "diff", Usage: "diff <old> <new> [--stages] [--body [--body-limit N]] [--filter <pat>] [--top N] [--out <file>] [-j]", Short: "Diff two builds (6-stage obfuscation-resilient matching & --body Dart diff)", Run: cmdDiff},
 	{Name: "signatures", Usage: "signatures (extract <in> --out <db.json> | match <in> --sigs <db.json>) [-j]", Short: "Extract and match obfuscation-resilient function signatures", Run: cmdSignatures},
 	{Name: "symbols", Usage: "symbols <input> [--format r2|ghidra|ida|json] [--out <file>]", Short: "Export recovered symbols for radare2, Ghidra, IDA, or JSON", Run: cmdSymbols},
 	{Name: "behavior", Usage: "behavior <input> [--category <cat>] [-j]", Short: "Report security/API behavioral surface with caller VAs & libraries", Run: cmdBehavior},

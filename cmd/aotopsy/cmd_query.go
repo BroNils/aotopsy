@@ -429,7 +429,7 @@ func cmdDiff(args []string) error {
 	topN := fs.Int("top", 200, "max entries per diff category (0 = unlimited)")
 	stages := fs.Bool("stages", false, "run 6-stage obfuscation-resilient matching (descriptor, bytes, semantic norm, strings, callgraph, CFG shape)")
 	body := fs.Bool("body", false, "emit unified decompiled Dart diffs for modified/matched functions (implies --stages)")
-	bodyLimit := fs.Int("body-limit", 20, "max functions to decompile and diff with --body")
+	bodyLimit := fs.Int("body-limit", 20, "with --body, max function pairs given a body diff (0 = unlimited); at most 3x this many pairs are decompiled")
 	filter := fs.String("filter", "", "filter staged/body diff matches by function name or VA substring (implies --stages)")
 	out := fs.String("out", "", "write JSON report to file instead of stdout")
 	jsonMode := bindJSONFlags(fs)
@@ -452,7 +452,10 @@ func cmdDiff(args []string) error {
 		pos = pos[1:]
 	}
 	if len(pos) > 0 || *oldPath == "" || *newPath == "" {
-		return usageErrorf("usage: aotopsy diff <old> <new> [--stages] [--body] [--filter <pat>] [--top N] [--out <file>] [-j]")
+		return usageErrorf("usage: aotopsy diff <old> <new> [--stages] [--body [--body-limit N]] [--filter <pat>] [--top N] [--out <file>] [-j]")
+	}
+	if flagWasSet(fs, "body-limit") && !*body {
+		return usageErrorf("--body-limit requires --body")
 	}
 	if *out != "" {
 		for _, p := range []string{*oldPath, *newPath} {
@@ -476,6 +479,11 @@ func cmdDiff(args []string) error {
 		if err != nil {
 			return err
 		}
+		// Same contract as the other query commands: a filter that selects
+		// nothing is "not found" (exit 3), not an empty success.
+		if strings.TrimSpace(*filter) != "" && srep.MatchesTotal == 0 {
+			return fmt.Errorf("%w: no matched function pairs for --filter %q", query.ErrNotFound, *filter)
+		}
 		if *out != "" {
 			if err := output.WriteAtomic(*out, 0o644, func(w io.Writer) error {
 				return query.WriteJSON(w, srep, true)
@@ -488,8 +496,14 @@ func cmdDiff(args []string) error {
 		if *jsonMode {
 			return query.WriteJSON(os.Stdout, srep, isStdoutTTY())
 		}
-		fmt.Printf("staged diff: matched=%d unmatched_old=%d unmatched_new=%d body_diffs=%d\n",
-			srep.TotalMatched, srep.UnmatchedOldCount, srep.UnmatchedNewCount, srep.ModifiedWithDiff)
+		fmt.Printf("staged diff: matched=%d unmatched_old=%d unmatched_new=%d ambiguous_old=%d ambiguous_new=%d body_diffs=%d\n",
+			srep.TotalMatched, srep.UnmatchedOldCount, srep.UnmatchedNewCount, srep.AmbiguousOldCount, srep.AmbiguousNewCount, srep.ModifiedWithDiff)
+		if srep.ObfuscatedOld || srep.ObfuscatedNew {
+			fmt.Printf("obfuscated: old=%v new=%v (exact_descriptor limited to names the obfuscator cannot produce)\n", srep.ObfuscatedOld, srep.ObfuscatedNew)
+		}
+		if srep.Truncated {
+			fmt.Printf("showing %d of %d pairs (--top)\n", len(srep.Matches), srep.MatchesTotal)
+		}
 		for _, st := range srep.StagesUsed {
 			if c := srep.ByStage[st]; c > 0 {
 				fmt.Printf("  stage %-22s %d\n", st, c)

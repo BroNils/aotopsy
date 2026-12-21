@@ -34,6 +34,8 @@ type StagedMatch struct {
 	OldSize     int64   `json:"old_size"`
 	NewSize     int64   `json:"new_size"`
 	UnifiedDiff string  `json:"unified_diff,omitempty"`
+
+	oldVA uint64 // OldVA as a number, for ordering
 }
 
 // StagedReport extends the descriptor-level Report with 6-stage obfuscation-
@@ -51,7 +53,15 @@ type StagedReport struct {
 	ModifiedWithDiff  int            `json:"modified_with_diff"`
 	UnmatchedOldCount int            `json:"unmatched_old_count"`
 	UnmatchedNewCount int            `json:"unmatched_new_count"`
-	Matches           []StagedMatch  `json:"matches"`
+	// AmbiguousOldCount/AmbiguousNewCount count unmatched functions that shared
+	// a stage key with another candidate, so no unique pairing existed.
+	AmbiguousOldCount int `json:"ambiguous_old_count"`
+	AmbiguousNewCount int `json:"ambiguous_new_count"`
+	// MatchesTotal counts the pairs left after --filter; Truncated says --top
+	// then cut Matches below it. TotalMatched and ByStage ignore both.
+	MatchesTotal int           `json:"matches_total"`
+	Truncated    bool          `json:"truncated"`
+	Matches      []StagedMatch `json:"matches"`
 }
 
 type stagedFunc struct {
@@ -320,9 +330,12 @@ func DiffStagedContexts(oldCtx, newCtx *analysis.AnalysisContext, opts StagedDif
 			Status:     classifyStatus(oi, ni),
 			OldSize:    oldFuncs[oi].Feat.CodeSize,
 			NewSize:    newFuncs[ni].Feat.CodeSize,
+			oldVA:      oldFuncs[oi].VA,
 		})
 	}
 
+	ambiguousOld := make(map[int]bool)
+	ambiguousNew := make(map[int]bool)
 	matchStage := func(stage string, conf float64, oldKey func(int) string, newKey func(int) string) {
 		oMap := make(map[string][]int)
 		for oi := range oldFuncs {
@@ -350,8 +363,16 @@ func DiffStagedContexts(oldCtx, newCtx *analysis.AnalysisContext, opts StagedDif
 		for _, k := range keys {
 			os := oMap[k]
 			ns := nMap[k]
-			if len(os) == 1 && len(ns) == 1 {
+			switch {
+			case len(os) == 1 && len(ns) == 1:
 				addPair(os[0], ns[0], stage, conf)
+			case len(ns) > 0:
+				for _, oi := range os {
+					ambiguousOld[oi] = true
+				}
+				for _, ni := range ns {
+					ambiguousNew[ni] = true
+				}
 			}
 		}
 	}
@@ -458,6 +479,16 @@ func DiffStagedContexts(oldCtx, newCtx *analysis.AnalysisContext, opts StagedDif
 	rep.TotalMatched = len(rep.Matches)
 	rep.UnmatchedOldCount = len(oldFuncs) - len(matchedOld)
 	rep.UnmatchedNewCount = len(newFuncs) - len(matchedNew)
+	for oi := range ambiguousOld {
+		if _, ok := matchedOld[oi]; !ok {
+			rep.AmbiguousOldCount++
+		}
+	}
+	for ni := range ambiguousNew {
+		if _, ok := matchedNew[ni]; !ok {
+			rep.AmbiguousNewCount++
+		}
+	}
 
 	filterLower := strings.ToLower(strings.TrimSpace(opts.Filter))
 	if filterLower != "" {
@@ -487,13 +518,15 @@ func DiffStagedContexts(oldCtx, newCtx *analysis.AnalysisContext, opts StagedDif
 		if a.OldName != b.OldName {
 			return a.OldName < b.OldName
 		}
-		return a.OldVA < b.OldVA
+		return a.oldVA < b.oldVA
 	})
+	rep.MatchesTotal = len(rep.Matches)
 
 	// Apply TopN truncation BEFORE `--body` so we never waste decompilations on
 	// entries that would be truncated and ModifiedWithDiff always matches Matches.
 	if opts.TopN > 0 && len(rep.Matches) > opts.TopN {
 		rep.Matches = rep.Matches[:opts.TopN]
+		rep.Truncated = true
 	}
 
 	if opts.IncludeBody {
@@ -617,21 +650,72 @@ func UnifiedDiff(oldLabel, newLabel, oldText, newText string) string {
 			ops = append(ops, diffOp{' ', a[i]})
 			i++
 			j++
-		} else if j < n && (i == m || dp[i][j+1] >= dp[i+1][j]) {
-			ops = append(ops, diffOp{'+', b[j]})
-			j++
-		} else {
+		} else if i < m && (j == n || dp[i+1][j] >= dp[i][j+1]) {
+			// Deletions before insertions, as diff(1) prints a replaced line.
 			ops = append(ops, diffOp{'-', a[i]})
 			i++
+		} else {
+			ops = append(ops, diffOp{'+', b[j]})
+			j++
 		}
 	}
 
+	// Group changes into hunks with diffContext unchanged lines around them;
+	// changes separated by at most 2*diffContext unchanged lines share a hunk.
+	const diffContext = 3
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "--- %s\n+++ %s\n@@ -%d,%d +%d,%d @@\n", oldLabel, newLabel, oldStart, m, newStart, n)
-	for _, op := range ops {
-		sb.WriteByte(op.kind)
-		sb.WriteString(op.line)
-		sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "--- %s\n+++ %s\n", oldLabel, newLabel)
+	oldLine, newLine := 0, 0 // lines consumed before ops[pos]
+	pos := 0
+	for idx := 0; idx < len(ops); idx++ {
+		if ops[idx].kind == ' ' {
+			continue
+		}
+		start := max(pos, idx-diffContext)
+		end := idx + 1
+		for {
+			next := end
+			for next < len(ops) && ops[next].kind == ' ' {
+				next++
+			}
+			if next == len(ops) || next-end > 2*diffContext {
+				break
+			}
+			end = next + 1
+		}
+		stop := min(len(ops), end+diffContext)
+		for ; pos < start; pos++ {
+			oldLine++
+			newLine++
+		}
+		oldCount, newCount := 0, 0
+		for _, op := range ops[start:stop] {
+			if op.kind != '+' {
+				oldCount++
+			}
+			if op.kind != '-' {
+				newCount++
+			}
+		}
+		fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", hunkStart(oldLine, oldCount), oldCount, hunkStart(newLine, newCount), newCount)
+		for _, op := range ops[start:stop] {
+			sb.WriteByte(op.kind)
+			sb.WriteString(op.line)
+			sb.WriteByte('\n')
+		}
+		oldLine += oldCount
+		newLine += newCount
+		pos = stop
+		idx = stop - 1
 	}
 	return sb.String()
+}
+
+// hunkStart is the unified-diff start line of a hunk that follows `before`
+// lines: the first line it covers, or the line it follows when it covers none.
+func hunkStart(before, count int) int {
+	if count == 0 {
+		return before
+	}
+	return before + 1
 }
