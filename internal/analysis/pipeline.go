@@ -32,7 +32,8 @@ import (
 
 // Opts controls pipeline execution.
 type Opts struct {
-	LibPath     string // path to libapp.so
+	LibPath     string // path to libapp.so, or a container (APK/AAB/IPA/XAPK/dir)
+	OpenInput   OpenInputOptions
 	OutDir      string // output directory
 	FromDir     string // reuse existing disasm output (skip ELF/disasm)
 	Strict      bool
@@ -392,13 +393,16 @@ func runPipeline(opts Opts) (*Result, error) {
 		fmtOpts.Mode = dartfmt.ModeStrict
 	}
 
-	sc, err := LoadSnapshot(opts.LibPath, fmtOpts)
+	sc, err := LoadSnapshotWith(opts.LibPath, opts.OpenInput, fmtOpts)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = sc.Close() }()
 	if err := sc.RequireCompleteVM(); err != nil {
 		return nil, err
+	}
+	if c := sc.Container; c != nil && c.Kind != "binary" {
+		opts.logf("  %scontainer:%s %s %s (%s)\n", cli.Muted, cli.Reset, c.Kind, c.InnerPath, c.ABI)
 	}
 
 	bin := sc.Bin
@@ -485,7 +489,7 @@ func runPipeline(opts Opts) (*Result, error) {
 		}
 		build := DetectBuildMode(len(clResult.CodeSourceMaps), discarded, len(ranges))
 		var err error
-		provenance, err = WriteProvenance(opts.OutDir, opts.LibPath, bin, dv, isARM64, compressed, build)
+		provenance, err = WriteProvenance(opts.OutDir, opts.LibPath, bin, sc.Container, dv, isARM64, compressed, build)
 		if err != nil {
 			return nil, fmt.Errorf("write provenance: %w", err)
 		}

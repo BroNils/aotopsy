@@ -36,7 +36,13 @@ type DecompileNativeDeps struct {
 // BuildDecompileNativeDeps loads a Context and builds all the closures
 // and lookup maps the decompile-native command needs.
 func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
-	ctx, err := LoadContext(libapp)
+	return BuildDecompileNativeDepsWith(libapp, OpenInputOptions{})
+}
+
+// BuildDecompileNativeDepsWith is BuildDecompileNativeDeps with explicit
+// container resolution options.
+func BuildDecompileNativeDepsWith(libapp string, in OpenInputOptions) (*DecompileNativeDeps, error) {
+	ctx, err := LoadContextWith(libapp, in)
 	if err != nil {
 		return nil, err
 	}

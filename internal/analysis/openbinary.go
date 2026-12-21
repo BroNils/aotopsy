@@ -64,9 +64,17 @@ func isZIPMagic(m [4]byte) bool {
 	return m[0] == 'P' && m[1] == 'K' && (m[2] == 0x03 || m[2] == 0x05 || m[2] == 0x07) && (m[3] == 0x04 || m[3] == 0x06 || m[3] == 0x08)
 }
 
-// OpenBinary opens a validated 64-bit ELF or Mach-O binary from path,
-// dispatching strictly on the file's leading magic bytes.
+// OpenBinary opens a validated ELF or Mach-O binary from path, dispatching
+// strictly on the file's leading magic bytes. A universal Mach-O is opened
+// through its arm64 slice, falling back to x86_64.
 func OpenBinary(path string) (binfmt.Binary, error) {
+	return OpenBinaryPreferring(path, binfmt.ArchUnknown)
+}
+
+// OpenBinaryPreferring is OpenBinary with a required slice for universal
+// Mach-O binaries (binfmt.ArchARM64 or ArchX86_64; ArchUnknown keeps the
+// default order). It has no effect on ELF files or thin Mach-O files.
+func OpenBinaryPreferring(path string, prefer binfmt.Arch) (binfmt.Binary, error) {
 	magic, size, isDir, err := sniffBinaryMagic(path)
 	if err != nil {
 		return nil, err
@@ -81,7 +89,7 @@ func OpenBinary(path string) (binfmt.Binary, error) {
 		return elfx.Open(path)
 	}
 	if isMachOMagic(magic) {
-		return machox.Open(path)
+		return machox.OpenPreferring(path, prefer)
 	}
 	return nil, fmt.Errorf("%w: unrecognized binary magic %x (expected ELF or Mach-O)", binfmt.ErrNotSupportedFormat, magic)
 }

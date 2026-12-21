@@ -314,7 +314,7 @@ func TestARM32ProvenanceRoundTripAndCompressedPointersRefusal(t *testing.T) {
 	defer func() { _ = bin.Close() }()
 
 	outDir := t.TempDir()
-	prov, err := WriteProvenance(outDir, soPath, bin, "3.12.2", false, false, BuildMode{})
+	prov, err := WriteProvenance(outDir, soPath, bin, nil, "3.12.2", false, false, BuildMode{})
 	if err != nil {
 		t.Fatalf("WriteProvenance ARM32: %v", err)
 	}

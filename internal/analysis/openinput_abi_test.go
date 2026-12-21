@@ -1,0 +1,120 @@
+package analysis
+
+import (
+	"debug/elf"
+	"debug/macho"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"aotopsy/internal/binfmt"
+)
+
+func TestParseABI(t *testing.T) {
+	for in, want := range map[string]string{
+		"":            "",
+		"arm64-v8a":   "arm64-v8a",
+		"ARMEABI-V7A": "armeabi-v7a",
+		" x86_64 ":    "x86_64",
+		"ios":         "ios",
+		"macos":       "macos",
+	} {
+		got, err := ParseABI(in)
+		if err != nil || got != want {
+			t.Errorf("ParseABI(%q) = (%q, %v), want %q", in, got, err, want)
+		}
+	}
+	if _, err := ParseABI("arm64"); err == nil || !strings.Contains(err.Error(), "arm64-v8a") {
+		t.Errorf("ParseABI(arm64) = %v, want an error listing the valid values", err)
+	}
+}
+
+func TestPreferABISelectsAmongMultiABIContainers(t *testing.T) {
+	const feat = "product arm64 android no-compressed-pointers"
+	apk := filepath.Join(t.TempDir(), "multi.apk")
+	writeZipFiles(t, apk, map[string][]byte{
+		"lib/arm64-v8a/libapp.so":   synthELF64(elf.EM_AARCH64, feat),
+		"lib/armeabi-v7a/libapp.so": synthARM32ELF(t),
+		"lib/x86_64/libapp.so":      synthELF64(elf.EM_X86_64, "product x64 android no-compressed-pointers"),
+	})
+	for _, tc := range []struct{ prefer, wantABI string }{
+		{"", "arm64-v8a"},
+		{"armeabi-v7a", "armeabi-v7a"},
+		{"x86_64", "x86_64"},
+		{"arm64-v8a", "arm64-v8a"},
+	} {
+		t.Run("prefer="+tc.prefer, func(t *testing.T) {
+			bin, meta, err := openSnapshotBinary(apk, OpenInputOptions{PreferABI: tc.prefer})
+			if err != nil {
+				t.Fatalf("openSnapshotBinary: %v", err)
+			}
+			defer func() { _ = bin.Close() }()
+			if meta.ABI != tc.wantABI || meta.InnerPath != "lib/"+tc.wantABI+"/libapp.so" {
+				t.Fatalf("selected %q (%s), want ABI %s", meta.InnerPath, meta.ABI, tc.wantABI)
+			}
+		})
+	}
+
+	armOnly := filepath.Join(t.TempDir(), "arm32.apk")
+	writeZipFiles(t, armOnly, map[string][]byte{"lib/armeabi-v7a/libapp.so": synthARM32ELF(t)})
+	_, err := OpenInput(armOnly, OpenInputOptions{PreferABI: "arm64-v8a"})
+	if !errors.Is(err, ErrNoAOTBinary) || !strings.Contains(err.Error(), "armeabi-v7a") {
+		t.Fatalf("OpenInput(arm32-only, prefer arm64) = %v, want ErrNoAOTBinary listing the available ABI", err)
+	}
+}
+
+// An output directory produced from the armeabi-v7a entry of a multi-ABI APK
+// must verify against that same entry, not against the default arm64 one.
+func TestProvenanceRecordsAndReopensChosenABI(t *testing.T) {
+	apk := filepath.Join(t.TempDir(), "multi.apk")
+	writeZipFiles(t, apk, map[string][]byte{
+		"lib/arm64-v8a/libapp.so":   synthELF64(elf.EM_AARCH64, "product arm64 android no-compressed-pointers"),
+		"lib/armeabi-v7a/libapp.so": synthARM32ELF(t),
+	})
+	bin, meta, err := openSnapshotBinary(apk, OpenInputOptions{PreferABI: "armeabi-v7a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bin.Close() }()
+	outDir := t.TempDir()
+	prov, err := WriteProvenance(outDir, apk, bin, meta, "3.12.2", false, false, BuildMode{})
+	if err != nil {
+		t.Fatalf("WriteProvenance: %v", err)
+	}
+	if prov.Container != "apk" || prov.ABI != "armeabi-v7a" || prov.InnerPath != "lib/armeabi-v7a/libapp.so" {
+		t.Fatalf("provenance does not record the container entry: %+v", prov)
+	}
+	if _, err := VerifyProvenanceBinary(outDir, apk); err != nil {
+		t.Fatalf("VerifyProvenanceBinary must reopen the recorded ABI: %v", err)
+	}
+}
+
+func TestPreferABIPicksMachOSliceInUniversalMacApp(t *testing.T) {
+	fat := synthFat(
+		synthFatEntry{macho.CpuArm64, 0, synthDartMachO(macho.CpuArm64, 0)},
+		synthFatEntry{macho.CpuAmd64, 3, synthDartMachO(macho.CpuAmd64, 3)},
+	)
+	root := t.TempDir()
+	writeTree(t, root, map[string][]byte{"Contents/Frameworks/App.framework/Versions/A/App": fat})
+
+	for _, tc := range []struct {
+		prefer string
+		want   binfmt.Arch
+	}{
+		{"", binfmt.ArchARM64},
+		{"macos", binfmt.ArchARM64},
+		{"x86_64", binfmt.ArchX86_64},
+	} {
+		t.Run("prefer="+tc.prefer, func(t *testing.T) {
+			bin, meta, err := openSnapshotBinary(root, OpenInputOptions{PreferABI: tc.prefer})
+			if err != nil {
+				t.Fatalf("openSnapshotBinary: %v", err)
+			}
+			defer func() { _ = bin.Close() }()
+			if bin.Arch() != tc.want || meta.ABI != "macos" {
+				t.Fatalf("arch=%v abi=%q, want arch %v abi macos", bin.Arch(), meta.ABI, tc.want)
+			}
+		})
+	}
+}

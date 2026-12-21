@@ -93,7 +93,13 @@ func (sc *SnapshotContext) Slice(r cluster.CodeRange) (FuncSlice, bool) {
 // opts controls the dartfmt.Options used for cluster scanning. Pass
 // dartfmt.Options{Mode: dartfmt.ModeBestEffort} for the default.
 func LoadSnapshot(libPath string, opts dartfmt.Options) (*SnapshotContext, error) {
-	ef, container, err := openSnapshotBinary(libPath)
+	return LoadSnapshotWith(libPath, OpenInputOptions{}, opts)
+}
+
+// LoadSnapshotWith is LoadSnapshot with explicit container resolution options
+// (for example the ABI to pick from a multi-ABI APK).
+func LoadSnapshotWith(libPath string, in OpenInputOptions, opts dartfmt.Options) (*SnapshotContext, error) {
+	ef, container, err := openSnapshotBinary(libPath, in)
 	if err != nil {
 		return nil, fmt.Errorf("open: %w", err)
 	}
@@ -291,7 +297,12 @@ func (c *SnapshotContext) Close() error {
 // For diagnostic commands that only need snapshot regions (dump, strings).
 // Caller must close the returned Binary.
 func LoadSnapshotRaw(libPath string, opts dartfmt.Options) (binfmt.Binary, *snapshot.Info, error) {
-	ef, _, err := openSnapshotBinary(libPath)
+	return LoadSnapshotRawWith(libPath, OpenInputOptions{}, opts)
+}
+
+// LoadSnapshotRawWith is LoadSnapshotRaw with explicit container resolution options.
+func LoadSnapshotRawWith(libPath string, in OpenInputOptions, opts dartfmt.Options) (binfmt.Binary, *snapshot.Info, error) {
+	ef, _, err := openSnapshotBinary(libPath, in)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open: %w", err)
 	}
@@ -309,7 +320,12 @@ func LoadSnapshotRaw(libPath string, opts dartfmt.Options) (binfmt.Binary, *snap
 // pipeline (thr_audit, parity).
 // Caller must close the returned Binary.
 func LoadSnapshotIsolate(libPath string, opts dartfmt.Options) (binfmt.Binary, *snapshot.Info, *cluster.Result, error) {
-	ef, info, err := LoadSnapshotRaw(libPath, opts)
+	return LoadSnapshotIsolateWith(libPath, OpenInputOptions{}, opts)
+}
+
+// LoadSnapshotIsolateWith is LoadSnapshotIsolate with explicit container resolution options.
+func LoadSnapshotIsolateWith(libPath string, in OpenInputOptions, opts dartfmt.Options) (binfmt.Binary, *snapshot.Info, *cluster.Result, error) {
+	ef, info, err := LoadSnapshotRawWith(libPath, in, opts)
 	if err != nil {
 		return nil, nil, nil, err
 	}

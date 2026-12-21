@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"bytes"
+	"debug/elf"
 	"debug/macho"
 	"encoding/binary"
 	"fmt"
@@ -24,6 +25,108 @@ const (
 func synthARM32ELF(t *testing.T) []byte {
 	t.Helper()
 	return buildSyntheticARM32DartSOBytes(t, synthDartHash, synthARM32Feature)
+}
+
+// synthELF64 builds a minimal little-endian ELF64 shared object (machine is
+// elf.EM_AARCH64 or elf.EM_X86_64) whose four legacy snapshot symbols point at
+// identity-valid snapshot data blobs, mirroring buildSyntheticARM32DartSOBytes.
+func synthELF64(machine elf.Machine, features string) []byte {
+	const (
+		ehdrSize  = 64
+		phdrSize  = 56
+		shdrSize  = 64
+		sym64Size = 24
+	)
+	snap := synthSnapshotData(synthDartHash, features)
+	instr := make([]byte, 0x40)
+	vmDataOff := uint64(0x100)
+	isoDataOff := vmDataOff + uint64(len(snap))
+	vmInstrOff := isoDataOff + uint64(len(snap))
+	isoInstrOff := vmInstrOff + uint64(len(instr))
+	payloadEnd := isoInstrOff + uint64(len(instr))
+
+	type symDef struct {
+		name string
+		off  uint64
+		size uint64
+	}
+	defs := []symDef{
+		{snapshot.SymVmSnapshotData, vmDataOff, uint64(len(snap))},
+		{snapshot.SymIsolateSnapshotData, isoDataOff, uint64(len(snap))},
+		{snapshot.SymVmSnapshotInstructions, vmInstrOff, uint64(len(instr))},
+		{snapshot.SymIsolateSnapshotInstructions, isoInstrOff, uint64(len(instr))},
+	}
+	dynstr := []byte{0}
+	nameOffs := make([]uint32, len(defs))
+	for i, d := range defs {
+		nameOffs[i] = uint32(len(dynstr))
+		dynstr = append(dynstr, append([]byte(d.name), 0)...)
+	}
+	align16 := func(n uint64) uint64 { return (n + 15) &^ 15 }
+	dynstrOff := align16(payloadEnd)
+	dynsymOff := align16(dynstrOff + uint64(len(dynstr)))
+	nSyms := uint64(len(defs) + 1)
+	shstrtab := []byte("\x00.rodata\x00.dynstr\x00.dynsym\x00.shstrtab\x00")
+	shstrOff := align16(dynsymOff + nSyms*sym64Size)
+	shoff := align16(shstrOff + uint64(len(shstrtab)))
+	total := shoff + 5*shdrSize
+
+	le := binary.LittleEndian
+	buf := make([]byte, total)
+	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	buf[4], buf[5], buf[6] = byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), byte(elf.EV_CURRENT)
+	le.PutUint16(buf[16:18], uint16(elf.ET_DYN))
+	le.PutUint16(buf[18:20], uint16(machine))
+	le.PutUint32(buf[20:24], uint32(elf.EV_CURRENT))
+	le.PutUint64(buf[32:40], ehdrSize) // e_phoff
+	le.PutUint64(buf[40:48], shoff)
+	le.PutUint16(buf[52:54], ehdrSize)
+	le.PutUint16(buf[54:56], phdrSize)
+	le.PutUint16(buf[56:58], 1)
+	le.PutUint16(buf[58:60], shdrSize)
+	le.PutUint16(buf[60:62], 5)
+	le.PutUint16(buf[62:64], 4)
+
+	ph := buf[ehdrSize : ehdrSize+phdrSize]
+	le.PutUint32(ph[0:4], uint32(elf.PT_LOAD))
+	le.PutUint32(ph[4:8], uint32(elf.PF_R|elf.PF_X))
+	le.PutUint64(ph[32:40], total)
+	le.PutUint64(ph[40:48], total)
+	le.PutUint64(ph[48:56], 0x1000)
+
+	copy(buf[vmDataOff:], snap)
+	copy(buf[isoDataOff:], snap)
+	copy(buf[vmInstrOff:], instr)
+	copy(buf[isoInstrOff:], instr)
+	copy(buf[dynstrOff:], dynstr)
+	for i, d := range defs {
+		p := buf[dynsymOff+uint64(i+1)*sym64Size:]
+		le.PutUint32(p[0:4], nameOffs[i])
+		p[4] = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT)
+		le.PutUint16(p[6:8], 1)
+		le.PutUint64(p[8:16], d.off)
+		le.PutUint64(p[16:24], d.size)
+	}
+	copy(buf[shstrOff:], shstrtab)
+
+	section := func(i int, name, typ uint32, flags, off, size uint64, link uint32, entsize uint64) {
+		s := buf[shoff+uint64(i)*shdrSize:]
+		le.PutUint32(s[0:4], name)
+		le.PutUint32(s[4:8], typ)
+		le.PutUint64(s[8:16], flags)
+		if flags&uint64(elf.SHF_ALLOC) != 0 {
+			le.PutUint64(s[16:24], off) // sh_addr == file offset
+		}
+		le.PutUint64(s[24:32], off)
+		le.PutUint64(s[32:40], size)
+		le.PutUint32(s[40:44], link)
+		le.PutUint64(s[56:64], entsize)
+	}
+	section(1, 1, uint32(elf.SHT_PROGBITS), uint64(elf.SHF_ALLOC|elf.SHF_EXECINSTR), vmDataOff, payloadEnd-vmDataOff, 0, 0)
+	section(2, 9, uint32(elf.SHT_STRTAB), 0, dynstrOff, uint64(len(dynstr)), 0, 0)
+	section(3, 17, uint32(elf.SHT_DYNSYM), 0, dynsymOff, nSyms*sym64Size, 2, sym64Size)
+	section(4, 25, uint32(elf.SHT_STRTAB), 0, shstrOff, uint64(len(shstrtab)), 0, 0)
+	return buf
 }
 
 func synthSnapshotData(hash, features string) []byte {

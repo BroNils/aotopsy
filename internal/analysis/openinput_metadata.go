@@ -59,6 +59,10 @@ type metadataLoader struct {
 	noticesZ, noticesTxt, manifestBin, manifestJSON bool
 }
 
+// complete reports whether nothing later in the scan can replace what was
+// loaded: NOTICES.Z and AssetManifest.bin are the preferred forms.
+func (l *metadataLoader) complete() bool { return l.noticesZ && l.manifestBin }
+
 func (l *metadataLoader) load(e flutterAssetEntries, meta *ContainerMetadata) {
 	if !l.noticesZ {
 		if e.noticesZ != nil {

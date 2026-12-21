@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
@@ -109,7 +108,7 @@ func probeSOFile(f *zip.File, pathLabel string, work *archiveWorkBudget) (*FindC
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = os.Remove(tmpPath) }()
+	defer func() { _ = removeTempFile(tmpPath) }()
 
 	c := &FindCandidate{
 		PathInAPK: pathLabel,
@@ -162,7 +161,7 @@ func probeNestedAPK(f *zip.File, work *archiveWorkBudget) ([]FindCandidate, erro
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = os.Remove(tmpPath) }()
+	defer func() { _ = removeTempFile(tmpPath) }()
 
 	inner, err := zip.OpenReader(tmpPath)
 	if err != nil {

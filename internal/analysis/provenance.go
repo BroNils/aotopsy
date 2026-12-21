@@ -30,12 +30,18 @@ const ProvenanceFileName = "provenance.json"
 // which binary they are describing, and neither can anyone reading the
 // output later.
 type Provenance struct {
-	Source             string    `json:"source"`
-	SourceName         string    `json:"source_name"`
-	SHA256             string    `json:"sha256"`
-	Size               int64     `json:"size"`
-	ELFBase            uint64    `json:"elf_base,omitempty"`
-	Format             string    `json:"format,omitempty"`
+	Source     string `json:"source"`
+	SourceName string `json:"source_name"`
+	SHA256     string `json:"sha256"`
+	Size       int64  `json:"size"`
+	ELFBase    uint64 `json:"elf_base,omitempty"`
+	Format     string `json:"format,omitempty"`
+	// Container, InnerPath and ABI record which entry of an APK/AAB/IPA/XAPK/dir
+	// the binary came from, so a multi-ABI input is re-opened on the same ABI
+	// when the output directory is verified later.
+	Container          string    `json:"container,omitempty"`
+	InnerPath          string    `json:"inner_path,omitempty"`
+	ABI                string    `json:"abi,omitempty"`
 	Arch               string    `json:"arch"`
 	DartVersion        string    `json:"dart_version"`
 	CompressedPointers bool      `json:"compressed_pointers"`
@@ -89,7 +95,8 @@ func DetectBuildMode(csmCount, discarded, codeRanges int) BuildMode {
 // WriteProvenance captures identity from the same opened file descriptor and
 // atomically records it. Returning the immutable value lets later report stages
 // identify the analysed bytes without reopening a mutable input path.
-func WriteProvenance(outDir, libPath string, source binfmt.Binary, dartVersion string, isARM64, compressedPtrs bool, build BuildMode) (Provenance, error) {
+// container is the metadata OpenInput returned for libPath (nil if unknown).
+func WriteProvenance(outDir, libPath string, source binfmt.Binary, container *ContainerMetadata, dartVersion string, isARM64, compressedPtrs bool, build BuildMode) (Provenance, error) {
 	if source == nil {
 		return Provenance{}, fmt.Errorf("nil provenance source")
 	}
@@ -141,6 +148,9 @@ func WriteProvenance(outDir, libPath string, source binfmt.Binary, dartVersion s
 		CompressedPointers: compressedPtrs,
 		Build:              build,
 	}
+	if container != nil && container.Kind != "binary" {
+		p.Container, p.InnerPath, p.ABI = container.Kind, container.InnerPath, container.ABI
+	}
 	p.Size = source.FileSize()
 	sha, err := source.SHA256()
 	if err != nil {
@@ -188,7 +198,7 @@ func VerifyProvenanceBinary(dir, libPath string) (Provenance, error) {
 		(p.Arch != "arm64" && p.Arch != "x64" && p.Arch != "arm32") {
 		return Provenance{}, fmt.Errorf("analysis directory lacks complete binary provenance")
 	}
-	ef, _, err := openSnapshotBinary(libPath)
+	ef, _, err := openSnapshotBinary(libPath, OpenInputOptions{PreferABI: p.ABI})
 	if err != nil {
 		return Provenance{}, fmt.Errorf("open binary for provenance verification: %w", err)
 	}

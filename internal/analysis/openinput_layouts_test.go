@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"crypto/sha256"
+	"debug/elf"
 	"debug/macho"
 	"encoding/hex"
 	"errors"
@@ -151,6 +152,32 @@ func TestOpenInputDirMacOSAppBundle(t *testing.T) {
 	defer func() { _ = opened.Close() }()
 	want := filepath.ToSlash(filepath.Join("Contents", "Frameworks", "App.framework", "Versions", "A", "App"))
 	if opened.Meta.InnerPath != want || opened.Meta.ABI != "macos" || opened.Meta.Format != binfmt.FormatMachO {
+		t.Fatalf("unexpected meta: %+v", opened.Meta)
+	}
+}
+
+// Once the best ABI is selected and the preferred metadata is loaded, later
+// nested APKs cannot change the result and must not even be extracted: the
+// second one here is not a zip, so touching it would fail the open.
+func TestOpenInputXAPKStopsExtractingWhenResultCannotImprove(t *testing.T) {
+	var manifest bytes.Buffer
+	encodeTestStandardMessage(&manifest, map[string]any{"assets/a.png": []any{}})
+	first := buildTestZIPBytes(t, map[string][]byte{
+		"lib/arm64-v8a/libapp.so":                 synthELF64(elf.EM_AARCH64, "product arm64 android no-compressed-pointers"),
+		"assets/flutter_assets/NOTICES.Z":         zlibCompress(t, []byte("realpkg\n\nMIT\n")),
+		"assets/flutter_assets/AssetManifest.bin": manifest.Bytes(),
+	})
+	xapk := filepath.Join(t.TempDir(), "bundle.xapk")
+	writeZipFiles(t, xapk, map[string][]byte{
+		"a_base.apk":    first,
+		"b_garbage.apk": []byte("this is not a zip archive"),
+	})
+	opened, err := OpenInput(xapk, OpenInputOptions{})
+	if err != nil {
+		t.Fatalf("OpenInput: %v", err)
+	}
+	defer func() { _ = opened.Close() }()
+	if opened.Meta.ABI != "arm64-v8a" || len(opened.Meta.Dependencies) != 1 || len(opened.Meta.Assets) != 1 {
 		t.Fatalf("unexpected meta: %+v", opened.Meta)
 	}
 }

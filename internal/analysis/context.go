@@ -267,7 +267,12 @@ type DecompileEnrichment struct {
 // pipeline once. Callers must call Close() when done (closes the
 // underlying ELF file).
 func LoadContext(libPath string) (ctx *AnalysisContext, err error) {
-	sc, err := LoadSnapshot(libPath, dartfmtOptionsDefault())
+	return LoadContextWith(libPath, OpenInputOptions{})
+}
+
+// LoadContextWith is LoadContext with explicit container resolution options.
+func LoadContextWith(libPath string, in OpenInputOptions) (ctx *AnalysisContext, err error) {
+	sc, err := LoadSnapshotWith(libPath, in, dartfmtOptionsDefault())
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"archive/zip"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -190,9 +191,42 @@ func classifyZipCandidate(name string) (abi, kind string, isPreferred, ok bool) 
 	return "", "", false, false
 }
 
+// SupportedABIs are the values accepted by --abi / OpenInputOptions.PreferABI.
+var SupportedABIs = []string{"arm64-v8a", "armeabi-v7a", "x86_64", "ios", "macos"}
+
+// ParseABI normalizes a user-supplied ABI name; "" means "no preference".
+func ParseABI(raw string) (string, error) {
+	abi := strings.ToLower(strings.TrimSpace(raw))
+	if abi == "" {
+		return "", nil
+	}
+	for _, s := range SupportedABIs {
+		if abi == s {
+			return abi, nil
+		}
+	}
+	return "", fmt.Errorf("unsupported ABI %q (want one of %s)", raw, strings.Join(SupportedABIs, ", "))
+}
+
+// abiSatisfies reports whether a container candidate labelled abi is what the
+// caller asked for. A macOS app is a universal binary, so "x86_64" also asks
+// for its x86_64 slice (see preferredArch).
+func abiSatisfies(abi, want string) bool {
+	return strings.EqualFold(abi, want) || (abi == "macos" && strings.EqualFold(want, "x86_64"))
+}
+
+// preferredArch is the universal-binary slice that a requested ABI selects:
+// only x86_64 departs from the default arm64-first order.
+func preferredArch(want string) binfmt.Arch {
+	if strings.EqualFold(want, "x86_64") {
+		return binfmt.ArchX86_64
+	}
+	return binfmt.ArchUnknown
+}
+
 func candidatePriority(abi string, preferred bool, preferABI string) int {
 	score := 0
-	if preferABI != "" && strings.EqualFold(abi, preferABI) {
+	if preferABI != "" && abiSatisfies(abi, preferABI) {
 		score -= 100
 	}
 	if preferred {
@@ -284,7 +318,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 	}()
 
 	tryCandidate := func(f *zip.File, innerPath, abi, kind string) (bool, error) {
-		if opts.PreferABI != "" && !strings.EqualFold(abi, opts.PreferABI) {
+		if opts.PreferABI != "" && !abiSatisfies(abi, opts.PreferABI) {
 			availableABIs = append(availableABIs, abi)
 			return false, nil
 		}
@@ -295,10 +329,10 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		keep := false
 		defer func() {
 			if !keep {
-				_ = os.Remove(tmpPath)
+				_ = removeTempFile(tmpPath)
 			}
 		}()
-		bin, err := OpenBinary(tmpPath)
+		bin, err := OpenBinaryPreferring(tmpPath, preferredArch(opts.PreferABI))
 		if err != nil {
 			if isFatalBinaryError(err) {
 				return false, fmt.Errorf("%s: %w", innerPath, err)
@@ -323,7 +357,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 			_ = cleanup()
 		}
 		selectedPath = tmpPath
-		cleanup = func() error { return os.Remove(tmpPath) }
+		cleanup = func() error { return removeTempFile(tmpPath) }
 		meta.Kind = kind
 		meta.InnerPath = innerPath
 		meta.ABI = abi
@@ -353,16 +387,17 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		sort.Slice(nestedAPKs, func(i, j int) bool {
 			return nestedAPKs[i].Name < nestedAPKs[j].Name
 		})
-		for _, apkEntry := range nestedAPKs {
+		scanNested := func(apkEntry *zip.File) error {
 			nestedTmp, _, _, err := extractZipEntryToTemp(apkEntry, "aotopsy-nested-*.apk", maxNestedAPKBytes, work)
 			if err != nil {
-				return nil, fmt.Errorf("extract nested APK %q: %w", apkEntry.Name, err)
+				return fmt.Errorf("extract nested APK %q: %w", apkEntry.Name, err)
 			}
+			defer func() { _ = removeTempFile(nestedTmp) }()
 			innerZR, err := zip.OpenReader(nestedTmp)
 			if err != nil {
-				_ = os.Remove(nestedTmp)
-				return nil, fmt.Errorf("open nested APK %q: %w", apkEntry.Name, err)
+				return fmt.Errorf("open nested APK %q: %w", apkEntry.Name, err)
 			}
+			defer func() { _ = innerZR.Close() }()
 			var (
 				innerCands  []zipBinaryCandidate
 				innerAssets flutterAssetEntries
@@ -373,9 +408,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 				}
 				if abi, _, preferred, ok := classifyZipCandidate(inf.Name); ok {
 					if len(innerCands) >= maxArchiveCandidates {
-						_ = innerZR.Close()
-						_ = os.Remove(nestedTmp)
-						return nil, fmt.Errorf("nested APK %q has more than %d native binary candidates", apkEntry.Name, maxArchiveCandidates)
+						return fmt.Errorf("nested APK %q has more than %d native binary candidates", apkEntry.Name, maxArchiveCandidates)
 					}
 					innerCands = append(innerCands, zipBinaryCandidate{
 						entry:       inf,
@@ -394,8 +427,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 				}
 			}
 
-			// The nested archive is closed and deleted below, so its metadata is
-			// decoded now.
+			// The nested archive is deleted on return, so its metadata is decoded now.
 			metadata.load(innerAssets, &meta)
 
 			sort.Slice(innerCands, func(i, j int) bool {
@@ -413,9 +445,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 				}
 				ok, err := tryCandidate(c.entry, c.innerPath, c.abi, "xapk")
 				if err != nil {
-					_ = innerZR.Close()
-					_ = os.Remove(nestedTmp)
-					return nil, err
+					return err
 				}
 				if ok {
 					selected = true
@@ -423,8 +453,21 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 					break
 				}
 			}
-			_ = innerZR.Close()
-			_ = os.Remove(nestedTmp)
+			return nil
+		}
+
+		// Each nested APK is copied to disk (up to 512 MiB) and counts against the
+		// work budget, so stop once neither a better binary nor the preferred
+		// metadata can still turn up.
+		wantABI := cmp.Or(opts.PreferABI, "arm64-v8a")
+		bestPossiblePri := candidatePriority(wantABI, true, opts.PreferABI)
+		for _, apkEntry := range nestedAPKs {
+			if selected && bestNestedPri <= bestPossiblePri && metadata.complete() {
+				break
+			}
+			if err := scanNested(apkEntry); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -470,10 +513,10 @@ func openInputDir(dirPath string, opts OpenInputOptions) (*OpenedInput, error) {
 	var chosen *dirCand
 	for i := range cands {
 		c := &cands[i]
-		if opts.PreferABI != "" && c.abi != "" && !strings.EqualFold(c.abi, opts.PreferABI) {
+		if opts.PreferABI != "" && c.abi != "" && !abiSatisfies(c.abi, opts.PreferABI) {
 			continue
 		}
-		bin, err := OpenBinary(c.absPath)
+		bin, err := OpenBinaryPreferring(c.absPath, preferredArch(opts.PreferABI))
 		if err != nil {
 			if isFatalBinaryError(err) {
 				return nil, fmt.Errorf("%s: %w", c.relPath, err)
@@ -655,29 +698,35 @@ func dedupStrings(in []string) []string {
 
 // openSnapshotBinary resolves path through OpenInput + OpenBinary and binds
 // any temporary archive extraction cleanup into the returned binfmt.Binary.
-func openSnapshotBinary(path string) (binfmt.Binary, *ContainerMetadata, error) {
-	opened, err := OpenInput(path, OpenInputOptions{})
+func openSnapshotBinary(path string, opts OpenInputOptions) (binfmt.Binary, *ContainerMetadata, error) {
+	opened, err := OpenInput(path, opts)
 	if err != nil {
 		return nil, nil, err
 	}
-	bin, err := OpenBinary(opened.BinaryPath)
+	bin, err := OpenBinaryPreferring(opened.BinaryPath, preferredArch(opts.PreferABI))
 	if err != nil {
 		_ = opened.Close()
 		return nil, nil, err
 	}
 	meta := opened.Meta
-	sha, shaErr := bin.SHA256()
-	if shaErr != nil {
-		_ = bin.Close()
-		_ = opened.Close()
-		return nil, nil, fmt.Errorf("hash reopened binary: %w", shaErr)
+	// A temp file extracted by OpenInput is private to this process and was
+	// hashed while it was written, so it is not hashed again. Every other path
+	// (bare binary, directory) is user-owned and could change between selection
+	// and open, so its digest is checked here.
+	if opened.cleanup == nil || meta.BinarySHA256 == "" {
+		sha, shaErr := bin.SHA256()
+		if shaErr != nil {
+			_ = bin.Close()
+			_ = opened.Close()
+			return nil, nil, fmt.Errorf("hash reopened binary: %w", shaErr)
+		}
+		if meta.BinarySHA256 != "" && !strings.EqualFold(sha, meta.BinarySHA256) {
+			_ = bin.Close()
+			_ = opened.Close()
+			return nil, nil, fmt.Errorf("%w: binary digest changed between selection and open", binfmt.ErrChanged)
+		}
+		meta.BinarySHA256 = sha
 	}
-	if meta.BinarySHA256 != "" && !strings.EqualFold(sha, meta.BinarySHA256) {
-		_ = bin.Close()
-		_ = opened.Close()
-		return nil, nil, fmt.Errorf("%w: binary digest changed between selection and open", binfmt.ErrChanged)
-	}
-	meta.BinarySHA256 = sha
 	if opened.cleanup != nil {
 		return &closingBinary{Binary: bin, onClose: opened.Close}, &meta, nil
 	}
