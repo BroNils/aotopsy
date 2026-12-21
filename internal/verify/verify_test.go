@@ -14,6 +14,7 @@ import (
 	"aotopsy/internal/samplecorpus"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
+	"aotopsy/internal/vmtables"
 )
 
 func findGate(t *testing.T, rep *Report, id string) GateResult {
@@ -350,6 +351,93 @@ func TestG14AccountsForEveryCandidate(t *testing.T) {
 		if g14 := findGate(t, strict, "G14"); c.wantStatus == StatusSkip && g14.Status != StatusFail {
 			t.Errorf("%s: strict G14 = %+v, want fail (candidates but nothing checked)", c.name, g14)
 		}
+	}
+}
+
+// thrCtx is a 3.12.2 product context whose single function is code.
+func thrCtx(t *testing.T, code []byte, isARM64, compressed bool) (*analysis.AnalysisContext, map[int]string) {
+	t.Helper()
+	p := snapshot.ProfileForVersion("3.12.2")
+	p.BuildMode = snapshot.BuildProduct
+	p.CompressedPointers = compressed
+	ctx := syntheticCtx()
+	ctx.Info.Version = p
+	ctx.IsARM64 = isARM64
+	if !isARM64 {
+		ctx.Arch = binfmt.ArchX86_64
+	}
+	ctx.Code, ctx.CodeVA = code, 0x10000
+	ctx.Ranges = []cluster.CodeRange{{RefID: 1, Size: uint32(len(code))}}
+	target, ok := vmtables.TargetProfileFromVersion(p, isARM64)
+	if !ok {
+		t.Fatal("no 3.12.2 THR target profile")
+	}
+	return ctx, vmtables.THRFields(target)
+}
+
+func offsetOf(t *testing.T, fields map[int]string, name string) int {
+	t.Helper()
+	for off, n := range fields {
+		if n == name {
+			return off
+		}
+	}
+	t.Fatalf("THR table has no %q", name)
+	return 0
+}
+
+func shifted(fields map[int]string, by int) map[int]string {
+	out := make(map[int]string, len(fields))
+	for off, n := range fields {
+		out[off+by] = n
+	}
+	return out
+}
+
+// TestG13ChecksTHRTableAgainstPrologueStackChecks: CheckStackOverflowInstr
+// (SDK @3.12.2 il_arm64.cc:3036-3039, il_x64.cc:3006-3007) reads
+// Thread::stack_limit_offset() and compares the Dart SP with it, so the
+// offset real code uses there must be the one the THR table names
+// stack_limit. A table shifted by one slot, or code reading another field,
+// must fail; the gate used to pass on the table's size alone.
+func TestG13ChecksTHRTableAgainstPrologueStackChecks(t *testing.T) {
+	const ret = 0xD65F03C0
+	ldrTHR := func(off int) uint32 { return 0xF9400000 | uint32(off/8)<<10 | 26<<5 | 16 } // ldr x16, [x26, #off]
+	const cmpSPx16 = 0xEB1001FF                                                           // cmp x15, x16
+	const bls = 0x54000049                                                                // b.ls +8
+
+	_, armFields := thrCtx(t, nil, true, true)
+	limit := offsetOf(t, armFields, "stack_limit")
+	armCode := armWords(ldrTHR(limit), cmpSPx16, bls, ret, ret)
+	ctx, fields := thrCtx(t, armCode, true, true)
+	if g := checkTHRStackLimit(ctx, fields); g.Status != StatusPass || g.Checked != 1 {
+		t.Errorf("ARM64 real table: G13 = %+v, want pass with 1 check", g)
+	}
+	if g := gateG13THROffsets(ctx); g.Status != StatusPass {
+		t.Errorf("ARM64 gate: G13 = %+v, want pass", g)
+	}
+	if g := checkTHRStackLimit(ctx, shifted(fields, 8)); g.Status != StatusFail {
+		t.Errorf("ARM64 table shifted by 8: G13 = %+v, want fail", g)
+	}
+	wrong, _ := thrCtx(t, armWords(ldrTHR(limit+8), cmpSPx16, bls, ret, ret), true, true)
+	if g := checkTHRStackLimit(wrong, fields); g.Status != StatusFail {
+		t.Errorf("ARM64 code reading THR+0x%x: G13 = %+v, want fail", limit+8, g)
+	}
+	none, _ := thrCtx(t, armWords(ret), true, true)
+	if g := checkTHRStackLimit(none, fields); g.Status != StatusSkip {
+		t.Errorf("no stack check: G13 = %+v, want skip", g)
+	}
+
+	_, x64Fields := thrCtx(t, nil, false, true)
+	xLimit := offsetOf(t, x64Fields, "stack_limit")
+	// cmp rsp, [r14 + disp8] (49 3b 66 disp8); jbe +1 (76 01); ret; ret
+	x64Code := []byte{0x49, 0x3b, 0x66, byte(xLimit), 0x76, 0x01, 0xc3, 0xc3}
+	xctx, xfields := thrCtx(t, x64Code, false, true)
+	if g := checkTHRStackLimit(xctx, xfields); g.Status != StatusPass || g.Checked != 1 {
+		t.Errorf("x64 real table: G13 = %+v, want pass with 1 check", g)
+	}
+	if g := checkTHRStackLimit(xctx, shifted(xfields, 8)); g.Status != StatusFail {
+		t.Errorf("x64 table shifted by 8: G13 = %+v, want fail", g)
 	}
 }
 

@@ -5,17 +5,23 @@
 package verify
 
 import (
+	"encoding/binary"
 	"fmt"
 	"slices"
 	"strings"
 
 	"aotopsy/internal/analysis"
+	"aotopsy/internal/arch/arm64"
+	"aotopsy/internal/arch/x86"
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/decompiler"
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 	"aotopsy/internal/vmtables"
+
+	"golang.org/x/arch/x86/x86asm"
 )
 
 // GateStatus classifies one verification gate's outcome.
@@ -670,32 +676,107 @@ func gateG13THROffsets(ctx *analysis.AnalysisContext) GateResult {
 		g.Detail = fmt.Sprintf("no vmtables target profile for Dart %s (%s)", ctx.Info.Version.DartVersion, ctx.Arch)
 		return g
 	}
-	fields := vmtables.THRFields(target)
-	g.Checked = len(fields)
-	if len(fields) < 20 {
+	return checkTHRStackLimit(ctx, vmtables.THRFields(target))
+}
+
+// stackCheckWindow is how many leading instructions of a function are searched
+// for its stack-overflow check (it follows the frame setup).
+const stackCheckWindow = 16
+
+// checkTHRStackLimit cross-checks the THR table against the binary: every
+// CheckStackOverflowInstr (SDK @3.12.2 il_arm64.cc:3036-3039
+// `ldr TMP, [THR, #stack_limit_offset]; cmp SP, TMP; b.ls slow`, il_x64.cc:
+// 3006-3007 `cmpq RSP, [THR + stack_limit_offset]; jbe slow`) reads
+// Thread::stack_limit_offset(), so each such offset found in a function's
+// prologue must be the one the table names stack_limit. A table shifted by a
+// slot, or one for the wrong version or pointer compression, names another
+// field there.
+func checkTHRStackLimit(ctx *analysis.AnalysisContext, fields map[int]string) GateResult {
+	g := GateResult{ID: "G13", Name: "thr_offset_table", Status: StatusPass}
+	if len(fields) == 0 {
 		g.Status = StatusFail
 		g.Failed = 1
-		g.Detail = fmt.Sprintf("THR table unexpectedly small (%d entries)", len(fields))
+		g.Detail = "no THR offset table for this target"
 		return g
 	}
-	hasNull := false
-	hasStack := false
-	for _, name := range fields {
-		if strings.Contains(name, "object_null") || strings.Contains(name, "null_object") {
-			hasNull = true
+	scanned := 0
+	for _, r := range ctx.Ranges {
+		if r.Size == 0 || r.RefID < 0 {
+			continue
 		}
-		if strings.Contains(name, "stack_limit") {
-			hasStack = true
+		fs, ok := ctx.Slice(r)
+		if !ok || len(fs.Code) == 0 || ctx.StubVAs[fs.VA] {
+			continue
+		}
+		code, va := fs.Code, fs.VA
+		if off, has := ctx.EntryOffsets[va]; has && off > 0 && int(off) < len(code) {
+			code, va = code[off:], va+off
+		}
+		scanned++
+		var off int64
+		var found bool
+		if ctx.IsARM64 {
+			off, found = arm64StackLimitOffset(code)
+		} else {
+			off, found = x64StackLimitOffset(code, va)
+		}
+		if !found {
+			continue
+		}
+		g.Checked++
+		if name := fields[int(off)]; name != "stack_limit" {
+			fn := ctx.SymbolNames[fs.VA]
+			if fn == "" {
+				fn = fmt.Sprintf("sub_%x", fs.VA)
+			}
+			addEvidence(&g, fmt.Sprintf("%s @ 0x%x: stack-overflow check reads THR+0x%x, which the table names %q, not \"stack_limit\"", fn, fs.VA, off, name))
 		}
 	}
-	if !hasNull || !hasStack {
+	switch {
+	case g.Failed > 0:
 		g.Status = StatusFail
-		g.Failed = 1
-		g.Detail = fmt.Sprintf("THR table missing core fields (hasNull=%v hasStack=%v)", hasNull, hasStack)
-		return g
+		g.Detail = fmt.Sprintf("%d/%d prologue stack checks disagree with the %s THR table", g.Failed, g.Checked, ctx.Arch)
+	case g.Checked == 0:
+		g.Status = StatusSkip
+		g.Detail = fmt.Sprintf("no prologue stack-overflow check found in %d functions", scanned)
+	default:
+		g.Detail = fmt.Sprintf("%d prologue stack checks read THR.stack_limit at the table's offset (%s)", g.Checked, ctx.Arch)
 	}
-	g.Detail = fmt.Sprintf("%d SDK-verified THR offsets active for %s", len(fields), ctx.Arch)
 	return g
+}
+
+// arm64StackLimitOffset finds `ldr Xt, [x26, #off]` immediately followed by
+// `cmp x15, Xt` (SUBS XZR, SPREG, Xt; ARMv8-A C6.2 SUBS (shifted register),
+// LSL #0) among the leading instructions and returns off.
+func arm64StackLimitOffset(code []byte) (int64, bool) {
+	n := min(len(code)/4, stackCheckWindow)
+	for i := 0; i+1 < n; i++ {
+		m, ok := arm64.Load64Immediate(binary.LittleEndian.Uint32(code[4*i:]))
+		if !ok || m.BaseReg != sdk.ARM64THR || m.Mode != arm64.AddressOffset {
+			continue
+		}
+		next := binary.LittleEndian.Uint32(code[4*i+4:])
+		if next&0xFFE0FC1F == 0xEB00001F && int(next>>5)&0x1F == sdk.ARM64SPReg && int(next>>16)&0x1F == m.Reg {
+			return int64(m.ByteOffset), true
+		}
+	}
+	return 0, false
+}
+
+// x64StackLimitOffset finds `cmp rsp, [r14 + disp]` among the leading
+// instructions and returns disp.
+func x64StackLimitOffset(code []byte, va uint64) (int64, bool) {
+	decoded := x86.Decode(code, va)
+	for i := 0; i < len(decoded) && i < stackCheckWindow; i++ {
+		d := decoded[i]
+		if d.Bad || d.Inst.Op != x86asm.CMP || d.Inst.Args[0] != x86asm.RSP {
+			continue
+		}
+		if mem, ok := d.Inst.Args[1].(x86asm.Mem); ok && x86.CanonReg(mem.Base) == sdk.X86THR && mem.Index == 0 {
+			return mem.Disp, true
+		}
+	}
+	return 0, false
 }
 
 func gateG14ImplicitGetters(ctx *analysis.AnalysisContext, layouts []analysis.DartClassLayout) GateResult {
