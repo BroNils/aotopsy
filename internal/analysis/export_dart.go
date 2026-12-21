@@ -21,6 +21,7 @@ import (
 // ExportDartOptions configures a full-codebase Dart synthesis run.
 type ExportDartOptions struct {
 	LibPath        string
+	OpenInput      OpenInputOptions
 	OutDir         string
 	AppOnly        bool
 	FilterSubstr   string
@@ -82,7 +83,7 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		return nil, fmt.Errorf("export-dart output directory %s contains source binary %s", opts.OutDir, opts.LibPath)
 	}
 
-	ctx, err := LoadContext(opts.LibPath)
+	ctx, err := LoadContextWith(opts.LibPath, opts.OpenInput)
 	if err != nil {
 		return nil, err
 	}
@@ -116,6 +117,9 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		archLabel = "ARM64"
 	}
 	cli.Errf("[export-dart] Loaded %s (Dart %s, %s)\n", opts.LibPath, info.Version.DartVersion, archLabel)
+	if c := ctx.Container; c != nil && c.Kind != "binary" {
+		cli.Errf("[export-dart] Container: %s %s (abi %s)\n", c.Kind, c.InnerPath, c.ABI)
+	}
 	cli.Errf("[export-dart] Total code entries: %d\n", len(ranges))
 
 	if !opts.Fast {

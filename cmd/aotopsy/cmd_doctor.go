@@ -15,6 +15,7 @@ import (
 func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
+	abi := bindABIFlag(fs)
 
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -36,17 +37,17 @@ func cmdDoctor(args []string) error {
 		MaxSteps: *maxSteps,
 	}
 
-	opened, err := analysis.OpenInput(libPath, analysis.OpenInputOptions{})
+	opened, err := analysis.OpenInput(libPath, abi.openOptions())
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stdout, "Input:      FAIL (%v)\n", err)
 		return fmt.Errorf("open input: %w", err)
 	}
 	defer func() { _ = opened.Close() }()
 	if opened.Meta.Kind != "binary" {
-		_, _ = fmt.Fprintf(os.Stdout, "Container:   %s (%s)\n", opened.Meta.Kind, opened.Meta.InnerPath)
+		_, _ = fmt.Fprintf(os.Stdout, "Container:   %s (%s, abi %s)\n", opened.Meta.Kind, opened.Meta.InnerPath, opened.Meta.ABI)
 	}
 
-	ef, err := analysis.OpenBinary(opened.BinaryPath)
+	ef, err := analysis.OpenBinaryPreferring(opened.BinaryPath, analysis.PreferredArch(abi.value))
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stdout, "Binary:     FAIL (%v)\n", err)
 		return fmt.Errorf("binary: %w", err)

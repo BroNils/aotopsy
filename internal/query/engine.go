@@ -41,6 +41,7 @@ var ErrNotFound = errors.New("not found")
 // for concurrent access across multiple RPC requests.
 type Engine struct {
 	InputPath    string
+	InputStamp   *InputStamp // nil for directory inputs or if the file changed during load
 	BinarySHA256 string
 	Ctx          *analysis.AnalysisContext
 	Deps         *analysis.DecompileNativeDeps
@@ -77,14 +78,27 @@ type BinarySummary struct {
 	ContainerKind      string `json:"container_kind,omitempty"`
 	ContainerABI       string `json:"container_abi,omitempty"`
 	ContainerInner     string `json:"container_inner,omitempty"`
+	// InputStamp is set for regular-file inputs; see InputStamp.
+	InputStamp *InputStamp `json:"input_stamp,omitempty"`
 }
 
 // OpenEngine loads any supported input (bare ELF/Mach-O, APK/AAB/IPA/XAPK, dir)
 // and initializes an Engine ready for concurrent read queries.
 func OpenEngine(inputPath string) (*Engine, error) {
-	deps, err := analysis.BuildDecompileNativeDeps(inputPath)
+	return OpenEngineWith(inputPath, analysis.OpenInputOptions{})
+}
+
+// OpenEngineWith is OpenEngine with explicit container resolution options
+// (for example the ABI to analyse from a multi-ABI APK).
+func OpenEngineWith(inputPath string, in analysis.OpenInputOptions) (*Engine, error) {
+	before := statInput(inputPath, in.PreferABI)
+	deps, err := analysis.BuildDecompileNativeDepsWith(inputPath, in)
 	if err != nil {
 		return nil, err
+	}
+	// Vouch for the file only if it did not change while it was being loaded.
+	if after := statInput(inputPath, in.PreferABI); before == nil || after == nil || *before != *after {
+		before = nil
 	}
 	ctx := deps.Ctx
 	sha := ""
@@ -98,6 +112,7 @@ func OpenEngine(inputPath string) (*Engine, error) {
 	}
 	return &Engine{
 		InputPath:    inputPath,
+		InputStamp:   before,
 		BinarySHA256: sha,
 		Ctx:          ctx,
 		Deps:         deps,
@@ -116,6 +131,7 @@ func (e *Engine) Close() error {
 func (e *Engine) Meta() BinarySummary {
 	s := BinarySummary{
 		InputPath:   e.InputPath,
+		InputStamp:  e.InputStamp,
 		SHA256:      e.BinarySHA256,
 		Arch:        e.Ctx.Arch.String(),
 		DartVersion: e.Ctx.DartVersion,

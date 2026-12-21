@@ -34,6 +34,7 @@ func cmdInspect(args []string) error {
 	moduleName := fs.String("module-name", "", "with --gen-frida, override runtime module name")
 	maxMatches := fs.Int("max", 5, "with --find + view flags, max matching functions to inspect")
 	maxSteps := fs.Int("max-steps", 0, "override per-function decompiler step budget")
+	abi := bindABIFlag(fs)
 	serverFlag := fs.String("server", "", "Unix socket path of running aotopsy serve daemon (default: $AOTOPSY_SERVER)")
 	jsonMode := bindJSONFlags(fs)
 
@@ -93,7 +94,7 @@ func cmdInspect(args []string) error {
 	if !*genFrida {
 		if *findSubstr != "" && !anyView {
 			matches := make([]query.FunctionSummary, 0)
-			err := withQueryTarget(*libapp, *serverFlag,
+			err := withQueryTarget(*libapp, *serverFlag, abi,
 				func(c *query.Client) error {
 					return c.Call("/v1/functions", query.FunctionsReq{Filter: *findSubstr}, &matches)
 				},
@@ -132,7 +133,7 @@ func cmdInspect(args []string) error {
 			MaxSteps:   *maxSteps,
 		}
 		var res query.InspectResult
-		err := withQueryTarget(*libapp, *serverFlag,
+		err := withQueryTarget(*libapp, *serverFlag, abi,
 			func(c *query.Client) error { return c.Call("/v1/inspect", req, &res) },
 			func(e *query.Engine) error {
 				r, err := e.Inspect(req)
@@ -187,11 +188,12 @@ func cmdInspect(args []string) error {
 		return nil
 	}
 
-	deps, err := analysis.BuildDecompileNativeDeps(*libapp)
+	deps, err := analysis.BuildDecompileNativeDepsWith(*libapp, abi.openOptions())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = deps.Ctx.Close() }()
+	reportContainer(deps.Ctx.Container)
 	deps.MaxSteps = *maxSteps
 
 	var dartLayout *frida.FridaDartLayout

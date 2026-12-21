@@ -15,6 +15,7 @@ func cmdVerify(args []string) error {
 	libPath := fs.String("lib", "", "path to binary/container (or first positional arg)")
 	strict := fs.Bool("strict", false, "fail on any parser diagnostic in addition to structural/semantic gates")
 	maxDecomp := fs.Int("max-decompile", 50, "max functions sampled by G16/G17 CFG & determinism gates (0 or negative to skip)")
+	abi := bindABIFlag(fs)
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -35,6 +36,7 @@ func cmdVerify(args []string) error {
 	rep, err := verify.VerifyFile(*libPath, verify.Options{
 		Strict:       *strict,
 		MaxDecompile: effectiveMax,
+		OpenInput:    abi.openOptions(),
 	})
 	if err != nil {
 		return err
@@ -49,6 +51,9 @@ func cmdVerify(args []string) error {
 		return nil
 	}
 	fmt.Printf("aotopsy verify: %s (Dart %s, %s, %s)\n", rep.InputPath, rep.DartVersion, rep.Arch, rep.Format)
+	if rep.ContainerKind != "" {
+		fmt.Printf("  container: %s %s (abi %s)\n", rep.ContainerKind, rep.ContainerInner, rep.ContainerABI)
+	}
 	for _, g := range rep.Gates {
 		fmt.Printf("  %-4s [%-4s] %-34s %s\n", g.ID, g.Status, g.Name, g.Detail)
 		for _, ev := range g.Evidence {

@@ -210,14 +210,14 @@ func ParseABI(raw string) (string, error) {
 
 // abiSatisfies reports whether a container candidate labelled abi is what the
 // caller asked for. A macOS app is a universal binary, so "x86_64" also asks
-// for its x86_64 slice (see preferredArch).
+// for its x86_64 slice (see PreferredArch).
 func abiSatisfies(abi, want string) bool {
 	return strings.EqualFold(abi, want) || (abi == "macos" && strings.EqualFold(want, "x86_64"))
 }
 
-// preferredArch is the universal-binary slice that a requested ABI selects:
+// PreferredArch is the universal-binary slice that a requested ABI selects:
 // only x86_64 departs from the default arm64-first order.
-func preferredArch(want string) binfmt.Arch {
+func PreferredArch(want string) binfmt.Arch {
 	if strings.EqualFold(want, "x86_64") {
 		return binfmt.ArchX86_64
 	}
@@ -332,7 +332,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 				_ = removeTempFile(tmpPath)
 			}
 		}()
-		bin, err := OpenBinaryPreferring(tmpPath, preferredArch(opts.PreferABI))
+		bin, err := OpenBinaryPreferring(tmpPath, PreferredArch(opts.PreferABI))
 		if err != nil {
 			if isFatalBinaryError(err) {
 				return false, fmt.Errorf("%s: %w", innerPath, err)
@@ -516,7 +516,7 @@ func openInputDir(dirPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		if opts.PreferABI != "" && c.abi != "" && !abiSatisfies(c.abi, opts.PreferABI) {
 			continue
 		}
-		bin, err := OpenBinaryPreferring(c.absPath, preferredArch(opts.PreferABI))
+		bin, err := OpenBinaryPreferring(c.absPath, PreferredArch(opts.PreferABI))
 		if err != nil {
 			if isFatalBinaryError(err) {
 				return nil, fmt.Errorf("%s: %w", c.relPath, err)
@@ -703,7 +703,7 @@ func openSnapshotBinary(path string, opts OpenInputOptions) (binfmt.Binary, *Con
 	if err != nil {
 		return nil, nil, err
 	}
-	bin, err := OpenBinaryPreferring(opened.BinaryPath, preferredArch(opts.PreferABI))
+	bin, err := OpenBinaryPreferring(opened.BinaryPath, PreferredArch(opts.PreferABI))
 	if err != nil {
 		_ = opened.Close()
 		return nil, nil, err

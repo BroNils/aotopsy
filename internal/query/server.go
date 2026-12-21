@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"aotopsy/internal/analysis"
 )
 
 const (
@@ -172,7 +174,7 @@ func ServeUnix(ctx context.Context, opts ServeOptions) error {
 		return fmt.Errorf("stat socket %s: %w", absSock, err)
 	}
 
-	eng, err := OpenEngine(opts.InputPath)
+	eng, err := OpenEngineWith(opts.InputPath, opts.OpenInput)
 	if err != nil {
 		return err
 	}
@@ -412,6 +414,12 @@ func (c *Client) Meta() (*BinarySummary, error) {
 // same binary bytes (verified by SHA-256) as inputPath. Returns false on any
 // error or digest mismatch so callers automatically fall back to local open.
 func (c *Client) MatchesInput(inputPath string) bool {
+	return c.MatchesInputWith(inputPath, analysis.OpenInputOptions{})
+}
+
+// MatchesInputWith is MatchesInput for an input resolved with explicit options:
+// the daemon only matches if it was started on the same ABI of the container.
+func (c *Client) MatchesInputWith(inputPath string, in analysis.OpenInputOptions) bool {
 	if c == nil || c.SocketPath == "" {
 		return false
 	}
@@ -422,11 +430,7 @@ func (c *Client) MatchesInput(inputPath string) bool {
 	if inputPath == "" {
 		return true
 	}
-	opened, err := openDigestOnly(inputPath)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(meta.SHA256, opened)
+	return matchesDaemonInput(meta, inputPath, in, openDigestOnly)
 }
 
 // Call executes one newline-delimited JSON RPC call against the Unix daemon.

@@ -5,6 +5,8 @@ package query
 import (
 	"context"
 	"errors"
+
+	"aotopsy/internal/analysis"
 )
 
 // ValidateSocketDir returns unsupported on non-Unix platforms.
@@ -24,6 +26,11 @@ func (c *Client) Meta() (*BinarySummary, error) {
 
 // MatchesInput always returns false on non-Unix platforms so callers run locally.
 func (c *Client) MatchesInput(inputPath string) bool { return false }
+
+// MatchesInputWith always returns false on non-Unix platforms so callers run locally.
+func (c *Client) MatchesInputWith(inputPath string, in analysis.OpenInputOptions) bool {
+	return false
+}
 
 // Call returns unsupported on non-Unix platforms.
 func (c *Client) Call(endpoint string, req any, resp any) error {

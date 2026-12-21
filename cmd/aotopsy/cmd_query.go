@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -42,7 +41,7 @@ func resolveServerSocket(flagVal string) string {
 // withQueryTarget executes rpcFn against a matching Unix-socket daemon when
 // --server or AOTOPSY_SERVER is set and verified by SHA-256, otherwise falls
 // back automatically to opening inputPath locally.
-func withQueryTarget(inputPath, serverFlag string, rpcFn func(*query.Client) error, localFn func(*query.Engine) error) error {
+func withQueryTarget(inputPath, serverFlag string, abi *abiFlag, rpcFn func(*query.Client) error, localFn func(*query.Engine) error) error {
 	sock := resolveServerSocket(serverFlag)
 	if sock != "" {
 		c := query.NewUnixClient(sock)
@@ -52,18 +51,19 @@ func withQueryTarget(inputPath, serverFlag string, rpcFn func(*query.Client) err
 			}
 			return rpcFn(c)
 		}
-		if c.MatchesInput(inputPath) {
+		if c.MatchesInputWith(inputPath, abi.openOptions()) {
 			return rpcFn(c)
 		}
 	}
 	if inputPath == "" {
 		return usageErrorf("input binary/container path is required (or pass a reachable --server / AOTOPSY_SERVER)")
 	}
-	eng, err := query.OpenEngine(inputPath)
+	eng, err := query.OpenEngineWith(inputPath, abi.openOptions())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = eng.Close() }()
+	reportContainer(eng.Ctx.Container)
 	return localFn(eng)
 }
 
@@ -73,6 +73,7 @@ func cmdServe(args []string) error {
 	libPath := fs.String("lib", "", "path to binary/APK/AAB/IPA/XAPK/dir (or first positional arg)")
 	socketPath := fs.String("socket", "", "Unix domain socket path inside a private 0700 directory")
 	idle := fs.Duration("idle", query.DefaultIdleTimeout, "auto-shutdown after inactivity duration (e.g. 15m)")
+	abi := bindABIFlag(fs)
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
@@ -87,12 +88,14 @@ func cmdServe(args []string) error {
 	if *libPath == "" || *socketPath == "" {
 		return usageErrorf("usage: aotopsy serve <input> --socket <path> [--idle 15m]")
 	}
-	return query.ServeUnix(context.Background(), query.ServeOptions{
+	markSelfShutdown()
+	return interruptedExit(query.ServeUnix(interruptContext(), query.ServeOptions{
 		InputPath:   *libPath,
+		OpenInput:   abi.openOptions(),
 		SocketPath:  *socketPath,
 		IdleTimeout: *idle,
 		Log:         os.Stderr,
-	})
+	}))
 }
 
 // cmdClasses implements "aotopsy classes <input> [--filter <pat>] [--app-only] [--limit N] [-j]".
@@ -102,6 +105,7 @@ func cmdClasses(args []string) error {
 	filter := fs.String("filter", "", "case-insensitive substring filter on class name or library URI")
 	appOnly := fs.Bool("app-only", false, "only show app-origin classes (exclude dart:* and Flutter SDK)")
 	limit := fs.Int("limit", 0, "max classes to return (0 = all)")
+	abi := bindABIFlag(fs)
 	serverFlag := fs.String("server", "", "Unix socket path of running aotopsy serve daemon (default: $AOTOPSY_SERVER)")
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
@@ -120,7 +124,7 @@ func cmdClasses(args []string) error {
 	}
 	req := query.ClassesReq{Filter: *filter, AppOnly: *appOnly, Limit: *limit}
 	out := make([]query.ClassSummary, 0)
-	err := withQueryTarget(*libPath, *serverFlag,
+	err := withQueryTarget(*libPath, *serverFlag, abi,
 		func(c *query.Client) error { return c.Call("/v1/classes", req, &out) },
 		func(e *query.Engine) error { out = e.Classes(req); return nil },
 	)
@@ -152,6 +156,7 @@ func cmdFunctions(args []string) error {
 	origin := fs.String("origin", "", "filter by origin: app, pkg, sdk, or unknown")
 	withGraph := fs.Bool("graph", false, "include incoming callers and outgoing callees")
 	limit := fs.Int("limit", 0, "max functions to return (0 = all)")
+	abi := bindABIFlag(fs)
 	serverFlag := fs.String("server", "", "Unix socket path of running aotopsy serve daemon (default: $AOTOPSY_SERVER)")
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
@@ -181,7 +186,7 @@ func cmdFunctions(args []string) error {
 		Limit:     *limit,
 	}
 	out := make([]query.FunctionSummary, 0)
-	err := withQueryTarget(*libPath, *serverFlag,
+	err := withQueryTarget(*libPath, *serverFlag, abi,
 		func(c *query.Client) error { return c.Call("/v1/functions", req, &out) },
 		func(e *query.Engine) error { out = e.Functions(req); return nil },
 	)
@@ -216,6 +221,7 @@ func cmdQueryStrings(args []string) error {
 	libPath := fs.String("lib", "", "path to binary/container (or first positional arg)")
 	filter := fs.String("filter", "", "case-insensitive substring filter")
 	limit := fs.Int("limit", 0, "max strings to return (0 = all)")
+	abi := bindABIFlag(fs)
 	serverFlag := fs.String("server", "", "Unix socket path of running aotopsy serve daemon (default: $AOTOPSY_SERVER)")
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
@@ -234,7 +240,7 @@ func cmdQueryStrings(args []string) error {
 	}
 	req := query.StringsReq{Filter: *filter, Limit: *limit}
 	out := make([]query.StringSummary, 0)
-	err := withQueryTarget(*libPath, *serverFlag,
+	err := withQueryTarget(*libPath, *serverFlag, abi,
 		func(c *query.Client) error { return c.Call("/v1/strings", req, &out) },
 		func(e *query.Engine) error { out = e.Strings(req); return nil },
 	)
@@ -269,6 +275,7 @@ func cmdConstants(args []string) error {
 	kind := fs.String("kind", "", "filter by kind: typed_data, immutable_array, instance, enum")
 	filter := fs.String("filter", "", "case-insensitive substring filter on type or preview")
 	limit := fs.Int("limit", 0, "max constants to return (0 = all)")
+	abi := bindABIFlag(fs)
 	serverFlag := fs.String("server", "", "Unix socket path of running aotopsy serve daemon (default: $AOTOPSY_SERVER)")
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
@@ -300,7 +307,7 @@ func cmdConstants(args []string) error {
 		req.RefID = &r
 	}
 	out := make([]naming.DecodedConstant, 0)
-	err := withQueryTarget(*libPath, *serverFlag,
+	err := withQueryTarget(*libPath, *serverFlag, abi,
 		func(c *query.Client) error { return c.Call("/v1/constants", req, &out) },
 		func(e *query.Engine) error { out = e.Constants(req); return nil },
 	)
@@ -330,6 +337,7 @@ func cmdXrefs(args []string) error {
 	dot := fs.Bool("dot", false, "for function xrefs, emit Graphviz DOT subgraph")
 	depth := fs.Int("depth", 2, "BFS hop depth for --graph/--dot (1..6)")
 	limit := fs.Int("limit", 0, "max string/pool references to return (0 = default cap)")
+	abi := bindABIFlag(fs)
 	serverFlag := fs.String("server", "", "Unix socket path of running aotopsy serve daemon (default: $AOTOPSY_SERVER)")
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
@@ -376,7 +384,7 @@ func cmdXrefs(args []string) error {
 		Limit:   *limit,
 	}
 	var res query.XrefsResult
-	err := withQueryTarget(*libPath, *serverFlag,
+	err := withQueryTarget(*libPath, *serverFlag, abi,
 		func(c *query.Client) error { return c.Call("/v1/xrefs", req, &res) },
 		func(e *query.Engine) error {
 			r, err := e.Xrefs(req)
@@ -534,6 +542,7 @@ func cmdSymbols(args []string) error {
 	libPath := fs.String("lib", "", "path to binary/container (or first positional arg)")
 	format := fs.String("format", "r2", "export format: r2, ghidra, ida, or json")
 	outPath := fs.String("out", "", "write output to file instead of stdout")
+	abi := bindABIFlag(fs)
 	serverFlag := fs.String("server", "", "Unix socket path of running aotopsy serve daemon (default: $AOTOPSY_SERVER)")
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
@@ -557,7 +566,7 @@ func cmdSymbols(args []string) error {
 		fmtChoice = "json"
 	}
 	syms := make([]query.SymbolEntry, 0)
-	err := withQueryTarget(*libPath, *serverFlag,
+	err := withQueryTarget(*libPath, *serverFlag, abi,
 		func(c *query.Client) error { return c.Call("/v1/symbols", nil, &syms) },
 		func(e *query.Engine) error { syms = e.Symbols(); return nil },
 	)
@@ -590,6 +599,7 @@ func cmdBehavior(args []string) error {
 	libPath := fs.String("lib", "", "path to binary/container (or first positional arg)")
 	category := fs.String("category", "", "filter by category (ffi, tls_pinning, platform_channel, crypto, network, storage, process_exec, ...)")
 	limit := fs.Int("limit", 0, "max findings to return (0 = all)")
+	abi := bindABIFlag(fs)
 	serverFlag := fs.String("server", "", "Unix socket path of running aotopsy serve daemon (default: $AOTOPSY_SERVER)")
 	jsonMode := bindJSONFlags(fs)
 	if err := parseInterspersed(fs, args); err != nil {
@@ -608,7 +618,7 @@ func cmdBehavior(args []string) error {
 	}
 	req := query.BehaviorReq{Category: *category, Limit: *limit}
 	var res query.BehaviorResult
-	err := withQueryTarget(*libPath, *serverFlag,
+	err := withQueryTarget(*libPath, *serverFlag, abi,
 		func(c *query.Client) error { return c.Call("/v1/behavior", req, &res) },
 		func(e *query.Engine) error {
 			r, err := e.Behavior(req)

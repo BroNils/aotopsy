@@ -404,6 +404,9 @@ func runPipeline(opts Opts) (*Result, error) {
 	if c := sc.Container; c != nil && c.Kind != "binary" {
 		opts.logf("  %scontainer:%s %s %s (%s)\n", cli.Muted, cli.Reset, c.Kind, c.InnerPath, c.ABI)
 	}
+	if opts.Meta == MetaRequired && !sc.IsARM64 {
+		return nil, fmt.Errorf("meta generation is ARM64-only for now; %s Ghidra/IDA metadata is not implemented", sc.Arch)
+	}
 
 	bin := sc.Bin
 	elfFile, _ := unwrapBinary(bin).(*elfx.File)

@@ -35,6 +35,8 @@ type Options struct {
 	// MaxDecompile caps how many functions are sampled by G16/G17 (0 = default
 	// 50; negative skips G16/G17).
 	MaxDecompile int
+	// OpenInput selects the entry of a multi-ABI container (see --abi).
+	OpenInput analysis.OpenInputOptions
 }
 
 // GateResult records the measured verdict of one verification gate (G3..G17).
@@ -51,6 +53,9 @@ type GateResult struct {
 // Report is the complete structured output of `aotopsy verify`.
 type Report struct {
 	InputPath          string       `json:"input_path,omitempty"`
+	ContainerKind      string       `json:"container_kind,omitempty"`
+	ContainerInner     string       `json:"container_inner,omitempty"`
+	ContainerABI       string       `json:"container_abi,omitempty"`
 	SHA256             string       `json:"sha256,omitempty"`
 	Format             string       `json:"format,omitempty"`
 	Arch               string       `json:"arch,omitempty"`
@@ -66,13 +71,16 @@ type Report struct {
 // VerifyFile loads inputPath (bare ELF/Mach-O, APK/AAB/IPA/XAPK, or directory)
 // and executes all runtime verification gates G3..G17.
 func VerifyFile(inputPath string, opts Options) (*Report, error) {
-	ctx, err := analysis.LoadContext(inputPath)
+	ctx, err := analysis.LoadContextWith(inputPath, opts.OpenInput)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = ctx.Close() }()
 	rep := VerifyContext(ctx, opts)
 	rep.InputPath = inputPath
+	if c := ctx.Container; c != nil && c.Kind != "binary" {
+		rep.ContainerKind, rep.ContainerInner, rep.ContainerABI = c.Kind, c.InnerPath, c.ABI
+	}
 	return rep, nil
 }
 

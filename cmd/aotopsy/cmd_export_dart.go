@@ -21,6 +21,7 @@ func cmdExportDart(args []string) error {
 	fast := fs.Bool("fast", false, "skip whole-binary call-site arity aggregation for faster export on huge binaries")
 	includeUnnamed := fs.Bool("include-unnamed", false, "also export unnamed/discarded code ranges and stubs into _ranges/ files (full coverage on --obfuscate builds)")
 	strict := fs.Bool("strict", false, "abort on the first function that cannot be decompiled (default: skip it and list it in "+analysis.DecompileFailuresFile+")")
+	abi := bindABIFlag(fs)
 
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -51,6 +52,7 @@ func cmdExportDart(args []string) error {
 
 	_, err := analysis.RunExportDart(analysis.ExportDartOptions{
 		LibPath:        *libapp,
+		OpenInput:      abi.openOptions(),
 		OutDir:         *outDir,
 		AppOnly:        *appOnly,
 		FilterSubstr:   *filterSubstr,

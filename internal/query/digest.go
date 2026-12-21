@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -27,7 +29,9 @@ func WriteJSON(w io.Writer, v any, pretty bool) error {
 
 // ServeOptions configures the Unix-domain-socket query daemon.
 type ServeOptions struct {
-	InputPath   string
+	InputPath string
+	OpenInput analysis.OpenInputOptions // ABI choice for multi-ABI containers
+
 	SocketPath  string
 	IdleTimeout time.Duration
 	Log         io.Writer
@@ -48,10 +52,51 @@ func NewUnixClient(socketPath string) *Client {
 	return &Client{SocketPath: socketPath}
 }
 
+// InputStamp identifies the exact input file (and ABI choice) an Engine loaded.
+// The serve client compares it with the file on disk so an unchanged APK is not
+// unpacked and hashed again for every query.
+type InputStamp struct {
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	ModTimeNs int64  `json:"mtime_ns"`
+	ABI       string `json:"abi,omitempty"`
+}
+
+// statInput stamps a regular input file. Directories get no stamp: their
+// modification time does not change when a nested file does, so it proves
+// nothing about the analysed bytes.
+func statInput(inputPath, abi string) *InputStamp {
+	abs, err := filepath.Abs(inputPath)
+	if err != nil {
+		return nil
+	}
+	info, err := os.Stat(abs)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	return &InputStamp{Path: abs, Size: info.Size(), ModTimeNs: info.ModTime().UnixNano(), ABI: abi}
+}
+
+// matchesDaemonInput reports whether the daemon described by meta serves the
+// binary that inputPath resolves to. When the file's path, size, modification
+// time and ABI are exactly what the daemon recorded at load time it is the same
+// file and no work is needed; otherwise (including any change, which could be a
+// different file) the binary is resolved and its SHA-256 compared, so results
+// are never served for different bytes.
+func matchesDaemonInput(meta *BinarySummary, inputPath string, in analysis.OpenInputOptions, digest func(string, analysis.OpenInputOptions) (string, error)) bool {
+	if meta.InputStamp != nil {
+		if cur := statInput(inputPath, in.PreferABI); cur != nil && *cur == *meta.InputStamp {
+			return true
+		}
+	}
+	sha, err := digest(inputPath, in)
+	return err == nil && strings.EqualFold(meta.SHA256, sha)
+}
+
 // openDigestOnly resolves inputPath through OpenInput + OpenBinary and returns
 // only the target binary's SHA-256 digest without running cluster parsing.
-func openDigestOnly(inputPath string) (string, error) {
-	opened, err := analysis.OpenInput(inputPath, analysis.OpenInputOptions{})
+func openDigestOnly(inputPath string, in analysis.OpenInputOptions) (string, error) {
+	opened, err := analysis.OpenInput(inputPath, in)
 	if err != nil {
 		return "", err
 	}
@@ -59,7 +104,7 @@ func openDigestOnly(inputPath string) (string, error) {
 	if opened.Meta.BinarySHA256 != "" {
 		return opened.Meta.BinarySHA256, nil
 	}
-	bin, err := analysis.OpenBinary(opened.BinaryPath)
+	bin, err := analysis.OpenBinaryPreferring(opened.BinaryPath, analysis.PreferredArch(in.PreferABI))
 	if err != nil {
 		return "", err
 	}

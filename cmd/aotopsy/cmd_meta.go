@@ -19,6 +19,7 @@ func cmdMeta(args []string) error {
 	fs.BoolVar(&quiet, "quiet", false, "suppress verbose output")
 	fs.BoolVar(&quiet, "q", false, "suppress verbose output")
 	from := fs.String("from", "", "reuse existing disasm output directory")
+	abi := bindABIFlag(fs)
 
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -74,31 +75,16 @@ func cmdMeta(args []string) error {
 	if resolvedLib == "" {
 		return fmt.Errorf("file not found: %s", libPath)
 	}
-	opened, err := analysis.OpenInput(resolvedLib, analysis.OpenInputOptions{})
-	if err != nil {
-		return fmt.Errorf("open input: %w", err)
-	}
-	ef, err := analysis.OpenBinary(opened.BinaryPath)
-	if err != nil {
-		_ = opened.Close()
-		return fmt.Errorf("open input: %w", err)
-	}
-	isARM64 := ef.IsARM64()
-	if err := ef.Close(); err != nil {
-		_ = opened.Close()
-		return fmt.Errorf("close input: %w", err)
-	}
-	_ = opened.Close()
-	if !isARM64 {
-		return fmt.Errorf("meta generation is ARM64-only for now; x86_64 Ghidra/IDA metadata is not implemented")
-	}
 
 	if *outDir == "" {
 		*outDir = defaultOutDir(libPath)
 	}
 
+	// Run refuses non-ARM64 input right after the snapshot load (MetaRequired),
+	// so the container is unpacked once instead of once to check and once to run.
 	result, err := analysis.Run(analysis.Opts{
 		LibPath:   resolvedLib,
+		OpenInput: abi.openOptions(),
 		OutDir:    *outDir,
 		MaxSteps:  *maxSteps,
 		Signal:    true,

@@ -28,6 +28,7 @@ func cmdRun(args []string) error {
 	signalK := fs.Int("k", 2, "signal context hops")
 	from := fs.String("from", "", "reuse existing disasm output directory")
 	decompile := fs.Bool("decompile", false, "write per-function Dart pseudocode to <out>/dart/ (large)")
+	abi := bindABIFlag(fs)
 
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -91,6 +92,7 @@ func cmdRun(args []string) error {
 
 	result, err := analysis.Run(analysis.Opts{
 		LibPath:   libPath,
+		OpenInput: abi.openOptions(),
 		OutDir:    *outDir,
 		MaxSteps:  *maxSteps,
 		Limit:     *limit,
