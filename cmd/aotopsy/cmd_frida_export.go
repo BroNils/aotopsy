@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/analysis"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/frida"
 	"aotopsy/internal/output"
@@ -84,6 +85,9 @@ func cmdFridaExport(args []string) error {
 		return fmt.Errorf("load context: %w", err)
 	}
 	defer func() { _ = ctx.Close() }()
+	if ctx.Arch == binfmt.ArchARM32 {
+		return fmt.Errorf("frida-export: %w", analysis.ErrFridaExportARM32Unsupported)
+	}
 	if hasProvenance {
 		sha, err := ctx.Bin.SHA256()
 		if err != nil {

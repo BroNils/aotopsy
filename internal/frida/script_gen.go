@@ -83,6 +83,11 @@ func GenerateFridaScript(meta FridaMetadata) (string, error) {
 		if i > 0 {
 			sb.WriteString(",\n")
 		}
+		if len(meta.HookSites) > 0 {
+			s := meta.HookSites[i]
+			sb.WriteString(fmt.Sprintf("  {addr: %s, name: %s, entry: %s, guard: %s}", jsString(f.VA), jsString(f.Name), jsString(s.EntryVA), jsString(s.Guard)))
+			continue
+		}
 		sb.WriteString(fmt.Sprintf("  {addr: %s, name: %s}", jsString(f.VA), jsString(f.Name)))
 	}
 	sb.WriteString("\n];\n\n")
@@ -122,6 +127,11 @@ func GenerateFridaScript(meta FridaMetadata) (string, error) {
 		sb.WriteString(fmt.Sprintf("  0x%x: %s,\n", off, jsString(name)))
 	}
 	sb.WriteString("};\n\n")
+
+	// Live Dart value decoder and guard check, shared with the --gen-frida
+	// generator.
+	writeDartDecoderJS(&sb, meta.DartLayout)
+	sb.WriteString("\n")
 
 	// Utility functions
 	sb.WriteString(`// --- Utility functions ---
@@ -285,7 +295,13 @@ function installHooks() {
 	  for (var i = 0; i < HOOK_SITES.length; i++) {
 	    try {
 	      var hook = HOOK_SITES[i];
-	      var addr = base.add(parseInt(hook.addr, 16));
+	      // Attach at the entry point static calls land on; events still name
+	      // the function by its address (h.addr).
+	      var addr = base.add(parseInt(hook.entry || hook.addr, 16));
+	      if (!verifyGuardBytes(addr, hook.guard)) {
+	        console.log('[aotopsy] GUARD MISMATCH for ' + hook.name + ' @ ' + addr + '; not hooking');
+	        continue;
+	      }
 	      (function(h, a) {
 	        Interceptor.attach(a, {
 	          onEnter: function() {
@@ -296,7 +312,7 @@ function installHooks() {
           },
           onLeave: function(retval) {
             if (this.fnName && hookCount++ < 500) {
-              console.log('[aotopsy] <- ' + this.fnName + ' retval=' + retval);
+              console.log('[aotopsy] <- ' + this.fnName + ' retval=' + decodeDartVal(retval, this.context));
             }
           }
         });
@@ -486,6 +502,22 @@ func ValidateMetadata(meta FridaMetadata) error {
 	}
 	if !sameInstalledFunctions(meta.InstalledFunctions, installedFunctions(meta.Functions)) {
 		return fmt.Errorf("frida script: installed function subset does not match stock hook plan")
+	}
+	if len(meta.HookSites) > 0 {
+		if len(meta.HookSites) != len(meta.InstalledFunctions) {
+			return fmt.Errorf("frida script: %d hook sites for %d installed functions", len(meta.HookSites), len(meta.InstalledFunctions))
+		}
+		for i, s := range meta.HookSites {
+			if s.VA != meta.InstalledFunctions[i].VA {
+				return fmt.Errorf("frida script: hook site %d is for %s, installed function is %s", i, s.VA, meta.InstalledFunctions[i].VA)
+			}
+			if err := validateJSOffset(s.EntryVA); err != nil {
+				return fmt.Errorf("frida script: hook site %d entry: %w", i, err)
+			}
+			if g, err := hex.DecodeString(s.Guard); err != nil || len(g) > 8 {
+				return fmt.Errorf("frida script: hook site %d has invalid guard %q", i, s.Guard)
+			}
+		}
 	}
 	if !sameInstalledCallProbes(meta.InstalledCallProbes, installedCallProbes(meta.CallProbes)) {
 		return fmt.Errorf("frida script: installed call-probe subset does not match stock probe plan")

@@ -42,8 +42,11 @@ type FromMainDeps struct {
 	GenFrida                  bool
 	GenFridaOut               string
 	FridaOpts                 frida.FridaOptions
-	LibPath                   string
-	OutDir                    string
+	// FridaHook builds each function's hook (AnalysisContext.FridaHook);
+	// required when GenFrida is set.
+	FridaHook func(r cluster.CodeRange, name string, fir *decompiler.FuncIR) (frida.FridaHook, bool)
+	LibPath   string
+	OutDir    string
 	// Strict aborts on the first function that cannot be decompiled instead of
 	// recording it in DecompileFailuresFile and continuing.
 	Strict bool
@@ -87,6 +90,9 @@ func matchesTopLevelSym(sym, want string) bool {
 // function EXCEPT those whose owning Dart library resolves to dart:* or
 // package:flutter*.
 func RunFromMain(d FromMainDeps) error {
+	if d.GenFrida && d.FridaHook == nil {
+		return fmt.Errorf("--gen-frida: no hook builder (FromMainDeps.FridaHook)")
+	}
 	if d.GcEveryN <= 0 {
 		d.GcEveryN = 100
 	}
@@ -232,7 +238,9 @@ func RunFromMain(d FromMainDeps) error {
 			AggregateStats(&agg, art.Stats)
 			emitted++
 			if d.GenFrida {
-				fridaHooks = append(fridaHooks, frida.FridaHook{VA: va, Name: art.FunctionName, ArgRegs: frida.RealArgRegs(fir)})
+				if hook, ok := d.FridaHook(r, art.FunctionName, fir); ok {
+					fridaHooks = append(fridaHooks, hook)
+				}
 				for _, p := range frida.CollectIndirectCallProbes(fir) {
 					if len(fridaProbes) >= frida.MaxFridaProbes {
 						fridaProbesDropped++

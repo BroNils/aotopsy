@@ -13,8 +13,6 @@ import (
 	"aotopsy/internal/arch/arm64"
 	"aotopsy/internal/arch/x86"
 	"aotopsy/internal/binfmt"
-	"aotopsy/internal/cluster"
-	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/strutil"
@@ -39,76 +37,44 @@ type SemanticNormalizer struct {
 	THRFields   map[int]string
 }
 
-func buildSemanticNormalizer(sc *analysis.SnapshotContext) *SemanticNormalizer {
-	if sc == nil || sc.Info == nil || sc.Info.Version == nil {
+// buildSemanticNormalizer is the one normalizer builder: plain diff, staged
+// diff and signatures all name call targets the same way, so their
+// semantic_equal verdicts agree for the same inputs.
+func buildSemanticNormalizer(ctx *analysis.AnalysisContext) *SemanticNormalizer {
+	if ctx == nil || ctx.Info == nil || ctx.Info.Version == nil {
 		return nil
 	}
 	var thrFields map[int]string
-	if target, ok := vmtables.TargetProfileFromVersion(sc.Info.Version, sc.IsARM64); ok {
-		thrFields = vmtables.THRFields(target)
-	}
-	syms := make(map[uint64]string, len(sc.Ranges))
-	isolateData := sc.Info.IsolateData.Data
-	if symSet, err := analysis.BuildSymbolNames(
-		sc.Ranges,
-		sc.Image().CodeImage,
-		sc.IsARM64,
-		sc.Pool,
-		sc.Result,
-		sc.Info,
-		sc.Table,
-		dartfmt.Options{Mode: dartfmt.ModeStrict},
-		isolateData,
-	); err == nil {
-		for va, name := range symSet.Names {
-			if symSet.Stubs[va] && !strings.HasPrefix(name, "stub_") && !strings.HasPrefix(name, "sub_") {
-				syms[va] = stableDescriptorName(name)
-			}
+	if ctx.Arch != binfmt.ArchARM32 {
+		if target, ok := vmtables.TargetProfileFromVersion(ctx.Info.Version, ctx.IsARM64); ok {
+			thrFields = vmtables.THRFields(target)
 		}
 	}
-
-	// Map payload start VAs plus checked/unchecked entrypoints to address-
-	// independent display names so direct calls remain stable across build
-	// relocations (SDK @3.9.2 runtime/vm/app_snapshot.cc:9446-9464).
-	payloadInfoByCodeRef := make(map[int]int64, len(sc.Result.Codes))
-	for _, ce := range sc.Result.Codes {
-		payloadInfoByCodeRef[ce.RefID] = ce.PayloadInfo
-	}
-	img := sc.Image().CodeImage
-	dartVersion := sc.Info.Version.DartVersion
-	for _, r := range sc.Ranges {
-		if r.RefID < 0 {
-			continue
-		}
-		va, ok := img.FuncVA(r)
-		if !ok {
-			continue
-		}
-		if _, isStub := syms[va]; isStub {
-			continue
-		}
-		if ci, ok := sc.Pool.CodeNames[r.RefID]; ok {
-			if name := stableDescriptorName(ci.DisplayName()); name != "" {
-				syms[va] = name
-				if pi, hasPI := payloadInfoByCodeRef[r.RefID]; hasPI && sc.Arch != binfmt.ArchARM32 {
-					entry, unchecked := sdk.CodeEntryOffsets(dartVersion, sc.IsARM64, pi)
-					if entry > 0 && entry < int64(r.Size) {
-						syms[va+uint64(entry)] = name
-					}
-					if unchecked > 0 && unchecked < int64(r.Size) {
-						syms[va+uint64(unchecked)] = name
-					}
-				}
-			}
+	// Map payload start VAs + monomorphic/unchecked entry aliases to portable
+	// address-independent names. Named stubs keep their portable stub names for
+	// NormHash stability, while non-stub Dart functions use portableFuncName.
+	syms := make(map[uint64]string, len(ctx.SymbolNames)+len(ctx.EntryAliases))
+	for va, name := range ctx.SymbolNames {
+		if ctx.StubVAs[va] && name != "" && !strings.HasPrefix(name, "stub_") && !strings.HasPrefix(name, "sub_") {
+			syms[va] = stableDescriptorName(name)
 		}
 	}
-
+	for _, it := range orderedNonStubRanges(ctx) {
+		if name := portableFuncName(ctx, it.Range, it.Slice.VA); name != "" {
+			syms[it.Slice.VA] = name
+		}
+	}
+	for aliasVA, startVA := range ctx.EntryAliases {
+		if name := syms[startVA]; name != "" {
+			syms[aliasVA] = name
+		}
+	}
 	return &SemanticNormalizer{
-		Arch:        sc.Arch,
-		IsARM64:     sc.IsARM64,
-		CodeVA:      sc.CodeVA,
+		Arch:        ctx.Arch,
+		IsARM64:     ctx.IsARM64,
+		CodeVA:      ctx.CodeVA,
 		Symbols:     syms,
-		PoolDisplay: sc.PoolDisplay,
+		PoolDisplay: ctx.PoolDisplay,
 		THRFields:   thrFields,
 	}
 }
@@ -152,37 +118,77 @@ func (n *SemanticNormalizer) hashARM32(h interface{ Write([]byte) (int, error) }
 		return true
 	})
 	fnEnd := fnVA + uint64(len(fnCode))
+	writeRaw := func(raw uint32) {
+		var buf [6]byte
+		buf[0] = 'R'
+		buf[1] = ':'
+		binary.LittleEndian.PutUint32(buf[2:], raw)
+		_, _ = h.Write(buf[:])
+	}
+	// poolToken is the token of a word load from pool slot idx into rt; a split
+	// `add rd, pp, #hi; ldr rt, [rd, #lo]` and a direct `ldr rt, [pp, #off]`
+	// of the same object share it, so pool renumbering across the ldr offset
+	// limit (LoadWordFromPoolIndex, assembler_arm.cc @3.14.0:1603-1628) does
+	// not change the hash.
+	poolToken := func(raw uint32, idx int) bool {
+		disp, ok := stablePoolDisplay(n.PoolDisplay[idx])
+		if !ok {
+			return false
+		}
+		_, _ = fmt.Fprintf(h, "PP:R%d:%s\n", (raw>>12)&0xf, disp)
+		return true
+	}
 	insts := disasm.DisassembleARM32(fnCode, disasm.Options{BaseAddr: fnVA})
-	for _, inst := range insts {
+	for i := 0; i < len(insts); i++ {
+		inst := insts[i]
+		raw := inst.Raw
 		if poolIdx, ok := poolByPC[inst.Addr]; ok {
-			if disp, okD := stablePoolDisplay(n.PoolDisplay[poolIdx]); okD {
-				_, _ = fmt.Fprintf(h, "PP:%s\n", disp)
-				continue
+			if !poolToken(raw, poolIdx) {
+				writeRaw(raw)
 			}
-			_, _ = h.Write([]byte("PP:<slot>\n"))
 			continue
 		}
-		raw := inst.Raw
+		// The high half of a split pool load feeds the reported ldr right after
+		// it (ScanARM32PoolLoads tracks exactly this unconditional add from PP).
+		if rd, ok := arm32AddFromPP(raw); ok && i+1 < len(insts) {
+			next := insts[i+1]
+			if poolIdx, okP := poolByPC[next.Addr]; okP && int((next.Raw>>16)&0xf) == rd && poolToken(next.Raw, poolIdx) {
+				i++
+				continue
+			}
+		}
 		cond := (raw >> 28) & 0xf
-		// Normalize direct B/BL targets to symbol name or intra-function relative offset.
+		// Normalize direct B/BL targets to symbol name or intra-function relative
+		// offset; an unnamed external target keeps its raw word.
 		if cond != 0xf && ((raw>>25)&0x7) == 0x5 {
 			imm24 := int32(raw&0x00ffffff) << 8 >> 8
 			target := uint64(uint32(int32(inst.Addr) + 8 + imm24*4))
+			op := fmt.Sprintf("B%d", cond)
 			if ((raw >> 24) & 1) != 0 {
-				if sym := n.Symbols[target]; sym != "" {
-					_, _ = fmt.Fprintf(h, "BL:%s\n", sym)
-				} else {
-					_, _ = h.Write([]byte("BL:<sym>\n"))
-				}
-			} else if target >= fnVA && target < fnEnd {
-				_, _ = fmt.Fprintf(h, "B%d:+%d\n", cond, int64(target)-int64(inst.Addr))
-			} else {
-				_, _ = fmt.Fprintf(h, "B%d:<ext>\n", cond)
+				op = fmt.Sprintf("BL%d", cond)
+			}
+			switch {
+			case target >= fnVA && target < fnEnd:
+				_, _ = fmt.Fprintf(h, "%s:+%d\n", op, int64(target)-int64(inst.Addr))
+			case n.Symbols[target] != "":
+				_, _ = fmt.Fprintf(h, "%s:sym:%s\n", op, n.Symbols[target])
+			default:
+				writeRaw(raw)
 			}
 			continue
 		}
 		_, _ = fmt.Fprintf(h, "%s %s\n", inst.Mnemonic, inst.Operands)
 	}
+}
+
+// arm32AddFromPP reports `add rd, r5, #imm` (condition AL), the high half of
+// a split pool load as ScanARM32PoolLoads recognizes it.
+func arm32AddFromPP(raw uint32) (rd int, ok bool) {
+	if raw>>28 != 0xe || (raw>>25)&0x7 != 0x1 || (raw>>21)&0xf != 4 || int((raw>>16)&0xf) != sdk.ARM32PoolReg {
+		return 0, false
+	}
+	rd = int((raw >> 12) & 0xf)
+	return rd, rd != sdk.ARM32PoolReg && rd != sdk.ARM32PCReg
 }
 
 func (n *SemanticNormalizer) hashARM64(h interface{ Write([]byte) (int, error) }, fnCode []byte, fnVA uint64) {
@@ -430,17 +436,4 @@ func (n *SemanticNormalizer) hashX86(h interface{ Write([]byte) (int, error) }, 
 		_, _ = h.Write([]byte("RAW:"))
 		_, _ = h.Write(rawBytes)
 	}
-}
-
-// computeFuncNormHash returns the normalized instruction hash for r when norm
-// is non-nil and r's VA is valid.
-func computeFuncNormHash(norm *SemanticNormalizer, im cluster.CodeImage, r cluster.CodeRange, fnCode []byte) string {
-	if norm == nil || len(fnCode) == 0 {
-		return ""
-	}
-	va, ok := im.FuncVA(r)
-	if !ok {
-		return ""
-	}
-	return norm.ComputeNormHash(fnCode, va)
 }

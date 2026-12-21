@@ -69,6 +69,9 @@ type FuncInfo struct {
 	CodeSize  int64  // instruction bytes, from cluster.CodeRange.Size
 	InstrHash string // SHA-256 of those bytes; "" when the code is unavailable
 	NormHash  string // relocation/pool-index/THR-offset normalized SHA-256; "" if unavailable
+	// va is the payload start of the implementing code (0 when unknown), so
+	// staged diff can attach this descriptor to its code range.
+	va uint64
 }
 
 // FuncSet preserves every Function object. A descriptor can map to multiple
@@ -126,6 +129,22 @@ func Build(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.Ver
 func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.VersionProfile,
 	table *cluster.InstructionsTable, ranges []cluster.CodeRange, code []byte, codeOff uint64,
 	norm *SemanticNormalizer) BuildResult {
+	return buildFuncSet(result, pl, profile, table, ranges, code, codeOff, norm, nil)
+}
+
+// normHashKey identifies one exact function byte range; NormHash is a pure
+// function of those bytes and their VA.
+type normHashKey struct {
+	va   uint64
+	size int
+}
+
+// buildFuncSet is BuildWithNormalizer with NormHashes the caller already
+// computed (staged diff fingerprints every function first); a range absent
+// from known is hashed here.
+func buildFuncSet(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.VersionProfile,
+	table *cluster.InstructionsTable, ranges []cluster.CodeRange, code []byte, codeOff uint64,
+	norm *SemanticNormalizer, known map[normHashKey]string) BuildResult {
 	out := make(FuncSet)
 	var stats IdentityStats
 	if result == nil || pl == nil || profile == nil || profile.CIDs == nil {
@@ -138,6 +157,7 @@ func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile
 		size     int64
 		hash     string
 		normHash string
+		va       uint64
 	}
 	classByRef := make(map[int]*cluster.ClassInfo, len(result.Classes))
 	for i := range result.Classes {
@@ -182,10 +202,17 @@ func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile
 			return codeInfo{}
 		}
 		ci := codeInfo{size: int64(r.Size)}
-		if fnCode, _, exact := im.SliceExact(r); exact {
+		if va, ok := im.FuncVA(r); ok && norm != nil { // CodeVA is known only with a normalizer
+			ci.va = va
+		}
+		if fnCode, va, exact := im.SliceExact(r); exact {
 			sum := sha256.Sum256(fnCode)
 			ci.hash = hex.EncodeToString(sum[:])
-			ci.normHash = computeFuncNormHash(norm, im, r, fnCode)
+			if h, ok := known[normHashKey{va, len(fnCode)}]; ok {
+				ci.normHash = h
+			} else {
+				ci.normHash = norm.ComputeNormHash(fnCode, va)
+			}
 		}
 		return ci
 	}
@@ -236,6 +263,7 @@ func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile
 			CodeSize:  ci.size,
 			InstrHash: ci.hash,
 			NormHash:  ci.normHash,
+			va:        ci.va,
 		})
 		stats.ResolvedFunctions++
 		if ci.hash != "" {
@@ -474,7 +502,11 @@ func Load(libPath string) (*LoadedSet, error) {
 		return nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
 	}
 
-	norm := buildSemanticNormalizer(sc)
+	ctx, err := analysis.AnalysisContextFromSnapshot(sc)
+	if err != nil {
+		return nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
+	}
+	norm := buildSemanticNormalizer(ctx)
 	built := BuildWithNormalizer(sc.Result, sc.Pool, sc.Info.Version, sc.Table, sc.Ranges, sc.Code, sc.CodeOff, norm)
 	return &LoadedSet{
 		Descriptors: built.Functions,

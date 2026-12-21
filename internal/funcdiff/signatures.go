@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
 	"sort"
 	"strings"
 
@@ -19,13 +17,15 @@ import (
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/disasm"
+	"aotopsy/internal/jsonutil"
 	"aotopsy/internal/output"
 	"aotopsy/internal/sdk"
-	"aotopsy/internal/vmtables"
 )
 
 // SignatureDBSchemaVersion is the JSON format version for `aotopsy signatures`.
-const SignatureDBSchemaVersion = 1
+// Version 2 records callees as entry indices instead of names: portable names
+// are not unique, so a name could not say which neighbour was called.
+const SignatureDBSchemaVersion = 2
 
 // MaxSignatureDBBytes caps signature DB JSON reads against pathological files.
 const MaxSignatureDBBytes = 128 << 20 // 128 MiB
@@ -44,19 +44,21 @@ type SignatureDB struct {
 // SignatureEntry describes one named Dart function's structural & semantic
 // fingerprint for obfuscation-resilient matching.
 type SignatureEntry struct {
-	Name         string   `json:"name"`
-	LibraryURI   string   `json:"library_uri,omitempty"`
-	Owner        string   `json:"owner,omitempty"`
-	Kind         string   `json:"kind,omitempty"`
-	CodeSize     int64    `json:"code_size"`
-	InstrHash    string   `json:"instr_hash,omitempty"`
-	NormHash     string   `json:"norm_hash,omitempty"`
-	StringAnchor string   `json:"string_anchor,omitempty"`
-	StringCount  int      `json:"string_count,omitempty"`
-	BlockCount   int      `json:"block_count,omitempty"`
-	BranchCount  int      `json:"branch_count,omitempty"`
-	CallCount    int      `json:"call_count,omitempty"`
-	Callees      []string `json:"callees,omitempty"`
+	Name         string `json:"name"`
+	LibraryURI   string `json:"library_uri,omitempty"`
+	Owner        string `json:"owner,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	CodeSize     int64  `json:"code_size"`
+	InstrHash    string `json:"instr_hash,omitempty"`
+	NormHash     string `json:"norm_hash,omitempty"`
+	StringAnchor string `json:"string_anchor,omitempty"`
+	StringCount  int    `json:"string_count,omitempty"`
+	BlockCount   int    `json:"block_count,omitempty"`
+	BranchCount  int    `json:"branch_count,omitempty"`
+	CallCount    int    `json:"call_count,omitempty"`
+	// Callees are the indices into SignatureDB.Entries of the non-stub
+	// functions this one calls directly, ascending.
+	Callees []int `json:"callees,omitempty"`
 }
 
 // SignatureMatch records one unambiguous recovery of a target function's
@@ -70,6 +72,8 @@ type SignatureMatch struct {
 	Kind        string  `json:"kind,omitempty"`
 	Stage       string  `json:"stage"`
 	Confidence  float64 `json:"confidence"`
+
+	targetVA uint64 // TargetVA as a number, for ordering
 }
 
 // SignatureMatchReport summarizes `aotopsy signatures match`.
@@ -97,7 +101,6 @@ type FunctionFeatures struct {
 	BlockCount   int
 	BranchCount  int
 	CallCount    int
-	Callees      []string
 	CalleeVAs    []uint64
 }
 
@@ -141,6 +144,10 @@ func portableFuncName(ctx *analysis.AnalysisContext, r cluster.CodeRange, va uin
 // `--obfuscate --split-debug-info` builds) while excluding VM/isolate stubs
 // (`ctx.StubVAs[va]`). When both a `RefID >= 0` and `RefID < 0` range exist at
 // the same VA, the `RefID >= 0` range wins.
+//
+// Slice.Code is nil when the range declares bytes past the end of the image:
+// a fingerprint of the present prefix is not the function's (SliceExact rule,
+// cluster/codeimage.go), so such a range keeps only its name and VA.
 type nonStubRange struct {
 	Range cluster.CodeRange
 	Slice analysis.FuncSlice
@@ -150,14 +157,21 @@ func orderedNonStubRanges(ctx *analysis.AnalysisContext) []nonStubRange {
 	if ctx == nil {
 		return nil
 	}
+	img := ctx.Image()
 	byVA := make(map[uint64]int, len(ctx.Ranges))
 	out := make([]nonStubRange, 0, len(ctx.Ranges))
 	for _, r := range ctx.Ranges {
 		if r.Size == 0 {
 			continue
 		}
-		fs, ok := ctx.Slice(r)
-		if !ok || len(fs.Code) == 0 || ctx.StubVAs[fs.VA] {
+		fs, ok := img.SliceExact(r)
+		if !ok {
+			if fs, ok = img.Slice(r); !ok || len(fs.Code) == 0 {
+				continue
+			}
+			fs.Code = nil
+		}
+		if ctx.StubVAs[fs.VA] {
 			continue
 		}
 		if idx, exists := byVA[fs.VA]; exists {
@@ -170,45 +184,6 @@ func orderedNonStubRanges(ctx *analysis.AnalysisContext) []nonStubRange {
 		out = append(out, nonStubRange{Range: r, Slice: fs})
 	}
 	return out
-}
-
-func buildSemanticNormalizerFromCtx(ctx *analysis.AnalysisContext) *SemanticNormalizer {
-	if ctx == nil || ctx.Info == nil || ctx.Info.Version == nil {
-		return nil
-	}
-	var thrFields map[int]string
-	if ctx.Arch != binfmt.ArchARM32 {
-		if target, ok := vmtables.TargetProfileFromVersion(ctx.Info.Version, ctx.IsARM64); ok {
-			thrFields = vmtables.THRFields(target)
-		}
-	}
-	// Map payload start VAs + monomorphic/unchecked entry aliases to portable
-	// address-independent names. Named stubs keep their portable stub names for
-	// NormHash stability, while non-stub Dart functions use portableFuncName.
-	syms := make(map[uint64]string, len(ctx.SymbolNames)+len(ctx.EntryAliases))
-	for va, name := range ctx.SymbolNames {
-		if ctx.StubVAs[va] && name != "" && !strings.HasPrefix(name, "stub_") && !strings.HasPrefix(name, "sub_") {
-			syms[va] = stableDescriptorName(name)
-		}
-	}
-	for _, it := range orderedNonStubRanges(ctx) {
-		if name := portableFuncName(ctx, it.Range, it.Slice.VA); name != "" {
-			syms[it.Slice.VA] = name
-		}
-	}
-	for aliasVA, startVA := range ctx.EntryAliases {
-		if name := syms[startVA]; name != "" {
-			syms[aliasVA] = name
-		}
-	}
-	return &SemanticNormalizer{
-		Arch:        ctx.Arch,
-		IsARM64:     ctx.IsARM64,
-		CodeVA:      ctx.CodeVA,
-		Symbols:     syms,
-		PoolDisplay: ctx.PoolDisplay,
-		THRFields:   thrFields,
-	}
 }
 
 // ExtractFunctionFeatures computes raw hash, normalized semantic hash,
@@ -230,7 +205,6 @@ func ExtractFunctionFeatures(norm *SemanticNormalizer, fnCode []byte, fnVA uint6
 
 	fnEnd := fnVA + uint64(len(fnCode))
 	strSet := make(map[string]struct{})
-	calleeNameSet := make(map[string]struct{})
 	calleeVASet := make(map[uint64]struct{})
 	intraTargets := make(map[uint64]struct{})
 
@@ -249,15 +223,12 @@ func ExtractFunctionFeatures(norm *SemanticNormalizer, fnCode []byte, fnVA uint6
 	addCallTarget := func(target uint64) {
 		f.CallCount++
 		if target < fnVA || target >= fnEnd {
-			// Exclude VM/isolate stubs from CalleeVAs/Callees so callgraph
+			// Exclude VM/isolate stubs from CalleeVAs so callgraph
 			// propagation is strictly symmetric between DB and target.
 			if stubVAs != nil && stubVAs[target] {
 				return
 			}
 			calleeVASet[target] = struct{}{}
-			if sym := norm.Symbols[target]; sym != "" {
-				calleeNameSet[sym] = struct{}{}
-			}
 		}
 	}
 
@@ -413,13 +384,6 @@ func ExtractFunctionFeatures(norm *SemanticNormalizer, fnCode []byte, fnVA uint6
 		f.StringAnchor = hex.EncodeToString(sh.Sum(nil))
 		f.StringCount = len(strs)
 	}
-	if len(calleeNameSet) > 0 {
-		f.Callees = make([]string, 0, len(calleeNameSet))
-		for c := range calleeNameSet {
-			f.Callees = append(f.Callees, c)
-		}
-		sort.Strings(f.Callees)
-	}
 	if len(calleeVASet) > 0 {
 		f.CalleeVAs = make([]uint64, 0, len(calleeVASet))
 		for va := range calleeVASet {
@@ -456,7 +420,7 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 	db.DartVersion = ctx.DartVersion
 	db.Arch = ctx.Arch.String()
 
-	norm := buildSemanticNormalizerFromCtx(ctx)
+	norm := buildSemanticNormalizer(ctx)
 	owners := analysis.NewLibraryResolver(ctx.Result, ctx.Pool)
 	ct := ctx.Info.Version.CIDs
 	type fnMeta struct {
@@ -489,6 +453,12 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 		}
 	}
 
+	type extracted struct {
+		entry     SignatureEntry
+		va        uint64
+		calleeVAs []uint64
+	}
+	var all []extracted
 	for _, it := range orderedNonStubRanges(ctx) {
 		r, fs := it.Range, it.Slice
 		name := portableFuncName(ctx, r, fs.VA)
@@ -506,7 +476,6 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 			BlockCount:   feat.BlockCount,
 			BranchCount:  feat.BranchCount,
 			CallCount:    feat.CallCount,
-			Callees:      feat.Callees,
 		}
 		if r.RefID >= 0 {
 			if ctx.Info.Version.CodeIndexOneBased {
@@ -517,11 +486,11 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 				entry.LibraryURI, entry.Owner, entry.Kind = m.lib, m.owner, m.kind
 			}
 		}
-		db.Entries = append(db.Entries, entry)
+		all = append(all, extracted{entry: entry, va: fs.VA, calleeVAs: feat.CalleeVAs})
 	}
 
-	sort.Slice(db.Entries, func(i, j int) bool {
-		a, b := db.Entries[i], db.Entries[j]
+	sort.Slice(all, func(i, j int) bool {
+		a, b := all[i].entry, all[j].entry
 		if a.LibraryURI != b.LibraryURI {
 			return a.LibraryURI < b.LibraryURI
 		}
@@ -534,46 +503,76 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 		if a.CodeSize != b.CodeSize {
 			return a.CodeSize < b.CodeSize
 		}
-		return a.InstrHash < b.InstrHash
+		if a.InstrHash != b.InstrHash {
+			return a.InstrHash < b.InstrHash
+		}
+		return all[i].va < all[j].va
 	})
+	idxByVA := make(map[uint64]int, len(all)+len(ctx.EntryAliases))
+	for i, e := range all {
+		idxByVA[e.va] = i
+	}
+	for aliasVA, startVA := range ctx.EntryAliases {
+		if i, ok := idxByVA[startVA]; ok {
+			idxByVA[aliasVA] = i
+		}
+	}
+	db.Entries = make([]SignatureEntry, len(all))
+	for i, e := range all {
+		seen := make(map[int]bool, len(e.calleeVAs))
+		for _, cva := range e.calleeVAs {
+			if ci, ok := idxByVA[cva]; ok && !seen[ci] {
+				seen[ci] = true
+				e.entry.Callees = append(e.entry.Callees, ci)
+			}
+		}
+		sort.Ints(e.entry.Callees)
+		db.Entries[i] = e.entry
+	}
 	db.Count = len(db.Entries)
 	return db
 }
 
-// SaveSignatureDB writes db atomically to outPath as formatted JSON.
+// SaveSignatureDB writes db atomically to outPath as compact JSON. It refuses
+// a DB larger than MaxSignatureDBBytes, so every DB it writes can be loaded.
 func SaveSignatureDB(outPath string, db *SignatureDB) error {
 	if db == nil {
 		return fmt.Errorf("signatures: nil DB")
 	}
-	data, err := json.MarshalIndent(db, "", "  ")
+	data, err := json.Marshal(db)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
+	if int64(len(data)) > MaxSignatureDBBytes {
+		return fmt.Errorf("signatures: DB is %d bytes, exceeds the %d byte limit LoadSignatureDB enforces", len(data), MaxSignatureDBBytes)
+	}
 	return output.WriteFileAtomic(outPath, data, 0o644)
 }
 
-// LoadSignatureDB reads and validates a SignatureDB JSON file using a single
-// bounded open+LimitReader (immune to stat/read TOCTOU and FIFO/device OOM).
+// LoadSignatureDB reads a SignatureDB with the repository's strict JSON reader
+// (regular non-symlink file only, bounded, unknown/duplicate/missing keys
+// rejected) and checks that its entries are internally consistent.
 func LoadSignatureDB(path string) (*SignatureDB, error) {
-	f, err := os.Open(path)
+	db, err := jsonutil.ReadJSONFile[SignatureDB](path, MaxSignatureDBBytes)
 	if err != nil {
 		return nil, fmt.Errorf("signatures: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, MaxSignatureDBBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("signatures: %w", err)
-	}
-	if int64(len(raw)) > MaxSignatureDBBytes {
-		return nil, fmt.Errorf("signatures: %s exceeds %d byte limit", path, MaxSignatureDBBytes)
-	}
-	var db SignatureDB
-	if err := json.Unmarshal(raw, &db); err != nil {
-		return nil, fmt.Errorf("signatures: parse %s: %w", path, err)
 	}
 	if db.SchemaVersion != SignatureDBSchemaVersion {
 		return nil, fmt.Errorf("signatures: unsupported schema_version %d (want %d)", db.SchemaVersion, SignatureDBSchemaVersion)
+	}
+	if db.Count != len(db.Entries) {
+		return nil, fmt.Errorf("signatures: %s: count %d does not match %d entries", path, db.Count, len(db.Entries))
+	}
+	for i, e := range db.Entries {
+		if e.Name == "" {
+			return nil, fmt.Errorf("signatures: %s: entry %d has no name", path, i)
+		}
+		for _, c := range e.Callees {
+			if c < 0 || c >= len(db.Entries) {
+				return nil, fmt.Errorf("signatures: %s: entry %d has callee index %d outside the DB", path, i, c)
+			}
+		}
 	}
 	return &db, nil
 }
@@ -616,7 +615,7 @@ func MatchSignaturesInContext(ctx *analysis.AnalysisContext, db *SignatureDB) *S
 	rep.DartVersion = ctx.DartVersion
 	rep.DBCount = len(db.Entries)
 
-	norm := buildSemanticNormalizerFromCtx(ctx)
+	norm := buildSemanticNormalizer(ctx)
 	items := orderedNonStubRanges(ctx)
 	targets := make([]targetFunc, 0, len(items))
 	vaToTargetIdx := make(map[uint64]int, len(items)+len(ctx.EntryAliases))
@@ -646,19 +645,16 @@ func MatchSignaturesInContext(ctx *analysis.AnalysisContext, db *SignatureDB) *S
 
 	matchedTarget := make(map[int]int) // targetIdx -> dbIdx
 	matchedDB := make(map[int]bool)
-	matchedDBNames := make(map[string]bool)
 	ambiguous := make(map[int]bool)
 
 	recordMatch := func(ti, di int, stage string, conf float64) {
 		matchedTarget[ti] = di
 		matchedDB[di] = true
 		e := db.Entries[di]
-		if e.Name != "" {
-			matchedDBNames[e.Name] = true
-		}
 		delete(ambiguous, ti)
 		rep.Matches = append(rep.Matches, SignatureMatch{
 			TargetVA:    fmt.Sprintf("0x%x", targets[ti].VA),
+			targetVA:    targets[ti].VA,
 			TargetName:  targets[ti].Name,
 			MatchedName: e.Name,
 			LibraryURI:  e.LibraryURI,
@@ -761,45 +757,40 @@ func MatchSignaturesInContext(ctx *analysis.AnalysisContext, db *SignatureDB) *S
 
 	// Stage 4: symmetric call-graph neighbor propagation (up to 3 bounded rounds).
 	// Both target AND DB project their non-stub callee sets onto the EXACT SAME
-	// set of already-matched DB names (requiring >= 2 distinct matched callees),
-	// preventing both 0-hit asymmetry and subset false-positives.
+	// set of already-matched DB entries, by index (requiring >= 2 distinct
+	// matched callees), preventing both 0-hit asymmetry and subset
+	// false-positives. Names would not do: they are not unique.
+	neighbourKey := func(ids []int) string {
+		if len(ids) < 2 {
+			return ""
+		}
+		sort.Ints(ids)
+		return fmt.Sprint(ids)
+	}
 	for round := 0; round < 3; round++ {
 		before := len(rep.Matches)
 		matchUniqueKey("callgraph_propagation", 0.75,
 			func(ti int) string {
-				var names []string
-				seen := make(map[string]bool)
+				var ids []int
+				seen := make(map[int]bool)
 				for _, cva := range targets[ti].Feat.CalleeVAs {
 					if cti, ok := vaToTargetIdx[cva]; ok {
-						if cdi, okM := matchedTarget[cti]; okM {
-							cn := db.Entries[cdi].Name
-							if cn != "" && !seen[cn] {
-								seen[cn] = true
-								names = append(names, cn)
-							}
+						if cdi, okM := matchedTarget[cti]; okM && !seen[cdi] {
+							seen[cdi] = true
+							ids = append(ids, cdi)
 						}
 					}
 				}
-				if len(names) < 2 {
-					return ""
-				}
-				sort.Strings(names)
-				return strings.Join(names, "\x00")
+				return neighbourKey(ids)
 			},
 			func(di int) string {
-				var names []string
-				seen := make(map[string]bool)
-				for _, cn := range db.Entries[di].Callees {
-					if cn != "" && matchedDBNames[cn] && !seen[cn] {
-						seen[cn] = true
-						names = append(names, cn)
+				var ids []int
+				for _, cdi := range db.Entries[di].Callees {
+					if matchedDB[cdi] {
+						ids = append(ids, cdi)
 					}
 				}
-				if len(names) < 2 {
-					return ""
-				}
-				sort.Strings(names)
-				return strings.Join(names, "\x00")
+				return neighbourKey(ids)
 			},
 			sizeWithin25Pct,
 		)
@@ -809,8 +800,8 @@ func MatchSignaturesInContext(ctx *analysis.AnalysisContext, db *SignatureDB) *S
 	}
 
 	sort.Slice(rep.Matches, func(i, j int) bool {
-		if rep.Matches[i].TargetVA != rep.Matches[j].TargetVA {
-			return rep.Matches[i].TargetVA < rep.Matches[j].TargetVA
+		if rep.Matches[i].targetVA != rep.Matches[j].targetVA {
+			return rep.Matches[i].targetVA < rep.Matches[j].targetVA
 		}
 		return rep.Matches[i].MatchedName < rep.Matches[j].MatchedName
 	})
