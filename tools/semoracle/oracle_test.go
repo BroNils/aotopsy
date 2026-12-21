@@ -4,6 +4,7 @@ package semoracle
 
 import (
 	"encoding/binary"
+	"math"
 	"strings"
 	"testing"
 
@@ -13,6 +14,13 @@ import (
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/samplecorpus"
 	"aotopsy/internal/sdk"
+)
+
+// shiftValues and shiftCounts include the counts where a hardware-masked shift
+// and an unmasked Dart shift disagree: >= 64 and negative.
+var (
+	shiftValues = []int64{-12345, 0x123456789ABCDEF, math.MinInt64}
+	shiftCounts = []int64{0, 1, 31, 63, 64, 65, 127, 128, 200, -1, -63, -64, -65, math.MinInt64, math.MaxInt64}
 )
 
 func wordsToBytes(words ...uint32) []byte {
@@ -208,8 +216,8 @@ func TestSemanticOracleARM64Patterns(t *testing.T) {
 	})
 
 	// LSLV/ASRV/LSRV reduce the count modulo 64 in hardware; Dart does not.
-	// Counts below 64 agree; the rendering of counts >= 64 is the emitter's
-	// responsibility and is not asserted here.
+	// Counts below 64 agree; counts >= 64 and negative ones are covered by
+	// register_shifts_mask_count.
 	t.Run("register_shifts_below_64", func(t *testing.T) {
 		for name, word := range map[string]uint32{
 			"lslv": 0x9AC22020, // lsl x0, x1, x2
@@ -220,6 +228,25 @@ func TestSemanticOracleARM64Patterns(t *testing.T) {
 			src := decompileARM64(t, name, baseVA, false, code)
 			for _, n := range []int64{0, 1, 31, 63} {
 				assertARM64Agrees(t, code, src, -12345, n)
+			}
+		}
+	})
+
+	// The decompiler renders the hardware count reduction (`b & 63`), so counts
+	// >= 64 and negative counts must agree with the CPU end to end.
+	t.Run("register_shifts_mask_count", func(t *testing.T) {
+		for name, word := range map[string]uint32{
+			"lslv": 0x9AC22020, // lsl x0, x1, x2
+			"asrv": 0x9AC22820, // asr x0, x1, x2
+			"lsrv": 0x9AC22420, // lsr x0, x1, x2
+		} {
+			code := wordsToBytes(word, 0xD65F03C0)
+			src := decompileARM64(t, name, baseVA, false, code)
+			t.Logf("%s decompiled:\n%s", name, src)
+			for _, v := range shiftValues {
+				for _, n := range shiftCounts {
+					assertARM64Agrees(t, code, src, v, n)
+				}
 			}
 		}
 	})
@@ -453,6 +480,27 @@ func TestSemanticOracleX64Patterns(t *testing.T) {
 		}
 	})
 
+	// shl/sar/shr by cl mask the count to 6 bits for 64-bit operands, so the
+	// rendering must mask too: counts >= 64 and negative counts disagree with
+	// Dart's own shift semantics unless it does.
+	t.Run("register_shifts_mask_count", func(t *testing.T) {
+		for name, shift := range map[string][3]byte{
+			"shl": {0x48, 0xd3, 0xe0}, // shl rax, cl
+			"sar": {0x48, 0xd3, 0xf8}, // sar rax, cl
+			"shr": {0x48, 0xd3, 0xe8}, // shr rax, cl
+		} {
+			// mov rax, rdi; mov rcx, rsi; <shift>; ret
+			code := []byte{0x48, 0x89, 0xf8, 0x48, 0x89, 0xf1, shift[0], shift[1], shift[2], 0xc3}
+			src := decompileX64(t, name+"X64", baseVA, false, code)
+			t.Logf("%s decompiled:\n%s", name, src)
+			for _, v := range shiftValues {
+				for _, n := range shiftCounts {
+					assertX64Agrees(t, code, src, baseVA, v, n)
+				}
+			}
+		}
+	})
+
 	t.Run("idiv_truncating_division", func(t *testing.T) {
 		// mov rax, rdi (48 89 f8); cqo (48 99); idiv rsi (48 f7 fe); ret (c3)
 		code := []byte{0x48, 0x89, 0xf8, 0x48, 0x99, 0x48, 0xf7, 0xfe, 0xc3}
@@ -480,6 +528,31 @@ func TestSemanticOracleX64Patterns(t *testing.T) {
 			}
 		}
 	})
+}
+
+// assertX64Agrees runs code with rdi=a, rsi=b in Unicorn and src in the
+// evaluator with the same arguments, failing on any divergence.
+func assertX64Agrees(t *testing.T, code []byte, src string, baseVA uint64, a, b int64) {
+	t.Helper()
+	ucRes, err := Emulate(RunConfig{
+		Arch:   ArchX64,
+		Code:   code,
+		BaseVA: baseVA,
+		Regs:   map[string]uint64{"rdi": uint64(a), "rsi": uint64(b)},
+	})
+	if err != nil {
+		t.Fatalf("Unicorn(%d, %d): %v", a, b, err)
+	}
+	astVal, err := EvalDartSource(src, EvalConfig{
+		Args:  []int64{a, b},
+		Named: map[string]int64{"rdi": a, "rsi": b},
+	})
+	if err != nil {
+		t.Fatalf("EvalDartSource(%d, %d): %v\nsource:\n%s", a, b, err, src)
+	}
+	if int64(ucRes.ReturnVal) != astVal {
+		t.Fatalf("DIVERGENCE for (%d, %d): Unicorn=%d != DecompilerAST=%d\nsource:\n%s", a, b, int64(ucRes.ReturnVal), astVal, src)
+	}
 }
 
 // TestSemanticOracleRealCorpusLeafGetters extracts real compiled leaf

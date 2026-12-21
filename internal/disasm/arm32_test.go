@@ -278,6 +278,27 @@ func TestScanARM32THRCallNamesField(t *testing.T) {
 
 // D-C-05: every immediate-offset access through THR (r10) is a Thread access,
 // recorded with its exact width; forms that write r10 back are not.
+func TestARM32THRAnnotator(t *testing.T) {
+	insts := DisassembleARM32(encodeARM32Words(
+		0xe59ac024, // ldr ip, [r10, #0x24]
+		0xe58a0030, // str r0, [r10, #0x30]
+		0xe5950007, // ldr r0, [r5, #7] (pool, not THR)
+		0xe1ca00d0, // ldrd r0, r1, [r10]
+	), Options{BaseAddr: 0x1000})
+	fields := map[int]string{0x24: "stack_limit", 0x0: "top", 0x4: "end"}
+
+	ann := ARM32THRAnnotator(insts, fields)
+	want := []string{"THR.stack_limit", "THR+0x30 write4B[UNRESOLVED]", "", "THR.top; THR.end"}
+	for i, w := range want {
+		if got := ann(insts[i]); got != w {
+			t.Errorf("inst %d (%s): annotation = %q, want %q", i, insts[i].Text, got, w)
+		}
+	}
+	if got := ARM32THRAnnotator(insts, nil)(insts[0]); got != "THR+0x24 read4B[UNRESOLVED]" {
+		t.Errorf("without a table: annotation = %q, want an unresolved read", got)
+	}
+}
+
 func TestExtractARM32THRAccesses(t *testing.T) {
 	thr := map[int]string{0x24: "stack_limit", 0x104: "call_to_runtime_entry_point", 0x40: "object_null"}
 	insts := DisassembleARM32(encodeARM32Words(

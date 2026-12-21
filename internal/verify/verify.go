@@ -55,7 +55,8 @@ const (
 // Options configures a verification run.
 type Options struct {
 	// Strict fails G5 on any parser diagnostic (Diags) and turns every skipped
-	// gate into a failure, except G16/G17 skipped by a negative MaxDecompile.
+	// gate into a failure, except G16/G17 skipped by a negative MaxDecompile and
+	// the ARM32 gates this tool has no check for (G14-G17).
 	Strict bool
 	// MaxDecompile caps how many functions are sampled by G16/G17 (0 = default
 	// 50; negative skips G16/G17). Functions are checked one at a time, so
@@ -74,10 +75,12 @@ type GateResult struct {
 	Checked  int        `json:"checked"`
 	Failed   int        `json:"failed"`
 	Evidence []string   `json:"evidence,omitempty"`
-	// skipByChoice marks a skip the user asked for (a negative MaxDecompile);
-	// every other skip means the input gave the gate nothing to check, which
-	// Options.Strict turns into a failure.
-	skipByChoice bool
+	// skipExempt marks a skip that says nothing about the input: one the user
+	// asked for (a negative MaxDecompile) or a check this tool does not have
+	// for the target (ARM32 accessors, ARM32 decompilation). Every other skip
+	// means the input gave the gate nothing to check, which Options.Strict
+	// turns into a failure.
+	skipExempt bool
 }
 
 // Report is the complete structured output of `aotopsy verify`.
@@ -157,7 +160,7 @@ func VerifyContext(ctx *analysis.AnalysisContext, opts Options) *Report {
 	}
 
 	addGate := func(g GateResult) {
-		if opts.Strict && g.Status == StatusSkip && !g.skipByChoice {
+		if opts.Strict && g.Status == StatusSkip && !g.skipExempt {
 			g.Status = StatusFail
 			g.Failed = max(g.Failed, 1)
 			g.Detail += " (fails under --strict: nothing was verified)"
@@ -685,11 +688,6 @@ func gateG12SymbolUniqueness(ctx *analysis.AnalysisContext) GateResult {
 
 func gateG13THROffsets(ctx *analysis.AnalysisContext) GateResult {
 	g := GateResult{ID: "G13", Name: "thr_offset_table", Status: StatusPass}
-	if ctx.Arch == binfmt.ArchARM32 {
-		g.Status = StatusSkip
-		g.Detail = "ARM32 THR offset table verification skipped (Tier 0-2)"
-		return g
-	}
 	if ctx.Info == nil || ctx.Info.Version == nil {
 		g.Status = StatusFail
 		g.Failed = 1
@@ -713,7 +711,8 @@ const stackCheckWindow = 16
 // checkTHRStackLimit cross-checks the THR table against the binary: every
 // CheckStackOverflowInstr (SDK @3.12.2 il_arm64.cc:3036-3039
 // `ldr TMP, [THR, #stack_limit_offset]; cmp SP, TMP; b.ls slow`, il_x64.cc:
-// 3006-3007 `cmpq RSP, [THR + stack_limit_offset]; jbe slow`) reads
+// 3006-3007 `cmpq RSP, [THR + stack_limit_offset]; jbe slow`, il_arm.cc:
+// 3402-3404 `ldr IP, [THR, #stack_limit_offset]; cmp SP, IP; bls slow`) reads
 // Thread::stack_limit_offset(), so each such offset found in a function's
 // prologue must be the one the table names stack_limit. A table shifted by a
 // slot, or one for the wrong version or pointer compression, names another
@@ -742,9 +741,12 @@ func checkTHRStackLimit(ctx *analysis.AnalysisContext, fields map[int]string) Ga
 		scanned++
 		var off int64
 		var found bool
-		if ctx.IsARM64 {
+		switch ctx.Arch {
+		case binfmt.ArchARM64:
 			off, found = arm64StackLimitOffset(code)
-		} else {
+		case binfmt.ArchARM32:
+			off, found = arm32StackLimitOffset(code)
+		case binfmt.ArchX86_64:
 			off, found = x64StackLimitOffset(code, va)
 		}
 		if !found {
@@ -790,6 +792,29 @@ func arm64StackLimitOffset(code []byte) (int64, bool) {
 	return 0, false
 }
 
+// arm32StackLimitOffset finds `ldr Rt, [r10, #off]` immediately followed by
+// `cmp sp, Rt` among the leading instructions and returns off (SDK @3.12.2
+// il_arm.cc:3402-3404 emits it with Rt = IP; both are unconditional, and
+// stack_limit_offset is a positive imm12 offset).
+func arm32StackLimitOffset(code []byte) (int64, bool) {
+	const (
+		ldrImmThread = 0xE5900000 | sdk.ARM32ThreadReg<<16 // ldr Rt, [r10, #+imm12], AL, no writeback
+		cmpSP        = 0xE1500000 | sdk.ARM32StackPtrReg<<16
+	)
+	n := min(len(code)/4, stackCheckWindow)
+	for i := 0; i+1 < n; i++ {
+		w := binary.LittleEndian.Uint32(code[4*i:])
+		if w&0xFFFF0000 != ldrImmThread {
+			continue
+		}
+		rt := w >> 12 & 0xF
+		if binary.LittleEndian.Uint32(code[4*i+4:]) == cmpSP|rt {
+			return int64(w & 0xFFF), true
+		}
+	}
+	return 0, false
+}
+
 // x64StackLimitOffset finds `cmp rsp, [r14 + disp]` among the leading
 // instructions and returns disp.
 func x64StackLimitOffset(code []byte, va uint64) (int64, bool) {
@@ -810,7 +835,8 @@ func gateG14ImplicitGetters(ctx *analysis.AnalysisContext, layouts []analysis.Da
 	g := GateResult{ID: "G14", Name: "implicit_getter_disasm_crosscheck", Status: StatusPass}
 	if ctx.Arch == binfmt.ArchARM32 {
 		g.Status = StatusSkip
-		g.Detail = "ARM32 implicit getter cross-check skipped"
+		g.skipExempt = true
+		g.Detail = "ARM32 implicit getter cross-check not supported"
 		return g
 	}
 	return accessorGate(g, verifyImplicitAccessors(ctx, layouts, false), "ImplicitGetter")
@@ -840,7 +866,8 @@ func gateG15ImplicitSetters(ctx *analysis.AnalysisContext, layouts []analysis.Da
 	g := GateResult{ID: "G15", Name: "implicit_setter_disasm_crosscheck", Status: StatusPass}
 	if ctx.Arch == binfmt.ArchARM32 {
 		g.Status = StatusSkip
-		g.Detail = "ARM32 implicit setter cross-check skipped"
+		g.skipExempt = true
+		g.Detail = "ARM32 implicit setter cross-check not supported"
 		return g
 	}
 	return accessorGate(g, verifyImplicitAccessors(ctx, layouts, true), "ImplicitSetter")
@@ -864,10 +891,10 @@ const determinismSamples = 10
 func gateG16G17(ctx *analysis.AnalysisContext, maxDecomp int) (GateResult, GateResult) {
 	chk := newSampleChecker(newPoolStrings(ctx.PoolDisplay), nil, nil)
 	if maxDecomp < 0 {
-		return chk.skip("skipped (--max-decompile < 0)", true)
+		return chk.skip("skipped (--max-decompile < 0)")
 	}
 	if ctx.Arch == binfmt.ArchARM32 {
-		return chk.skip("ARM32 Tier-3 decompilation not supported (honest refusal)", false)
+		return chk.skip("ARM32 Tier-3 decompilation not supported (honest refusal)")
 	}
 	chk.sym = func(va uint64) (string, bool) {
 		s, ok := ctx.SymbolNames[va]
@@ -941,11 +968,12 @@ func newSampleChecker(pool *poolStrings, sym decompiler.SymbolLookup, poolLookup
 	}
 }
 
-func (c *sampleChecker) skip(detail string, byChoice bool) (GateResult, GateResult) {
+// skip skips G16/G17 for a reason that is not about the input's data.
+func (c *sampleChecker) skip(detail string) (GateResult, GateResult) {
 	for _, g := range []*GateResult{&c.g16, &c.g17} {
 		g.Status = StatusSkip
 		g.Detail = detail
-		g.skipByChoice = byChoice
+		g.skipExempt = true
 	}
 	return c.g16, c.g17
 }

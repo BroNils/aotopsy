@@ -17,6 +17,7 @@ import (
 	"aotopsy/internal/jsonutil"
 	"aotopsy/internal/naming"
 	"aotopsy/internal/snapshot"
+	"aotopsy/internal/vmtables"
 )
 
 func buildSyntheticARM32DartSOBytes(t *testing.T, versionHash, features string) []byte {
@@ -368,5 +369,94 @@ func TestDecompileStepSkipsARM32WithWarning(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "dart")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ARM32 skip must not create %s/dart (stat err = %v)", outDir, err)
+	}
+}
+
+// x86 bytes that carry call-site evidence: mov rdi,rax ; call rel32.
+var x86CallSiteCode = []byte{0x48, 0x89, 0xc7, 0xe8, 0xf8, 0xff, 0xff, 0xff}
+
+func callSiteEvidenceFor(arch binfmt.Arch) *CallSiteEvidence {
+	ctx := &AnalysisContext{
+		Arch:        arch,
+		IsARM64:     arch == binfmt.ArchARM64,
+		Code:        x86CallSiteCode,
+		CodeVA:      0x1000,
+		DartVersion: "3.12.2",
+		Ranges:      []cluster.CodeRange{{RefID: -1, PCOffset: 0, Size: uint32(len(x86CallSiteCode))}},
+	}
+	ctx.BuildCallSiteEvidence()
+	return ctx.callSiteEvidence.Load()
+}
+
+// The call-site scan only knows ARM64 and x86_64. ARM32 has no A32 scan, so it
+// must produce no evidence instead of decoding A32 words as x86.
+func TestBuildCallSiteEvidenceDoesNotRunX86ScanOnARM32(t *testing.T) {
+	if ev := callSiteEvidenceFor(binfmt.ArchX86_64); ev == nil || len(ev.ArgRegMasks) == 0 {
+		t.Fatalf("x86_64 control produced no call-site evidence, the fixture proves nothing: %+v", ev)
+	}
+	ev := callSiteEvidenceFor(binfmt.ArchARM32)
+	if ev == nil {
+		t.Fatal("ARM32 left callSiteEvidence unset; consumers expect an empty, non-nil evidence")
+	}
+	if len(ev.ArgRegMasks) != 0 || len(ev.PairReturns) != 0 {
+		t.Fatalf("ARM32 reached the x86 call-site scan: %+v", ev)
+	}
+}
+
+// ARM32 asm listings carry the same `; THR.<field>` comments as ARM64, both in
+// the asm/*.txt files and in the inspect view.
+func TestARM32ListingsNameThreadSlots(t *testing.T) {
+	p := snapshot.ProfileForVersion("3.12.2")
+	p.Is32Bit = true
+	p.BuildMode = snapshot.BuildProduct
+	target, ok := vmtables.TargetProfileFromVersion(p, false)
+	if !ok {
+		t.Fatal("no ARM32 THR target profile")
+	}
+	limit := -1
+	for off, name := range vmtables.THRFields(target) {
+		if name == "stack_limit" {
+			limit = off
+		}
+	}
+	if limit < 0 {
+		t.Fatal("ARM32 THR table has no stack_limit")
+	}
+	code := make([]byte, 12)
+	binary.LittleEndian.PutUint32(code[0:4], 0xe59ac000|uint32(limit)) // ldr ip, [r10, #stack_limit]
+	binary.LittleEndian.PutUint32(code[4:8], 0xe15d000c)               // cmp sp, ip
+	binary.LittleEndian.PutUint32(code[8:12], 0xe12fff1e)              // bx lr
+	ranges := []cluster.CodeRange{{RefID: 1, PCOffset: 0, Size: 12}}
+	pl := &naming.PoolLookups{CodeNames: map[int]naming.CodeNameInfo{1: {FuncName: "main", OwnerName: "App"}}}
+	info := &snapshot.Info{Version: p}
+
+	outDir := t.TempDir()
+	opts := &Opts{OutDir: outDir, Quiet: true}
+	if _, err := RunDisasmStageARM32(opts, pl, nil, &cluster.Result{}, ranges, code, 0, 0x1000, info, nil,
+		dartfmt.Options{Mode: dartfmt.ModeBestEffort}, nil); err != nil {
+		t.Fatalf("RunDisasmStageARM32: %v", err)
+	}
+	files, err := filepath.Glob(filepath.Join(outDir, "asm", "*", "*.txt"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("asm listing files = %v, err=%v", files, err)
+	}
+	listing, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(listing), "; THR.stack_limit\n") {
+		t.Errorf("asm listing lacks the THR comment:\n%s", listing)
+	}
+
+	ctx := &AnalysisContext{
+		Arch: binfmt.ArchARM32, Code: code, CodeVA: 0x1000, Info: info, DartVersion: "3.12.2",
+		SymbolNames: map[uint64]string{0x1000: "App.main"},
+	}
+	got, err := InspectRange(&DecompileNativeDeps{Ctx: ctx, SymbolNames: ctx.SymbolNames}, ranges[0], true, false, false)
+	if err != nil {
+		t.Fatalf("InspectRange: %v", err)
+	}
+	if got.Disasm != string(listing) {
+		t.Errorf("inspect listing differs from the asm file:\n%s\nvs\n%s", got.Disasm, listing)
 	}
 }

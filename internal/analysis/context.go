@@ -2024,6 +2024,15 @@ func (c *AnalysisContext) BuildCallSiteEvidence() {
 		defer func() {
 			c.callSiteEvidence.Store(ev)
 		}()
+		switch c.Arch {
+		case binfmt.ArchARM64, binfmt.ArchX86_64:
+		default:
+			// There is no A32 call-site scan, and the else branch below is the x86
+			// scan: an ARM32 image would be decoded as x86. Empty evidence is the
+			// honest answer; ARM32 decompile is refused anyway
+			// (ErrARM32DecompileUnsupported).
+			return
+		}
 		_, registerCC := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64)
 		_, pairReturns := sdk.PairReturnSecondReg(c.DartVersion, c.IsARM64)
 		if !registerCC && !pairReturns {
