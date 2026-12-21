@@ -297,24 +297,8 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 		raw := inst.Raw
 		cond := (raw >> 28) & 0xf
 
-		// Direct BL (cond != 0xf, bits 27..24 == 1011) or unconditional BLX imm (cond == 0xf, bits 27..25 == 101).
-		if cond != 0xf && ((raw>>24)&0xf) == 0xb {
-			target := arm32BranchTarget(inst.Addr, raw)
-			tname := ""
-			if lookup != nil {
-				tname, _ = lookup(target)
-			}
-			res.Edges = append(res.Edges, CallEdge{
-				FromPC:      inst.Addr,
-				Kind:        "bl",
-				TargetPC:    target,
-				TargetValid: true,
-				TargetName:  tname,
-			})
-			continue
-		}
-		if cond == 0xf && ((raw>>25)&0x7) == 0x5 {
-			target := arm32BLXImmTarget(inst.Addr, raw)
+		// Direct BL / BLX imm.
+		if target, link, ok := ARM32Branch(raw, inst.Addr); ok && link {
 			tname := ""
 			if lookup != nil {
 				tname, _ = lookup(target)
@@ -459,9 +443,7 @@ func arm32FlowInfo(raw uint32, addr uint64) FlowInfo {
 		// Unconditional instructions (BLX imm, DMB/DSB/ISB, NEON) fall through.
 		return FlowInfo{Kind: FlowNormal}
 	}
-	// B (bits 27..24 == 1010)
-	if ((raw >> 24) & 0xf) == 0xa {
-		target := arm32BranchTarget(addr, raw)
+	if target, link, ok := ARM32Branch(raw, addr); ok && !link {
 		if cond == 0xe {
 			return FlowInfo{Kind: FlowJump, Target: target, HasTarget: true}
 		}
@@ -513,15 +495,22 @@ func arm32FlowInfo(raw uint32, addr uint64) FlowInfo {
 	return FlowInfo{Kind: FlowNormal}
 }
 
-func arm32BranchTarget(addr uint64, raw uint32) uint64 {
+// ARM32Branch decodes an A32 immediate branch at pc: B<cc>/BL<cc>
+// (cond != 0xf, bits 27..25 = 101, L = bit 24) or BLX imm (cond = 0xf).
+// The target is PC + 8 + sext(imm24) * 4, plus H * 2 for BLX imm, wrapped to
+// 32 bits. link reports BL / BLX imm; ok is false for any other instruction.
+// Dart's ARM assembler never emits Thumb, so a BLX imm target is reported as
+// decoded and not given special meaning.
+func ARM32Branch(raw uint32, pc uint64) (target uint64, link, ok bool) {
+	if (raw>>25)&0x7 != 0x5 {
+		return 0, false, false
+	}
 	imm24 := int32(raw&0x00ffffff) << 8 >> 8 // sign-extend 24-bit
-	return uint64(uint32(int32(addr) + 8 + imm24*4))
-}
-
-func arm32BLXImmTarget(addr uint64, raw uint32) uint64 {
-	imm24 := int32(raw&0x00ffffff) << 8 >> 8
-	h := int32((raw >> 24) & 1)
-	return uint64(uint32(int32(addr) + 8 + imm24*4 + h*2))
+	t := int32(pc) + 8 + imm24*4
+	if raw>>28 == 0xf {
+		return uint64(uint32(t + int32((raw>>24)&1)*2)), true, true
+	}
+	return uint64(uint32(t)), (raw>>24)&1 != 0, true
 }
 
 func decodeARM32Inst(raw uint32, addr uint64, lookup SymbolLookup) Inst {
@@ -542,9 +531,7 @@ func decodeARM32Inst(raw uint32, addr uint64, lookup SymbolLookup) Inst {
 
 	// Unconditional (0xF) encodings
 	if cond == 0xf {
-		// BLX imm
-		if ((raw >> 25) & 0x7) == 0x5 {
-			target := arm32BLXImmTarget(addr, raw)
+		if target, _, ok := ARM32Branch(raw, addr); ok { // BLX imm
 			ops := fmt.Sprintf("0x%x", target)
 			if lookup != nil {
 				if sym, ok := lookup(target); ok && sym != "" {
@@ -592,13 +579,11 @@ func decodeARM32Inst(raw uint32, addr uint64, lookup SymbolLookup) Inst {
 	}
 
 	// B / BL: cond 101 L imm24
-	if ((raw >> 25) & 0x7) == 0x5 {
-		isLink := ((raw >> 24) & 1) != 0
+	if target, isLink, ok := ARM32Branch(raw, addr); ok {
 		mnem := "b" + cs
 		if isLink {
 			mnem = "bl" + cs
 		}
-		target := arm32BranchTarget(addr, raw)
 		ops := fmt.Sprintf("0x%x", target)
 		if lookup != nil {
 			if sym, ok := lookup(target); ok && sym != "" {

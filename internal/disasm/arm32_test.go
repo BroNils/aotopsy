@@ -213,6 +213,29 @@ func TestWireARM32JumpTables(t *testing.T) {
 	}
 }
 
+func TestARM32Branch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		raw        uint32
+		pc         uint64
+		target     uint64
+		link, isBr bool
+	}{
+		{"bl forward", 0xeb000004, 0x1008, 0x1020, true, true},
+		{"beq forward", 0x0a000001, 0x1010, 0x101c, false, true},
+		{"b backward", 0xeafffffe, 0x2000, 0x2000, false, true},
+		{"blx imm H=1", 0xfb000000, 0x1000, 0x100a, true, true},
+		{"wraps to 32 bits", 0xeb800000, 0x1000, 0xfe001008, true, true}, // 0x1008 - 0x2000000 mod 2^32
+		{"blx ip is not immediate", 0xe12fff3c, 0x1000, 0, false, false},
+	} {
+		target, link, ok := ARM32Branch(tc.raw, tc.pc)
+		if ok != tc.isBr || (ok && (target != tc.target || link != tc.link)) {
+			t.Errorf("%s: ARM32Branch(0x%08x, 0x%x) = 0x%x, %v, %v; want 0x%x, %v, %v",
+				tc.name, tc.raw, tc.pc, target, link, ok, tc.target, tc.link, tc.isBr)
+		}
+	}
+}
+
 func TestDisassembleARM32TruncatedTailAndMOVW(t *testing.T) {
 	// movw r0, #0x1234 -> cond=e, 0011 0000 0001 0000 0010 0011 0100 = 0xe3010234
 	// bx lr            -> 0xe12fff1e
