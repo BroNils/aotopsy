@@ -239,6 +239,14 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		return "", false
 	}
 
+	var mainURLs []string
+	for _, r := range ranges {
+		if va, ok := (cluster.CodeImage{CodeVA: codeVA, CodeOff: codeOff}).FuncVA(r); ok && IsMainSymbol(symbolNames[va]) {
+			mainURLs = append(mainURLs, codeRefToLibURL[r.RefID])
+		}
+	}
+	rootPkg := RootPackage(mainURLs)
+
 	var items []exportWorkItem
 	for _, r := range ranges {
 		if opts.MaxFuncs > 0 && len(items) >= opts.MaxFuncs {
@@ -280,7 +288,7 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 				libURL = "package:app/app.dart"
 			}
 		}
-		if opts.AppOnly && IsFrameworkLibraryURL(libURL) {
+		if opts.AppOnly && ClassifyLibraryOrigin(libURL, rootPkg) != "app" {
 			continue
 		}
 		ownerClass, methodName := SplitExportOwnerAndMethod(funcName, ci)

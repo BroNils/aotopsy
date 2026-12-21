@@ -59,16 +59,99 @@ func (r *LibraryResolver) LibraryURLForClassRef(classRef int) string {
 	return r.pl.ResolveObjectName(ci.LibraryRefID)
 }
 
-// IsFrameworkLibraryURL reports whether a URL belongs to the SDK or Flutter
-// rather than to application or third-party code.
+// flutterSDKPackages are the packages the Flutter SDK itself ships, matched by
+// exact package name. A prefix match on "flutter" would also swallow every pub
+// package called flutter_*, including an app created with `flutter create`
+// (default name flutter_application_1).
+var flutterSDKPackages = map[string]bool{
+	"flutter":               true,
+	"flutter_test":          true,
+	"flutter_localizations": true,
+	"flutter_driver":        true,
+	"flutter_web_plugins":   true,
+	"sky_engine":            true,
+}
+
+// bundledPackages are pub packages the Flutter SDK depends on and that nearly
+// every build links in. They are not framework code, but they are not the
+// app's own code either.
+var bundledPackages = map[string]bool{
+	"vector_math":              true,
+	"collection":               true,
+	"meta":                     true,
+	"typed_data":               true,
+	"characters":               true,
+	"material_color_utilities": true,
+}
+
+// LibraryPackage returns the package name of a "package:<name>/<path>" URL, or
+// "" for any other URL.
+func LibraryPackage(url string) string {
+	rest, ok := strings.CutPrefix(url, "package:")
+	if !ok {
+		return ""
+	}
+	name, _, _ := strings.Cut(rest, "/")
+	return name
+}
+
+// ClassifyLibraryOrigin is the one origin classifier shared by `aotopsy
+// classes/functions --origin|--app-only`, `export-dart --app-only` and the
+// library_functions.jsonl is_framework flag. It returns "sdk" for dart:*,
+// "pkg" for the Flutter SDK packages and the packages bundled with it, "app"
+// for everything else, and "unknown" for an empty URL. rootPackage, when
+// known (see RootPackage), is always "app".
+func ClassifyLibraryOrigin(url, rootPackage string) string {
+	if url == "" {
+		return "unknown"
+	}
+	if strings.HasPrefix(url, "dart:") {
+		return "sdk"
+	}
+	pkg := LibraryPackage(url)
+	if pkg != "" && pkg == rootPackage {
+		return "app"
+	}
+	if flutterSDKPackages[pkg] || bundledPackages[pkg] {
+		return "pkg"
+	}
+	return "app"
+}
+
+// IsFrameworkLibraryURL reports whether a URL belongs to the Dart or Flutter
+// SDK rather than to application or third-party code.
 func IsFrameworkLibraryURL(url string) bool {
-	return strings.HasPrefix(url, "dart:") || strings.HasPrefix(url, "package:flutter")
+	return strings.HasPrefix(url, "dart:") || flutterSDKPackages[LibraryPackage(url)]
+}
+
+// IsMainSymbol reports whether a symbol name is a top-level main, bare or in
+// the PC-disambiguated "main_<hex>" form.
+func IsMainSymbol(name string) bool {
+	return matchesTopLevelSym(name, "main")
+}
+
+// RootPackage returns the package that owns the app's top-level main(), given
+// the library URLs of every function IsMainSymbol accepts. It is "" when the
+// answer is not unique, so the caller falls back to the URL-only rules.
+func RootPackage(mainLibraryURLs []string) string {
+	root := ""
+	for _, url := range mainLibraryURLs {
+		pkg := LibraryPackage(url)
+		if pkg == "" {
+			continue
+		}
+		if root != "" && root != pkg {
+			return ""
+		}
+		root = pkg
+	}
+	return root
 }
 
 // LibraryFunctionsRecord is one line in library_functions.jsonl.
 type LibraryFunctionsRecord struct {
 	URL string `json:"url"`
-	// IsFramework marks dart:* / package:flutter* libraries, so consumers can
+	// IsFramework marks dart:* and Flutter SDK package libraries, so consumers can
 	// isolate application code without re-deriving the rule.
 	IsFramework bool `json:"is_framework,omitempty"`
 	ClassCount  int  `json:"class_count"`
