@@ -17,6 +17,7 @@ func main() {
 		printPrimaryUsage()
 		os.Exit(1)
 	}
+	installInterruptHandler()
 
 	cmd := os.Args[1]
 	rest := os.Args[2:]
@@ -116,7 +117,7 @@ func commandErrorExitCode(err error) int {
 		return silentErr.code
 	}
 	if errors.Is(err, context.Canceled) {
-		return 130
+		return interruptStatus()
 	}
 	var usageErr *cliUsageError
 	if errors.As(err, &usageErr) {
