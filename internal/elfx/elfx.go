@@ -30,7 +30,7 @@ var (
 	ErrUnsupportedMachine = fmt.Errorf("%w: elfx: unsupported machine (want EM_AARCH64, EM_X86_64, or EM_ARM)", binfmt.ErrUnsupportedMachine)
 	ErrNotLittleEndian    = fmt.Errorf("%w: elfx: not little-endian ELF", binfmt.ErrNotLittleEndian)
 	ErrNotShared          = errors.New("elfx: not a shared object")
-	ErrNot64Bit           = fmt.Errorf("%w: elfx: not 64-bit ELF", binfmt.ErrNot64Bit)
+	ErrBadClass           = fmt.Errorf("%w: elfx: invalid ELF class (want ELFCLASS32 or ELFCLASS64)", binfmt.ErrNotSupportedFormat)
 	ErrNoSymbol           = fmt.Errorf("%w: elfx: symbol not found", binfmt.ErrNoSymbol)
 	ErrNoSegment          = fmt.Errorf("%w: elfx: no PT_LOAD segment covers address", binfmt.ErrNoSegment)
 )
@@ -200,7 +200,7 @@ func Open(path string) (*File, error) {
 			return fail(ErrUnsupportedMachine)
 		}
 	default:
-		return fail(ErrNot64Bit)
+		return fail(ErrBadClass)
 	}
 	if ef.Type != elf.ET_DYN {
 		return fail(ErrNotShared)
@@ -246,7 +246,7 @@ func preflightELF(r io.ReaderAt, size int64) error {
 	}
 	class := elf.Class(ident[elf.EI_CLASS])
 	if class != elf.ELFCLASS64 && class != elf.ELFCLASS32 {
-		return ErrNot64Bit
+		return ErrBadClass
 	}
 	if elf.Data(ident[elf.EI_DATA]) != elf.ELFDATA2LSB {
 		return ErrNotLittleEndian
