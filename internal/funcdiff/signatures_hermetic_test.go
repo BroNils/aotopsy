@@ -1,6 +1,7 @@
 package funcdiff
 
 import (
+	"encoding/json"
 	"testing"
 
 	"aotopsy/internal/analysis"
@@ -145,5 +146,39 @@ func TestMatchSignaturesOrdersByNumericVA(t *testing.T) {
 	rep := MatchSignaturesInContext(tgt, db)
 	if len(rep.Matches) != 2 || rep.Matches[0].TargetVA != "0xfff8" || rep.Matches[1].TargetVA != "0x10000" {
 		t.Fatalf("order = %+v", rep.Matches)
+	}
+}
+
+// One-to-many keys are never guessed, callgraph propagation needs at least two
+// matched neighbours, and the report is deterministic.
+func TestMatchSignaturesAmbiguityAndCallgraphThreshold(t *testing.T) {
+	// Layout: T1 0x00, T2 0x10 (identical bytes), A 0x20, C1 0x30 (calls A).
+	ref := syntheticARM64Context(t, []synthFunc{
+		{"T.one", []uint32{arm64MovzX0(1), arm64RET, arm64NOP, arm64NOP}},
+		{"T.two", []uint32{arm64MovzX0(1), arm64RET, arm64NOP, arm64NOP}},
+		{"A.a", []uint32{arm64MovzX0(2), arm64RET, arm64NOP, arm64NOP}},
+		{"C.one", []uint32{arm64BL(0x30, 0x20), arm64MovzX0(3), arm64RET, arm64NOP}},
+	})
+	db := ExtractSignaturesFromContext(ref)
+	tgt := syntheticARM64Context(t, []synthFunc{
+		{"", []uint32{arm64MovzX0(1), arm64RET, arm64NOP, arm64NOP}},
+		{"", []uint32{arm64MovzX0(1), arm64RET, arm64NOP, arm64NOP}},
+		{"", []uint32{arm64MovzX0(2), arm64RET, arm64NOP, arm64NOP}},
+		{"", []uint32{arm64BL(0x30, 0x20), arm64MovzX0(4), arm64RET, arm64NOP}}, // changed, one neighbour
+	})
+	rep := MatchSignaturesInContext(tgt, db)
+	for _, m := range rep.Matches {
+		if m.TargetVA == "0x10000" || m.TargetVA == "0x10010" || m.TargetVA == "0x10030" {
+			t.Fatalf("unsound match %+v", m)
+		}
+	}
+	if rep.MatchedCount != 1 || rep.AmbiguousCount != 2 {
+		t.Fatalf("matched=%d ambiguous=%d, want 1/2 (%+v)", rep.MatchedCount, rep.AmbiguousCount, rep.Matches)
+	}
+	again := MatchSignaturesInContext(tgt, db)
+	a, _ := json.Marshal(rep)
+	b, _ := json.Marshal(again)
+	if string(a) != string(b) {
+		t.Fatalf("non-deterministic report:\n%s\n%s", a, b)
 	}
 }
