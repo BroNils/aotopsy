@@ -265,12 +265,14 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 			})
 			continue
 		}
-		// Indirect BLX reg: cond != 0xf, bits 27..4 == 0x12fff3
+		// Indirect BLX reg: cond != 0xf, bits 27..4 == 0x12fff3. Kind is the
+		// shared indirect-call class ("blr"), not the A32 mnemonic: render,
+		// signal and evidence accept only bl/blr/call/call_indirect.
 		if cond != 0xf && (raw&0x0ffffff0) == 0x012fff30 {
 			rm := int(raw & 0xf)
 			res.Edges = append(res.Edges, CallEdge{
 				FromPC: inst.Addr,
-				Kind:   "blx",
+				Kind:   "blr",
 				Reg:    arm32RegNames[rm],
 			})
 			continue

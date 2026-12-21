@@ -65,8 +65,10 @@ func TestDisassembleARM32AndScanFunction(t *testing.T) {
 	if res.Edges[0].Kind != "bl" || res.Edges[0].TargetPC != 0x1020 || res.Edges[0].TargetName != "MyClass.fetch" {
 		t.Errorf("edge[0] = %+v, want bl -> 0x1020 MyClass.fetch", res.Edges[0])
 	}
-	if res.Edges[1].Kind != "blx" || res.Edges[1].Reg != "ip" {
-		t.Errorf("edge[1] = %+v, want blx ip", res.Edges[1])
+	// The edge kind is the shared indirect-call class every consumer of
+	// call_edges.jsonl understands, not the A32 mnemonic (D-C-01).
+	if res.Edges[1].Kind != "blr" || res.Edges[1].Reg != "ip" {
+		t.Errorf("edge[1] = %+v, want indirect blr via ip", res.Edges[1])
 	}
 
 	if len(res.StringRefs) != 1 || res.StringRefs[0].PoolIdx != 1 || res.StringRefs[0].Value != "https://example.com" {

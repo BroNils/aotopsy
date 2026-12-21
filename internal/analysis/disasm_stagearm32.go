@@ -249,7 +249,7 @@ func RunDisasmStageARM32(
 					return nil, fmt.Errorf("write call_edges.jsonl: %w", err)
 				}
 				dr.TotalEdges++
-				if rec.Kind == "blx" {
+				if rec.Kind == "blr" {
 					dr.TotalBLR++
 					dr.BLRUnannotated++
 				}
