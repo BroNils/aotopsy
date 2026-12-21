@@ -107,12 +107,15 @@ type StackMapPoint struct {
 // Only Code objects with at least one safepoint carrying a set spill bit are
 // emitted: an entry with no tagged slot states nothing a reader can act on,
 // and including them would bury the real ones under empty rows.
-func BuildStackMaps(decoded map[int][]cluster.StackMapEntry) []StackMapRecord {
+//
+// wordSize is the target's kWordSize (binfmt.Arch.WordSize): spill slots are
+// word-sized, so the byte offsets on ARM32 are half those on ARM64/x64.
+func BuildStackMaps(decoded map[int][]cluster.StackMapEntry, wordSize int64) []StackMapRecord {
 	records := make([]StackMapRecord, 0, len(decoded))
 	for codeRef, entries := range decoded {
 		rec := StackMapRecord{CodeRef: codeRef}
 		for _, e := range entries {
-			slots := e.ObjectSpillSlotOffsets(8)
+			slots := e.ObjectSpillSlotOffsets(wordSize)
 			if len(slots) == 0 {
 				continue
 			}

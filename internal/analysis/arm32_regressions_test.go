@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -66,6 +67,27 @@ func TestARM32IndirectCallIsSharedIndirectKind(t *testing.T) {
 		}
 		if strings.Contains(string(dot), "unsupported") {
 			t.Fatalf("%s renders the ARM32 indirect call as unsupported:\n%s", path, dot)
+		}
+	}
+}
+
+// D-C-02: spill slot i sits at fp + (kFirstLocalSlotFromFp - i) * kWordSize,
+// with kFirstLocalSlotFromFp = -3 on ARM as on ARM64/x64
+// (stack_frame_arm.h:43 @3.14.0) but kWordSize = 4.
+func TestBuildStackMapsUsesTargetWordSize(t *testing.T) {
+	decoded := map[int][]cluster.StackMapEntry{
+		1: {{PCOffset: 0x10, SpillSlotCount: 2, Bits: []byte{0x03}}},
+	}
+	for _, tc := range []struct {
+		wordSize int64
+		want     []int64
+	}{
+		{4, []int64{-12, -16}},
+		{8, []int64{-24, -32}},
+	} {
+		recs := BuildStackMaps(decoded, tc.wordSize)
+		if len(recs) != 1 || len(recs[0].Entries) != 1 || !slices.Equal(recs[0].Entries[0].ObjectSpillSlots, tc.want) {
+			t.Fatalf("word size %d: records = %+v, want spill offsets %v", tc.wordSize, recs, tc.want)
 		}
 	}
 }
