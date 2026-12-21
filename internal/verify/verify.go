@@ -6,6 +6,7 @@ package verify
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -606,7 +607,14 @@ func gateG12SymbolUniqueness(ctx *analysis.AnalysisContext) GateResult {
 		g.Detail = "non-empty CodeRanges produced zero symbol names"
 		return g
 	}
-	for va, aliases := range ctx.SymbolAliases {
+	// Walk VAs in order so the capped Evidence list is the same on every run.
+	vas := make([]uint64, 0, len(ctx.SymbolAliases))
+	for va := range ctx.SymbolAliases {
+		vas = append(vas, va)
+	}
+	slices.Sort(vas)
+	for _, va := range vas {
+		aliases := ctx.SymbolAliases[va]
 		canon := ctx.SymbolNames[va]
 		seen := make(map[string]bool, len(aliases)+1)
 		if canon != "" {

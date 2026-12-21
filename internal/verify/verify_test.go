@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"strings"
 	"testing"
 
 	"aotopsy/internal/analysis"
@@ -222,6 +223,26 @@ func TestVerifyGrammarPerturbations(t *testing.T) {
 	}}
 	if g17 := VerifyArtifactsG17(badFab); g17.Status != StatusFail {
 		t.Errorf("G17 failed to detect fabrication marker: %+v", g17)
+	}
+}
+
+// TestG12EvidenceIsDeterministic: with more violations than the evidence cap,
+// map iteration used to pick a different subset (and order) on every run.
+func TestG12EvidenceIsDeterministic(t *testing.T) {
+	ctx := &analysis.AnalysisContext{SymbolNames: map[uint64]string{}, SymbolAliases: map[uint64][]string{}}
+	for i := uint64(0); i < 12; i++ {
+		va := 0x1000 + i*0x10
+		ctx.SymbolNames[va] = "f"
+		ctx.SymbolAliases[va] = []string{"f"}
+	}
+	first := gateG12SymbolUniqueness(ctx)
+	if first.Status != StatusFail || len(first.Evidence) != 10 || first.Evidence[0] != `VA 0x1000 duplicate/empty alias "f" (canonical="f")` {
+		t.Fatalf("G12 = %+v, want fail with the 10 lowest VAs first", first)
+	}
+	for i := 0; i < 20; i++ {
+		if g := gateG12SymbolUniqueness(ctx); strings.Join(g.Evidence, "\n") != strings.Join(first.Evidence, "\n") {
+			t.Fatalf("run %d evidence differs:\n%v\nvs\n%v", i, g.Evidence, first.Evidence)
+		}
 	}
 }
 
