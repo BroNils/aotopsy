@@ -782,25 +782,43 @@ func runPipeline(opts Opts) (*Result, error) {
 		return nil, fmt.Errorf("write deobfuscate_map.jsonl: %w", err)
 	}
 
-	// Step 12: Dart pseudocode. Off by default because it roughly triples
-	// the output directory; announced when off so it is discoverable.
-	if opts.Decompile {
-		decompileCtx, err := analysisContextFromSnapshot(sc)
-		if err != nil {
-			return nil, fmt.Errorf("decompile context: %w", err)
-		}
-		decompileCtx.SetTypeInference(tiOut)
-		count, err := RunDecompileStage(&opts, decompileCtx)
-		if err != nil {
-			return nil, fmt.Errorf("decompile: %w", err)
-		}
-		result.DecompiledCount = count
-	} else {
+	if err := runDecompileStep(&opts, result, sc, tiOut); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// runDecompileStep is Step 12, Dart pseudocode. Off by default because it
+// roughly triples the output directory; announced when off so it is
+// discoverable.
+//
+// ARM32 has no Tier-3 decompiler. Refusing at this point, after the whole
+// Tier 0-2 analysis has been staged, would abort the run and publish none of
+// it, so the request is skipped with a warning that also lands in the
+// result's diagnostics.
+func runDecompileStep(opts *Opts, result *Result, sc *SnapshotContext, tiOut *TypeInferenceOutput) error {
+	if !opts.Decompile {
 		opts.logf("  %sdecompile:%s skipped -- pass --decompile to write per-function Dart pseudocode to %s/dart/\n",
 			cli.Muted, cli.Reset, opts.OutDir)
+		return nil
 	}
-
-	return result, nil
+	if sc.Arch == binfmt.ArchARM32 {
+		msg := "decompile: skipped -- " + ErrARM32DecompileUnsupported.Error()
+		result.Diags = append(result.Diags, msg)
+		opts.warnf("%s", msg)
+		return nil
+	}
+	decompileCtx, err := analysisContextFromSnapshot(sc)
+	if err != nil {
+		return fmt.Errorf("decompile context: %w", err)
+	}
+	decompileCtx.SetTypeInference(tiOut)
+	count, err := RunDecompileStage(opts, decompileCtx)
+	if err != nil {
+		return fmt.Errorf("decompile: %w", err)
+	}
+	result.DecompiledCount = count
+	return nil
 }
 
 func prepareFuncSymbols(
