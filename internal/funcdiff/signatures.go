@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
 	"sort"
 	"strings"
 
@@ -19,6 +17,7 @@ import (
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/disasm"
+	"aotopsy/internal/jsonutil"
 	"aotopsy/internal/output"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/vmtables"
@@ -572,40 +571,46 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 	return db
 }
 
-// SaveSignatureDB writes db atomically to outPath as formatted JSON.
+// SaveSignatureDB writes db atomically to outPath as compact JSON. It refuses
+// a DB larger than MaxSignatureDBBytes, so every DB it writes can be loaded.
 func SaveSignatureDB(outPath string, db *SignatureDB) error {
 	if db == nil {
 		return fmt.Errorf("signatures: nil DB")
 	}
-	data, err := json.MarshalIndent(db, "", "  ")
+	data, err := json.Marshal(db)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
+	if int64(len(data)) > MaxSignatureDBBytes {
+		return fmt.Errorf("signatures: DB is %d bytes, exceeds the %d byte limit LoadSignatureDB enforces", len(data), MaxSignatureDBBytes)
+	}
 	return output.WriteFileAtomic(outPath, data, 0o644)
 }
 
-// LoadSignatureDB reads and validates a SignatureDB JSON file using a single
-// bounded open+LimitReader (immune to stat/read TOCTOU and FIFO/device OOM).
+// LoadSignatureDB reads a SignatureDB with the repository's strict JSON reader
+// (regular non-symlink file only, bounded, unknown/duplicate/missing keys
+// rejected) and checks that its entries are internally consistent.
 func LoadSignatureDB(path string) (*SignatureDB, error) {
-	f, err := os.Open(path)
+	db, err := jsonutil.ReadJSONFile[SignatureDB](path, MaxSignatureDBBytes)
 	if err != nil {
 		return nil, fmt.Errorf("signatures: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(f, MaxSignatureDBBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("signatures: %w", err)
-	}
-	if int64(len(raw)) > MaxSignatureDBBytes {
-		return nil, fmt.Errorf("signatures: %s exceeds %d byte limit", path, MaxSignatureDBBytes)
-	}
-	var db SignatureDB
-	if err := json.Unmarshal(raw, &db); err != nil {
-		return nil, fmt.Errorf("signatures: parse %s: %w", path, err)
 	}
 	if db.SchemaVersion != SignatureDBSchemaVersion {
 		return nil, fmt.Errorf("signatures: unsupported schema_version %d (want %d)", db.SchemaVersion, SignatureDBSchemaVersion)
+	}
+	if db.Count != len(db.Entries) {
+		return nil, fmt.Errorf("signatures: %s: count %d does not match %d entries", path, db.Count, len(db.Entries))
+	}
+	for i, e := range db.Entries {
+		if e.Name == "" {
+			return nil, fmt.Errorf("signatures: %s: entry %d has no name", path, i)
+		}
+		for _, c := range e.Callees {
+			if c < 0 || c >= len(db.Entries) {
+				return nil, fmt.Errorf("signatures: %s: entry %d has callee index %d outside the DB", path, i, c)
+			}
+		}
 	}
 	return &db, nil
 }
