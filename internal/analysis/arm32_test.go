@@ -370,3 +370,34 @@ func TestDecompileStepSkipsARM32WithWarning(t *testing.T) {
 		t.Fatalf("ARM32 skip must not create %s/dart (stat err = %v)", outDir, err)
 	}
 }
+
+// x86 bytes that carry call-site evidence: mov rdi,rax ; call rel32.
+var x86CallSiteCode = []byte{0x48, 0x89, 0xc7, 0xe8, 0xf8, 0xff, 0xff, 0xff}
+
+func callSiteEvidenceFor(arch binfmt.Arch) *CallSiteEvidence {
+	ctx := &AnalysisContext{
+		Arch:        arch,
+		IsARM64:     arch == binfmt.ArchARM64,
+		Code:        x86CallSiteCode,
+		CodeVA:      0x1000,
+		DartVersion: "3.12.2",
+		Ranges:      []cluster.CodeRange{{RefID: -1, PCOffset: 0, Size: uint32(len(x86CallSiteCode))}},
+	}
+	ctx.BuildCallSiteEvidence()
+	return ctx.callSiteEvidence.Load()
+}
+
+// The call-site scan only knows ARM64 and x86_64. ARM32 has no A32 scan, so it
+// must produce no evidence instead of decoding A32 words as x86.
+func TestBuildCallSiteEvidenceDoesNotRunX86ScanOnARM32(t *testing.T) {
+	if ev := callSiteEvidenceFor(binfmt.ArchX86_64); ev == nil || len(ev.ArgRegMasks) == 0 {
+		t.Fatalf("x86_64 control produced no call-site evidence, the fixture proves nothing: %+v", ev)
+	}
+	ev := callSiteEvidenceFor(binfmt.ArchARM32)
+	if ev == nil {
+		t.Fatal("ARM32 left callSiteEvidence unset; consumers expect an empty, non-nil evidence")
+	}
+	if len(ev.ArgRegMasks) != 0 || len(ev.PairReturns) != 0 {
+		t.Fatalf("ARM32 reached the x86 call-site scan: %+v", ev)
+	}
+}
