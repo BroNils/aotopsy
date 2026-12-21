@@ -44,8 +44,10 @@ aotopsy _debug decompile-native --lib libapp.so --all --filter MyClass \
 aotopsy _debug decompile-native --lib libapp.so --from-main \
   --gen-frida --out out/
 
-# Pipeline export / import commands. --out is metadata JSON; --gen-script
-# publishes the matching JavaScript in the same generation.
+# Pipeline export / import commands. frida-export has no --out: it runs the
+# analysis into <basename>.aotopsy/ (or reuses the --from directory) and writes
+# frida_metadata.json and frida_binding.json there; --gen-script adds the matching
+# frida_hooks.js in the same generation. ARM32 is refused.
 aotopsy frida-export --lib libapp.so --gen-script
 # Reuse an existing static generation (with optional --module-name override):
 aotopsy frida-export --from libapp.aotopsy --gen-script
@@ -58,6 +60,8 @@ aotopsy frida-import --static libapp.aotopsy --in frida_log.txt --out libapp.aot
 ```
 
 The script hooks by module-relative offset (`Process.getModuleByName(...).base.add(offset)`), so it works regardless of ASLR slide. The offset numbering matches `decompile-native`'s VA numbering — no manual math needed.
+
+The module name defaults to the file name of the binary that was actually opened (`libapp.so`, or `App` for an iOS app), also when the input is a container; `--module-name` overrides it. `decompile-native --func`, `--all` and `--from-main` hook each function at its entry with prologue guard bytes and the same value decoder as `inspect --gen-frida`; a `--func` address inside a function hooks that function's entry. A multi-ABI container is resolved with `--abi`; `frida-export --from <dir>` reopens the ABI recorded in the directory's `provenance.json` unless `--abi` is given.
 
 ## Running It
 
@@ -83,10 +87,10 @@ when its exact instrumented callsite emitted a dispatch event.
 
 ## What It Hooks
 
-**Function entry/exit**: attaches at each function's exact `EntryVA`, verifies the leading prologue guard bytes before calling `Interceptor.attach()` (refusing to hook mismatched builds), uses `Process.attachModuleObserver` when supported by Frida, and logs argument registers (only the real declared arity when confidently resolved) and return values decoded via an SDK-verified live Dart value decoder (`decodeDartVal` — compressed/uncompressed signed Smis, `null`/`true`/`false` via `x22` or `THR.object_null`, Latin-1 `OneByteString`, `Mint`, and `Double`, falling back honestly to `Obj(cid=N)@0x...` or raw hex).
+**Function entry/exit**: attaches at each function's exact `EntryVA`, verifies the leading prologue guard bytes before calling `Interceptor.attach()` (refusing to hook mismatched builds), uses `Process.attachModuleObserver` when supported by Frida, and logs argument registers (only the real declared arity when confidently resolved) and return values decoded by a live Dart value decoder (`decodeDartVal` — `null`/`true`/`false` via the null register or `THR.object_null`, Latin-1 `OneByteString`, `Mint`, and `Double`, falling back honestly to `Obj(cid=N)@0x...` or raw hex). An even value is printed raw with the Smi reading marked as a guess, for example `0x54 (Smi? 42)`, because AOT can pass and return a non-nullable `int` unboxed in a CPU register and the snapshot does not say which functions do. The decoder's layout (`DART_LAYOUT`) records the heap, null and thread register names for the target.
 
 ```
-[aotopsy] -> MyClass.myMethod @ 0x7f8a2bb4c4 args={"x1":"\"Bearer ...\"","x2":"Smi(42)"}
+[aotopsy] -> MyClass.myMethod @ 0x7f8a2bb4c4 args={"x1":"\"Bearer ...\"","x2":"0x54 (Smi? 42)"}
 [aotopsy] <- MyClass.myMethod retval=true
 ```
 
@@ -96,8 +100,12 @@ when its exact instrumented callsite emitted a dispatch event.
 [aotopsy] probe ListBase._filter @ 0x7f8a2c137ee6: rcx=0x7f8a2c... (module+0x1a2b3c)
 ```
 
-Probes are capped at a few hundred per script, and the exact selected subset is
-recorded in the generation binding. ARM64/register-indirect targets
+Probes are capped at 300 per script, and the exact selected subset is
+recorded in the generation binding. Each generated script's header repeats the
+crash hazard below and its remedy: drop the probe and observe the site with a
+hardware breakpoint instead (it patches no code bytes). On a Frida version without
+`Process.attachModuleObserver` the script polls for the module, logs that once, and
+backs off to a 2 s interval. ARM64/register-indirect targets
 read the live target register. x86_64 memory-indirect targets are also supported:
 `[base+index*scale±disp]` is evaluated with pointer-width arithmetic and then
 dereferenced safely. Class IDs are recorded only for probes statically proven to

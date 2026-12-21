@@ -25,7 +25,7 @@ flowchart TD
     Q2 -->|"I know a class name"| FIL[decompile-native --all --filter]
     Q2 -->|"I have one address"| FUNC[decompile-native --func]
     Q2 -->|"Locate by name first"| FIND[decompile-native --find]
-    Q2 -->|"Which function loads<br/>this string?"| XREF[_debug strings --find --xref]
+    Q2 -->|"Which function loads<br/>this string?"| XREF[xrefs string]
     Q2 -->|"Does this app<br/>use dart:ffi?"| FFI[_debug ffi-trace]
     EXP --> DONE[Done]
     FULL --> WALL{Static analysis<br/>hit a wall?}
@@ -45,7 +45,9 @@ flowchart TD
 aotopsy find-libapp --apk app-release.apk
 ```
 
-Returns JSON with the matching `.so` path inside the APK, its SHA-256, snapshot hash, and Dart version. Only scans `arm64-v8a` — if the APK is x86_64-only or armeabi-v7a-only, this won't find it.
+Returns JSON with every candidate `.so` inside the APK (`path_in_apk`, SHA-256, snapshot hash, Dart version) and the best match. It probes `lib/arm64-v8a`, `lib/armeabi-v7a` and `lib/x86_64`, and nested split APKs when the base holds no Dart library. A library that cannot be read (for example a malformed third-party `.so`) is listed with an `error` and does not hide `libapp.so`.
+
+You can also skip this step: every command accepts the APK, AAB, IPA, XAPK or an unpacked app directory directly and picks `libapp.so` itself (arm64-v8a first, then iOS/macOS, armeabi-v7a, x86_64). Add `--abi <abi>` to choose another entry; the choice is reported on stderr as `container: <kind> <inner path> (abi <abi>)`.
 
 ## Step 1: Sanity check
 
@@ -67,7 +69,7 @@ Features:    product no-code_comments dwarf_stack_traces_mode dedup_instructions
 
 The `Features:` line reveals build-time flags. `dwarf_stack_traces_mode` means the compiler discarded most `Code` objects to shrink the snapshot — AOTopsy still recovers their names, but `_debug refinfo` will show fewer Code entries than the real function count.
 
-If `Support: UNSUPPORTED` appears, the Dart version isn't recognized. Check the version table in `ARCHITECTURE.md`.
+If `Support: UNSUPPORTED` appears, the Dart version isn't recognized. Check the version table in `ARCHITECTURE.md`. For a container input a `Container:` line names the entry that was opened. To check a whole analysis rather than the header, `aotopsy verify libapp.so` runs the self-verification gates (see the README).
 
 ## Step 2: Broad pass — what does the app do?
 
@@ -136,10 +138,11 @@ few; `decompile-native` remains the way to look at one function closely, and
 **"Which function loads this string?"**
 
 ```bash
-aotopsy _debug strings --lib libapp.so --find "X-Signature" --xref
+aotopsy xrefs libapp.so string "X-Signature"
+aotopsy _debug raw-strings --lib libapp.so --find "X-Signature" --xref
 ```
 
-Scans every function's IR for a matching pool load. Unbounded by default — safe even on a 129,000-function binary (9.3 seconds, flat memory).
+`xrefs ... string` matches the pool strings containing the text and lists the instructions that load them; it exits 3 when no string or no reference matches. The `_debug raw-strings` form does the same scan over the raw snapshot strings. Both scans are capped by default (250000 functions, 100000 retained references). When a cap is hit, `xrefs` warns and marks the result `truncated` (`--limit` raises the reference cap), and `raw-strings` fails with an "incomplete result" error until you raise `--xref-max-scan` / `--xref-max-refs` or pass `--xref-unbounded`.
 
 **"Does this app call native code via dart:ffi?"**
 
@@ -170,6 +173,8 @@ aotopsy _debug decompile-native --lib libapp.so --func 0x1b7e54 --gen-frida --ge
 frida -U -f com.example.app -l hooks.js
 ```
 
+`--func`, `--all` and `--from-main` hook each function at its entry with guard bytes and decode the return value; a `--func` address inside a function hooks that function's entry. The default module name is the file name of the binary that was opened (`libapp.so`, `App` for iOS), so a container input needs no `--module-name`. Frida generation does not work on ARM32.
+
 For hardened/anti-tamper targets, prefer attach over spawn. See `FRIDA.md` for safety details.
 
 ## Step 5: Full decompiler UI (ARM64 only)
@@ -179,7 +184,7 @@ aotopsy ghidra libapp.so
 aotopsy ida libapp.so
 ```
 
-x86_64 is not supported — Ghidra's `createFunction()` follows control flow past real function boundaries on x86_64 due to variable-length instruction encoding. Use `decompile-native` for x86_64.
+Both take a container or directory as well, and `ghidra --gui` needs a binary on disk (extract `libapp.so` from a container first). ARM32 is rejected too. x86_64 is not supported — Ghidra's `createFunction()` follows control flow past real function boundaries on x86_64 due to variable-length instruction encoding. Use `decompile-native` for x86_64.
 
 ## Corpus tools
 

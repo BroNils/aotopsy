@@ -402,7 +402,7 @@ go run tools/extract_thr.go -write              # rewrite tables from SDK
 AOTOPSY_TEST_SDK=1 go test ./internal/disasm/ -run MatchSDK   # both, as a test
 ```
 
-THR tables in `internal/disasm/thrfields*.go` are generated code: change
+THR tables in `internal/vmtables/thrfields*.go` (including `thrfieldsarm32.go`) are generated code: change
 via `-write`, do not hand-edit. Fields the SDK genuinely doesn't export
 (`empty_array`, `dynamic_type`, etc. — see `handDerivedFields`) are listed
 explicitly in the tool, not silently tolerated.
