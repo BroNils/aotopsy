@@ -216,6 +216,103 @@ func TestDistinctParamsAliasPinnedBeforeStore(t *testing.T) {
 	}
 }
 
+// freshAllocIR builds a 3.12.2 ARM64 (compressed) function whose call at
+// 0x1000 is the allocation stub stubName, followed by body.
+func freshAllocIR(name, stubName string, body []Instr) (*FuncIR, SymbolLookup) {
+	fir := newFuncIR(name, 0x1000)
+	fir.DartVersion = "3.12.2"
+	fir.CompressedPointers = true
+	fir.FrameReg = "x29"
+	fir.StackReg = "x15"
+	fir.ReturnReg = "x0"
+	fir.LinkReg = "x30"
+	fir.ArgRegs = []string{"x1", "x2"}
+	fir.CallArgRegs = []string{"x1", "x2"}
+	fir.ArgRegIndices = []int{0, 1}
+	fir.CalleeAt = func(va uint64) (CalleeInfo, bool) {
+		if va == 0x2000 {
+			return CalleeInfo{Stub: true}, true
+		}
+		return CalleeInfo{}, false
+	}
+	syms := func(va uint64) (string, bool) {
+		if va == 0x2000 {
+			return stubName, true
+		}
+		return "", false
+	}
+	instrs := append([]Instr{{Addr: 0x1000, Op: OpCall, Src: "bl 0x2000", Target: "0x2000"}}, body...)
+	fir.addBlock(Block{ID: 0, StartVA: 0x1000, IsTerm: true, Instrs: instrs})
+	return fir, syms
+}
+
+// D-F-04: a fresh allocation stops being unaliasable once it is stored
+// somewhere. Here the array escapes into arg0.f7, a load through arg0.f7 reads
+// its element, and a store through the allocation temp overwrites it: the load
+// must be pinned before the store or the return reads the post-store value.
+func TestEscapedFreshAllocAliasPinnedBeforeStore(t *testing.T) {
+	fir, syms := freshAllocIR("escapedAlloc", "AllocateArray", []Instr{
+		{Addr: 0x1004, Op: OpOther, Src: "str w0, [x1, #7]"},
+		{Addr: 0x1008, Op: OpOther, Src: "ldur w3, [x1, #7]", DefRegs: []string{"x3"}},
+		{Addr: 0x100c, Op: OpOther, Src: "ldur w4, [x3, #0xf]", DefRegs: []string{"x4"}},
+		{Addr: 0x1010, Op: OpOther, Src: "stur w2, [x0, #0xf]"},
+		{Addr: 0x1014, Op: OpOther, Src: "mov x0, x4", DefRegs: []string{"x0"}},
+		{Addr: 0x1018, Op: OpReturn, Src: "ret"},
+	})
+	src := EmitPseudocode(fir, syms, nil).Source
+	pin := strings.Index(src, "= arg0.f7.f15;")
+	store := strings.Index(src, "[0] = arg1;")
+	if store < 0 {
+		t.Fatalf("fixture no longer stores through the allocation temp:\n%s", src)
+	}
+	if pin < 0 || pin > store || strings.Contains(src, "return arg0.f7.f15;") {
+		t.Fatalf("load through the escaped allocation must be pinned before the store:\n%s", src)
+	}
+}
+
+// D-F-04: a value loaded out of an object is not a fresh allocation even when
+// its type says Array (a growable list's backing store). Pinning such a load
+// into a temp must not make the temp look fresh: a later load of the same
+// backing store through another expression still aliases it.
+func TestArrayTypedSpillTempIsNotFresh(t *testing.T) {
+	// GrowableObjectArray.data and Array element 0 are both at untagged
+	// offset 16 on 3.12.2 compressed (disp 0xf).
+	fir, syms := freshAllocIR("spillNotFresh", "AllocateGrowableArray", []Instr{
+		{Addr: 0x1004, Op: OpOther, Src: "ldur w3, [x0, #0xf]", DefRegs: []string{"x3"}}, // x3 = t1.data (Array)
+		{Addr: 0x1008, Op: OpOther, Src: "stur w2, [x1, #0xf]"},                          // same offset: pins x3 into an Array-typed temp
+		{Addr: 0x100c, Op: OpOther, Src: "ldur w4, [x0, #0xf]", DefRegs: []string{"x4"}}, // x4 = t1.data again
+		{Addr: 0x1010, Op: OpOther, Src: "ldur w5, [x4, #0xf]", DefRegs: []string{"x5"}}, // x5 = t1.data[0] (deferred)
+		{Addr: 0x1014, Op: OpOther, Src: "stur w2, [x3, #0xf]"},                          // _tN[0] = arg1
+		{Addr: 0x1018, Op: OpOther, Src: "mov x0, x5", DefRegs: []string{"x0"}},
+		{Addr: 0x101c, Op: OpReturn, Src: "ret"},
+	})
+	src := EmitPseudocode(fir, syms, nil).Source
+	store := strings.Index(src, "[0] = arg1;")
+	if store < 0 || !strings.Contains(src, "final _t1 = t1.data;") {
+		t.Fatalf("fixture no longer pins t1.data and stores through the temp:\n%s", src)
+	}
+	pin := strings.Index(src, "= t1.data[0];")
+	if pin < 0 || pin > store || strings.Contains(src, "return t1.data[0];") {
+		t.Fatalf("t1.data[0] aliases the pinned temp's element and must be pinned before the store:\n%s", src)
+	}
+}
+
+// The escape tracking must not cost the precision fresh allocations exist
+// for: a deferred load through an unrelated object is not pinned by a store
+// into an allocation that has not escaped.
+func TestUnescapedFreshAllocStoreDoesNotPinUnrelatedLoad(t *testing.T) {
+	fir, syms := freshAllocIR("unescapedAlloc", "AllocateArray", []Instr{
+		{Addr: 0x1004, Op: OpOther, Src: "ldur w3, [x1, #7]", DefRegs: []string{"x3"}},
+		{Addr: 0x1008, Op: OpOther, Src: "stur w2, [x0, #0xf]"},
+		{Addr: 0x100c, Op: OpOther, Src: "mov x0, x3", DefRegs: []string{"x0"}},
+		{Addr: 0x1010, Op: OpReturn, Src: "ret"},
+	})
+	src := EmitPseudocode(fir, syms, nil).Source
+	if !strings.Contains(src, "return arg0.f7;") {
+		t.Fatalf("a store into an unescaped fresh allocation must not pin arg0.f7:\n%s", src)
+	}
+}
+
 func TestFPUOverflowStackArgOrdering(t *testing.T) {
 	// ARM64: 4 CPU regs (x1..x4), 6 FPU regs (v0..v5).
 	// Callee: f(int a, int b, int c, int d, int e_on_stack, double g_in_v0).

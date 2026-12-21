@@ -2,6 +2,7 @@ package decompiler
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strconv"
@@ -36,6 +37,13 @@ type LiftState struct {
 	// Pushed is the Dart stack pointer as a stack of values pushed in the
 	// CURRENT block, deepest first (stackmodel.go).
 	Pushed []stackEntry
+	// FreshAllocs names the temps bound to an allocation stub's result in the
+	// CURRENT block that have not escaped since (stored anywhere but a frame
+	// slot, or passed to a call). Only those objects are provably unreachable
+	// through any other expression (pinAliasedMemBeforeStore). Per block,
+	// because a loop can carry an object that escaped in the previous
+	// iteration into a block the walk emits before the escaping store.
+	FreshAllocs map[string]bool
 	// Restored lists the `push(...)` statements whose value a pop has just
 	// taken back: a save/restore, not an argument.
 	Restored []string
@@ -123,6 +131,7 @@ func (s *LiftState) Clone() *LiftState {
 	if len(s.Pushed) > 0 {
 		c.Pushed = cloneStack(s.Pushed)
 	}
+	c.FreshAllocs = maps.Clone(s.FreshAllocs)
 	return c
 }
 
@@ -1592,6 +1601,7 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 		}
 		return fmt.Sprintf("%s = %s;", name, ir.Render(valExpr)), true
 	}
+	s.escapeFreshAllocs(valExpr)
 	if base == fir.StackReg {
 		if op.hasDisp {
 			if slot, ok := stackSlotExpr(fir, base, op.memDisp); ok {
@@ -1708,14 +1718,14 @@ func (s *LiftState) pinAliasedMemBeforeStore(lhs, valExpr ir.Expr) {
 			return
 		}
 		lhsBase = l.Base
-		lhsIsFresh = isFreshAllocBase(l.Base)
+		lhsIsFresh = s.isFreshAllocBase(l.Base)
 		if l.Offset >= 0 {
 			storeHasFieldOff = true
 			storeFieldOff = l.Offset
 		}
 	case *ir.Index:
 		lhsBase = l.Base
-		lhsIsFresh = isFreshAllocBase(l.Base)
+		lhsIsFresh = s.isFreshAllocBase(l.Base)
 	}
 	var toPin []string
 	for k, v := range s.Regs {
@@ -1752,16 +1762,22 @@ func (s *LiftState) pinAliasedMemBeforeStore(lhs, valExpr ir.Expr) {
 	}
 }
 
-func isFreshAllocBase(e ir.Expr) bool {
+// isFreshAllocBase reports whether e is an allocation result no other
+// expression can reach. A VM-object type alone proves nothing: spill temps and
+// loaded backing stores carry Array types too.
+func (s *LiftState) isFreshAllocBase(e ir.Expr) bool {
 	v, ok := e.(*ir.Var)
-	if !ok || v.Kind != ir.VarTemp {
-		return false
+	return ok && v.Kind == ir.VarTemp && s.FreshAllocs[v.Name]
+}
+
+// escapeFreshAllocs drops every fresh allocation e references: once the
+// object is stored or passed somewhere, loads through that path reach it.
+func (s *LiftState) escapeFreshAllocs(e ir.Expr) {
+	for name := range s.FreshAllocs {
+		if ir.ReferencesVar(e, name) {
+			delete(s.FreshAllocs, name)
+		}
 	}
-	switch v.ValType.VMKind {
-	case ir.VMObjArray, ir.VMObjGrowableList, ir.VMObjContext, ir.VMObjClosure, ir.VMObjRecord, ir.VMObjMap, ir.VMObjSet:
-		return true
-	}
-	return false
 }
 
 // isSingleLevelPureLoad reports whether e is a single Field or Index load whose
