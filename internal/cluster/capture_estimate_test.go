@@ -75,10 +75,10 @@ func TestExtractRODataStringsChargesLatin1Expansion(t *testing.T) {
 		img[i] = 0xe9
 	}
 	cm := &ClusterMeta{CID: profile.CIDs.OneByteString, Count: 1, StartRef: 1, Lengths: []int64{0}}
-	if _, err := extractRODataStrings(img, cm, profile.CIDs, 16, profile, newRODataBudget(len(img), 48+64)); err == nil {
+	if _, _, err := extractRODataStrings(img, cm, profile.CIDs, 16, profile, newRODataBudget(len(img), 48+64)); err == nil {
 		t.Fatal("a 128-byte decoded string fit a 112-byte budget")
 	}
-	got, err := extractRODataStrings(img, cm, profile.CIDs, 16, profile, newRODataBudget(len(img), 48+128))
+	got, _, err := extractRODataStrings(img, cm, profile.CIDs, 16, profile, newRODataBudget(len(img), 48+128))
 	if err != nil || len(got) != 1 || len(got[0].Value) != 128 {
 		t.Fatalf("strings = %+v, err=%v; want one 128-byte value", got, err)
 	}

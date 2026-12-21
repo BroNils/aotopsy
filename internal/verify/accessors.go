@@ -18,12 +18,30 @@ import (
 
 // accessorCheckResult summarizes G14 (ImplicitGetter) or G15 (ImplicitSetter)
 // machine-code field-offset verification against snapshot Field/Class layouts.
+// Every candidate (an instance accessor with a resolved field offset) lands in
+// exactly one of NoCode, Unmapped, ConstFolded, Undecoded or Checked.
 type accessorCheckResult struct {
-	Checked     int
-	Matched     int
-	Mismatched  int
+	Candidates int
+	// NoCode: the function has no compiled code (code_index 0 / null).
+	NoCode int
+	// Unmapped: it names code, but no CodeRange / code bytes were found for it.
+	Unmapped int
+	// ConstFolded: the body touches no memory except through VM-pinned
+	// registers, i.e. it was folded to a constant, a no-op or a throw.
 	ConstFolded int
-	Mismatches  []string
+	// Undecoded: the body accesses memory through another register, but the
+	// extractors recognised no field access in it.
+	Undecoded  int
+	Checked    int
+	Matched    int
+	Mismatched int
+	Mismatches []string
+}
+
+// counts renders the candidate accounting for a gate Detail.
+func (r accessorCheckResult) counts() string {
+	return fmt.Sprintf("candidates=%d no_code=%d unmapped=%d const_folded=%d undecoded=%d",
+		r.Candidates, r.NoCode, r.Unmapped, r.ConstFolded, r.Undecoded)
 }
 
 // verifyImplicitAccessors cross-checks every surviving instance ImplicitGetter
@@ -135,25 +153,36 @@ func verifyImplicitAccessors(ctx *analysis.AnalysisContext, layouts []analysis.D
 		if expectedOff <= 0 {
 			continue
 		}
+		res.Candidates++
 
 		// Locate compiled CodeRange for this function.
 		var r cluster.CodeRange
 		var hasRange bool
 		if profile.CodeIndexOneBased {
-			if ctx.InstrTable != nil && no.CodeIndex > 0 {
+			if no.CodeIndex <= 0 {
+				res.NoCode++
+				continue
+			}
+			if ctx.InstrTable != nil {
 				cidx := no.CodeIndex - 1 - int(ctx.InstrTable.FirstEntryWithCode)
 				if cidx >= 0 {
 					r, hasRange = rangeByCluster[cidx]
 				}
 			}
-		} else if no.CodeIndex > cluster.RefNull {
+		} else {
+			if no.CodeIndex <= cluster.RefNull {
+				res.NoCode++
+				continue
+			}
 			r, hasRange = rangeByRef[no.CodeIndex]
 		}
 		if !hasRange || r.Size == 0 {
+			res.Unmapped++
 			continue
 		}
 		fs, ok := ctx.Slice(r)
 		if !ok || len(fs.Code) == 0 {
+			res.Unmapped++
 			continue
 		}
 
@@ -166,15 +195,24 @@ func verifyImplicitAccessors(ctx *analysis.AnalysisContext, layouts []analysis.D
 		}
 
 		var observed []int64
+		var touchesHeap bool
 		if ctx.IsARM64 {
 			observed = extractARM64FieldOffsets(code, isSetter)
+			touchesHeap = len(observed) == 0 && hasNonRuntimeMemoryAccessARM64(code)
 		} else {
 			observed = extractX64FieldOffsets(code, va, isSetter)
+			touchesHeap = len(observed) == 0 && hasNonRuntimeMemoryAccessX64(code, va)
 		}
 		if len(observed) == 0 {
 			// AOT TFA can constant-fold a final field getter to a direct PP/immediate
 			// load with no heap dereference at all, or fold a setter to a no-op/throw.
-			res.ConstFolded++
+			// A body that does dereference some other register was not folded:
+			// the extractors missed its access.
+			if touchesHeap {
+				res.Undecoded++
+			} else {
+				res.ConstFolded++
+			}
 			continue
 		}
 
@@ -389,6 +427,49 @@ func extractARM64FieldOffsets(code []byte, isSetter bool) []int64 {
 		}
 	}
 	return out
+}
+
+// hasNonRuntimeMemoryAccessARM64 reports whether any load/store in code uses a
+// base register other than the VM-pinned ones or a register derived from one
+// by `add` (two-level PP addressing, `add x16, x27, #hi; ldr x0, [x16, #lo]`).
+func hasNonRuntimeMemoryAccessARM64(code []byte) bool {
+	derived := make(map[int]bool)
+	for off := 0; off+4 <= len(code); off += 4 {
+		raw := binary.LittleEndian.Uint32(code[off : off+4])
+		if rd, rn, _, ok := arm64.ADD64Immediate(raw); ok && (isARM64RuntimeBaseReg(rn) || derived[rn]) {
+			derived[rd] = true
+			continue
+		}
+		// Loads and stores: op0 = x1x0 (ARMv8-A C4.1). LDR (literal) is
+		// PC-relative and has no base register.
+		isLoadStore := raw&0x0A000000 == 0x08000000
+		isLiteral := raw&0x3B000000 == 0x18000000
+		if isLoadStore && !isLiteral {
+			if rn := int((raw >> 5) & 0x1F); !isARM64RuntimeBaseReg(rn) && !derived[rn] {
+				return true
+			}
+		}
+		for _, dst := range arm64.DstRegsOfInst(raw) {
+			delete(derived, dst)
+		}
+	}
+	return false
+}
+
+// hasNonRuntimeMemoryAccessX64 reports whether any instruction in code has a
+// memory operand whose base is not a VM-pinned register (or RIP).
+func hasNonRuntimeMemoryAccessX64(code []byte, baseVA uint64) bool {
+	for _, d := range x86.Decode(code, baseVA) {
+		if d.Bad || d.Inst.Op == x86asm.LEA {
+			continue
+		}
+		for _, a := range d.Inst.Args {
+			if mem, ok := a.(x86asm.Mem); ok && mem.Base != 0 && !isX64RuntimeBaseReg(mem.Base) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isX64RuntimeBaseReg(base x86asm.Reg) bool {

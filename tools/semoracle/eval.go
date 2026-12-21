@@ -1,9 +1,8 @@
-//go:build semoracle
-
 package semoracle
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -383,6 +382,37 @@ func dartEuclideanMod(v, r int64) (int64, error) {
 	return rem, nil
 }
 
+// errIntSlash rejects Dart `/` on ints: it yields a double
+// (sdk/lib/_internal/vm/lib/integers.dart@3.12.2:32-34), which this int64
+// evaluator cannot represent. Truncating it like `~/` would let the oracle
+// bless a decompiler that prints `/` for an integer division instruction.
+var errIntSlash = errors.New("int `/` yields a double in Dart (use `~/` for integer division)")
+
+// dartShift applies a Dart int shift. Unlike LSLV/ASRV/SHL, Dart does not
+// reduce the count modulo 64 (SDK @3.12.2 runtime/vm/object.cc:24131-24149
+// Integer::ShiftOp, runtime/platform/utils.h:367-374) and throws ArgumentError
+// on a negative count (runtime/lib/integers.cc:206-213).
+func dartShift(op string, v, count int64) (int64, error) {
+	if count < 0 {
+		return 0, fmt.Errorf("negative shift count %d throws ArgumentError in Dart", count)
+	}
+	switch op {
+	case "<<":
+		if count >= 64 {
+			return 0, nil
+		}
+		return int64(uint64(v) << uint(count)), nil
+	case ">>":
+		return v >> uint(min(count, 63)), nil
+	case ">>>":
+		if count >= 64 {
+			return 0, nil
+		}
+		return int64(uint64(v) >> uint(count)), nil
+	}
+	return 0, fmt.Errorf("unknown shift operator %q", op)
+}
+
 func (e *evaluator) execLine(raw string) (evalFlow, error) {
 	code := strings.TrimSpace(stmt.CodePrefix(raw))
 	if code == "" {
@@ -478,7 +508,9 @@ func (e *evaluator) execLine(raw string) (evalFlow, error) {
 				e.env[lhs] = lv - rv
 			case "*=":
 				e.env[lhs] = lv * rv
-			case "/=", "~/=":
+			case "/=":
+				return flowNormal, errIntSlash
+			case "~/=":
 				if rv == 0 {
 					return flowNormal, fmt.Errorf("division by zero")
 				}
@@ -495,12 +527,12 @@ func (e *evaluator) execLine(raw string) (evalFlow, error) {
 				e.env[lhs] = lv | rv
 			case "^=":
 				e.env[lhs] = lv ^ rv
-			case "<<=":
-				e.env[lhs] = lv << uint(rv&63)
-			case ">>=":
-				e.env[lhs] = lv >> uint(rv&63)
-			case ">>>=":
-				e.env[lhs] = int64(uint64(lv) >> uint(rv&63))
+			case "<<=", ">>=", ">>>=":
+				sv, err := dartShift(strings.TrimSuffix(op, "="), lv, rv)
+				if err != nil {
+					return flowNormal, err
+				}
+				e.env[lhs] = sv
 			case "??=":
 				if lv == e.cfg.NullVal {
 					e.env[lhs] = rv
@@ -863,35 +895,27 @@ func (p *exprParser) parseShift(eval bool) (int64, error) {
 		return 0, err
 	}
 	for {
+		var op string
 		switch {
 		case p.matchStr("<<<"):
 			return 0, fmt.Errorf("unexpected <<<")
 		case p.matchStr("<<"):
-			r, err := p.parseAdd(eval)
-			if err != nil {
-				return 0, err
-			}
-			if eval {
-				v = v << uint(r&63)
-			}
+			op = "<<"
 		case p.matchStr(">>>"):
-			r, err := p.parseAdd(eval)
-			if err != nil {
-				return 0, err
-			}
-			if eval {
-				v = int64(uint64(v) >> uint(r&63))
-			}
+			op = ">>>"
 		case p.matchStr(">>"):
-			r, err := p.parseAdd(eval)
-			if err != nil {
-				return 0, err
-			}
-			if eval {
-				v = v >> uint(r&63)
-			}
+			op = ">>"
 		default:
 			return v, nil
+		}
+		r, err := p.parseAdd(eval)
+		if err != nil {
+			return 0, err
+		}
+		if eval {
+			if v, err = dartShift(op, v, r); err != nil {
+				return 0, err
+			}
 		}
 	}
 }
@@ -952,15 +976,11 @@ func (p *exprParser) parseMul(eval bool) (int64, error) {
 				v /= r
 			}
 		case p.matchStr("/"):
-			r, err := p.parseUnary(eval)
-			if err != nil {
+			if _, err := p.parseUnary(eval); err != nil {
 				return 0, err
 			}
 			if eval {
-				if r == 0 {
-					return 0, fmt.Errorf("division by zero")
-				}
-				v /= r
+				return 0, errIntSlash
 			}
 		case p.matchStr("%"):
 			r, err := p.parseUnary(eval)

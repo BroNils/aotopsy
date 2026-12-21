@@ -89,6 +89,41 @@ jobs:
       - name: Test
         run: go test ./cmd/... ./internal/... ./tools/... -count=1 -shuffle=on -timeout 20m
 
+  # tools/semoracle's Unicorn binding is behind the `semoracle` build tag (cgo +
+  # libunicorn), so no other job compiles it and it can rot silently when the
+  # decompiler/analysis APIs it calls change. Pinned to ubuntu-24.04 because
+  # its archive ships libunicorn-dev 2.0.1 (Unicorn 2.x, which the binding
+  # targets); ubuntu-latest may move to a release with a different package.
+  # The corpus tests skip (no samples/); the sentinel greps make sure the
+  # sample-free differential patterns actually ran instead of all skipping.
+  semoracle:
+    name: semoracle (Unicorn differential oracle)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.9'
+          cache: true
+      - name: Install libunicorn-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libunicorn-dev
+          dpkg-query -W -f='${Version}\n' libunicorn-dev | grep -E '^2\.'
+      - name: Vet + staticcheck (tagged)
+        run: |
+          go vet -tags semoracle ./tools/semoracle/...
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
+          "$(go env GOPATH)/bin/staticcheck" -tags semoracle ./tools/semoracle/...
+      - name: Test (tagged)
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          go test -tags semoracle -v -count=1 ./tools/semoracle/... | tee "$log"
+          grep -q -- '--- PASS: TestSemanticOracleARM64Patterns' "$log"
+          grep -q -- '--- PASS: TestSemanticOracleX64Patterns' "$log"
+          grep -q -- '--- PASS: TestEmulateBounds' "$log"
+
   # SDK-derived tables need an external ground truth. The ordinary test matrix
   # intentionally runs without network-dependent gates, so give those gates a
   # dedicated authenticated job instead of letting AOTOPSY_TEST_SDK remain

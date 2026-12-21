@@ -33,8 +33,8 @@ const (
 	stackPageVA      = 0x0000000020000000
 	stackPageSize    = 0x10000 // 64 KiB
 	stackInitSP      = stackPageVA + stackPageSize - 0x200
-	heapPageVA       = 0x0000000030000000
-	heapPageSize     = 0x10000 // 64 KiB
+	heapPageVA       = 0x0000000130000000 // above 4 GiB so HEAP_BITS is non-zero (see Emulate)
+	heapPageSize     = 0x10000            // 64 KiB
 	poolPageVA       = 0x0000000040000000
 	poolPageSize     = 0x10000 // 64 KiB
 	thrPageVA        = 0x0000000050000000
@@ -277,7 +277,12 @@ func Emulate(cfg RunConfig) (RunResult, error) {
 	}
 
 	// Seed Dart VM architectural registers so prologue stack-limit checks and
-	// compressed-pointer heap-base reconstruction behave identically to Dart AOT.
+	// ARM64 compressed-pointer heap-base reconstruction behave as in Dart AOT.
+	// HEAP_BITS mirrors Assembler::RestorePinnedRegisters (SDK @3.12.2
+	// assembler_arm64.cc:1458-1467): write-barrier mask in the upper half
+	// (0 here), heap_base >> 32 in the lower half, consumed by LoadCompressed
+	// (:1147-1150). x86_64 reads the heap base from THR, whose offset is
+	// version-specific; the THR page stays zeroed, so x86_64 decompression adds 0.
 	switch cfg.Arch {
 	case ArchARM64:
 		defaults := map[C.int]uint64{
@@ -285,10 +290,10 @@ func Emulate(cfg RunConfig) (RunResult, error) {
 			C.UC_ARM64_REG_X15: stackInitSP, // SPREG (Dart stack pointer)
 			C.UC_ARM64_REG_X29: stackInitSP, // FPREG
 			C.UC_ARM64_REG_X30: retSentinelVA,
-			C.UC_ARM64_REG_X26: thrPageVA,          // THR (zero-initialized -> stack_limit == 0)
-			C.UC_ARM64_REG_X27: poolPageVA + 1,     // PP (tagged)
-			C.UC_ARM64_REG_X28: (heapPageVA >> 32), // HEAP_BITS low32 = heap_base >> 32
-			C.UC_ARM64_REG_X22: NullSentinelVA,     // NULL_REG
+			C.UC_ARM64_REG_X26: thrPageVA,        // THR (zero-initialized -> stack_limit == 0)
+			C.UC_ARM64_REG_X27: poolPageVA + 1,   // PP (tagged)
+			C.UC_ARM64_REG_X28: heapPageVA >> 32, // HEAP_BITS low32 = heap_base >> 32
+			C.UC_ARM64_REG_X22: NullSentinelVA,   // NULL_REG
 		}
 		for reg, val := range defaults {
 			if err := writeRegU64(uc, reg, val); err != nil {

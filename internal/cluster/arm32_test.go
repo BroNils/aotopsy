@@ -52,7 +52,7 @@ func TestExtractRODataStringsARM32BothEras(t *testing.T) {
 				Count:    2,
 				Lengths:  []int64{2, 4},
 			}
-			got, err := extractRODataStrings(buf, cm, p.CIDs, 64, p, &rodataBudget{limit: 1 << 20})
+			got, _, err := extractRODataStrings(buf, cm, p.CIDs, 64, p, &rodataBudget{limit: 1 << 20})
 			if err != nil {
 				t.Fatalf("extractRODataStrings ARM32 %s: %v", tc.version, err)
 			}

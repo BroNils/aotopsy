@@ -84,7 +84,7 @@ func TestRODataOffsetArithmeticRejectsShiftOverflow(t *testing.T) {
 func TestExtractRODataStringsHugeDeltaDoesNotPanic(t *testing.T) {
 	profile := snapshot.DetectVersion("5b97292b25f0a715613b7a28e0734f77")
 	cm := &ClusterMeta{Count: 1, StartRef: 1, Lengths: []int64{1 << 59}}
-	if got, err := extractRODataStrings(make([]byte, 128), cm, profile.CIDs, 16, profile, nil); err != nil || len(got) != 0 {
+	if got, _, err := extractRODataStrings(make([]byte, 128), cm, profile.CIDs, 16, profile, nil); err != nil || len(got) != 0 {
 		t.Fatalf("overflowing ROData delta produced %d strings, err=%v", len(got), err)
 	}
 }
@@ -112,7 +112,7 @@ func TestExtractRODataStringsDeltaZeroAmplificationRespectsBudget(t *testing.T) 
 	lengths := make([]int64, 100) // all delta=0 pointing to offset 16
 	cm := &ClusterMeta{CID: profile.CIDs.OneByteString, Count: 100, StartRef: 1, Lengths: lengths}
 	budget := newRODataBudget(len(img), 1024)
-	if _, err := extractRODataStrings(img, cm, profile.CIDs, 16, profile, budget); err == nil {
+	if _, _, err := extractRODataStrings(img, cm, profile.CIDs, 16, profile, budget); err == nil {
 		t.Fatal("extractRODataStrings allowed delta=0 amplification past ROData budget")
 	}
 }
