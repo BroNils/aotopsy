@@ -30,11 +30,12 @@ const (
 
 // Options configures a verification run.
 type Options struct {
-	// Strict fails on any non-zero parser diagnostics (Diags) in addition to
-	// structural/semantic gate failures.
+	// Strict fails G5 on any parser diagnostic (Diags) and turns every skipped
+	// gate into a failure, except G16/G17 skipped by a negative MaxDecompile.
 	Strict bool
 	// MaxDecompile caps how many functions are sampled by G16/G17 (0 = default
-	// 50; negative skips G16/G17).
+	// 50; negative skips G16/G17). Functions are checked one at a time, so
+	// memory does not grow with it; time does.
 	MaxDecompile int
 }
 
@@ -47,6 +48,10 @@ type GateResult struct {
 	Checked  int        `json:"checked"`
 	Failed   int        `json:"failed"`
 	Evidence []string   `json:"evidence,omitempty"`
+	// skipByChoice marks a skip the user asked for (a negative MaxDecompile);
+	// every other skip means the input gave the gate nothing to check, which
+	// Options.Strict turns into a failure.
+	skipByChoice bool
 }
 
 // Report is the complete structured output of `aotopsy verify`.
@@ -120,6 +125,11 @@ func VerifyContext(ctx *analysis.AnalysisContext, opts Options) *Report {
 	}
 
 	addGate := func(g GateResult) {
+		if opts.Strict && g.Status == StatusSkip && !g.skipByChoice {
+			g.Status = StatusFail
+			g.Failed = max(g.Failed, 1)
+			g.Detail += " (fails under --strict: nothing was verified)"
+		}
 		rep.Gates = append(rep.Gates, g)
 		switch g.Status {
 		case StatusPass:
@@ -146,9 +156,9 @@ func VerifyContext(ctx *analysis.AnalysisContext, opts Options) *Report {
 	addGate(gateG14ImplicitGetters(ctx, layouts))
 	addGate(gateG15ImplicitSetters(ctx, layouts))
 
-	g16, artifacts := gateG16CFGAndDeterminism(ctx, maxDecomp)
+	g16, g17 := gateG16G17(ctx, maxDecomp)
 	addGate(g16)
-	addGate(gateG17ZeroFabrication(ctx, artifacts, maxDecomp))
+	addGate(g17)
 
 	return rep
 }
@@ -738,6 +748,7 @@ func gateG15ImplicitSetters(ctx *analysis.AnalysisContext, layouts []analysis.Da
 	return g
 }
 
+// sampledArtifact is one decompiled function sampled by G16/G17.
 type sampledArtifact struct {
 	Name string
 	VA   uint64
@@ -745,32 +756,33 @@ type sampledArtifact struct {
 	Art  decompiler.Artifact
 }
 
-func gateG16CFGAndDeterminism(ctx *analysis.AnalysisContext, maxDecomp int) (GateResult, []sampledArtifact) {
-	g := GateResult{ID: "G16", Name: "cfg_soundness_and_determinism", Status: StatusPass}
+// determinismSamples is how many sampled functions G16 re-emits to check for
+// byte-identical output.
+const determinismSamples = 10
+
+// gateG16G17 decompiles up to maxDecomp non-stub functions and runs G16 and
+// G17 on each one as it is produced, so memory stays flat in maxDecomp: no
+// FuncIR or artifact outlives its own checks.
+func gateG16G17(ctx *analysis.AnalysisContext, maxDecomp int) (GateResult, GateResult) {
+	chk := newSampleChecker(newPoolStrings(ctx.PoolDisplay), nil, nil)
 	if maxDecomp < 0 {
-		g.Status = StatusSkip
-		g.Detail = "skipped (--max-decompile < 0)"
-		return g, nil
+		return chk.skip("skipped (--max-decompile < 0)", true)
 	}
 	if ctx.Arch == binfmt.ArchARM32 {
-		g.Status = StatusSkip
-		g.Detail = "ARM32 Tier-3 decompilation not supported (honest refusal)"
-		return g, nil
+		return chk.skip("ARM32 Tier-3 decompilation not supported (honest refusal)", false)
 	}
-	sym := func(va uint64) (string, bool) {
+	chk.sym = func(va uint64) (string, bool) {
 		s, ok := ctx.SymbolNames[va]
 		return s, ok && s != ""
 	}
-	pool := func(i int) (string, bool) {
+	chk.poolLookup = func(i int) (string, bool) {
 		s, ok := ctx.PoolDisplay[i]
 		return s, ok
 	}
 
-	var sampled []sampledArtifact
-	var liftErrors []string
-	seenVA := make(map[uint64]bool, maxDecomp)
+	seenVA := make(map[uint64]bool)
 	for _, r := range ctx.Ranges {
-		if len(sampled)+len(liftErrors) >= maxDecomp {
+		if chk.functions >= maxDecomp {
 			break
 		}
 		if r.Size == 0 || r.RefID < 0 {
@@ -783,133 +795,185 @@ func gateG16CFGAndDeterminism(ctx *analysis.AnalysisContext, maxDecomp int) (Gat
 		seenVA[fs.VA] = true
 		fir, err := ctx.FuncIRFor(r)
 		if err != nil {
-			liftErrors = append(liftErrors, fmt.Sprintf("VA 0x%x: FuncIRFor failed: %v", fs.VA, err))
+			chk.liftFailure(fmt.Sprintf("VA 0x%x: FuncIRFor failed: %v", fs.VA, err))
 			continue
 		}
 		if fir == nil {
-			liftErrors = append(liftErrors, fmt.Sprintf("VA 0x%x: FuncIRFor returned nil IR", fs.VA))
+			chk.liftFailure(fmt.Sprintf("VA 0x%x: FuncIRFor returned nil IR", fs.VA))
 			continue
 		}
-		art := decompiler.EmitPseudocode(fir, sym, pool)
-		sampled = append(sampled, sampledArtifact{
-			Name: art.FunctionName,
-			VA:   fs.VA,
-			FIR:  fir,
-			Art:  art,
-		})
+		art := decompiler.EmitPseudocode(fir, chk.sym, chk.poolLookup)
+		chk.add(sampledArtifact{Name: art.FunctionName, VA: fs.VA, FIR: fir, Art: art})
 	}
-	res := VerifyArtifactsG16(sampled, sym, pool)
-	if len(liftErrors) > 0 {
-		res.Status = StatusFail
-		res.Checked += len(liftErrors)
-		res.Failed += len(liftErrors)
-		for _, le := range liftErrors {
-			if len(res.Evidence) < 10 {
-				res.Evidence = append(res.Evidence, le)
-			}
-		}
-		res.Detail = fmt.Sprintf("%d CFG/lift/determinism violation(s) across %d functions", res.Failed, res.Checked)
-	}
-	return res, sampled
+	return chk.results()
 }
 
-// VerifyArtifactsG16 validates CFG edge soundness, coverage, brace balance,
-// and byte-identical determinism across a set of decompiled artifacts.
-func VerifyArtifactsG16(sampled []sampledArtifact, sym decompiler.SymbolLookup, pool decompiler.PoolLookup) GateResult {
-	g := GateResult{ID: "G16", Name: "cfg_soundness_and_determinism", Status: StatusPass}
-	if len(sampled) == 0 {
-		g.Status = StatusSkip
-		g.Detail = "no Dart functions sampled"
-		return g
-	}
-	g.Checked = len(sampled)
-	detChecked := 0
-	returnDiffs := 0
-	for i, s := range sampled {
-		if s.FIR != nil {
-			v := decompiler.VerifyCFG(s.FIR, s.Art)
-			// MismatchedReturns is reported, not failed: the emitter legitimately
-			// renders tail calls/jumps as `return f();` with no OpReturn in the
-			// IR and drops the returns of elided runtime slow-path blocks, so the
-			// return count differs on correct output. Every edge into a return
-			// block is still checked exactly by MismatchedEdges.
-			if v.MismatchedReturns > 0 {
-				returnDiffs++
-			}
-			if v.MismatchedEdges > 0 || (len(s.FIR.Blocks) > 0 && v.CoveragePct == 0) || v.HasASTDefects() {
-				g.Failed++
-				if len(g.Evidence) < 10 {
-					g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: CFG/AST verification failed (%s)", s.Name, s.VA, v.Summary()))
-				}
-			}
-		} else {
-			ast := decompiler.VerifySourceAST(s.Art.Source)
-			if ast.UnbalancedConstructs > 0 || len(ast.DanglingGotos) > 0 || len(ast.UnreferencedLabels) > 0 || ast.UnreachableAfterReturn > 0 {
-				g.Failed++
-				if len(g.Evidence) < 10 {
-					g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: AST verification failed (unbalanced=%d dangling_gotos=%v unreferenced_labels=%v dead_after_return=%d)",
-						s.Name, s.VA, ast.UnbalancedConstructs, ast.DanglingGotos, ast.UnreferencedLabels, ast.UnreachableAfterReturn))
-				}
-			}
-		}
-		// Byte-identical determinism check on first 10 sampled functions.
-		if i < 10 && s.FIR != nil {
-			detChecked++
-			art2 := decompiler.EmitPseudocode(s.FIR, sym, pool)
-			if art2.Source != s.Art.Source {
-				g.Failed++
-				if len(g.Evidence) < 10 {
-					g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: nondeterministic decompiler output", s.Name, s.VA))
-				}
-			}
-		}
-	}
-	if g.Failed > 0 {
-		g.Status = StatusFail
-		g.Detail = fmt.Sprintf("%d CFG/determinism violation(s) across %d functions", g.Failed, g.Checked)
-	} else {
-		g.Detail = fmt.Sprintf("%d functions CFG-verified, %d determinism double-checked (0 mismatches), %d with a return-count difference (informational)", g.Checked, detChecked, returnDiffs)
-	}
-	return g
-}
-
-func gateG17ZeroFabrication(ctx *analysis.AnalysisContext, sampled []sampledArtifact, maxDecomp int) GateResult {
-	if maxDecomp < 0 || ctx.Arch == binfmt.ArchARM32 {
-		return GateResult{ID: "G17", Name: "zero_fabrication_honesty", Status: StatusSkip, Detail: "skipped (decompile not run)"}
-	}
-	return VerifyArtifactsG17(sampled)
-}
-
-// VerifyArtifactsG17 enforces the zero-fabrication honesty contract on emitted
-// pseudocode artifacts.
-func VerifyArtifactsG17(sampled []sampledArtifact) GateResult {
-	g := GateResult{ID: "G17", Name: "zero_fabrication_honesty", Status: StatusPass}
-	if len(sampled) == 0 {
-		g.Status = StatusSkip
-		g.Detail = "no Dart functions sampled"
-		return g
-	}
-	g.Checked = len(sampled)
+// verifyArtifacts runs G16 and G17 over already-emitted artifacts.
+func verifyArtifacts(sampled []sampledArtifact, pool *poolStrings, sym decompiler.SymbolLookup, poolLookup decompiler.PoolLookup) (GateResult, GateResult) {
+	chk := newSampleChecker(pool, sym, poolLookup)
 	for _, s := range sampled {
-		src := s.Art.Source
-		if strings.Contains(src, "(item) => ") {
-			g.Failed++
-			if len(g.Evidence) < 10 {
-				g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: fabricated lambda marker `(item) => `", s.Name, s.VA))
-			}
-		}
-		if strings.Contains(src, "return [];") && strings.Contains(src, "Array") {
-			g.Failed++
-			if len(g.Evidence) < 10 {
-				g.Evidence = append(g.Evidence, fmt.Sprintf("%s @ 0x%x: fabricated empty list literal over Array", s.Name, s.VA))
-			}
-		}
+		chk.add(s)
 	}
-	if g.Failed > 0 {
-		g.Status = StatusFail
-		g.Detail = fmt.Sprintf("%d fabrication marker(s) detected", g.Failed)
+	return chk.results()
+}
+
+// sampleChecker accumulates G16 (CFG edge soundness, coverage, source
+// structure, byte-identical determinism) and G17 (string literal provenance)
+// one function at a time.
+type sampleChecker struct {
+	pool       *poolStrings
+	sym        decompiler.SymbolLookup
+	poolLookup decompiler.PoolLookup
+	g16, g17   GateResult
+	functions  int // sampled functions, lift failures included
+	emitted    int
+	detChecked int
+	// returnDiffs counts functions whose rendered return count differs from
+	// the IR's; informational, see add.
+	returnDiffs int
+}
+
+func newSampleChecker(pool *poolStrings, sym decompiler.SymbolLookup, poolLookup decompiler.PoolLookup) *sampleChecker {
+	return &sampleChecker{
+		pool:       pool,
+		sym:        sym,
+		poolLookup: poolLookup,
+		g16:        GateResult{ID: "G16", Name: "cfg_soundness_and_determinism"},
+		g17:        GateResult{ID: "G17", Name: "zero_fabrication_honesty"},
+	}
+}
+
+func (c *sampleChecker) skip(detail string, byChoice bool) (GateResult, GateResult) {
+	for _, g := range []*GateResult{&c.g16, &c.g17} {
+		g.Status = StatusSkip
+		g.Detail = detail
+		g.skipByChoice = byChoice
+	}
+	return c.g16, c.g17
+}
+
+func addEvidence(g *GateResult, msg string) {
+	g.Failed++
+	if len(g.Evidence) < 10 {
+		g.Evidence = append(g.Evidence, msg)
+	}
+}
+
+func (c *sampleChecker) liftFailure(msg string) {
+	c.functions++
+	c.g16.Checked++
+	addEvidence(&c.g16, msg)
+}
+
+func (c *sampleChecker) add(s sampledArtifact) {
+	c.functions++
+	c.emitted++
+	c.g16.Checked++
+	if s.FIR != nil {
+		v := decompiler.VerifyCFG(s.FIR, s.Art)
+		// MismatchedReturns is reported, not failed: the emitter legitimately
+		// renders tail calls/jumps as `return f();` with no OpReturn in the
+		// IR and drops the returns of elided runtime slow-path blocks, so the
+		// return count differs on correct output. Every edge into a return
+		// block is still checked exactly by MismatchedEdges.
+		if v.MismatchedReturns > 0 {
+			c.returnDiffs++
+		}
+		if v.MismatchedEdges > 0 || (len(s.FIR.Blocks) > 0 && v.CoveragePct == 0) || v.HasASTDefects() {
+			addEvidence(&c.g16, fmt.Sprintf("%s @ 0x%x: CFG/AST verification failed (%s)", s.Name, s.VA, v.Summary()))
+		}
 	} else {
-		g.Detail = fmt.Sprintf("%d functions verified (0 fabrication markers)", g.Checked)
+		ast := decompiler.VerifySourceAST(s.Art.Source)
+		if ast.UnbalancedConstructs > 0 || len(ast.DanglingGotos) > 0 || len(ast.UnreferencedLabels) > 0 || ast.UnreachableAfterReturn > 0 {
+			addEvidence(&c.g16, fmt.Sprintf("%s @ 0x%x: AST verification failed (unbalanced=%d dangling_gotos=%v unreferenced_labels=%v dead_after_return=%d)",
+				s.Name, s.VA, ast.UnbalancedConstructs, ast.DanglingGotos, ast.UnreferencedLabels, ast.UnreachableAfterReturn))
+		}
 	}
-	return g
+	if c.emitted <= determinismSamples && s.FIR != nil {
+		c.detChecked++
+		if again := decompiler.EmitPseudocode(s.FIR, c.sym, c.poolLookup); again.Source != s.Art.Source {
+			addEvidence(&c.g16, fmt.Sprintf("%s @ 0x%x: nondeterministic decompiler output", s.Name, s.VA))
+		}
+	}
+
+	// G17: the emitter takes every string literal from the object pool
+	// (dartPoolDisplay), and the interpolation idiom only joins such
+	// literals, so each literal run must be built from pool strings. A run
+	// that is not was invented or corrupted between pool and output.
+	for _, run := range decompiler.StringLiteralFragments(s.Art.Source) {
+		c.g17.Checked++
+		if !c.pool.composes(run) {
+			addEvidence(&c.g17, fmt.Sprintf("%s @ 0x%x: string literal %q is not built from object-pool strings", s.Name, s.VA, run))
+		}
+	}
+}
+
+func (c *sampleChecker) results() (GateResult, GateResult) {
+	g16, g17 := c.g16, c.g17
+	switch {
+	case c.functions == 0:
+		g16.Status, g16.Detail = StatusSkip, "no Dart functions sampled"
+	case g16.Failed > 0:
+		g16.Status = StatusFail
+		g16.Detail = fmt.Sprintf("%d CFG/lift/determinism violation(s) across %d functions", g16.Failed, g16.Checked)
+	default:
+		g16.Status = StatusPass
+		g16.Detail = fmt.Sprintf("%d functions CFG-verified, %d determinism double-checked (0 mismatches), %d with a return-count difference (informational)",
+			g16.Checked, c.detChecked, c.returnDiffs)
+	}
+	switch {
+	case c.emitted == 0:
+		g17.Status, g17.Detail = StatusSkip, "no Dart functions sampled"
+	case g17.Checked == 0:
+		g17.Status, g17.Detail = StatusSkip, fmt.Sprintf("no string literals in %d sampled functions", c.emitted)
+	case g17.Failed > 0:
+		g17.Status = StatusFail
+		g17.Detail = fmt.Sprintf("%d of %d string literal runs not found in the object pool", g17.Failed, g17.Checked)
+	default:
+		g17.Status = StatusPass
+		g17.Detail = fmt.Sprintf("%d string literal runs in %d functions traced to object-pool strings", g17.Checked, c.emitted)
+	}
+	return g16, g17
+}
+
+// poolStrings holds the object pool's strings as the emitter spells them
+// inside a Dart literal (decompiler.PoolStringLiteralText).
+type poolStrings struct {
+	set     map[string]bool
+	lengths []int // distinct lengths, ascending
+}
+
+func newPoolStrings(display map[int]string) *poolStrings {
+	p := &poolStrings{set: make(map[string]bool)}
+	for _, d := range display {
+		if s, ok := decompiler.PoolStringLiteralText(d); ok && s != "" && !p.set[s] {
+			p.set[s] = true
+			p.lengths = append(p.lengths, len(s))
+		}
+	}
+	slices.Sort(p.lengths)
+	p.lengths = slices.Compact(p.lengths)
+	return p
+}
+
+// composes reports whether run is a concatenation of pool strings: the
+// interpolation idiom (stmt_idioms.go formatStringInterpolation) merges
+// adjacent literal parts into one run.
+func (p *poolStrings) composes(run string) bool {
+	reach := make([]bool, len(run)+1)
+	reach[0] = true
+	for i := 0; i < len(run); i++ {
+		if !reach[i] {
+			continue
+		}
+		for _, n := range p.lengths {
+			if i+n > len(run) {
+				break
+			}
+			if p.set[run[i:i+n]] {
+				reach[i+n] = true
+			}
+		}
+	}
+	return reach[len(run)]
 }

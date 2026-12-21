@@ -44,10 +44,19 @@ type ASTVerification struct {
 // (tokenizeSingleLineString :2146-2174, tokenizeSingleLineRawString
 // :2246-2268). The second result counts unterminated strings and comments,
 // which the Dart scanner reports as errors.
-func stripDartCommentsAndStrings(src string) (string, int) {
+//
+// When fragment is non-nil it receives the source text of every literal run
+// of every string, split at `$ident` / `${...}` interpolations (escapes kept
+// as written, possibly empty).
+func stripDartCommentsAndStrings(src string, fragment func(string)) (string, int) {
 	var b strings.Builder
 	b.Grow(len(src))
 	unterminated := 0
+	emit := func(s string) {
+		if fragment != nil {
+			fragment(s)
+		}
+	}
 
 	var scanCode func(i int, stopAtBrace bool) int
 	scanString := func(i int, raw bool) int {
@@ -60,14 +69,18 @@ func stripDartCommentsAndStrings(src string) (string, int) {
 		}
 		b.WriteByte(q)
 		closed := false
+		fragStart := i
+		fragEnd := -1
 		for i < len(src) {
 			if triple {
 				if i+2 < len(src) && src[i] == q && src[i+1] == q && src[i+2] == q {
+					fragEnd = i
 					i += 3
 					closed = true
 					break
 				}
 			} else if src[i] == q {
+				fragEnd = i
 				i++
 				closed = true
 				break
@@ -87,15 +100,31 @@ func stripDartCommentsAndStrings(src string) (string, int) {
 			if !raw && src[i] == '$' && i+1 < len(src) && src[i+1] == '{' {
 				// Preserve balanced Dart interpolation expression as code (separated by spaces),
 				// without counting its `${` / `}` as statement-block braces.
+				emit(src[fragStart:i])
 				b.WriteByte(q)
 				b.WriteByte(' ')
 				i = scanCode(i+2, true)
 				b.WriteByte(' ')
 				b.WriteByte(q)
+				fragStart = i
+				continue
+			}
+			if !raw && src[i] == '$' && i+1 < len(src) && isDartIdentStart(src[i+1]) {
+				// `$ident` interpolation (abstract_scanner.dart:2220-2225).
+				emit(src[fragStart:i])
+				i++
+				for i < len(src) && isASTIdentByte(src[i]) && src[i] != '$' {
+					i++
+				}
+				fragStart = i
 				continue
 			}
 			i++
 		}
+		if fragEnd < 0 {
+			fragEnd = min(i, len(src))
+		}
+		emit(src[fragStart:max(fragStart, fragEnd)])
 		b.WriteByte(q)
 		if !closed {
 			unterminated++
@@ -171,6 +200,30 @@ func stripDartCommentsAndStrings(src string) (string, int) {
 	return b.String(), unterminated
 }
 
+// StringLiteralFragments returns the literal runs of every string literal in
+// rendered Dart source (comments skipped), split at interpolations and kept in
+// source spelling (escapes as written). Empty runs are dropped.
+func StringLiteralFragments(src string) []string {
+	var out []string
+	stripDartCommentsAndStrings(src, func(s string) {
+		if s != "" {
+			out = append(out, s)
+		}
+	})
+	return out
+}
+
+// PoolStringLiteralText returns how the emitter spells an object-pool string
+// inside a Dart literal (dartPoolDisplay: the Go-quoted pool display with bare
+// `$` escaped), and false when display is not a string literal.
+func PoolStringLiteralText(display string) (string, bool) {
+	if len(display) < 2 || (display[0] != '"' && display[0] != '\'') || display[len(display)-1] != display[0] {
+		return "", false
+	}
+	d := dartPoolDisplay(display)
+	return d[1 : len(d)-1], true
+}
+
 var (
 	leadingLabelRe = regexp.MustCompile(`^block_\d+:;`)
 	// orphanMarkerRe matches the comment emit_walk.go writes above an orphan
@@ -222,6 +275,10 @@ func deadStatementFollows(code string, start, end int) bool {
 	return true
 }
 
+func isDartIdentStart(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 func isASTSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\r' || b == '\n' }
 
 func isASTIdentByte(b byte) bool {
@@ -238,7 +295,7 @@ func VerifySourceAST(src string) ASTVerification {
 		return out
 	}
 
-	stripped, unterminatedLexemes := stripDartCommentsAndStrings(src)
+	stripped, unterminatedLexemes := stripDartCommentsAndStrings(src, nil)
 
 	// Per-character running brace balance catches both unterminated `{` AND
 	// intra-line brace underflow such as `} {` at depth 0.

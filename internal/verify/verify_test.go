@@ -1,13 +1,19 @@
 package verify
 
 import (
+	"encoding/binary"
+	"runtime"
 	"strings"
 	"testing"
 
 	"aotopsy/internal/analysis"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
+	"aotopsy/internal/disasm"
 	"aotopsy/internal/samplecorpus"
+	"aotopsy/internal/sdk"
+	"aotopsy/internal/snapshot"
 )
 
 func findGate(t *testing.T, rep *Report, id string) GateResult {
@@ -197,7 +203,7 @@ func TestVerifyGrammarPerturbations(t *testing.T) {
 		VA:   0x1000,
 		Art:  decompiler.Artifact{FunctionName: "broken", Source: "void broken() { if (a) { return; }"},
 	}}
-	if g16 := VerifyArtifactsG16(badBrace, nil, nil); g16.Status != StatusFail {
+	if g16, _ := verifyArtifacts(badBrace, newPoolStrings(nil), nil, nil); g16.Status != StatusFail {
 		t.Errorf("G16 failed to detect unbalanced braces: %+v", g16)
 	}
 
@@ -212,17 +218,134 @@ func TestVerifyGrammarPerturbations(t *testing.T) {
 		FIR:  zeroCovFIR,
 		Art:  decompiler.Artifact{FunctionName: "empty_emit", Source: "void empty_emit() {}"},
 	}}
-	if g16 := VerifyArtifactsG16(zeroCov, nil, nil); g16.Status != StatusFail {
+	if g16, _ := verifyArtifacts(zeroCov, newPoolStrings(nil), nil, nil); g16.Status != StatusFail {
 		t.Errorf("G16 failed to detect 0%% block coverage on single-block function: %+v", g16)
 	}
 
+	// G17 now checks string literal provenance (D-D-01); a literal the object
+	// pool does not hold is the fabrication it must catch.
 	badFab := []sampledArtifact{{
 		Name: "fab",
 		VA:   0x2000,
-		Art:  decompiler.Artifact{FunctionName: "fab", Source: "void fab() { list.map((item) => item); }"},
+		Art:  decompiler.Artifact{FunctionName: "fab", Source: `String fab() { return "invented"; }`},
 	}}
-	if g17 := VerifyArtifactsG17(badFab); g17.Status != StatusFail {
-		t.Errorf("G17 failed to detect fabrication marker: %+v", g17)
+	if _, g17 := verifyArtifacts(badFab, newPoolStrings(map[int]string{0: `"real"`}), nil, nil); g17.Status != StatusFail {
+		t.Errorf("G17 failed to detect a string literal absent from the object pool: %+v", g17)
+	}
+}
+
+// syntheticCtx is the smallest context every gate accepts without a binary:
+// most gates fail or skip on it, which is what the strict-mode tests need.
+func syntheticCtx() *analysis.AnalysisContext {
+	return &analysis.AnalysisContext{
+		Arch:    binfmt.ArchARM64,
+		IsARM64: true,
+		Result:  &cluster.Result{},
+		Info:    &snapshot.Info{Version: &snapshot.VersionProfile{DartVersion: "3.12.2"}},
+	}
+}
+
+// TestStrictFailsDataSkipsButNotUserSkips pins the --strict contract: a gate
+// that skipped because the input lacked the data to check fails, a gate the
+// user switched off (negative MaxDecompile) stays a skip.
+func TestStrictFailsDataSkipsButNotUserSkips(t *testing.T) {
+	lax := VerifyContext(syntheticCtx(), Options{})
+	strict := VerifyContext(syntheticCtx(), Options{Strict: true})
+	for _, id := range []string{"G11", "G14", "G15", "G16", "G17"} {
+		if g := findGate(t, lax, id); g.Status != StatusSkip {
+			t.Fatalf("non-strict %s = %+v, want skip (precondition)", id, g)
+		}
+		if g := findGate(t, strict, id); g.Status != StatusFail || g.Failed == 0 {
+			t.Errorf("strict %s = %+v, want fail", id, g)
+		}
+	}
+	if strict.SkipCount != 0 {
+		t.Errorf("strict report still counts %d skips", strict.SkipCount)
+	}
+
+	chosen := VerifyContext(syntheticCtx(), Options{Strict: true, MaxDecompile: -1})
+	for _, id := range []string{"G16", "G17"} {
+		if g := findGate(t, chosen, id); g.Status != StatusSkip {
+			t.Errorf("strict with MaxDecompile<0: %s = %+v, want skip (user's choice)", id, g)
+		}
+	}
+}
+
+// TestMaxDecompileIsNotAnAllocationHint: G16 used MaxDecompile as a map size
+// hint, so a huge value allocated before a single function was decompiled
+// (fatal OOM under the repo's ulimit). With no code ranges nothing may be
+// allocated in proportion to it.
+func TestMaxDecompileIsNotAnAllocationHint(t *testing.T) {
+	ctx := syntheticCtx()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	VerifyContext(ctx, Options{MaxDecompile: 1 << 22})
+	runtime.ReadMemStats(&after)
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 1<<20 {
+		t.Fatalf("VerifyContext allocated %d bytes for MaxDecompile=1<<22 on an empty context", grew)
+	}
+}
+
+// emitARM64 lifts real ARM64 machine code and emits it the way G16 does.
+func emitARM64(t *testing.T, words []uint32, pool decompiler.PoolLookup) sampledArtifact {
+	t.Helper()
+	code := make([]byte, 4*len(words))
+	for i, w := range words {
+		binary.LittleEndian.PutUint32(code[4*i:], w)
+	}
+	cc, _ := sdk.DartRegisterCallingConvention("3.12.2", true)
+	fir := decompiler.BuildARM64IR("lit", "3.12.2", true, disasm.Disassemble(code, disasm.Options{BaseAddr: 0x1000}), cc)
+	art := decompiler.EmitPseudocode(fir, nil, pool)
+	return sampledArtifact{Name: "lit", VA: 0x1000, FIR: fir, Art: art}
+}
+
+// ldrPP encodes `ldr x0, [x27, #off]` (PP is untagged on ARM64) for pool slot idx.
+func ldrPP(idx int) uint32 {
+	off := uint32(sdk.PoolElementsStartOffset + idx*sdk.PoolElementSize)
+	return 0xF9400000 | (off/8)<<10 | 27<<5
+}
+
+// TestG17StringLiteralsMustComeFromTheObjectPool: the emitter takes every
+// string literal from the object pool (dartPoolDisplay; interpolation joins
+// pool strings), so G17 checks each rendered literal run against the binary's
+// pool strings. It must pass on real emitter output and fail once the pool
+// it is checked against no longer holds the rendered text.
+func TestG17StringLiteralsMustComeFromTheObjectPool(t *testing.T) {
+	const ret = 0xD65F03C0
+	display := map[int]string{5: `"my_secret_token"`, 6: `"cost: $5"`}
+	pool := func(i int) (string, bool) { s, ok := display[i]; return s, ok }
+
+	for _, idx := range []int{5, 6} {
+		s := emitARM64(t, []uint32{ldrPP(idx), ret}, pool)
+		if !strings.Contains(s.Art.Source, display[idx][:4]) {
+			t.Fatalf("emitter did not render pool slot %d as a literal:\n%s", idx, s.Art.Source)
+		}
+		_, g17 := verifyArtifacts([]sampledArtifact{s}, newPoolStrings(display), nil, pool)
+		if g17.Status != StatusPass || g17.Checked == 0 {
+			t.Errorf("slot %d: G17 = %+v, want pass with literals checked\n%s", idx, g17, s.Art.Source)
+		}
+
+		// Perturb the binary side: the pool no longer holds what was rendered.
+		perturbed := map[int]string{idx: `"my_secret_tokeN"`}
+		if _, g17 := verifyArtifacts([]sampledArtifact{s}, newPoolStrings(perturbed), nil, pool); g17.Status != StatusFail || g17.Failed == 0 {
+			t.Errorf("slot %d: G17 against a pool without the literal = %+v, want fail", idx, g17)
+		}
+	}
+
+	// Interpolation joins adjacent pool strings into one literal run.
+	joined := sampledArtifact{Name: "j", VA: 0x2000, Art: decompiler.Artifact{Source: "String j(dynamic x) {\n  return \"ab${x}c\";\n}"}}
+	if _, g17 := verifyArtifacts([]sampledArtifact{joined}, newPoolStrings(map[int]string{1: `"a"`, 2: `"b"`, 3: `"c"`}), nil, nil); g17.Status != StatusPass || g17.Checked != 2 {
+		t.Errorf("joined pool strings: G17 = %+v, want pass with 2 runs checked", g17)
+	}
+	if _, g17 := verifyArtifacts([]sampledArtifact{joined}, newPoolStrings(map[int]string{1: `"a"`, 3: `"c"`}), nil, nil); g17.Status != StatusFail {
+		t.Errorf("run \"ab\" without pool string \"b\": G17 = %+v, want fail", g17)
+	}
+
+	// Functions with no string literal give G17 nothing to check.
+	none := sampledArtifact{Name: "n", VA: 0x3000, Art: decompiler.Artifact{Source: "int n() {\n  return 1; // \"not a literal\"\n}"}}
+	if _, g17 := verifyArtifacts([]sampledArtifact{none}, newPoolStrings(nil), nil, nil); g17.Status != StatusSkip {
+		t.Errorf("no literals: G17 = %+v, want skip", g17)
 	}
 }
 
@@ -256,12 +379,12 @@ func TestG16FailsOnUnreferencedLabelAndDeadReturn(t *testing.T) {
 		"dead_after_return":  "void g() {\n  return;\n  return;\n}",
 	} {
 		s := sampledArtifact{Name: "g", VA: 0x1000, Art: decompiler.Artifact{FunctionName: "g", Source: src}}
-		if g := VerifyArtifactsG16([]sampledArtifact{s}, nil, nil); g.Status != StatusFail {
+		if g, _ := verifyArtifacts([]sampledArtifact{s}, newPoolStrings(nil), nil, nil); g.Status != StatusFail {
 			t.Errorf("%s: G16 = %+v, want fail", name, g)
 		}
 	}
 	clean := sampledArtifact{Name: "g", VA: 0x1000, Art: decompiler.Artifact{FunctionName: "g", Source: "void g() {\n  return;\n}"}}
-	if g := VerifyArtifactsG16([]sampledArtifact{clean}, nil, nil); g.Status != StatusPass {
+	if g, _ := verifyArtifacts([]sampledArtifact{clean}, newPoolStrings(nil), nil, nil); g.Status != StatusPass {
 		t.Errorf("clean artifact: G16 = %+v, want pass", g)
 	}
 }
