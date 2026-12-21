@@ -84,6 +84,56 @@ func TestDisassembleARM32AndScanFunction(t *testing.T) {
 	}
 }
 
+// D-C-03: Assembler::LoadWordFromPoolIndex (assembler_arm.cc:1603-1628
+// @3.14.0, same shapes back to LoadWordFromPoolOffset @2.10.0) falls back to
+// `LoadImmediate(rd, offset_hi); add rd, pp, rd; ldr rd, [rd, #offset_lo]`
+// once offset_hi is not an ARM modified immediate, and LoadImmediate is then
+// `movw rd, #lo16; movt rd, #hi16` (LoadDecodableImmediate).
+func TestScanARM32PoolLoadsLoadImmediateShape(t *testing.T) {
+	// index 300000: element_offset(i) - kHeapObjectTag = 8 + 4*300000 - 1 =
+	// 0x124f87, so offset_hi = 0x124000 (not a modified immediate), offset_lo = 0xf87.
+	code := encodeARM32Words(
+		0xe3040000, // movw r0, #0x4000
+		0xe3400012, // movt r0, #0x12
+		0xe0850000, // add r0, r5, r0
+		0xe5900f87, // ldr r0, [r0, #0xf87]
+		0xe12fff1e, // bx lr
+	)
+	res := ScanARM32Function(code, 0x1000, "A.f", nil, map[int]string{300000: `"secret-endpoint"`})
+	if len(res.StringRefs) != 1 || res.StringRefs[0].PoolIdx != 300000 || res.StringRefs[0].PC != "0x100c" {
+		t.Fatalf("StringRefs = %+v, want PP[300000] at 0x100c", res.StringRefs)
+	}
+}
+
+// D-C-03: a tracked pool base must die when any instruction overwrites its
+// register, whatever encoding class writes it.
+func TestScanARM32PoolLoadsBaseClobbered(t *testing.T) {
+	const (
+		addR6Base = 0xe2856a01 // add r6, r5, #0x1000
+		ldrViaR6  = 0xe5961007 // ldr r1, [r6, #7] -> PP[1024] if r6 were still the base
+	)
+	for _, tc := range []struct {
+		name    string
+		clobber uint32
+	}{
+		{"ldrh r6, [r0]", 0xe1d060b0},
+		{"ldrsh r6, [r0]", 0xe1d060f0},
+		{"ldrd r6, r7, [r0]", 0xe1c060d0},
+		{"umull r6, r7, r0, r1 (RdLo)", 0xe0876190},
+		{"ldr r2, [r6], #4 (post-index writeback)", 0xe4962004},
+		{"ldr r2, [r6, #4]! (pre-index writeback)", 0xe5b62004},
+		{"ldm r0, {r6}", 0xe8900040},
+		{"vmov r6, s0", 0xee106a10},
+		{"udiv r6, r0, r1", 0xe736f110},
+	} {
+		code := encodeARM32Words(addR6Base, tc.clobber, ldrViaR6, 0xe12fff1e)
+		res := ScanARM32Function(code, 0x1000, "A.f", nil, map[int]string{1024: `"bogus"`})
+		if len(res.StringRefs) != 0 {
+			t.Errorf("%s: StringRefs = %+v, want none (base register overwritten)", tc.name, res.StringRefs)
+		}
+	}
+}
+
 func TestDisassembleARM32TruncatedTailAndMOVW(t *testing.T) {
 	// movw r0, #0x1234 -> cond=e, 0011 0000 0001 0000 0010 0011 0100 = 0xe3010234
 	// bx lr            -> 0xe12fff1e

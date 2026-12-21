@@ -82,10 +82,13 @@ func DisassembleARM32(data []byte, opts Options) []Inst {
 type ARM32PoolLoadCallback func(pc uint64, poolIdx int) bool
 
 // ScanARM32PoolLoads walks an ARM32 A32 instruction slice and invokes cb for
-// every statically-resolved ObjectPool access:
-//   - direct pre-indexed non-writeback `ldr rt, [r5, #imm12]`
-//   - split high-index load `add rd, r5, #imm_hi` followed by `ldr rt, [rd, #imm_lo]`
-//     (SDK runtime/vm/compiler/assembler/assembler_arm.cc:1575-1587 for indices >= 1023)
+// every statically-resolved ObjectPool access. It covers the three shapes of
+// Assembler::LoadWordFromPoolIndex (assembler_arm.cc:1603-1628 @3.14.0; the
+// same code is LoadWordFromPoolOffset @2.10.0):
+//   - `ldr rt, [r5, #imm12]` (pre-indexed, no writeback)
+//   - `add rd, r5, #imm_hi` then `ldr rt, [rd, #imm_lo]`
+//   - `movw rd, #lo16; movt rd, #hi16; add rd, r5, rd` then `ldr rt, [rd, #imm_lo]`
+//     when imm_hi is not an ARM modified immediate (pool index above ~263k)
 func ScanARM32PoolLoads(data []byte, baseAddr uint64, cb ARM32PoolLoadCallback) {
 	if cb == nil {
 		return
@@ -103,55 +106,59 @@ func ScanARM32PoolLoads(data []byte, baseAddr uint64, cb ARM32PoolLoadCallback) 
 		}
 	}
 
-	var ppBase [16]int32
-	var ppValid [16]bool
-	clearBases := func() {
-		ppValid = [16]bool{}
-	}
+	// ppBase[r] is valid when r holds PP + ppBase[r]; imm[r] is valid when r
+	// holds the constant a movw (and optional movt) loaded into it.
+	var ppBase, imm [16]uint32
+	var ppValid, immValid uint16
+	clearAll := func() { ppValid, immValid = 0, 0 }
 
 	for off := 0; off+4 <= len(data); off += 4 {
 		raw := binary.LittleEndian.Uint32(data[off : off+4])
 		pc := baseAddr + uint64(off)
 		if joinTargets[pc] {
-			clearBases()
+			clearAll()
 		}
 		cond := (raw >> 28) & 0xf
-		if cond == 0xf {
-			if ((raw >> 25) & 0x7) == 0x5 {
-				clearBases() // BLX imm clobbers caller-saved temps
-			}
+		// Calls and branches (B/BL/BLX imm/BX/BLX reg) reset local tracking.
+		if ((raw>>25)&0x7) == 0x5 || (cond != 0xf && ((raw&0x0ffffff0) == 0x012fff10 || (raw&0x0ffffff0) == 0x012fff30)) {
+			clearAll()
 			continue
 		}
-		// Calls and branches reset local base tracking.
-		if ((raw >> 25) & 0x7) == 0x5 {
-			clearBases()
-			continue
-		}
-		if (raw&0x0ffffff0) == 0x012fff10 || (raw&0x0ffffff0) == 0x012fff30 {
-			clearBases()
-			continue
-		}
+		rd := (raw >> 12) & 0xf
+		rdBit := uint16(1) << rd
 
-		// Split pool base: `add rd, r5, #imm` (unconditional DP imm, opcode=4 ADD, Rn=R5).
-		if cond == 0xe && ((raw>>26)&0x3) == 0x0 && ((raw>>25)&1) == 1 && ((raw>>21)&0xf) == 4 {
-			rn := int((raw >> 16) & 0xf)
-			rd := int((raw >> 12) & 0xf)
-			rot := int((raw>>8)&0xf) * 2
-			imm := int32(bits.RotateLeft32(raw&0xff, -rot))
-			if rn == sdk.ARM32PoolReg && rd != sdk.ARM32PoolReg && rd != sdk.ARM32PCReg {
-				ppBase[rd] = imm
-				ppValid[rd] = true
+		// The tracked forms are only followed unconditionally: a conditional
+		// write leaves the register's value path-dependent, and falls through
+		// to the generic invalidation below.
+		if cond == 0xe {
+			switch {
+			case (raw & 0x0ff00000) == 0x03000000: // movw rd, #imm16
+				imm[rd] = ((raw >> 4) & 0xf000) | (raw & 0xfff)
+				immValid |= rdBit
+				ppValid &^= rdBit
+				continue
+			case (raw&0x0ff00000) == 0x03400000 && immValid&rdBit != 0: // movt rd, #imm16
+				imm[rd] = imm[rd]&0xffff | (((raw>>4)&0xf000)|(raw&0xfff))<<16
+				ppValid &^= rdBit
+				continue
+			case (raw&0x0ff00000) == 0x02800000 && (raw>>16)&0xf == sdk.ARM32PoolReg &&
+				rd != sdk.ARM32PoolReg && rd != sdk.ARM32PCReg: // add rd, r5, #imm
+				ppBase[rd] = bits.RotateLeft32(raw&0xff, -int((raw>>8)&0xf)*2)
+				ppValid |= rdBit
+				immValid &^= rdBit
+				continue
+			case (raw&0x0ff00ff0) == 0x00800000 && (raw>>16)&0xf == sdk.ARM32PoolReg &&
+				rd != sdk.ARM32PoolReg && rd != sdk.ARM32PCReg && immValid&(1<<(raw&0xf)) != 0: // add rd, r5, rm
+				ppBase[rd] = imm[raw&0xf]
+				ppValid |= rdBit
+				immValid &^= rdBit
 				continue
 			}
-			ppValid[rd] = false
-			continue
 		}
 
 		// Pre-indexed non-writeback LDR word: bits[27:26]=01, I=0, P=1, B=0, W=0, L=1.
-		if ((raw>>26)&0x3) == 0x1 && ((raw>>25)&1) == 0 && ((raw>>24)&1) == 1 &&
-			((raw>>22)&1) == 0 && ((raw>>21)&1) == 0 && ((raw>>20)&1) == 1 {
-			rn := int((raw >> 16) & 0xf)
-			rt := int((raw >> 12) & 0xf)
+		if cond != 0xf && (raw&0x0f700000) == 0x05100000 {
+			rn := (raw >> 16) & 0xf
 			imm12 := int32(raw & 0xfff)
 			if ((raw >> 23) & 1) == 0 {
 				imm12 = -imm12
@@ -161,12 +168,10 @@ func ScanARM32PoolLoads(data []byte, baseAddr uint64, cb ARM32PoolLoadCallback) 
 			if rn == sdk.ARM32PoolReg {
 				totalOff = imm12
 				matched = true
-			} else if ppValid[rn] {
-				totalOff = ppBase[rn] + imm12
+			} else if ppValid&(1<<rn) != 0 {
+				totalOff = int32(ppBase[rn]) + imm12
 				matched = true
 			}
-			// Loading into rt overwrites any base held in rt.
-			ppValid[rt] = false
 			if matched {
 				if poolIdx, ok := sdk.ARM32PoolIndexFromOffset(totalOff); ok {
 					if !cb(pc, poolIdx) {
@@ -174,41 +179,97 @@ func ScanARM32PoolLoads(data []byte, baseAddr uint64, cb ARM32PoolLoadCallback) 
 					}
 				}
 			}
-			continue
 		}
 
-		// Any other instruction that writes a GPR invalidates its tracked base.
-		if dst := arm32WrittenReg(raw); dst >= 0 && dst < 16 {
-			ppValid[dst] = false
-		}
+		written := arm32WrittenRegs(raw)
+		ppValid &^= written
+		immValid &^= written
 	}
 }
 
-func arm32WrittenReg(raw uint32) int {
+// arm32WrittenRegs returns the set of core registers an A32 instruction may
+// write (branches excluded; the pool scanner resets on them). It errs towards
+// too many: a spurious bit only drops a pool annotation, a missing one lets a
+// clobbered base register be read as a pool pointer.
+func arm32WrittenRegs(raw uint32) uint16 {
+	const all = 0xffff
 	cond := (raw >> 28) & 0xf
+	rd := uint16(1) << ((raw >> 12) & 0xf)
+	rn := uint16(1) << ((raw >> 16) & 0xf)
+	pre := (raw>>24)&1 != 0
+	wb := (raw>>21)&1 != 0
+	load := (raw>>20)&1 != 0
 	if cond == 0xf {
-		return -1
-	}
-	// MOVW / MOVT
-	if (raw & 0x0fb00000) == 0x03000000 {
-		return int((raw >> 12) & 0xf)
-	}
-	// Data processing (non-test)
-	if ((raw >> 26) & 0x3) == 0x0 {
-		isImm := ((raw >> 25) & 1) != 0
-		if !isImm && (raw&0x90) == 0x90 {
-			return int((raw >> 16) & 0xf)
+		switch {
+		case raw&0xfffffff0 == 0xf57ff040, raw&0xfffffff0 == 0xf57ff050, raw&0xfffffff0 == 0xf57ff060:
+			return 0 // DSB / DMB / ISB
+		case (raw>>25)&0x7 == 0x1:
+			return 0 // Advanced SIMD data processing
+		case (raw>>24)&0xf == 0x4 || (raw>>24)&0xf == 0x5:
+			return 0 // Advanced SIMD element load/store, PLD/PLI (no core writeback in Dart code)
 		}
-		op := (raw >> 21) & 0xf
-		if op < 8 || op > 11 {
-			return int((raw >> 12) & 0xf)
+		return all
+	}
+	switch {
+	case (raw & 0x0fffffff) == 0x0320f000:
+		return 0 // NOP
+	case (raw & 0x0fb00000) == 0x03000000:
+		return rd // MOVW / MOVT
+	case (raw>>25)&0x7 == 0 && (raw>>4)&0xf == 0x9:
+		// Multiply (Rd at 19:16), long multiply (RdHi 19:16, RdLo 15:12),
+		// LDREX[D] (Rt, Rt+1), STREX status (15:12), SWP.
+		return rd | rn | rd<<1
+	case (raw>>25)&0x7 == 0 && raw&0x90 == 0x90:
+		// Extra load/store: LDRH/LDRSB/LDRSH write Rt, LDRD (L=0, S=1, H=0) Rt and Rt+1.
+		var w uint16
+		s, h := (raw>>6)&1 != 0, (raw>>5)&1 != 0
+		switch {
+		case load:
+			w = rd
+		case s && !h:
+			w = rd | rd<<1
 		}
+		if !pre || wb {
+			w |= rn
+		}
+		return w
+	case (raw>>26)&0x3 == 0:
+		// Data processing; S=0 forms of the test opcodes are the misc space
+		// (MRS, CLZ, ...), which writes Rd as well.
+		if op := (raw >> 21) & 0xf; op >= 8 && op <= 11 && (raw>>20)&1 != 0 {
+			return 0
+		}
+		return rd
+	case (raw>>26)&0x3 == 1:
+		if (raw>>25)&1 != 0 && (raw>>4)&1 != 0 {
+			return rd | rn // media: UBFX writes 15:12, SDIV/UDIV/SMMUL write 19:16
+		}
+		var w uint16
+		if load {
+			w = rd
+		}
+		if !pre || wb {
+			w |= rn
+		}
+		return w
+	case (raw>>25)&0x7 == 0x4: // LDM / STM
+		var w uint16
+		if load {
+			w = uint16(raw & 0xffff)
+		}
+		if wb {
+			w |= rn
+		}
+		return w
+	case (raw>>25)&0x7 == 0x6:
+		return rd | rn // LDC/STC, VLDR/VSTR/VLDM/VSTM (base writeback), VMOV two core regs
+	case (raw>>24)&0xf == 0xe:
+		if (raw>>4)&1 != 0 && load {
+			return rd // MRC / VMOV core <- single / VMRS
+		}
+		return 0
 	}
-	// Load
-	if ((raw>>26)&0x3) == 0x1 && ((raw>>20)&1) == 1 {
-		return int((raw >> 12) & 0xf)
-	}
-	return -1
+	return all
 }
 
 // ScanARM32Function decodes one ARM32 A32 function and extracts direct/indirect
