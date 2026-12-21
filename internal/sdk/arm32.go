@@ -39,6 +39,27 @@ const (
 	ARM32ObjectPoolElementSize    = 4
 )
 
+// 32-bit object layout read by the cluster package, from the PRODUCT
+// TARGET_ARCH_ARM AOT block of runtime_offsets_extracted.h (2.10.0..3.14.0;
+// drift gate TestARM32LayoutConstantsMatchSDK).
+const (
+	// AOT_OneByteString_data_offset = AOT_TwoByteString_data_offset.
+	ARM32StringDataOffset = 0xc
+	// AOT_String_length_offset: 4 up to 2.18 (hash at +8), 8 from 2.19.0
+	// (hash at +4).
+	ARM32StringLengthOffsetPre219 = 4
+	ARM32StringLengthOffset       = 8
+	// AOT_PcDescriptors_HeaderSize = AOT_CodeSourceMap_HeaderSize (named
+	// *_InstanceSize at 2.10.0): tags + length.
+	ARM32PcDescriptorsHeaderSize = 8
+	// AOT_CompressedStackMaps_HeaderSize (2.10..2.15), split into
+	// ObjectHeaderSize 4 + PayloadHeaderSize 4 from 2.16.0: tags +
+	// flags_and_size.
+	ARM32CompressedStackMapsHeaderSize = 8
+	// AOT_Instance_InstanceSize: the one-word object header.
+	ARM32InstanceSize = 4
+)
+
 // ARM32PoolIndexFromOffset converts a byte offset from the tagged ARM32 PP
 // register (R5 = ObjectPoolPtr | kHeapObjectTag) into a zero-based ObjectPool
 // entry index.
