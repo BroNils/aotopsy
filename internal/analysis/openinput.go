@@ -329,7 +329,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		keep := false
 		defer func() {
 			if !keep {
-				_ = removeTempFile(tmpPath)
+				_ = RemoveTempFile(tmpPath)
 			}
 		}()
 		bin, err := OpenBinaryPreferring(tmpPath, PreferredArch(opts.PreferABI))
@@ -357,7 +357,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 			_ = cleanup()
 		}
 		selectedPath = tmpPath
-		cleanup = func() error { return removeTempFile(tmpPath) }
+		cleanup = func() error { return RemoveTempFile(tmpPath) }
 		meta.Kind = kind
 		meta.InnerPath = innerPath
 		meta.ABI = abi
@@ -392,7 +392,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 			if err != nil {
 				return fmt.Errorf("extract nested APK %q: %w", apkEntry.Name, err)
 			}
-			defer func() { _ = removeTempFile(nestedTmp) }()
+			defer func() { _ = RemoveTempFile(nestedTmp) }()
 			innerZR, err := zip.OpenReader(nestedTmp)
 			if err != nil {
 				return fmt.Errorf("open nested APK %q: %w", apkEntry.Name, err)
@@ -570,6 +570,18 @@ func openInputDir(dirPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		BinaryPath: chosen.absPath,
 		Meta:       meta,
 	}, nil
+}
+
+// ContainerArchiveBase returns name without its extension when OpenInput
+// treats that extension as a zip container, so batch commands select the same
+// files OpenInput can open.
+func ContainerArchiveBase(name string) (string, bool) {
+	ext := filepath.Ext(name)
+	switch strings.ToLower(ext) {
+	case ".apk", ".aab", ".ipa", ".xapk", ".apks", ".apkm", ".zip":
+		return strings.TrimSuffix(name, ext), true
+	}
+	return "", false
 }
 
 func inferZipContainerKind(path string) string {

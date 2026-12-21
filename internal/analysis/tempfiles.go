@@ -15,15 +15,15 @@ var liveTempFiles = struct {
 }{paths: map[string]struct{}{}}
 
 // TrackTempFile records path as a temporary file that must not outlive the
-// process. Remove it with removeTempFile once it is no longer needed.
+// process. Remove it with RemoveTempFile once it is no longer needed.
 func TrackTempFile(path string) {
 	liveTempFiles.mu.Lock()
 	liveTempFiles.paths[path] = struct{}{}
 	liveTempFiles.mu.Unlock()
 }
 
-// removeTempFile deletes a tracked temporary file and forgets it.
-func removeTempFile(path string) error {
+// RemoveTempFile deletes a tracked temporary file and forgets it.
+func RemoveTempFile(path string) error {
 	liveTempFiles.mu.Lock()
 	delete(liveTempFiles.paths, path)
 	liveTempFiles.mu.Unlock()

@@ -24,7 +24,7 @@ func TestRemoveLiveTempFilesDeletesLeakedExtractions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := removeTempFile(released); err != nil {
+	if err := RemoveTempFile(released); err != nil {
 		t.Fatal(err)
 	}
 

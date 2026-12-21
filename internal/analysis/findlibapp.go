@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 
-	"aotopsy/internal/binfmt"
 	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/snapshot"
 )
@@ -29,6 +28,10 @@ type FindCandidate struct {
 	Size        int64  `json:"size"`
 	SnapHash    string `json:"snapshot_hash,omitempty"`
 	DartVersion string `json:"dart_version,omitempty"`
+	// Error is why this library could not be inspected (a malformed or
+	// deliberately corrupted third-party .so). It does not stop the search.
+	Error    string `json:"error,omitempty"`
+	probeErr error
 }
 
 // FindLibappInZip probes a zip/APK/AAB/IPA/XAPK for Dart AOT binaries
@@ -75,8 +78,11 @@ func FindLibappInZip(zipPath string) (*FindResult, error) {
 	var soExpanded uint64
 	for _, f := range soFiles {
 		c, err := probeSOFile(f, f.Name, work)
-		if err != nil {
+		if c == nil {
 			return nil, fmt.Errorf("probe %q: %w", f.Name, err)
+		}
+		if err != nil {
+			c.Error, c.probeErr = err.Error(), err
 		}
 		if err := checkedExpandedBudget(&soExpanded, c.Size, maxArchiveProbeBytes); err != nil {
 			return nil, fmt.Errorf("probe %q: %w", f.Name, err)
@@ -100,6 +106,19 @@ func FindLibappInZip(zipPath string) (*FindResult, error) {
 
 	// Classify.
 	classifyFindResult(result)
+	if !result.Found {
+		// A library that could not be inspected may have been the real one, so
+		// "nothing found" is only a clean answer when every candidate was readable.
+		var failures []error
+		for _, c := range result.Candidates {
+			if c.probeErr != nil {
+				failures = append(failures, fmt.Errorf("probe %q: %w", c.PathInAPK, c.probeErr))
+			}
+		}
+		if len(failures) > 0 {
+			return nil, errors.Join(failures...)
+		}
+	}
 	return result, nil
 }
 
@@ -108,7 +127,7 @@ func probeSOFile(f *zip.File, pathLabel string, work *archiveWorkBudget) (*FindC
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = removeTempFile(tmpPath) }()
+	defer func() { _ = RemoveTempFile(tmpPath) }()
 
 	c := &FindCandidate{
 		PathInAPK: pathLabel,
@@ -120,8 +139,7 @@ func probeSOFile(f *zip.File, pathLabel string, work *archiveWorkBudget) (*FindC
 	// Try ELF or Mach-O + snapshot extract (symbol-based detection).
 	bin, err := OpenBinary(tmpPath)
 	if err != nil {
-		if errors.Is(err, binfmt.ErrMalformed) || errors.Is(err, binfmt.ErrChanged) ||
-			errors.Is(err, binfmt.ErrFatMachO) || errors.Is(err, binfmt.ErrARM64E) {
+		if isFatalBinaryError(err) {
 			return c, fmt.Errorf("inspect binary: %w", err)
 		}
 		// A real supported AOT binary is a valid 64-bit ELF or Mach-O.
@@ -161,7 +179,7 @@ func probeNestedAPK(f *zip.File, work *archiveWorkBudget) ([]FindCandidate, erro
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = removeTempFile(tmpPath) }()
+	defer func() { _ = RemoveTempFile(tmpPath) }()
 
 	inner, err := zip.OpenReader(tmpPath)
 	if err != nil {
@@ -187,8 +205,11 @@ func probeNestedAPK(f *zip.File, work *archiveWorkBudget) ([]FindCandidate, erro
 			}
 			label := f.Name + "!" + inf.Name
 			c, err := probeSOFile(inf, label, work)
-			if err != nil {
+			if c == nil {
 				return nil, fmt.Errorf("nested APK %q probe %q: %w", f.Name, inf.Name, err)
+			}
+			if err != nil {
+				c.Error, c.probeErr = err.Error(), err
 			}
 			if err := checkedExpandedBudget(&expanded, c.Size, maxArchiveProbeBytes); err != nil {
 				return nil, fmt.Errorf("nested APK %q probe %q: %w", f.Name, inf.Name, err)
@@ -299,6 +320,9 @@ func IsStandardLibappPath(name string) bool {
 	}
 	if !isSafeArchiveEntryName(name) || strings.ContainsRune(name, '!') {
 		return false
+	}
+	if isIPAMachOAppPath(name) {
+		return true
 	}
 	name = strings.TrimPrefix(name, "base/")
 	return name == "lib/arm64-v8a/libapp.so" || name == "lib/armeabi-v7a/libapp.so" || name == "lib/x86_64/libapp.so"
