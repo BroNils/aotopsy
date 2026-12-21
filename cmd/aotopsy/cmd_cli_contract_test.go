@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -40,7 +41,8 @@ func aotopsyBinary(t *testing.T) string {
 		if cliBin.err != nil {
 			return
 		}
-		cliBin.path = filepath.Join(cliBin.dir, "aotopsy")
+		// exec.Command finds a Windows binary only by its .exe name.
+		cliBin.path = filepath.Join(cliBin.dir, "aotopsy"+exeSuffix())
 		if out, err := exec.Command("go", "build", "-o", cliBin.path, ".").CombinedOutput(); err != nil {
 			cliBin.err = errors.New(err.Error() + "\n" + string(out))
 		}
@@ -49,6 +51,13 @@ func aotopsyBinary(t *testing.T) string {
 		t.Fatalf("build aotopsy: %v", cliBin.err)
 	}
 	return cliBin.path
+}
+
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
 }
 
 // runCLI returns the exit code, stdout and stderr of one invocation.

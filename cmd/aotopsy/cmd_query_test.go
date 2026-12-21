@@ -35,7 +35,7 @@ func TestCommandErrorExitCodes(t *testing.T) {
 func TestQueryCommandsCLIContract(t *testing.T) {
 	samplePath := samplecorpus.RequireSampleForTest(t, "dart-3.12.2-arm64.so")
 
-	binPath := filepath.Join(t.TempDir(), "aotopsy")
+	binPath := filepath.Join(t.TempDir(), "aotopsy"+exeSuffix())
 	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build aotopsy binary: %v\n%s", err, out)
