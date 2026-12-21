@@ -69,6 +69,9 @@ type FuncInfo struct {
 	CodeSize  int64  // instruction bytes, from cluster.CodeRange.Size
 	InstrHash string // SHA-256 of those bytes; "" when the code is unavailable
 	NormHash  string // relocation/pool-index/THR-offset normalized SHA-256; "" if unavailable
+	// va is the payload start of the implementing code (0 when unknown), so
+	// staged diff can attach this descriptor to its code range.
+	va uint64
 }
 
 // FuncSet preserves every Function object. A descriptor can map to multiple
@@ -154,6 +157,7 @@ func buildFuncSet(result *cluster.Result, pl *naming.PoolLookups, profile *snaps
 		size     int64
 		hash     string
 		normHash string
+		va       uint64
 	}
 	classByRef := make(map[int]*cluster.ClassInfo, len(result.Classes))
 	for i := range result.Classes {
@@ -198,6 +202,9 @@ func buildFuncSet(result *cluster.Result, pl *naming.PoolLookups, profile *snaps
 			return codeInfo{}
 		}
 		ci := codeInfo{size: int64(r.Size)}
+		if va, ok := im.FuncVA(r); ok && norm != nil { // CodeVA is known only with a normalizer
+			ci.va = va
+		}
 		if fnCode, va, exact := im.SliceExact(r); exact {
 			sum := sha256.Sum256(fnCode)
 			ci.hash = hex.EncodeToString(sum[:])
@@ -256,6 +263,7 @@ func buildFuncSet(result *cluster.Result, pl *naming.PoolLookups, profile *snaps
 			CodeSize:  ci.size,
 			InstrHash: ci.hash,
 			NormHash:  ci.normHash,
+			va:        ci.va,
 		})
 		stats.ResolvedFunctions++
 		if ci.hash != "" {
