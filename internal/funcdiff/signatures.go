@@ -141,6 +141,10 @@ func portableFuncName(ctx *analysis.AnalysisContext, r cluster.CodeRange, va uin
 // `--obfuscate --split-debug-info` builds) while excluding VM/isolate stubs
 // (`ctx.StubVAs[va]`). When both a `RefID >= 0` and `RefID < 0` range exist at
 // the same VA, the `RefID >= 0` range wins.
+//
+// Slice.Code is nil when the range declares bytes past the end of the image:
+// a fingerprint of the present prefix is not the function's (SliceExact rule,
+// cluster/codeimage.go), so such a range keeps only its name and VA.
 type nonStubRange struct {
 	Range cluster.CodeRange
 	Slice analysis.FuncSlice
@@ -150,14 +154,21 @@ func orderedNonStubRanges(ctx *analysis.AnalysisContext) []nonStubRange {
 	if ctx == nil {
 		return nil
 	}
+	img := ctx.Image()
 	byVA := make(map[uint64]int, len(ctx.Ranges))
 	out := make([]nonStubRange, 0, len(ctx.Ranges))
 	for _, r := range ctx.Ranges {
 		if r.Size == 0 {
 			continue
 		}
-		fs, ok := ctx.Slice(r)
-		if !ok || len(fs.Code) == 0 || ctx.StubVAs[fs.VA] {
+		fs, ok := img.SliceExact(r)
+		if !ok {
+			if fs, ok = img.Slice(r); !ok || len(fs.Code) == 0 {
+				continue
+			}
+			fs.Code = nil
+		}
+		if ctx.StubVAs[fs.VA] {
 			continue
 		}
 		if idx, exists := byVA[fs.VA]; exists {
