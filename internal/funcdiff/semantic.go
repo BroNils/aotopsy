@@ -160,11 +160,9 @@ func (n *SemanticNormalizer) hashARM32(h interface{ Write([]byte) (int, error) }
 		cond := (raw >> 28) & 0xf
 		// Normalize direct B/BL targets to symbol name or intra-function relative
 		// offset; an unnamed external target keeps its raw word.
-		if cond != 0xf && ((raw>>25)&0x7) == 0x5 {
-			imm24 := int32(raw&0x00ffffff) << 8 >> 8
-			target := uint64(uint32(int32(inst.Addr) + 8 + imm24*4))
+		if target, link, ok := disasm.ARM32Branch(raw, inst.Addr); ok && cond != 0xf {
 			op := fmt.Sprintf("B%d", cond)
-			if ((raw >> 24) & 1) != 0 {
+			if link {
 				op = fmt.Sprintf("BL%d", cond)
 			}
 			switch {

@@ -827,6 +827,7 @@ func TestBuildSemanticNormalizerMapsMonomorphicAndUncheckedEntrypoints(t *testin
 	// normalizer the same way: snapshot -> AnalysisContext -> normalizer.
 	sc := &analysis.SnapshotContext{
 		Bin:     unusedBinary{},
+		Arch:    binfmt.ArchARM64,
 		IsARM64: true,
 		CodeVA:  0x1000,
 		CodeOff: 0,

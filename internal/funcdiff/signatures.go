@@ -247,10 +247,8 @@ func ExtractFunctionFeatures(norm *SemanticNormalizer, fnCode []byte, fnVA uint6
 				f.CallCount++
 				continue
 			}
-			if cond != 0xf && ((raw>>25)&0x7) == 0x5 {
-				imm24 := int32(raw&0x00ffffff) << 8 >> 8
-				target := uint64(uint32(int32(pc) + 8 + imm24*4))
-				if ((raw >> 24) & 1) != 0 {
+			if target, link, ok := disasm.ARM32Branch(raw, pc); ok && cond != 0xf {
+				if link {
 					addCallTarget(target)
 				} else if target >= fnVA && target < fnEnd {
 					intraTargets[target] = struct{}{}
