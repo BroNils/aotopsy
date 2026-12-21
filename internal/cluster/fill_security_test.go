@@ -133,6 +133,33 @@ func TestReadFillTypedDataRejectsByteCountOverflowOrTruncation(t *testing.T) {
 	}
 }
 
+// D-F-10: a TypedData over the per-object capture cap is skipped, but it is
+// recorded (CID, length, Omitted) so consumers can say a table exists that
+// was not read, instead of the table vanishing from `constants`.
+func TestReadFillTypedDataRecordsPayloadOverCaptureCap(t *testing.T) {
+	ct := snapshot.ProfileForVersion("3.12.2").CIDs
+	uint8CID := ct.TypedDataInt8ArrayCid + ct.TypedDataCidStride // Uint8List
+	const big = maxTypedDataCaptureBytes + 1
+	data := append(encUnsigned(big), make([]byte, big)...)
+	data = append(data, encUnsigned(2)...)
+	data = append(data, 0xab, 0xcd)
+	cm := &ClusterMeta{CID: uint8CID, Count: 2, StartRef: 7, Lengths: []int64{big, 2}}
+	typed := map[int]TypedDataPayload{}
+	total := 0
+	if err := readFillTypedData(dartfmt.NewStream(data), cm, ct, false, nil, typed, &total); err != nil {
+		t.Fatalf("readFillTypedData: %v", err)
+	}
+	if got := typed[7]; !got.Omitted || got.Data != nil || got.Length != big || got.ElementSize != 1 || got.CID != uint8CID {
+		t.Fatalf("over-cap payload record = %+v, want Omitted with length %d and no data", got, big)
+	}
+	if got := typed[8]; got.Omitted || len(got.Data) != 2 {
+		t.Fatalf("small payload = %+v, want captured", got)
+	}
+	if total != 2 {
+		t.Fatalf("captured bytes = %d, want 2 (the omitted payload does not count)", total)
+	}
+}
+
 func TestInstanceAllocRejectsImpossibleLayout(t *testing.T) {
 	data := encUnsigned(1)
 	data = append(data, encTagged64(5)...)

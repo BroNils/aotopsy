@@ -380,6 +380,7 @@ func (e *emitter) emitTinyTerminatorTail(id, indent, depth int) {
 	st.OutSlots = nil
 	st.Pushed = nil
 	st.ICSite = nil
+	st.FreshAllocs = nil
 	st.AttachSpillSink(e.spillSeq)
 	saved := e.state
 	savedLineStart := e.blockLineStart

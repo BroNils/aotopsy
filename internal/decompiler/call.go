@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/decompiler/ir"
+	"aotopsy/internal/decompiler/stmt"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/strutil"
 )
@@ -110,7 +111,7 @@ func (e *emitter) callRegValues(n int) []string {
 
 // knownCalleeRegArgs returns the full ordered argument list (register + stack)
 // for a known direct callee at calleeVA given observed stack arguments. When
-// the callee declares non-nullable `double` parameters (CalleeInfo.FpuParamCount > 0)
+// the callee is proven to take unboxed `double` parameters (CalleeInfo.FpuParamCount > 0)
 // and the caller has established non-speculative values in the corresponding
 // FpuArgRegs, CPU, FPU, and overflow stack arguments are placed in exact
 // declared parameter order matching ComputeCallingConvention
@@ -217,6 +218,7 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 
 	if entry, argc, ok := runtimeEntryCall(e.fir, e.state, ins); ok {
 		if args, ok := e.takeRuntimeArgs(argc); ok {
+			e.escapeFreshAllocsInArgs(args)
 			e.emitRuntimeCall(tmpName, entry, args, indent)
 			return
 		}
@@ -326,6 +328,7 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 	selectorHint := sniffSelectorHint(args)
 	argsText := strings.Join(args, ", ")
+	e.escapeFreshAllocsInArgs(args)
 
 	// Capture AllocateRecord shape before clobbering state so VMObjRecord keeps it.
 	var allocRecShape int64
@@ -431,6 +434,12 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 	if allocKind := callAllocVMObj(ins, e.symbols); allocKind != ir.VMObjNone && !e.callReturnsPair && !isNamedSTC {
 		e.state.setVMObj(e.fir.ReturnReg, allocKind)
+		if bound {
+			if e.state.FreshAllocs == nil {
+				e.state.FreshAllocs = map[string]bool{}
+			}
+			e.state.FreshAllocs[tmpName] = true
+		}
 	}
 	if hasAllocRecShape && bound && !e.callReturnsPair && !isNamedSTC {
 		e.state.setRecordShape(e.fir.ReturnReg, allocRecShape)
@@ -444,6 +453,20 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 	if knownDartCall(e.fir, ins) && e.fir.SecondReturnReg != "" && !(bound && e.callReturnsPair) {
 		e.state.clobberReg(e.fir.SecondReturnReg)
+	}
+}
+
+// escapeFreshAllocsInArgs drops the fresh allocations passed to a call: the
+// callee may store them anywhere. Arguments are rendered text here, and the
+// allocation temps are plain identifiers, so an identifier match is exact.
+func (e *emitter) escapeFreshAllocsInArgs(args []string) {
+	for name := range e.state.FreshAllocs {
+		for _, a := range args {
+			if stmt.ReferencesIdent(a, name) {
+				delete(e.state.FreshAllocs, name)
+				break
+			}
+		}
 	}
 }
 
@@ -1052,7 +1075,9 @@ func formatDispatchSelectorCall(sel DispatchSelectorInfo, args []string) (string
 		return "", false
 	case "==", "+", "-", "*", "/", "~/", "%", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>", ">>>":
 		if len(args) == 2 {
-			return wRecv + " " + name + " " + strings.TrimSpace(args[1]), true
+			if right := strings.TrimSpace(args[1]); right != "" {
+				return stmt.FormatBinaryText(name, recv, right)
+			}
 		}
 		return "", false
 	}

@@ -121,3 +121,22 @@ func TestFormatTypedDataAndExtractConstants(t *testing.T) {
 		}
 	}
 }
+
+// D-F-10: a table over the capture cap is still a constant: it is listed with
+// its real size and a preview that says its bytes were not read, rather than
+// rendering as an empty list or disappearing.
+func TestExtractConstantsReportsOmittedTypedData(t *testing.T) {
+	ct := snapshot.ProfileForVersion("3.12.2").CIDs
+	uint8CID := ct.TypedDataInt8ArrayCid + ct.TypedDataCidStride
+	omitted := cluster.TypedDataPayload{RefID: 10, CID: uint8CID, ElementSize: 1, Length: 300000, Omitted: true}
+	want := "Uint8List(300000 elements, 300000 bytes; over the capture cap, not decoded)"
+	if got := FormatTypedData(omitted, ct, 8); got != want {
+		t.Fatalf("FormatTypedData(omitted) = %q, want %q", got, want)
+	}
+	res := &cluster.Result{TypedDataByRef: map[int]cluster.TypedDataPayload{10: omitted}}
+	pl := BuildPoolLookups(res, ct, nil, true, -1, "3.12.2")
+	consts := ExtractConstants(res, pl, nil, 8)
+	if len(consts) != 1 || consts[0].ByteLen != 300000 || consts[0].Length != 300000 || consts[0].Preview != want {
+		t.Fatalf("ExtractConstants(omitted) = %+v", consts)
+	}
+}

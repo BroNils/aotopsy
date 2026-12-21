@@ -154,6 +154,10 @@ type TypedDataPayload struct {
 	Length      int
 	External    bool
 	Data        []byte
+	// Omitted marks a payload over the per-object (256 KB) or per-snapshot
+	// (32 MB) capture cap: the object exists, its bytes were not read, and
+	// Data is nil.
+	Omitted bool
 }
 
 // Result holds all parsed cluster data.

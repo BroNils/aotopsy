@@ -192,6 +192,7 @@ func (e *emitter) emitBlockBody(id, indent, depth int) {
 	e.state.OutSlots = nil
 	e.state.Pushed = nil
 	e.state.ICSite = nil
+	e.state.FreshAllocs = nil
 	e.emit(indent, "block_%d:;", id)
 	if e.emittedAnywhere != nil {
 		e.emittedAnywhere[id] = true
