@@ -520,6 +520,34 @@ func TestG13ChecksARM32THRTableAgainstPrologueStackChecks(t *testing.T) {
 	}
 }
 
+// TestStrictKeepsARM32UnsupportedTierSkipsVisibleButNotFailed: ARM32 has no
+// implicit-accessor cross-check and no Tier-3 decompiler. Those skips say the
+// tool cannot check, not that the input gave nothing to check, so --strict
+// must not turn them into failures (it made every ARM32 input fail). A data
+// skip on the same context (G11 here) still fails.
+func TestStrictKeepsARM32UnsupportedTierSkipsVisibleButNotFailed(t *testing.T) {
+	const (
+		cmpSPip = 0xE15D000C
+		bxLR    = 0xE12FFF1E
+	)
+	_, fields := arm32THRCtx(t, nil)
+	ctx, _ := arm32THRCtx(t, armWords(0xE59AC000|uint32(offsetOf(t, fields, "stack_limit")), cmpSPip, bxLR))
+
+	rep := VerifyContext(ctx, Options{Strict: true})
+	if g := findGate(t, rep, "G13"); g.Status != StatusPass {
+		t.Errorf("strict ARM32 G13 = %+v, want pass", g)
+	}
+	for _, id := range []string{"G14", "G15", "G16", "G17"} {
+		g := findGate(t, rep, id)
+		if g.Status != StatusSkip || g.Failed != 0 || strings.Contains(g.Detail, "--strict") {
+			t.Errorf("strict ARM32 %s = %+v, want a plain skip", id, g)
+		}
+	}
+	if g := findGate(t, rep, "G11"); g.Status != StatusFail {
+		t.Errorf("strict ARM32 G11 data skip = %+v, want fail", g)
+	}
+}
+
 // TestG6FailsOnUnreadableRODataStrings: G6 is named for RO-data string
 // bounds, so a string the parser could not read inside the data image must
 // fail it (it passed before: such strings became "" and were counted as

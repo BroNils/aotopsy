@@ -55,7 +55,8 @@ const (
 // Options configures a verification run.
 type Options struct {
 	// Strict fails G5 on any parser diagnostic (Diags) and turns every skipped
-	// gate into a failure, except G16/G17 skipped by a negative MaxDecompile.
+	// gate into a failure, except G16/G17 skipped by a negative MaxDecompile and
+	// the ARM32 gates this tool has no check for (G14-G17).
 	Strict bool
 	// MaxDecompile caps how many functions are sampled by G16/G17 (0 = default
 	// 50; negative skips G16/G17). Functions are checked one at a time, so
@@ -74,10 +75,12 @@ type GateResult struct {
 	Checked  int        `json:"checked"`
 	Failed   int        `json:"failed"`
 	Evidence []string   `json:"evidence,omitempty"`
-	// skipByChoice marks a skip the user asked for (a negative MaxDecompile);
-	// every other skip means the input gave the gate nothing to check, which
-	// Options.Strict turns into a failure.
-	skipByChoice bool
+	// skipExempt marks a skip that says nothing about the input: one the user
+	// asked for (a negative MaxDecompile) or a check this tool does not have
+	// for the target (ARM32 accessors, ARM32 decompilation). Every other skip
+	// means the input gave the gate nothing to check, which Options.Strict
+	// turns into a failure.
+	skipExempt bool
 }
 
 // Report is the complete structured output of `aotopsy verify`.
@@ -157,7 +160,7 @@ func VerifyContext(ctx *analysis.AnalysisContext, opts Options) *Report {
 	}
 
 	addGate := func(g GateResult) {
-		if opts.Strict && g.Status == StatusSkip && !g.skipByChoice {
+		if opts.Strict && g.Status == StatusSkip && !g.skipExempt {
 			g.Status = StatusFail
 			g.Failed = max(g.Failed, 1)
 			g.Detail += " (fails under --strict: nothing was verified)"
@@ -832,7 +835,8 @@ func gateG14ImplicitGetters(ctx *analysis.AnalysisContext, layouts []analysis.Da
 	g := GateResult{ID: "G14", Name: "implicit_getter_disasm_crosscheck", Status: StatusPass}
 	if ctx.Arch == binfmt.ArchARM32 {
 		g.Status = StatusSkip
-		g.Detail = "ARM32 implicit getter cross-check skipped"
+		g.skipExempt = true
+		g.Detail = "ARM32 implicit getter cross-check not supported"
 		return g
 	}
 	return accessorGate(g, verifyImplicitAccessors(ctx, layouts, false), "ImplicitGetter")
@@ -862,7 +866,8 @@ func gateG15ImplicitSetters(ctx *analysis.AnalysisContext, layouts []analysis.Da
 	g := GateResult{ID: "G15", Name: "implicit_setter_disasm_crosscheck", Status: StatusPass}
 	if ctx.Arch == binfmt.ArchARM32 {
 		g.Status = StatusSkip
-		g.Detail = "ARM32 implicit setter cross-check skipped"
+		g.skipExempt = true
+		g.Detail = "ARM32 implicit setter cross-check not supported"
 		return g
 	}
 	return accessorGate(g, verifyImplicitAccessors(ctx, layouts, true), "ImplicitSetter")
@@ -886,10 +891,10 @@ const determinismSamples = 10
 func gateG16G17(ctx *analysis.AnalysisContext, maxDecomp int) (GateResult, GateResult) {
 	chk := newSampleChecker(newPoolStrings(ctx.PoolDisplay), nil, nil)
 	if maxDecomp < 0 {
-		return chk.skip("skipped (--max-decompile < 0)", true)
+		return chk.skip("skipped (--max-decompile < 0)")
 	}
 	if ctx.Arch == binfmt.ArchARM32 {
-		return chk.skip("ARM32 Tier-3 decompilation not supported (honest refusal)", false)
+		return chk.skip("ARM32 Tier-3 decompilation not supported (honest refusal)")
 	}
 	chk.sym = func(va uint64) (string, bool) {
 		s, ok := ctx.SymbolNames[va]
@@ -963,11 +968,12 @@ func newSampleChecker(pool *poolStrings, sym decompiler.SymbolLookup, poolLookup
 	}
 }
 
-func (c *sampleChecker) skip(detail string, byChoice bool) (GateResult, GateResult) {
+// skip skips G16/G17 for a reason that is not about the input's data.
+func (c *sampleChecker) skip(detail string) (GateResult, GateResult) {
 	for _, g := range []*GateResult{&c.g16, &c.g17} {
 		g.Status = StatusSkip
 		g.Detail = detail
-		g.skipByChoice = byChoice
+		g.skipExempt = true
 	}
 	return c.g16, c.g17
 }
