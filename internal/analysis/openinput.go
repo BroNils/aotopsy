@@ -26,14 +26,9 @@ var (
 	ErrMetadataLimitExceeded = errors.New("container metadata exceeds expansion limit")
 )
 
-const (
-	maxDirWalkDepth   = 6
-	maxDirWalkEntries = 4096
-)
-
 // OpenInputOptions configures unified binary/container resolution.
 type OpenInputOptions struct {
-	// PreferABI optionally selects a specific ABI ("arm64-v8a", "x86_64", "ios").
+	// PreferABI optionally selects a specific ABI ("arm64-v8a", "armeabi-v7a", "x86_64", "ios", "macos").
 	// When empty, arm64 is preferred over x86_64 deterministically.
 	PreferABI string
 }
@@ -206,7 +201,7 @@ func candidatePriority(abi string, preferred bool, preferABI string) int {
 	switch abi {
 	case "arm64-v8a":
 		score += 0
-	case "ios":
+	case "ios", "macos":
 		score += 1
 	case "armeabi-v7a":
 		score += 2
@@ -234,7 +229,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 	var directCandidates []zipBinaryCandidate
 	var nestedAPKs []*zip.File
 	var hasKernelBlob bool
-	var noticesZEntry, noticesTxtEntry, manifestBinEntry, manifestJSONEntry *zip.File
+	var topAssets flutterAssetEntries
 
 	for _, f := range zr.File {
 		if !isSafeArchiveEntryName(f.Name) {
@@ -259,25 +254,10 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 			nestedAPKs = append(nestedAPKs, f)
 		}
 		if assetRel, ok := flutterAssetBaseName(f.Name); ok {
-			switch assetRel {
-			case "kernel_blob.bin":
+			if assetRel == "kernel_blob.bin" {
 				hasKernelBlob = true
-			case "NOTICES.Z":
-				if noticesZEntry == nil {
-					noticesZEntry = f
-				}
-			case "NOTICES":
-				if noticesTxtEntry == nil {
-					noticesTxtEntry = f
-				}
-			case "AssetManifest.bin":
-				if manifestBinEntry == nil {
-					manifestBinEntry = f
-				}
-			case "AssetManifest.json":
-				if manifestJSONEntry == nil {
-					manifestJSONEntry = f
-				}
+			} else if slot := topAssets.claim(assetRel); slot != nil {
+				*slot = zipMetadataEntry(f, work)
 			}
 		}
 	}
@@ -320,8 +300,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		}()
 		bin, err := OpenBinary(tmpPath)
 		if err != nil {
-			if errors.Is(err, binfmt.ErrMalformed) || errors.Is(err, binfmt.ErrChanged) ||
-				errors.Is(err, binfmt.ErrFatMachO) || errors.Is(err, binfmt.ErrARM64E) {
+			if isFatalBinaryError(err) {
 				return false, fmt.Errorf("%s: %w", innerPath, err)
 			}
 			return false, nil
@@ -365,15 +344,7 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		}
 	}
 
-	// Track metadata decode state explicitly (not len == 0) so duplicate empty
-	// entries in nested APKs can never trigger repeated zlib inflation, and
-	// NOTICES.Z / AssetManifest.bin always take precedence over plain/JSON fallbacks.
-	var (
-		noticesZLoaded     bool
-		noticesTxtLoaded   bool
-		manifestBinLoaded  bool
-		manifestJSONLoaded bool
-	)
+	var metadata metadataLoader
 
 	// XAPK / split APK bundle: inspect nested APKs in deterministic name order
 	// for both libapp.so (selecting the highest-priority ABI across all nested
@@ -393,8 +364,8 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 				return nil, fmt.Errorf("open nested APK %q: %w", apkEntry.Name, err)
 			}
 			var (
-				innerCands                                              []zipBinaryCandidate
-				inNoticesZ, inNoticesTxt, inManifestBin, inManifestJSON *zip.File
+				innerCands  []zipBinaryCandidate
+				innerAssets flutterAssetEntries
 			)
 			for _, inf := range innerZR.File {
 				if !isSafeArchiveEntryName(inf.Name) {
@@ -415,65 +386,17 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 					})
 				}
 				if assetRel, ok := flutterAssetBaseName(inf.Name); ok {
-					switch assetRel {
-					case "kernel_blob.bin":
+					if assetRel == "kernel_blob.bin" {
 						hasKernelBlob = true
-					case "NOTICES.Z":
-						if inNoticesZ == nil {
-							inNoticesZ = inf
-						}
-					case "NOTICES":
-						if inNoticesTxt == nil {
-							inNoticesTxt = inf
-						}
-					case "AssetManifest.bin":
-						if inManifestBin == nil {
-							inManifestBin = inf
-						}
-					case "AssetManifest.json":
-						if inManifestJSON == nil {
-							inManifestJSON = inf
-						}
+					} else if slot := innerAssets.claim(assetRel); slot != nil {
+						*slot = zipMetadataEntry(inf, work)
 					}
 				}
 			}
 
-			// Decode at most one NOTICES and one AssetManifest per nested APK,
-			// preferring NOTICES.Z over NOTICES and AssetManifest.bin over JSON.
-			if !noticesZLoaded {
-				if inNoticesZ != nil {
-					if err := loadNoticesZFromZip(inNoticesZ, work, &meta); err != nil {
-						_ = innerZR.Close()
-						_ = os.Remove(nestedTmp)
-						return nil, err
-					}
-					noticesZLoaded = true
-				} else if !noticesTxtLoaded && inNoticesTxt != nil {
-					if err := loadNoticesTextFromZip(inNoticesTxt, work, &meta); err != nil {
-						_ = innerZR.Close()
-						_ = os.Remove(nestedTmp)
-						return nil, err
-					}
-					noticesTxtLoaded = true
-				}
-			}
-			if !manifestBinLoaded {
-				if inManifestBin != nil {
-					if err := loadAssetManifestBinFromZip(inManifestBin, work, &meta); err != nil {
-						_ = innerZR.Close()
-						_ = os.Remove(nestedTmp)
-						return nil, err
-					}
-					manifestBinLoaded = true
-				} else if !manifestJSONLoaded && inManifestJSON != nil {
-					if err := loadAssetManifestJSONFromZip(inManifestJSON, work, &meta); err != nil {
-						_ = innerZR.Close()
-						_ = os.Remove(nestedTmp)
-						return nil, err
-					}
-					manifestJSONLoaded = true
-				}
-			}
+			// The nested archive is closed and deleted below, so its metadata is
+			// decoded now.
+			metadata.load(innerAssets, &meta)
 
 			sort.Slice(innerCands, func(i, j int) bool {
 				pi := candidatePriority(innerCands[i].abi, innerCands[i].isPreferred, opts.PreferABI)
@@ -516,29 +439,8 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		return nil, fmt.Errorf("%w: %s", ErrNoAOTBinary, zipPath)
 	}
 
-	// Decode top-level Flutter assets metadata if not already loaded from nested APK.
-	if !noticesZLoaded {
-		if noticesZEntry != nil {
-			if err := loadNoticesZFromZip(noticesZEntry, work, &meta); err != nil {
-				return nil, err
-			}
-		} else if !noticesTxtLoaded && noticesTxtEntry != nil {
-			if err := loadNoticesTextFromZip(noticesTxtEntry, work, &meta); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if !manifestBinLoaded {
-		if manifestBinEntry != nil {
-			if err := loadAssetManifestBinFromZip(manifestBinEntry, work, &meta); err != nil {
-				return nil, err
-			}
-		} else if !manifestJSONLoaded && manifestJSONEntry != nil {
-			if err := loadAssetManifestJSONFromZip(manifestJSONEntry, work, &meta); err != nil {
-				return nil, err
-			}
-		}
-	}
+	// Top-level Flutter assets fill whatever the nested APKs did not provide.
+	metadata.load(topAssets, &meta)
 
 	retOK = true
 	return &OpenedInput{
@@ -549,86 +451,16 @@ func openInputZip(zipPath string, opts OpenInputOptions) (*OpenedInput, error) {
 }
 
 func openInputDir(dirPath string, opts OpenInputOptions) (*OpenedInput, error) {
-	type dirCand struct {
-		absPath     string
-		relPath     string
-		abi         string
-		isPreferred bool
-	}
-	var cands []dirCand
-	var hasKernelBlob bool
-	var noticesZPath, noticesTxtPath, manifestBinPath, manifestJSONPath string
-	visited := 0
-
-	var walk func(cur string, relPrefix string, depth int) error
-	walk = func(cur string, relPrefix string, depth int) error {
-		if depth > maxDirWalkDepth {
-			return nil
-		}
-		entries, err := os.ReadDir(cur)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			visited++
-			if visited > maxDirWalkEntries {
-				return fmt.Errorf("input directory %s exceeds %d-entry scan limit", dirPath, maxDirWalkEntries)
-			}
-			// Do not follow symlinks while walking untrusted extracted directories.
-			if e.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			name := e.Name()
-			rel := name
-			if relPrefix != "" {
-				rel = relPrefix + "/" + name
-			}
-			full := filepath.Join(cur, name)
-			if e.IsDir() {
-				if err := walk(full, rel, depth+1); err != nil {
-					return err
-				}
-				continue
-			}
-			if !e.Type().IsRegular() {
-				continue
-			}
-			switch {
-			case name == "kernel_blob.bin":
-				hasKernelBlob = true
-			case name == "NOTICES.Z" && noticesZPath == "":
-				noticesZPath = full
-			case name == "NOTICES" && noticesTxtPath == "":
-				noticesTxtPath = full
-			case name == "AssetManifest.bin" && manifestBinPath == "":
-				manifestBinPath = full
-			case name == "AssetManifest.json" && manifestJSONPath == "":
-				manifestJSONPath = full
-			case name == "libapp.so":
-				abi := ""
-				if a, ok := nativeLibraryABI(rel); ok {
-					abi = a
-				} else if parent := filepath.Base(cur); parent == "arm64-v8a" || parent == "armeabi-v7a" || parent == "x86_64" {
-					abi = parent
-				}
-				cands = append(cands, dirCand{absPath: full, relPath: rel, abi: abi, isPreferred: true})
-			case name == "App" && filepath.Base(cur) == "App.framework":
-				cands = append(cands, dirCand{absPath: full, relPath: rel, abi: "ios", isPreferred: true})
-			}
-		}
-		return nil
-	}
-	if err := walk(dirPath, "", 0); err != nil {
-		return nil, fmt.Errorf("scan input directory %s: %w", dirPath, err)
+	cands := knownDirCandidates(dirPath)
+	var scanNotes []string
+	if len(cands) == 0 {
+		cands, scanNotes = walkDirCandidates(dirPath)
 	}
 
-	sort.Slice(cands, func(i, j int) bool {
-		pi := candidatePriority(cands[i].abi, cands[i].isPreferred, opts.PreferABI)
-		pj := candidatePriority(cands[j].abi, cands[j].isPreferred, opts.PreferABI)
-		if pi != pj {
-			return pi < pj
-		}
-		return cands[i].relPath < cands[j].relPath
+	// Stable: known-layout probes are already ordered (macOS Versions/Current first).
+	sort.SliceStable(cands, func(i, j int) bool {
+		return candidatePriority(cands[i].abi, cands[i].isPreferred, opts.PreferABI) <
+			candidatePriority(cands[j].abi, cands[j].isPreferred, opts.PreferABI)
 	})
 
 	meta := ContainerMetadata{
@@ -643,8 +475,7 @@ func openInputDir(dirPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		}
 		bin, err := OpenBinary(c.absPath)
 		if err != nil {
-			if errors.Is(err, binfmt.ErrMalformed) || errors.Is(err, binfmt.ErrChanged) ||
-				errors.Is(err, binfmt.ErrFatMachO) || errors.Is(err, binfmt.ErrARM64E) {
+			if isFatalBinaryError(err) {
 				return nil, fmt.Errorf("%s: %w", c.relPath, err)
 			}
 			continue
@@ -676,57 +507,21 @@ func openInputDir(dirPath string, opts OpenInputOptions) (*OpenedInput, error) {
 		meta.BinarySHA256 = sha
 		break
 	}
+	assets, hasKernelBlob := dirFlutterAssets(dirPath)
 	if chosen == nil {
 		if hasKernelBlob {
 			return nil, fmt.Errorf("%w: %s", ErrFlutterDebugBuild, dirPath)
 		}
+		if len(scanNotes) > 0 {
+			return nil, fmt.Errorf("%w: %s (%s)", ErrNoAOTBinary, dirPath, strings.Join(scanNotes, "; "))
+		}
 		return nil, fmt.Errorf("%w: %s", ErrNoAOTBinary, dirPath)
 	}
-
-	if noticesZPath != "" {
-		if raw, err := readRegularBounded(noticesZPath, maxNoticesCompressedBytes); err == nil {
-			deps, err := DecodeFlutterNoticesZ(raw)
-			if err != nil {
-				if strings.Contains(err.Error(), "exceeds limit") {
-					return nil, fmt.Errorf("%w: %v", ErrMetadataLimitExceeded, err)
-				}
-				meta.MetadataWarnings = append(meta.MetadataWarnings, err.Error())
-			} else {
-				meta.Dependencies = deps
-			}
-		} else if errors.Is(err, ErrMetadataLimitExceeded) {
-			return nil, err
-		}
-	} else if noticesTxtPath != "" {
-		if raw, err := readRegularBounded(noticesTxtPath, maxNoticesExpandedBytes); err == nil {
-			meta.Dependencies = DecodeFlutterNoticesText(raw)
-		} else if errors.Is(err, ErrMetadataLimitExceeded) {
-			return nil, err
-		}
+	for _, n := range scanNotes {
+		meta.MetadataWarnings = append(meta.MetadataWarnings, "directory scan: "+n)
 	}
-	if manifestBinPath != "" {
-		if raw, err := readRegularBounded(manifestBinPath, maxAssetManifestBytes); err == nil {
-			assets, err := DecodeAssetManifestBin(raw)
-			if err != nil {
-				meta.MetadataWarnings = append(meta.MetadataWarnings, err.Error())
-			} else {
-				meta.Assets = assets
-			}
-		} else if errors.Is(err, ErrMetadataLimitExceeded) {
-			return nil, err
-		}
-	} else if manifestJSONPath != "" {
-		if raw, err := readRegularBounded(manifestJSONPath, maxAssetManifestBytes); err == nil {
-			assets, err := DecodeAssetManifestJSON(raw)
-			if err != nil {
-				meta.MetadataWarnings = append(meta.MetadataWarnings, err.Error())
-			} else {
-				meta.Assets = assets
-			}
-		} else if errors.Is(err, ErrMetadataLimitExceeded) {
-			return nil, err
-		}
-	}
+	var metadata metadataLoader
+	metadata.load(assets, &meta)
 
 	return &OpenedInput{
 		BinaryPath: chosen.absPath,
@@ -764,9 +559,9 @@ func validateNativeBinaryABI(bin binfmt.Binary, abi string) error {
 		if bin.Format() != binfmt.FormatELF || bin.Arch() != binfmt.ArchX86_64 {
 			return fmt.Errorf("native ABI path %s contradicts %s machine %s", abi, bin.Format(), bin.MachineName())
 		}
-	case "ios":
+	case "ios", "macos":
 		if bin.Format() != binfmt.FormatMachO {
-			return fmt.Errorf("iOS App.framework binary must be Mach-O, got %s", bin.Format())
+			return fmt.Errorf("%s App.framework binary must be Mach-O, got %s", abi, bin.Format())
 		}
 	default:
 		return fmt.Errorf("unsupported native ABI %q", abi)
@@ -836,58 +631,13 @@ func readRegularBounded(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func loadNoticesZFromZip(f *zip.File, work *archiveWorkBudget, meta *ContainerMetadata) error {
-	raw, err := readZipEntryBounded(f, maxNoticesCompressedBytes, work)
-	if err != nil {
-		return err
-	}
-	deps, err := DecodeFlutterNoticesZ(raw)
-	if err != nil {
-		if strings.Contains(err.Error(), "exceeds limit") {
-			return fmt.Errorf("%w: %v", ErrMetadataLimitExceeded, err)
-		}
-		meta.MetadataWarnings = append(meta.MetadataWarnings, err.Error())
-		return nil
-	}
-	meta.Dependencies = deps
-	return nil
-}
-
-func loadNoticesTextFromZip(f *zip.File, work *archiveWorkBudget, meta *ContainerMetadata) error {
-	raw, err := readZipEntryBounded(f, maxNoticesExpandedBytes, work)
-	if err != nil {
-		return err
-	}
-	meta.Dependencies = DecodeFlutterNoticesText(raw)
-	return nil
-}
-
-func loadAssetManifestBinFromZip(f *zip.File, work *archiveWorkBudget, meta *ContainerMetadata) error {
-	raw, err := readZipEntryBounded(f, maxAssetManifestBytes, work)
-	if err != nil {
-		return err
-	}
-	assets, err := DecodeAssetManifestBin(raw)
-	if err != nil {
-		meta.MetadataWarnings = append(meta.MetadataWarnings, err.Error())
-		return nil
-	}
-	meta.Assets = assets
-	return nil
-}
-
-func loadAssetManifestJSONFromZip(f *zip.File, work *archiveWorkBudget, meta *ContainerMetadata) error {
-	raw, err := readZipEntryBounded(f, maxAssetManifestBytes, work)
-	if err != nil {
-		return err
-	}
-	assets, err := DecodeAssetManifestJSON(raw)
-	if err != nil {
-		meta.MetadataWarnings = append(meta.MetadataWarnings, err.Error())
-		return nil
-	}
-	meta.Assets = assets
-	return nil
+// isFatalBinaryError reports whether a candidate binary failed in a way that
+// must abort the open instead of moving on to the next candidate: it is a real
+// binary of a supported format that cannot be trusted or analysed.
+func isFatalBinaryError(err error) bool {
+	return errors.Is(err, binfmt.ErrMalformed) || errors.Is(err, binfmt.ErrChanged) ||
+		errors.Is(err, binfmt.ErrFatMachO) || errors.Is(err, binfmt.ErrARM64E) ||
+		errors.Is(err, binfmt.ErrEncrypted)
 }
 
 func dedupStrings(in []string) []string {

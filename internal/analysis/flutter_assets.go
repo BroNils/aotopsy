@@ -37,7 +37,7 @@ func DecodeFlutterNoticesZ(compressed []byte) ([]FlutterDependency, error) {
 		return nil, nil
 	}
 	if len(compressed) > maxNoticesCompressedBytes {
-		return nil, fmt.Errorf("NOTICES.Z compressed size %d exceeds limit %d", len(compressed), maxNoticesCompressedBytes)
+		return nil, metadataLimitf("NOTICES.Z compressed size %d exceeds limit %d", len(compressed), maxNoticesCompressedBytes)
 	}
 	zr, err := zlib.NewReader(bytes.NewReader(compressed))
 	if err != nil {
@@ -55,12 +55,17 @@ func DecodeFlutterNoticesZ(compressed []byte) ([]FlutterDependency, error) {
 // DecodeFlutterNoticesText parses Flutter's plain-text NOTICES license bundle
 // (sections separated by a line of 80 hyphens, each starting with one or more
 // package-name lines before the first blank line).
-func DecodeFlutterNoticesText(text []byte) []FlutterDependency {
+func DecodeFlutterNoticesText(text []byte) ([]FlutterDependency, error) {
 	if len(text) == 0 {
-		return nil
+		return nil, nil
 	}
-	deps, _ := decodeFlutterNoticesStream(bytes.NewReader(text), int64(len(text)))
-	return deps
+	return decodeFlutterNoticesStream(bytes.NewReader(text), int64(len(text)))
+}
+
+// metadataLimitf wraps ErrMetadataLimitExceeded so callers classify a cap hit
+// with errors.Is instead of matching message text.
+func metadataLimitf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrMetadataLimitExceeded, fmt.Sprintf(format, args...))
 }
 
 func decodeFlutterNoticesStream(r io.Reader, maxBytes int64) ([]FlutterDependency, error) {
@@ -86,13 +91,13 @@ func decodeFlutterNoticesStream(r io.Reader, maxBytes int64) ([]FlutterDependenc
 			// count its bytes and drain until newline.
 			totalBytes += int64(len(line))
 			if totalBytes > maxBytes {
-				return nil, fmt.Errorf("expanded size exceeds limit %d bytes", maxBytes)
+				return nil, metadataLimitf("expanded size exceeds limit %d bytes", maxBytes)
 			}
 			for err == bufio.ErrBufferFull {
 				line, err = br.ReadSlice('\n')
 				totalBytes += int64(len(line))
 				if totalBytes > maxBytes {
-					return nil, fmt.Errorf("expanded size exceeds limit %d bytes", maxBytes)
+					return nil, metadataLimitf("expanded size exceeds limit %d bytes", maxBytes)
 				}
 			}
 			state = stateBody
@@ -109,7 +114,7 @@ func decodeFlutterNoticesStream(r io.Reader, maxBytes int64) ([]FlutterDependenc
 		}
 		totalBytes += int64(len(line))
 		if totalBytes > maxBytes {
-			return nil, fmt.Errorf("expanded size exceeds limit %d bytes", maxBytes)
+			return nil, metadataLimitf("expanded size exceeds limit %d bytes", maxBytes)
 		}
 		trimmed := strings.TrimSpace(string(line))
 		if trimmed == sep {
@@ -123,7 +128,7 @@ func decodeFlutterNoticesStream(r io.Reader, maxBytes int64) ([]FlutterDependenc
 					} else {
 						if _, exists := seen[trimmed]; !exists {
 							if len(seen) >= maxFlutterDependencies {
-								return nil, fmt.Errorf("dependency count exceeds limit %d", maxFlutterDependencies)
+								return nil, metadataLimitf("dependency count exceeds limit %d", maxFlutterDependencies)
 							}
 							seen[trimmed] = struct{}{}
 						}
@@ -136,7 +141,7 @@ func decodeFlutterNoticesStream(r io.Reader, maxBytes int64) ([]FlutterDependenc
 				} else {
 					if _, exists := seen[trimmed]; !exists {
 						if len(seen) >= maxFlutterDependencies {
-							return nil, fmt.Errorf("dependency count exceeds limit %d", maxFlutterDependencies)
+							return nil, metadataLimitf("dependency count exceeds limit %d", maxFlutterDependencies)
 						}
 						seen[trimmed] = struct{}{}
 					}

@@ -392,7 +392,7 @@ func TestOpenInputContainersAndExportDartMetadata(t *testing.T) {
 		}
 	})
 
-	t.Run("NOTICES_Z_Bomb_FailsClosed", func(t *testing.T) {
+	t.Run("NOTICES_Z_Bomb_WarnsButKeepsBinary", func(t *testing.T) {
 		var bomb bytes.Buffer
 		zw := zlib.NewWriter(&bomb)
 		zeros := make([]byte, 1<<20)
@@ -409,8 +409,15 @@ func TestOpenInputContainersAndExportDartMetadata(t *testing.T) {
 			"lib/arm64-v8a/libapp.so":         elfBytes,
 			"assets/flutter_assets/NOTICES.Z": bomb.Bytes(),
 		})
-		if _, err := OpenInput(apkPath, OpenInputOptions{}); !errors.Is(err, ErrMetadataLimitExceeded) {
-			t.Fatalf("OpenInput(NOTICES.Z bomb) = %v, want ErrMetadataLimitExceeded", err)
+		// Owner ruling (D-B-03): metadata is best-effort once the binary is
+		// selected, so a bomb is a warning that names the entry, not a failure.
+		opened, err := OpenInput(apkPath, OpenInputOptions{})
+		if err != nil {
+			t.Fatalf("OpenInput(NOTICES.Z bomb) = %v, want success with a warning", err)
+		}
+		defer func() { _ = opened.Close() }()
+		if !hasWarning(opened.Meta, "assets/flutter_assets/NOTICES.Z", "exceeds") {
+			t.Fatalf("want a warning naming NOTICES.Z and its limit, got %q", opened.Meta.MetadataWarnings)
 		}
 	})
 
