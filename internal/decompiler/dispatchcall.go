@@ -52,9 +52,14 @@ var (
 	arm64IndexMovRe = regexp.MustCompile(`^mov\s+(x[0-9]+),\s*(x[0-9]+)$`)
 	// Large selector offsets do not fit AddImmediate's immediate forms. The SDK
 	// calls LoadImmediate(TMP2 (x17), imm) and then `add Xindex, Xcid, x17`
-	// (SDK @3.12.2 assembler_arm64.cc:886-891). arm64asm prints MOVZ/MOVN as
-	// `mov x17, #0x...` or `mov x17, #-0x...` (and movz/movn/movk).
-	arm64Tmp2MovRe      = regexp.MustCompile(`^(mov|movz|movn)\s+x17,\s*#(-)?(?:0x([0-9a-f]+)|(\d+))(?:,\s*lsl\s*#(\d+))?$`)
+	// (SDK @3.12.2 assembler_arm64.cc:886-891). LoadImmediate (:711-794) emits
+	// `orri x17, zr, #imm` for a bitmask immediate, else movz/movn + movk.
+	// arm64asm prints MOVZ, MOVN and the bitmask MOV alias as
+	// `mov x17, #0x<full 64-bit pattern>`, a MOVZ it cannot alias as
+	// `movz x17, #0x0, lsl #16`, and an ORR whose value one MOVZ could also
+	// build (0x1ff8) as `orr x17, xzr, #0x1ff8`.
+	arm64Tmp2MovRe      = regexp.MustCompile(`^(?:mov|movz)\s+x17,\s*#(?:0x([0-9a-f]+)|(\d+))(?:,\s*lsl\s*#(\d+))?$`)
+	arm64Tmp2OrrRe      = regexp.MustCompile(`^orr\s+x17,\s*xzr,\s*#(?:0x([0-9a-f]+)|(\d+))$`)
 	arm64Tmp2MovkRe     = regexp.MustCompile(`^movk\s+x17,\s*#(?:0x([0-9a-f]+)|(\d+))(?:,\s*lsl\s*#(\d+))?$`)
 	arm64IndexAddTmp2Re = regexp.MustCompile(`^add\s+(x[0-9]+),\s*(x[0-9]+),\s*x17$`)
 	// `ldr x30, [x21,xN,lsl #3]` -- the dispatch-table load itself. x21 is
@@ -117,7 +122,8 @@ func annotateDispatchCalls(fir *FuncIR) {
 						if m := arm64IndexAddRe.FindStringSubmatch(src); m != nil {
 							dstReg, dstOK := arm64RegNumber(m[2])
 							srcReg, srcOK := arm64RegNumber(m[3])
-							if !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
+							v, vOK := parseImmDec(m[4], m[5])
+							if !dstOK || !srcOK || !vOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
 								if m[2] == "x17" {
 									haveTmp2 = false
 								}
@@ -129,7 +135,6 @@ func annotateDispatchCalls(fir *FuncIR) {
 								}
 								continue
 							}
-							v := parseImmDec(m[4], m[5])
 							if m[6] != "" {
 								if sh, err := strconv.Atoi(m[6]); err == nil && sh > 0 && sh < 32 {
 									v <<= sh
@@ -167,41 +172,24 @@ func annotateDispatchCalls(fir *FuncIR) {
 								continue
 							}
 						}
-					} else if strings.HasPrefix(src, "mov x17,") || strings.HasPrefix(src, "movz x17,") || strings.HasPrefix(src, "movn x17,") {
-						if m := arm64Tmp2MovRe.FindStringSubmatch(src); m != nil {
-							v := int64(parseImmDec(m[3], m[4]))
-							shift := 0
-							validShift := true
-							if m[5] != "" {
-								var err error
-								shift, err = strconv.Atoi(m[5])
-								if err != nil || shift < 0 || shift > 48 || shift%16 != 0 {
-									validShift = false
-								}
+					} else if strings.HasPrefix(src, "mov x17,") || strings.HasPrefix(src, "movz x17,") || strings.HasPrefix(src, "orr x17,") {
+						if v, ok := parseTmp2Load(src); ok {
+							tmp2Val, haveTmp2 = v, true
+							if lastIndexReg == "x17" {
+								haveIndex, lastIndexReg = false, ""
 							}
-							if validShift {
-								val := v << shift
-								if m[1] == "movn" {
-									val = ^val
-								} else if m[2] == "-" {
-									val = -val
-								}
-								tmp2Val, haveTmp2 = val, true
-								if lastIndexReg == "x17" {
-									haveIndex, lastIndexReg = false, ""
-								}
-								continue
-							}
+							continue
 						}
 					} else if strings.HasPrefix(src, "movk x17,") {
 						if haveTmp2 {
 							if m := arm64Tmp2MovkRe.FindStringSubmatch(src); m != nil {
-								v := uint64(parseImmDec(m[1], m[2])) & 0xffff
+								imm, immOK := parseImmDec(m[1], m[2])
+								v := uint64(imm) & 0xffff
 								shift := 0
 								if m[3] != "" {
 									shift, _ = strconv.Atoi(m[3])
 								}
-								if shift >= 0 && shift <= 48 && shift%16 == 0 {
+								if immOK && shift >= 0 && shift <= 48 && shift%16 == 0 {
 									mask := ^(uint64(0xffff) << shift)
 									tmp2Val = int64((uint64(tmp2Val) & mask) | (v << shift))
 									continue
@@ -290,17 +278,39 @@ func definesReg(ins *Instr, reg string) bool {
 	return false
 }
 
-func parseImmDec(hex, dec string) int {
-	if hex != "" {
-		if v, err := strconv.ParseInt(hex, 16, 64); err == nil {
-			return int(v)
+// parseTmp2Load returns the value a LoadImmediate(TMP2, imm) instruction
+// (movz/movn/bitmask mov, or orr from xzr) leaves in x17.
+func parseTmp2Load(src string) (int64, bool) {
+	if m := arm64Tmp2OrrRe.FindStringSubmatch(src); m != nil {
+		v, ok := parseImmDec(m[1], m[2])
+		return int64(v), ok
+	}
+	m := arm64Tmp2MovRe.FindStringSubmatch(src)
+	if m == nil {
+		return 0, false
+	}
+	v, ok := parseImmDec(m[1], m[2])
+	shift := 0
+	if m[3] != "" {
+		var err error
+		if shift, err = strconv.Atoi(m[3]); err != nil || shift > 48 || shift%16 != 0 {
+			return 0, false
 		}
-		return 0
 	}
-	if v, err := strconv.Atoi(dec); err == nil {
-		return v
+	return int64(v) << shift, ok
+}
+
+// parseImmDec parses an immediate printed in hex or decimal. arm64asm prints a
+// 64-bit wide-move or bitmask immediate as its full unsigned pattern
+// (`mov x17, #0xfffffffffffff000` for MOVN), so hex is read as uint64 and
+// reinterpreted as two's complement.
+func parseImmDec(hex, dec string) (int, bool) {
+	if hex != "" {
+		v, err := strconv.ParseUint(hex, 16, 64)
+		return int(int64(v)), err == nil
 	}
-	return 0
+	v, err := strconv.Atoi(dec)
+	return v, err == nil
 }
 
 func arm64RegNumber(name string) (int, bool) {
