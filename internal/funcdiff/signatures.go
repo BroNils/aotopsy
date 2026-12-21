@@ -20,7 +20,6 @@ import (
 	"aotopsy/internal/jsonutil"
 	"aotopsy/internal/output"
 	"aotopsy/internal/sdk"
-	"aotopsy/internal/vmtables"
 )
 
 // SignatureDBSchemaVersion is the JSON format version for `aotopsy signatures`.
@@ -183,45 +182,6 @@ func orderedNonStubRanges(ctx *analysis.AnalysisContext) []nonStubRange {
 		out = append(out, nonStubRange{Range: r, Slice: fs})
 	}
 	return out
-}
-
-func buildSemanticNormalizerFromCtx(ctx *analysis.AnalysisContext) *SemanticNormalizer {
-	if ctx == nil || ctx.Info == nil || ctx.Info.Version == nil {
-		return nil
-	}
-	var thrFields map[int]string
-	if ctx.Arch != binfmt.ArchARM32 {
-		if target, ok := vmtables.TargetProfileFromVersion(ctx.Info.Version, ctx.IsARM64); ok {
-			thrFields = vmtables.THRFields(target)
-		}
-	}
-	// Map payload start VAs + monomorphic/unchecked entry aliases to portable
-	// address-independent names. Named stubs keep their portable stub names for
-	// NormHash stability, while non-stub Dart functions use portableFuncName.
-	syms := make(map[uint64]string, len(ctx.SymbolNames)+len(ctx.EntryAliases))
-	for va, name := range ctx.SymbolNames {
-		if ctx.StubVAs[va] && name != "" && !strings.HasPrefix(name, "stub_") && !strings.HasPrefix(name, "sub_") {
-			syms[va] = stableDescriptorName(name)
-		}
-	}
-	for _, it := range orderedNonStubRanges(ctx) {
-		if name := portableFuncName(ctx, it.Range, it.Slice.VA); name != "" {
-			syms[it.Slice.VA] = name
-		}
-	}
-	for aliasVA, startVA := range ctx.EntryAliases {
-		if name := syms[startVA]; name != "" {
-			syms[aliasVA] = name
-		}
-	}
-	return &SemanticNormalizer{
-		Arch:        ctx.Arch,
-		IsARM64:     ctx.IsARM64,
-		CodeVA:      ctx.CodeVA,
-		Symbols:     syms,
-		PoolDisplay: ctx.PoolDisplay,
-		THRFields:   thrFields,
-	}
 }
 
 // ExtractFunctionFeatures computes raw hash, normalized semantic hash,
@@ -458,7 +418,7 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 	db.DartVersion = ctx.DartVersion
 	db.Arch = ctx.Arch.String()
 
-	norm := buildSemanticNormalizerFromCtx(ctx)
+	norm := buildSemanticNormalizer(ctx)
 	owners := analysis.NewLibraryResolver(ctx.Result, ctx.Pool)
 	ct := ctx.Info.Version.CIDs
 	type fnMeta struct {
@@ -653,7 +613,7 @@ func MatchSignaturesInContext(ctx *analysis.AnalysisContext, db *SignatureDB) *S
 	rep.DartVersion = ctx.DartVersion
 	rep.DBCount = len(db.Entries)
 
-	norm := buildSemanticNormalizerFromCtx(ctx)
+	norm := buildSemanticNormalizer(ctx)
 	items := orderedNonStubRanges(ctx)
 	targets := make([]targetFunc, 0, len(items))
 	vaToTargetIdx := make(map[uint64]int, len(items)+len(ctx.EntryAliases))

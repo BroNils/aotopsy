@@ -88,10 +88,22 @@ func collectStagedFuncs(ctx *analysis.AnalysisContext, norm *SemanticNormalizer)
 	return out, vaToIdx
 }
 
-func buildBaseReportFromContexts(oldPath string, oldCtx *analysis.AnalysisContext, oldNorm *SemanticNormalizer,
-	newPath string, newCtx *analysis.AnalysisContext, newNorm *SemanticNormalizer, topN int) *Report {
-	oldBuilt := BuildWithNormalizer(oldCtx.Result, oldCtx.Pool, oldCtx.Info.Version, oldCtx.InstrTable, oldCtx.Ranges, oldCtx.Code, oldCtx.CodeOff, oldNorm)
-	newBuilt := BuildWithNormalizer(newCtx.Result, newCtx.Pool, newCtx.Info.Version, newCtx.InstrTable, newCtx.Ranges, newCtx.Code, newCtx.CodeOff, newNorm)
+// knownNormHashes indexes the NormHashes collectStagedFuncs already computed,
+// so the base report does not hash every function a second time.
+func knownNormHashes(funcs []stagedFunc) map[normHashKey]string {
+	out := make(map[normHashKey]string, len(funcs))
+	for _, f := range funcs {
+		if f.Feat.CodeSize > 0 {
+			out[normHashKey{f.VA, int(f.Feat.CodeSize)}] = f.Feat.NormHash
+		}
+	}
+	return out
+}
+
+func buildBaseReportFromContexts(oldPath string, oldCtx *analysis.AnalysisContext, oldNorm *SemanticNormalizer, oldFuncs []stagedFunc,
+	newPath string, newCtx *analysis.AnalysisContext, newNorm *SemanticNormalizer, newFuncs []stagedFunc, topN int) *Report {
+	oldBuilt := buildFuncSet(oldCtx.Result, oldCtx.Pool, oldCtx.Info.Version, oldCtx.InstrTable, oldCtx.Ranges, oldCtx.Code, oldCtx.CodeOff, oldNorm, knownNormHashes(oldFuncs))
+	newBuilt := buildFuncSet(newCtx.Result, newCtx.Pool, newCtx.Info.Version, newCtx.InstrTable, newCtx.Ranges, newCtx.Code, newCtx.CodeOff, newNorm, knownNormHashes(newFuncs))
 	oldMachine := oldCtx.Bin.MachineName()
 	newMachine := newCtx.Bin.MachineName()
 	bytesComparable := oldMachine == newMachine
@@ -141,12 +153,11 @@ func DiffStaged(oldPath, newPath string, opts StagedDiffOptions) (*StagedReport,
 		return nil, fmt.Errorf("diff --body: %w", analysis.ErrARM32DecompileUnsupported)
 	}
 
-	oldNorm := buildSemanticNormalizerFromCtx(oldCtx)
-	newNorm := buildSemanticNormalizerFromCtx(newCtx)
-	baseRep := buildBaseReportFromContexts(oldPath, oldCtx, oldNorm, newPath, newCtx, newNorm, opts.TopN)
-
+	oldNorm := buildSemanticNormalizer(oldCtx)
+	newNorm := buildSemanticNormalizer(newCtx)
 	oldFuncs, oldVAToIdx := collectStagedFuncs(oldCtx, oldNorm)
 	newFuncs, newVAToIdx := collectStagedFuncs(newCtx, newNorm)
+	baseRep := buildBaseReportFromContexts(oldPath, oldCtx, oldNorm, oldFuncs, newPath, newCtx, newNorm, newFuncs, opts.TopN)
 	sameArch := oldCtx.Arch == newCtx.Arch
 
 	matchedOld := make(map[int]int) // oldIdx -> newIdx

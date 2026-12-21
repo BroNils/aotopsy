@@ -126,6 +126,22 @@ func Build(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.Ver
 func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.VersionProfile,
 	table *cluster.InstructionsTable, ranges []cluster.CodeRange, code []byte, codeOff uint64,
 	norm *SemanticNormalizer) BuildResult {
+	return buildFuncSet(result, pl, profile, table, ranges, code, codeOff, norm, nil)
+}
+
+// normHashKey identifies one exact function byte range; NormHash is a pure
+// function of those bytes and their VA.
+type normHashKey struct {
+	va   uint64
+	size int
+}
+
+// buildFuncSet is BuildWithNormalizer with NormHashes the caller already
+// computed (staged diff fingerprints every function first); a range absent
+// from known is hashed here.
+func buildFuncSet(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.VersionProfile,
+	table *cluster.InstructionsTable, ranges []cluster.CodeRange, code []byte, codeOff uint64,
+	norm *SemanticNormalizer, known map[normHashKey]string) BuildResult {
 	out := make(FuncSet)
 	var stats IdentityStats
 	if result == nil || pl == nil || profile == nil || profile.CIDs == nil {
@@ -182,10 +198,14 @@ func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile
 			return codeInfo{}
 		}
 		ci := codeInfo{size: int64(r.Size)}
-		if fnCode, _, exact := im.SliceExact(r); exact {
+		if fnCode, va, exact := im.SliceExact(r); exact {
 			sum := sha256.Sum256(fnCode)
 			ci.hash = hex.EncodeToString(sum[:])
-			ci.normHash = computeFuncNormHash(norm, im, r, fnCode)
+			if h, ok := known[normHashKey{va, len(fnCode)}]; ok {
+				ci.normHash = h
+			} else {
+				ci.normHash = norm.ComputeNormHash(fnCode, va)
+			}
 		}
 		return ci
 	}
@@ -474,7 +494,11 @@ func Load(libPath string) (*LoadedSet, error) {
 		return nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
 	}
 
-	norm := buildSemanticNormalizer(sc)
+	ctx, err := analysis.AnalysisContextFromSnapshot(sc)
+	if err != nil {
+		return nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
+	}
+	norm := buildSemanticNormalizer(ctx)
 	built := BuildWithNormalizer(sc.Result, sc.Pool, sc.Info.Version, sc.Table, sc.Ranges, sc.Code, sc.CodeOff, norm)
 	return &LoadedSet{
 		Descriptors: built.Functions,

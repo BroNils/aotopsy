@@ -13,8 +13,6 @@ import (
 	"aotopsy/internal/arch/arm64"
 	"aotopsy/internal/arch/x86"
 	"aotopsy/internal/binfmt"
-	"aotopsy/internal/cluster"
-	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/strutil"
@@ -39,76 +37,44 @@ type SemanticNormalizer struct {
 	THRFields   map[int]string
 }
 
-func buildSemanticNormalizer(sc *analysis.SnapshotContext) *SemanticNormalizer {
-	if sc == nil || sc.Info == nil || sc.Info.Version == nil {
+// buildSemanticNormalizer is the one normalizer builder: plain diff, staged
+// diff and signatures all name call targets the same way, so their
+// semantic_equal verdicts agree for the same inputs.
+func buildSemanticNormalizer(ctx *analysis.AnalysisContext) *SemanticNormalizer {
+	if ctx == nil || ctx.Info == nil || ctx.Info.Version == nil {
 		return nil
 	}
 	var thrFields map[int]string
-	if target, ok := vmtables.TargetProfileFromVersion(sc.Info.Version, sc.IsARM64); ok {
-		thrFields = vmtables.THRFields(target)
-	}
-	syms := make(map[uint64]string, len(sc.Ranges))
-	isolateData := sc.Info.IsolateData.Data
-	if symSet, err := analysis.BuildSymbolNames(
-		sc.Ranges,
-		sc.Image().CodeImage,
-		sc.IsARM64,
-		sc.Pool,
-		sc.Result,
-		sc.Info,
-		sc.Table,
-		dartfmt.Options{Mode: dartfmt.ModeStrict},
-		isolateData,
-	); err == nil {
-		for va, name := range symSet.Names {
-			if symSet.Stubs[va] && !strings.HasPrefix(name, "stub_") && !strings.HasPrefix(name, "sub_") {
-				syms[va] = stableDescriptorName(name)
-			}
+	if ctx.Arch != binfmt.ArchARM32 {
+		if target, ok := vmtables.TargetProfileFromVersion(ctx.Info.Version, ctx.IsARM64); ok {
+			thrFields = vmtables.THRFields(target)
 		}
 	}
-
-	// Map payload start VAs plus checked/unchecked entrypoints to address-
-	// independent display names so direct calls remain stable across build
-	// relocations (SDK @3.9.2 runtime/vm/app_snapshot.cc:9446-9464).
-	payloadInfoByCodeRef := make(map[int]int64, len(sc.Result.Codes))
-	for _, ce := range sc.Result.Codes {
-		payloadInfoByCodeRef[ce.RefID] = ce.PayloadInfo
-	}
-	img := sc.Image().CodeImage
-	dartVersion := sc.Info.Version.DartVersion
-	for _, r := range sc.Ranges {
-		if r.RefID < 0 {
-			continue
-		}
-		va, ok := img.FuncVA(r)
-		if !ok {
-			continue
-		}
-		if _, isStub := syms[va]; isStub {
-			continue
-		}
-		if ci, ok := sc.Pool.CodeNames[r.RefID]; ok {
-			if name := stableDescriptorName(ci.DisplayName()); name != "" {
-				syms[va] = name
-				if pi, hasPI := payloadInfoByCodeRef[r.RefID]; hasPI && sc.Arch != binfmt.ArchARM32 {
-					entry, unchecked := sdk.CodeEntryOffsets(dartVersion, sc.IsARM64, pi)
-					if entry > 0 && entry < int64(r.Size) {
-						syms[va+uint64(entry)] = name
-					}
-					if unchecked > 0 && unchecked < int64(r.Size) {
-						syms[va+uint64(unchecked)] = name
-					}
-				}
-			}
+	// Map payload start VAs + monomorphic/unchecked entry aliases to portable
+	// address-independent names. Named stubs keep their portable stub names for
+	// NormHash stability, while non-stub Dart functions use portableFuncName.
+	syms := make(map[uint64]string, len(ctx.SymbolNames)+len(ctx.EntryAliases))
+	for va, name := range ctx.SymbolNames {
+		if ctx.StubVAs[va] && name != "" && !strings.HasPrefix(name, "stub_") && !strings.HasPrefix(name, "sub_") {
+			syms[va] = stableDescriptorName(name)
 		}
 	}
-
+	for _, it := range orderedNonStubRanges(ctx) {
+		if name := portableFuncName(ctx, it.Range, it.Slice.VA); name != "" {
+			syms[it.Slice.VA] = name
+		}
+	}
+	for aliasVA, startVA := range ctx.EntryAliases {
+		if name := syms[startVA]; name != "" {
+			syms[aliasVA] = name
+		}
+	}
 	return &SemanticNormalizer{
-		Arch:        sc.Arch,
-		IsARM64:     sc.IsARM64,
-		CodeVA:      sc.CodeVA,
+		Arch:        ctx.Arch,
+		IsARM64:     ctx.IsARM64,
+		CodeVA:      ctx.CodeVA,
 		Symbols:     syms,
-		PoolDisplay: sc.PoolDisplay,
+		PoolDisplay: ctx.PoolDisplay,
 		THRFields:   thrFields,
 	}
 }
@@ -470,17 +436,4 @@ func (n *SemanticNormalizer) hashX86(h interface{ Write([]byte) (int, error) }, 
 		_, _ = h.Write([]byte("RAW:"))
 		_, _ = h.Write(rawBytes)
 	}
-}
-
-// computeFuncNormHash returns the normalized instruction hash for r when norm
-// is non-nil and r's VA is valid.
-func computeFuncNormHash(norm *SemanticNormalizer, im cluster.CodeImage, r cluster.CodeRange, fnCode []byte) string {
-	if norm == nil || len(fnCode) == 0 {
-		return ""
-	}
-	va, ok := im.FuncVA(r)
-	if !ok {
-		return ""
-	}
-	return norm.ComputeNormHash(fnCode, va)
 }
