@@ -25,11 +25,22 @@ type ASTVerification struct {
 
 // stripDartCommentsAndStrings removes `//` line comments, `/* ... */` block
 // comments, raw strings (`r"..."`, `r'...'`), triple-quoted strings, and
-// regular string literal contents (preserving `${...}` interpolation code and
-// newlines) so structural AST checks never fire on comments or string data.
-func stripDartCommentsAndStrings(src string) string {
+// regular string literal contents (preserving `${...}` interpolation code) so
+// structural AST checks never fire on comments or string data. Newlines inside
+// block comments are kept; a multi-line string collapses onto its opening line
+// so its quotes never end up on separate lines.
+//
+// It follows the Dart scanner (SDK @3.12.2
+// pkg/_fe_analyzer_shared/lib/src/scanner/abstract_scanner.dart): block
+// comments nest (tokenizeMultiLineComment :1902-1961), and a single-line
+// string ends unterminated at the first CR/LF, even right after a backslash
+// (tokenizeSingleLineString :2146-2174, tokenizeSingleLineRawString
+// :2246-2268). The second result counts unterminated strings and comments,
+// which the Dart scanner reports as errors.
+func stripDartCommentsAndStrings(src string) (string, int) {
 	var b strings.Builder
 	b.Grow(len(src))
+	unterminated := 0
 
 	var scanCode func(i int, stopAtBrace bool) int
 	scanString := func(i int, raw bool) int {
@@ -41,19 +52,27 @@ func stripDartCommentsAndStrings(src string) string {
 			i++
 		}
 		b.WriteByte(q)
+		closed := false
 		for i < len(src) {
 			if triple {
 				if i+2 < len(src) && src[i] == q && src[i+1] == q && src[i+2] == q {
 					i += 3
+					closed = true
 					break
 				}
 			} else if src[i] == q {
 				i++
+				closed = true
+				break
+			}
+			if !triple && (src[i] == '\n' || src[i] == '\r') {
+				// Leave the line break to the code scanner.
 				break
 			}
 			if !raw && src[i] == '\\' && i+1 < len(src) {
-				if src[i+1] == '\n' {
-					b.WriteByte('\n')
+				if !triple && (src[i+1] == '\n' || src[i+1] == '\r') {
+					i++
+					break
 				}
 				i += 2
 				continue
@@ -68,12 +87,12 @@ func stripDartCommentsAndStrings(src string) string {
 				b.WriteByte(q)
 				continue
 			}
-			if src[i] == '\n' {
-				b.WriteByte('\n')
-			}
 			i++
 		}
 		b.WriteByte(q)
+		if !closed {
+			unterminated++
+		}
 		return i
 	}
 
@@ -89,19 +108,28 @@ func stripDartCommentsAndStrings(src string) string {
 				}
 				continue
 			}
-			// Block comment: `/* ... */` (preserve newlines)
+			// Block comment: `/* ... */`, nesting (preserve newlines)
 			if c == '/' && i+1 < len(src) && src[i+1] == '*' {
 				b.WriteByte(' ')
 				i += 2
-				for i < len(src) {
-					if src[i] == '*' && i+1 < len(src) && src[i+1] == '/' {
+				nesting := 1
+				for i < len(src) && nesting > 0 {
+					switch {
+					case src[i] == '*' && i+1 < len(src) && src[i+1] == '/':
+						nesting--
 						i += 2
-						break
+					case src[i] == '/' && i+1 < len(src) && src[i+1] == '*':
+						nesting++
+						i += 2
+					default:
+						if src[i] == '\n' {
+							b.WriteByte('\n')
+						}
+						i++
 					}
-					if src[i] == '\n' {
-						b.WriteByte('\n')
-					}
-					i++
+				}
+				if nesting > 0 {
+					unterminated++
 				}
 				b.WriteByte(' ')
 				continue
@@ -133,7 +161,7 @@ func stripDartCommentsAndStrings(src string) string {
 	}
 
 	scanCode(0, false)
-	return b.String()
+	return b.String(), unterminated
 }
 
 func isASTIdentByte(b byte) bool {
@@ -150,7 +178,7 @@ func VerifySourceAST(src string) ASTVerification {
 		return out
 	}
 
-	stripped := stripDartCommentsAndStrings(src)
+	stripped, unterminatedLexemes := stripDartCommentsAndStrings(src)
 
 	// Per-character running brace balance catches both unterminated `{` AND
 	// intra-line brace underflow such as `} {` at depth 0.
@@ -272,7 +300,7 @@ func VerifySourceAST(src string) ASTVerification {
 		}
 	}
 
-	out.UnbalancedConstructs = max(braceImbalance, unterminated)
+	out.UnbalancedConstructs = max(braceImbalance, unterminated) + unterminatedLexemes
 	for lbl := range referenced {
 		if !declared[lbl] {
 			out.DanglingGotos = append(out.DanglingGotos, lbl)
