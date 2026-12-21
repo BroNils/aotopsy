@@ -29,7 +29,7 @@ func cmdDecompileNative(args []string) error {
 	genFridaOut := fs.String("gen-frida-out", "", "output path for the generated Frida script")
 	genFridaStalker := fs.Bool("gen-frida-stalker", false, "add Stalker call tracing to the --gen-frida script")
 	genFridaStalkerMin := fs.Int("gen-frida-stalker-min", 10, "with --gen-frida-stalker, suppress call targets seen fewer than this many times")
-	moduleName := fs.String("module-name", "", "with --gen-frida, override runtime module name (default: libapp filename)")
+	moduleName := fs.String("module-name", "", "with --gen-frida, override runtime module name (default: file name of the binary loaded from --lib, e.g. App inside an iOS app)")
 	findSubstr := fs.String("find", "", "list VA + resolved name for every function whose name contains this substring")
 	outDir := fs.String("out", "", "output directory for --all mode")
 	maxFuncs := fs.Int("max", 500, "max functions to emit in --all mode (0 = unlimited)")
@@ -103,10 +103,14 @@ func cmdDecompileNative(args []string) error {
 		return nil
 	}
 
+	if *moduleName == "" {
+		*moduleName = analysis.FridaModuleName(deps.Ctx, filepath.Base(*libapp))
+	}
 	fridaOpts := frida.FridaOptions{
 		Stalker:         *genFridaStalker,
 		StalkerMinCalls: *genFridaStalkerMin,
 		ModuleName:      *moduleName,
+		DartLayout:      frida.BuildDartLayout(deps.Ctx.Info.Version, deps.IsARM64),
 	}
 
 	if !*all && !*fromMain {
@@ -129,7 +133,13 @@ func cmdDecompileNative(args []string) error {
 		}
 		cli.Errf("stats: %s\n", statsData)
 		if *genFrida {
-			if err := analysis.EmitSingleFuncFrida(*libapp, deps.IsARM64, fir, art, targetVA, *genFridaOut, fridaOpts); err != nil {
+			// The hook goes on the function's entry, wherever inside it
+			// --func pointed.
+			hook, ok := deps.Ctx.FridaHook(*found, art.FunctionName, fir)
+			if !ok {
+				return fmt.Errorf("--gen-frida: no code bytes for the function containing 0x%x", targetVA)
+			}
+			if err := analysis.EmitSingleFuncFrida(*libapp, deps.IsARM64, fir, hook, *genFridaOut, fridaOpts); err != nil {
 				return err
 			}
 		}
@@ -206,6 +216,7 @@ func cmdDecompileNative(args []string) error {
 				GenFrida:                  *genFrida,
 				GenFridaOut:               stagedFridaOut,
 				FridaOpts:                 fridaOpts,
+				FridaHook:                 deps.Ctx.FridaHook,
 				LibPath:                   *libapp,
 				OutDir:                    stageDir,
 				Strict:                    *strict,
@@ -234,6 +245,7 @@ func cmdDecompileNative(args []string) error {
 			Libapp:               *libapp,
 			IsARM64:              deps.IsARM64,
 			FridaOpts:            fridaOpts,
+			FridaHook:            deps.Ctx.FridaHook,
 			Strict:               *strict,
 		})
 	}

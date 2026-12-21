@@ -14,6 +14,8 @@ import (
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
+	"aotopsy/internal/cluster"
+	"aotopsy/internal/decompiler"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/elfx"
 	"aotopsy/internal/evidence"
@@ -26,6 +28,57 @@ import (
 )
 
 var fridaHexOffsetRE = regexp.MustCompile(`^0x[0-9A-Fa-f]+$`)
+
+// FridaModuleName is the default runtime module name for generated Frida
+// scripts: the file name of the binary OpenInput selected inside a container
+// (App for an iOS framework, libapp.so for an APK; a nested split APK is
+// "x.apk!lib/.../libapp.so"), else fallback for a bare binary.
+func FridaModuleName(ctx *AnalysisContext, fallback string) string {
+	if ctx == nil || ctx.Container == nil || ctx.Container.InnerPath == "" {
+		return fallback
+	}
+	inner := ctx.Container.InnerPath
+	if i := strings.LastIndexAny(inner, `!/\`); i >= 0 {
+		inner = inner[i+1:]
+	}
+	if inner == "" {
+		return fallback
+	}
+	return inner
+}
+
+// FridaHook is the one place a generated Frida script's function hook is
+// derived, for every producer (inspect --gen-frida, _debug decompile-native
+// --func/--all/--from-main). It hooks the function's entry point, past the
+// monomorphic checked-entry prefix when the Code has one, because that is
+// where static calls land (sdk/entry.go); a hook at the payload start only
+// sees switchable calls. GuardBytes are the first bytes at that entry (one
+// ARM64 instruction, or 8 bytes on x86_64) so the script refuses to patch a
+// different build. ok is false when r has no bytes in the image.
+func (c *AnalysisContext) FridaHook(r cluster.CodeRange, name string, fir *decompiler.FuncIR) (frida.FridaHook, bool) {
+	fs, ok := c.Slice(r)
+	if !ok || len(fs.Code) == 0 {
+		return frida.FridaHook{}, false
+	}
+	entryOff := c.EntryOffsets[fs.VA]
+	if entryOff >= uint64(len(fs.Code)) {
+		entryOff = 0
+	}
+	guardLen := 8
+	if c.IsARM64 {
+		guardLen = 4
+	}
+	rem := fs.Code[entryOff:]
+	hook := frida.FridaHook{
+		VA:         fs.VA + entryOff,
+		Name:       name,
+		GuardBytes: append([]byte(nil), rem[:min(guardLen, len(rem))]...),
+	}
+	if fir != nil {
+		hook.ArgRegs = frida.RealArgRegs(fir)
+	}
+	return hook, true
+}
 
 type fridaDispatchRecord struct {
 	Index    int    `json:"index"`
@@ -55,19 +108,7 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 	if len(prov.SHA256) != 64 || prov.Size <= 0 || prov.SourceName == "" || prov.DartVersion == "" {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: incomplete provenance identity")
 	}
-	resolvedModule := prov.SourceName
-	if ctx.Container != nil && ctx.Container.InnerPath != "" {
-		inner := ctx.Container.InnerPath
-		if bang := strings.LastIndex(inner, "!"); bang >= 0 {
-			inner = inner[bang+1:]
-		}
-		if slash := strings.LastIndex(inner, "/"); slash >= 0 {
-			inner = inner[slash+1:]
-		}
-		if inner != "" {
-			resolvedModule = inner
-		}
-	}
+	resolvedModule := FridaModuleName(ctx, prov.SourceName)
 	if len(moduleName) > 0 && strings.TrimSpace(moduleName[0]) != "" {
 		resolvedModule = strings.TrimSpace(moduleName[0])
 	}
