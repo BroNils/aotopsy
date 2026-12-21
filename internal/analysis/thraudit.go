@@ -47,6 +47,11 @@ func RunTHRAudit(data THRAuditData, libapp, outPath string, limit int) error {
 	dartVersion := ""
 	if data.Info.Version != nil {
 		dartVersion = data.Info.Version.DartVersion
+		// Only ARM64 and x86_64 accesses are decoded below; anything else
+		// would reach the x86_64 decoder.
+		if data.Info.Version.Is32Bit {
+			return fmt.Errorf("thr-audit: ARM32 snapshots are not supported (ARM64 and x86_64 only)")
+		}
 	}
 	cli.Errf("Dart SDK version: %s\n", dartVersion)
 

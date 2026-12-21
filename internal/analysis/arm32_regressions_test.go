@@ -84,8 +84,38 @@ func TestARM32StageIndirectCallProvenance(t *testing.T) {
 		t.Fatalf("TotalBLR=%d annotated=%d unannotated=%d, want 2/2/0", dr.TotalBLR, dr.BLRAnnotated, dr.BLRUnannotated)
 	}
 	edges, err := jsonutil.ReadJSONL[disasm.CallEdgeRecord](filepath.Join(outDir, "call_edges.jsonl"), jsonutil.StandardLimits)
-	if err != nil || len(edges) != 2 || edges[0].Via != "THR+0x1a4" || edges[1].Via != "dispatch_table" {
+	// 0x1a4 is AllocateSuspendState_entry_point in the 3.12.2 PRODUCT ARM
+	// Thread table.
+	if err != nil || len(edges) != 2 || edges[0].Via != "THR.AllocateSuspendState_entry_point" || edges[1].Via != "dispatch_table" {
 		t.Fatalf("call_edges.jsonl = %+v, err=%v", edges, err)
+	}
+}
+
+// D-C-05: the ARM32 stage names Thread slots from the ARM32 table like the
+// ARM64/x86_64 stages, and writes every THR access the table cannot name to
+// unresolved_thr.jsonl instead of committing it empty.
+func TestARM32StageNamesTHRFieldsAndWritesUnresolvedTHR(t *testing.T) {
+	code := arm32Words(
+		0xe59ae104, // 0x1000 ldr lr, [r10, #0x104]  call_to_runtime_entry_point @3.12.2
+		0xe12fff3e, // 0x1004 blx lr
+		0xe59a17fc, // 0x1008 ldr r1, [r10, #0x7fc]  past the end of the Thread table
+		0xe58a0024, // 0x100c str r0, [r10, #0x24]   stack_limit
+		0xe12fff1e, // 0x1010 bx lr
+	)
+	ranges := []cluster.CodeRange{{RefID: 1, PCOffset: 0, Size: uint32(len(code))}}
+	pl := &naming.PoolLookups{CodeNames: map[int]naming.CodeNameInfo{1: {FuncName: "run", OwnerName: "App"}}}
+	_, outDir := runSyntheticARM32Stage(t, code, ranges, pl, &cluster.Result{})
+
+	edges, err := jsonutil.ReadJSONL[disasm.CallEdgeRecord](filepath.Join(outDir, "call_edges.jsonl"), jsonutil.StandardLimits)
+	if err != nil || len(edges) != 1 || edges[0].Via != "THR.call_to_runtime_entry_point" {
+		t.Fatalf("call_edges.jsonl = %+v, err=%v; want one blr via THR.call_to_runtime_entry_point", edges, err)
+	}
+	unres, err := jsonutil.ReadJSONL[disasm.UnresolvedTHRRecord](filepath.Join(outDir, "unresolved_thr.jsonl"), jsonutil.StandardLimits)
+	if err != nil || len(unres) != 1 {
+		t.Fatalf("unresolved_thr.jsonl = %+v, err=%v; want exactly the 0x7fc load", unres, err)
+	}
+	if u := unres[0]; u.PC != "0x1008" || u.THROffset != 0x7fc || u.Width != 4 || u.Access != "read" || u.FuncName == "" {
+		t.Fatalf("unresolved record = %+v, want read of THR+0x7fc at 0x1008", u)
 	}
 }
 

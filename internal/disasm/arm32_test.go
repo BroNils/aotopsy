@@ -42,7 +42,7 @@ func TestDisassembleARM32AndScanFunction(t *testing.T) {
 	}
 	pool := map[int]string{1: `"https://example.com"`}
 
-	res := ScanARM32Function(code, 0x1000, "MyClass.run", lookup, pool)
+	res := ScanARM32Function(code, 0x1000, "MyClass.run", lookup, pool, nil)
 	if len(res.Insts) != 8 {
 		t.Fatalf("decoded %d insts, want 8", len(res.Insts))
 	}
@@ -99,7 +99,7 @@ func TestScanARM32PoolLoadsLoadImmediateShape(t *testing.T) {
 		0xe5900f87, // ldr r0, [r0, #0xf87]
 		0xe12fff1e, // bx lr
 	)
-	res := ScanARM32Function(code, 0x1000, "A.f", nil, map[int]string{300000: `"secret-endpoint"`})
+	res := ScanARM32Function(code, 0x1000, "A.f", nil, map[int]string{300000: `"secret-endpoint"`}, nil)
 	if len(res.StringRefs) != 1 || res.StringRefs[0].PoolIdx != 300000 || res.StringRefs[0].PC != "0x100c" {
 		t.Fatalf("StringRefs = %+v, want PP[300000] at 0x100c", res.StringRefs)
 	}
@@ -127,7 +127,7 @@ func TestScanARM32PoolLoadsBaseClobbered(t *testing.T) {
 		{"udiv r6, r0, r1", 0xe736f110},
 	} {
 		code := encodeARM32Words(addR6Base, tc.clobber, ldrViaR6, 0xe12fff1e)
-		res := ScanARM32Function(code, 0x1000, "A.f", nil, map[int]string{1024: `"bogus"`})
+		res := ScanARM32Function(code, 0x1000, "A.f", nil, map[int]string{1024: `"bogus"`}, nil)
 		if len(res.StringRefs) != 0 {
 			t.Errorf("%s: StringRefs = %+v, want none (base register overwritten)", tc.name, res.StringRefs)
 		}
@@ -186,7 +186,7 @@ func TestWireARM32JumpTables(t *testing.T) {
 		0xe3a00001, // 0x1024 case 1: mov r0, #1
 		0xe12fff1e, // 0x1028 bx lr
 	)
-	res := ScanARM32Function(code, 0x1000, "A.f", nil, nil)
+	res := ScanARM32Function(code, 0x1000, "A.f", nil, nil, nil)
 	cfg := BuildARM32CFG("A.f", res.Insts)
 	tables := map[int][]byte{1: encodeARM32Words(0x24, 0x1c, 0x24)}
 	WireARM32JumpTables(&cfg, res.PoolLoads, func(poolIdx int) ([]byte, bool) {
@@ -244,7 +244,7 @@ func TestScanARM32IndirectCallProvenance(t *testing.T) {
 		{"definition clobbered", []uint32{0xe59ae008, 0xe1a0e000, 0xe12fff3e}, ""}, // ...; mov lr, r0; blx lr
 	} {
 		code := encodeARM32Words(append(tc.words, 0xe12fff1e)...)
-		res := ScanARM32Function(code, 0x1000, "A.f", nil, nil)
+		res := ScanARM32Function(code, 0x1000, "A.f", nil, nil, nil)
 		var edges []CallEdge
 		for _, e := range res.Edges {
 			if e.Kind == "blr" {
@@ -254,6 +254,79 @@ func TestScanARM32IndirectCallProvenance(t *testing.T) {
 		if len(edges) != 1 || edges[0].Via != tc.via {
 			t.Errorf("%s: indirect edges = %+v, want one with Via %q", tc.name, edges, tc.via)
 		}
+	}
+}
+
+// D-C-05: with an ARM32 Thread table a Thread-slot call names its field like
+// ARM64/x86_64 (`THR.<field>`); an offset the table lacks keeps the raw slot.
+func TestScanARM32THRCallNamesField(t *testing.T) {
+	thr := map[int]string{0x104: "call_to_runtime_entry_point"} // 3.14.0 PRODUCT ARM
+	for _, tc := range []struct {
+		ldr uint32
+		via string
+	}{
+		{0xe59ae104, "THR.call_to_runtime_entry_point"}, // ldr lr, [r10, #0x104]
+		{0xe59ae1a4, "THR+0x1a4"},                       // ldr lr, [r10, #0x1a4]
+	} {
+		code := encodeARM32Words(tc.ldr, 0xe12fff3e, 0xe12fff1e) // ...; blx lr; bx lr
+		res := ScanARM32Function(code, 0x1000, "A.f", nil, nil, thr)
+		if len(res.Edges) != 1 || res.Edges[0].Kind != "blr" || res.Edges[0].Via != tc.via {
+			t.Errorf("0x%08x: edges = %+v, want one blr with Via %q", tc.ldr, res.Edges, tc.via)
+		}
+	}
+}
+
+// D-C-05: every immediate-offset access through THR (r10) is a Thread access,
+// recorded with its exact width; forms that write r10 back are not.
+func TestExtractARM32THRAccesses(t *testing.T) {
+	thr := map[int]string{0x24: "stack_limit", 0x104: "call_to_runtime_entry_point", 0x40: "object_null"}
+	insts := DisassembleARM32(encodeARM32Words(
+		0xe59ae104, // ldr lr, [r10, #0x104]
+		0xe58a0024, // str r0, [r10, #0x24]
+		0xe5da1030, // ldrb r1, [r10, #0x30]
+		0xe1da00b2, // ldrh r0, [r10, #2]
+		0xe1ca04d0, // ldrd r0, r1, [r10, #0x40]
+		0xe51a2004, // ldr r2, [r10, #-4]
+		0xe49a3004, // ldr r3, [r10], #4   (post-index writes r10)
+		0xe5ba3004, // ldr r3, [r10, #4]!  (writeback)
+		0xe5950007, // ldr r0, [r5, #7]    (pool, not THR)
+		0xe79a0001, // ldr r0, [r10, r1]   (register offset, not static)
+	), Options{BaseAddr: 0x1000})
+	got := ExtractARM32THRAccesses(insts, thr)
+
+	type want struct {
+		pc       uint64
+		off      int64
+		access   string
+		width    int
+		reg      int
+		resolved bool
+	}
+	wants := []want{
+		{0x1000, 0x104, "read", 4, 14, true},
+		{0x1004, 0x24, "write", 4, 0, true},
+		{0x1008, 0x30, "read", 1, 1, false},
+		{0x100c, 0x2, "read", 2, 0, false},
+		{0x1010, 0x40, "read", 4, 0, true},
+		{0x1010, 0x44, "read", 4, 1, false},
+		{0x1014, -4, "read", 4, 2, false},
+	}
+	if len(got) != len(wants) {
+		t.Fatalf("got %d accesses, want %d: %+v", len(got), len(wants), got)
+	}
+	for i, w := range wants {
+		a := got[i]
+		reg := a.DstReg
+		if w.access == "write" {
+			reg = a.SrcReg
+		}
+		if a.PC != w.pc || a.THROffset != w.off || string(a.Access) != w.access || a.Width != w.width ||
+			reg == nil || *reg != w.reg || a.Resolved != w.resolved {
+			t.Errorf("access %d = %+v (reg %v), want %+v", i, a, reg, w)
+		}
+	}
+	if got[0].FieldName != "call_to_runtime_entry_point" {
+		t.Errorf("access 0 field = %q, want call_to_runtime_entry_point", got[0].FieldName)
 	}
 }
 
@@ -326,7 +399,7 @@ func TestDisassembleARM32ReviewRegressions(t *testing.T) {
 		1024: `"line1\nline2"`,
 	}
 
-	res := ScanARM32Function(code, 0x1000, "Test.fn", nil, pool)
+	res := ScanARM32Function(code, 0x1000, "Test.fn", nil, pool, nil)
 	if res.Insts[0].Text != "ubfx r0, r0, #12, #20" {
 		t.Errorf("UBFX width=20 = %q, want %q", res.Insts[0].Text, "ubfx r0, r0, #12, #20")
 	}

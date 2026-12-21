@@ -76,7 +76,7 @@ func InspectRange(deps *DecompileNativeDeps, r cluster.CodeRange, showDisasm, sh
 			return nil, ErrARM32DecompileUnsupported
 		}
 		if showDisasm || showXrefs {
-			scan := disasm.ScanARM32Function(fs.Code, funcVA, name, disasmLookup, ctx.PoolDisplay)
+			scan := disasm.ScanARM32Function(fs.Code, funcVA, name, disasmLookup, ctx.PoolDisplay, thrFields)
 			if showDisasm {
 				var sb strings.Builder
 				for _, inst := range scan.Insts {

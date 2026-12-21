@@ -48,7 +48,15 @@ func TargetProfileFromVersion(profile *snapshot.VersionProfile, isARM64 bool) (T
 
 func (p TargetProfile) supportedProduct() bool {
 	version := snapshot.ProfileForVersion(p.DartVersion)
-	return version != nil && version.Supported &&
-		(p.Architecture == ArchitectureARM64 || p.Architecture == ArchitectureX64) &&
-		p.BuildMode == snapshot.BuildProduct
+	if version == nil || !version.Supported || p.BuildMode != snapshot.BuildProduct {
+		return false
+	}
+	switch p.Architecture {
+	case ArchitectureARM64, ArchitectureX64:
+		return true
+	case ArchitectureARM32:
+		// A 32-bit target has no compressed-pointer layout to select.
+		return !p.CompressedPointers
+	}
+	return false
 }

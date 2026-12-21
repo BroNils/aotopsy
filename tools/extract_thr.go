@@ -39,15 +39,28 @@ import (
 
 type extractTarget struct {
 	tag        string
-	arch       string // "arm64" or "x64"
+	arch       string // "arm64", "x64" or "arm" (TARGET_ARCH_ARM, 32-bit)
 	compressed bool
 	product    bool // true = PRODUCT, false = non-PRODUCT (Debug/Profile)
 }
 
+// threadSlotSize is the byte size of one pointer-sized Thread field, which is
+// what separates consecutive cached constants, runtime entry points and
+// marking-stack blocks. TARGET_ARCH_ARM is the only 32-bit target.
+func threadSlotSize(arch string) int {
+	if arch == "arm" {
+		return 4
+	}
+	return 8
+}
+
 func vmTargetProfile(t extractTarget) vmtables.TargetProfile {
 	arch := vmtables.ArchitectureX64
-	if t.arch == "arm64" {
+	switch t.arch {
+	case "arm64":
 		arch = vmtables.ArchitectureARM64
+	case "arm":
+		arch = vmtables.ArchitectureARM32
 	}
 	mode := snapshot.BuildRelease
 	if t.product {
@@ -183,6 +196,32 @@ var allTargets = []extractTarget{
 	{"2.15.0", "x64", false, false},
 	{"2.16.0", "x64", false, false},
 	{"2.17.6", "x64", false, false},
+	// ARM32 (armeabi-v7a) + PRODUCT, every supported version. 32-bit targets
+	// never use compressed pointers.
+	{"2.10.0", "arm", false, true},
+	{"2.12.0", "arm", false, true},
+	{"2.13.0", "arm", false, true},
+	{"2.14.0", "arm", false, true},
+	{"2.15.0", "arm", false, true},
+	{"2.16.0", "arm", false, true},
+	{"2.17.6", "arm", false, true},
+	{"2.18.0", "arm", false, true},
+	{"2.19.0", "arm", false, true},
+	{"3.0.5", "arm", false, true},
+	{"3.1.0", "arm", false, true},
+	{"3.2.5", "arm", false, true},
+	{"3.3.0", "arm", false, true},
+	{"3.4.3", "arm", false, true},
+	{"3.5.0", "arm", false, true},
+	{"3.6.2", "arm", false, true},
+	{"3.7.0", "arm", false, true},
+	{"3.8.1", "arm", false, true},
+	{"3.9.2", "arm", false, true},
+	{"3.10.7", "arm", false, true},
+	{"3.11.0", "arm", false, true},
+	{"3.12.2", "arm", false, true},
+	{"3.13.0", "arm", false, true},
+	{"3.14.0", "arm", false, true},
 }
 
 // parseOffset parses a C integer literal (hex "0xNNN" or decimal "NNN").
@@ -1536,19 +1575,6 @@ func generateGoMap(tag, arch string, compressed, product bool, entries []struct 
 }) string {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].offset < entries[j].offset })
 
-	var archSuffix string
-	if arch == "x64" {
-		archSuffix = "_x64"
-	}
-	compressSuffix := ""
-	if !compressed {
-		compressSuffix = "_nocompress"
-	}
-	productSuffix := ""
-	if !product {
-		productSuffix = "_nonproduct"
-	}
-
 	var b strings.Builder
 	modeStr := "PRODUCT"
 	if !product {
@@ -1560,7 +1586,7 @@ func generateGoMap(tag, arch string, compressed, product bool, entries []struct 
 	}
 	fmt.Fprintf(&b, "// v%s: %s + %s + %s\n", tag, modeStr, strings.ToUpper(arch), compressStr)
 	fmt.Fprintf(&b, "// Source: dartsdk/v%s/runtime/vm/compiler/runtime_offsets_extracted.h\n", tag)
-	fmt.Fprintf(&b, "var thrV%s%s%s%s = map[int]string{\n", strings.ReplaceAll(tag, ".", ""), archSuffix, compressSuffix, productSuffix)
+	fmt.Fprintf(&b, "var %s = map[int]string{\n", mapName(tag, arch, compressed, product))
 	for _, e := range entries {
 		fmt.Fprintf(&b, "\t0x%x: %q,\n", e.offset, e.name)
 	}
@@ -1572,16 +1598,21 @@ func generateGoMap(tag, arch string, compressed, product bool, entries []struct 
 var thrTableFiles = []string{
 	"internal/vmtables/thrfields.go",
 	"internal/vmtables/thrfieldsx86.go",
+	"internal/vmtables/thrfieldsarm32.go",
 }
 
-// mapName mirrors generateGoMap's naming so a target can be matched to the
-// committed variable it is supposed to equal.
+// mapName is the committed variable name of a target's table, so a target can
+// be matched to the variable it is supposed to equal. ARM32 has a single
+// pointer width, so its names carry no compression suffix.
 func mapName(tag, arch string, compressed, product bool) string {
 	name := "thrV" + strings.ReplaceAll(tag, ".", "")
-	if arch == "x64" {
+	switch arch {
+	case "x64":
 		name += "_x64"
+	case "arm":
+		name += "_arm"
 	}
-	if !compressed {
+	if !compressed && arch != "arm" {
 		name += "_nocompress"
 	}
 	if !product {
@@ -2088,7 +2119,7 @@ func runCheck() int {
 
 func main() {
 	tagFlag := flag.String("tag", "", "Dart SDK version tag (e.g., 3.9.2)")
-	archFlag := flag.String("arch", "arm64", "architecture: arm64 or x64")
+	archFlag := flag.String("arch", "arm64", "architecture: arm64, x64 or arm (32-bit)")
 	compressedFlag := flag.Bool("compressed", false, "DART_COMPRESSED_POINTERS section")
 	nocompressedFlag := flag.Bool("nocompressed", false, "!DART_COMPRESSED_POINTERS section")
 	productFlag := flag.Bool("product", false, "PRODUCT build mode (default)")
@@ -2231,7 +2262,7 @@ func main() {
 	}
 
 	if *tagFlag == "" {
-		fmt.Fprintln(os.Stderr, "Usage: extract_thr.go -tag <version> -arch <arm64|x64> [-compressed|-nocompressed] [-product|-nonproduct] OR -all")
+		fmt.Fprintln(os.Stderr, "Usage: extract_thr.go -tag <version> -arch <arm64|x64|arm> [-compressed|-nocompressed] [-product|-nonproduct] OR -all")
 		os.Exit(1)
 	}
 
@@ -2456,10 +2487,11 @@ func fillCachedConstantFields(m map[int]string, tag, arch string) error {
 		return fmt.Errorf("%s/%s: cached constants span %#x..%#x is not divisible by %d declarations", tag, arch, base, after, len(names))
 	}
 	stride := span / len(names)
-	// Every supported target is 64-bit. A different result means declaration
-	// order/layout changed and must be audited rather than silently generalized.
-	if stride != 8 {
-		return fmt.Errorf("%s/%s: cached constants derived stride %d, want 8 for 64-bit target", tag, arch, stride)
+	// Every cached constant is one pointer-sized slot. A different result means
+	// declaration order/layout changed and must be audited rather than
+	// silently generalized.
+	if want := threadSlotSize(arch); stride != want {
+		return fmt.Errorf("%s/%s: cached constants derived stride %d, want %d for this target", tag, arch, stride, want)
 	}
 	for i, name := range names {
 		off := base + i*stride
@@ -2518,11 +2550,12 @@ func fillDeferredMarkingStackBlockFromSource(m map[int]string, tag, arch, src st
 	if !prevOK || !vmOK {
 		return fmt.Errorf("%s/%s: deferred marking anchors missing: %s=%v vm_tag=%v", tag, arch, prevName, prevOK, vmOK)
 	}
+	slot := threadSlotSize(arch)
 	span := vmTag - prev
-	if span != 16 {
-		return fmt.Errorf("%s/%s: %s..vm_tag span is %#x, want two 8-byte Thread slots", tag, arch, prevName, span)
+	if span != 2*slot {
+		return fmt.Errorf("%s/%s: %s..vm_tag span is %#x, want two %d-byte Thread slots", tag, arch, prevName, span, slot)
 	}
-	off := prev + 8
+	off := prev + slot
 	if existing, taken := m[off]; taken && existing != "deferred_marking_stack_block" {
 		return fmt.Errorf("%s/%s: deferred marking conflict at 0x%x: header holds %q", tag, arch, off, existing)
 	}
@@ -2581,10 +2614,10 @@ func fillRuntimeEntries(m map[int]string, tag, arch string) error {
 		return lists.err
 	}
 
-	// Both target architectures are 64-bit, so entry points are 8 bytes
-	// apart. The anchor lookups below are what actually keep this honest:
-	// a wrong stride would collide with an SDK-named slot and be reported.
-	const stride = 8
+	// Entry points are one pointer-sized slot apart. The anchor lookups below
+	// are what actually keep this honest: a wrong stride would collide with
+	// an SDK-named slot and be reported.
+	stride := threadSlotSize(arch)
 
 	byName := map[string]int{}
 	for off, n := range m {

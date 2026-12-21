@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/sdk"
+	"aotopsy/internal/thraudit"
 )
 
 // ARM32ScanResult carries decoded A32 instructions, call edges, and ObjectPool
@@ -196,13 +197,12 @@ func arm32JoinTargets(data []byte, baseAddr uint64) map[uint64]bool {
 // arm32IndirectCallVia names where the target register of the `blx rX` at
 // insts[call] came from, following its definitions back through
 // straight-line code (no join, no branch in between):
-//   - `ldr rX, [r10, #off]`: a Thread slot. No ARM32 Thread offset table
-//     exists, so the slot is reported as "THR+0x<off>", as x86 does for
-//     offsets its table lacks.
+//   - `ldr rX, [r10, #off]`: a Thread slot, "THR.<field>" from thrFields, or
+//     "THR+0x<off>" for an offset the table lacks, as x86 reports it.
 //   - EmitDispatchTableCall: "dispatch_table".
 //
 // Anything else returns "": an unproven provenance is not reported.
-func arm32IndirectCallVia(insts []Inst, call int, joins map[uint64]bool) string {
+func arm32IndirectCallVia(insts []Inst, call int, joins map[uint64]bool, thrFields map[int]string) string {
 	rx := insts[call].Raw & 0xf
 	sawLoad := false
 	for i := call - 1; i >= 0 && i >= call-8; i-- {
@@ -230,6 +230,9 @@ func arm32IndirectCallVia(insts []Inst, call int, joins map[uint64]bool) string 
 			}
 			switch {
 			case !sawLoad && rn == sdk.ARM32ThreadReg && (raw>>23)&1 == 1:
+				if name, ok := thrFields[int(raw&0xfff)]; ok {
+					return "THR." + name
+				}
 				return fmt.Sprintf("THR+0x%x", raw&0xfff)
 			case rn != rx:
 				return ""
@@ -339,10 +342,80 @@ func arm32WrittenRegs(raw uint32) uint16 {
 	return all
 }
 
+// ExtractARM32THRAccesses returns every immediate-offset load/store through
+// THR (r10) in insts: LDR/STR{B} and LDRH/LDRSB/LDRSH/STRH, with LDRD/STRD
+// split into one record per Thread word. Only the offset addressing form is
+// accepted: pre/post-index writeback would redefine r10, after which a
+// stateless scan could no longer claim later r10-relative accesses read the
+// Thread.
+func ExtractARM32THRAccesses(insts []Inst, fields map[int]string) []THRAccess {
+	var out []THRAccess
+	for _, inst := range insts {
+		raw := inst.Raw
+		if inst.Bad || raw>>28 == 0xf || (raw>>16)&0xf != sdk.ARM32ThreadReg ||
+			(raw>>24)&1 == 0 || (raw>>21)&1 != 0 {
+			continue
+		}
+		rt := int((raw >> 12) & 0xf)
+		load := (raw>>20)&1 != 0
+		var off int64
+		width, words := 0, 1
+		switch {
+		case raw&0x0e000000 == 0x04000000: // LDR/STR{B} #imm12
+			off = int64(raw & 0xfff)
+			width = 4
+			if (raw>>22)&1 != 0 {
+				width = 1
+			}
+		case raw&0x0e400090 == 0x00400090 && raw&0x60 != 0: // extra load/store #imm8
+			off = int64((raw>>4)&0xf0 | raw&0xf)
+			s, h := (raw>>6)&1 != 0, (raw>>5)&1 != 0
+			switch {
+			case h && (!s || load): // LDRH/STRH, LDRSH
+				width = 2
+			case load: // LDRSB
+				width = 1
+			default: // LDRD (H=0) / STRD (H=1), both encoded with L=0
+				if rt%2 != 0 {
+					continue // UNPREDICTABLE: odd first register
+				}
+				width, words, load = 4, 2, !h
+			}
+		default:
+			continue
+		}
+		if (raw>>23)&1 == 0 {
+			off = -off
+		}
+		for w := 0; w < words; w++ {
+			reg := rt + w
+			wOff := off + int64(w*4)
+			name, resolved := resolveTHRField(fields, wOff)
+			a := THRAccess{
+				PC:        inst.Addr,
+				InsnText:  inst.Text,
+				THROffset: wOff,
+				Access:    thraudit.AccessWrite,
+				Width:     width,
+				Resolved:  resolved,
+				FieldName: name,
+			}
+			if load {
+				a.Access, a.DstReg = thraudit.AccessRead, &reg
+			} else {
+				a.SrcReg = &reg
+			}
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 // ScanARM32Function decodes one ARM32 A32 function and extracts direct/indirect
 // call edges (BL/BLX) and ObjectPool string references (direct `[r5, #off]` and
-// split `add rd, r5, #hi; ldr rt, [rd, #lo]` loads).
-func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup SymbolLookup, poolDisplay map[int]string) ARM32ScanResult {
+// split `add rd, r5, #hi; ldr rt, [rd, #lo]` loads). thrFields names Thread
+// slots in indirect-call provenance; nil leaves them as raw offsets.
+func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup SymbolLookup, poolDisplay map[int]string, thrFields map[int]string) ARM32ScanResult {
 	insts := DisassembleARM32(data, Options{BaseAddr: baseAddr, Symbols: lookup})
 	var res ARM32ScanResult
 	res.Insts = insts
@@ -390,7 +463,7 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 				FromPC: inst.Addr,
 				Kind:   "blr",
 				Reg:    arm32RegNames[raw&0xf],
-				Via:    arm32IndirectCallVia(insts, i, joins),
+				Via:    arm32IndirectCallVia(insts, i, joins, thrFields),
 			})
 			continue
 		}
