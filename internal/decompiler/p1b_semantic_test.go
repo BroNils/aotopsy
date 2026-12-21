@@ -191,6 +191,52 @@ func TestDuplicateShortTailBlocksEliminatesGoto(t *testing.T) {
 	}
 }
 
+// D-F-03: EmitPseudocode restores the stack-parameter naming state it set on
+// the caller's FuncIR. Tail duplication swaps in a copy mid-emission; the
+// restore must still land on the caller's FuncIR, or a second emission of the
+// same FuncIR (verify, funcdiff --body, inspect --dart) starts from stale
+// state.
+func TestEmitPseudocodeRestoresStackParamStateAfterTailDuplication(t *testing.T) {
+	fir := newBoolTestARM64IR("stackParamTail")
+	fir.DartVersion = "2.19.0"
+	fir.FirstFramedParamOff = 16
+	fir.HasFramedParamOff = true
+	fir.KnownFixedParams = 1
+	fir.ArgRegs = nil
+	fir.addBlock(Block{ID: 0, StartVA: 0x1000, Instrs: []Instr{
+		{Op: OpOther, Src: "stp x29, x30, [x15, #-16]!", DefRegs: []string{"x15"}},
+		{Op: OpOther, Src: "mov x29, x15", DefRegs: []string{"x29"}},
+		{Op: OpOther, Src: "ldr x1, [x29, #16]", DefRegs: []string{"x1"}},
+		{Op: OpOther, Src: "cmp x1, #0"},
+		{Op: OpBranch, Src: "b.eq 0x1020", CondKind: "cmp", CondCode: "eq"},
+	}, Succs: []Succ{{BlockID: 1, Cond: "F"}, {BlockID: 2, Cond: "T"}}})
+	fir.addBlock(Block{ID: 1, StartVA: 0x1014, Instrs: []Instr{
+		{Op: OpOther, Src: "cmp x1, #1"},
+		{Op: OpBranch, Src: "b.eq 0x1040", CondKind: "cmp", CondCode: "eq"},
+	}, Succs: []Succ{{BlockID: 3, Cond: "F"}, {BlockID: 4, Cond: "T"}}})
+	fir.addBlock(Block{ID: 2, StartVA: 0x1020, Instrs: []Instr{
+		{Op: OpOther, Src: "cmp x1, #2"},
+		{Op: OpBranch, Src: "b.eq 0x1040", CondKind: "cmp", CondCode: "eq"},
+	}, Succs: []Succ{{BlockID: 5, Cond: "F"}, {BlockID: 4, Cond: "T"}}})
+	fir.addBlock(Block{ID: 3, StartVA: 0x1030, IsTerm: true, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, #0x1", DefRegs: []string{"x0"}}, {Op: OpReturn, Src: "ret"}}})
+	fir.addBlock(Block{ID: 4, StartVA: 0x1040, IsTerm: true, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, #0x2a", DefRegs: []string{"x0"}}, {Op: OpReturn, Src: "ret"}}})
+	fir.addBlock(Block{ID: 5, StartVA: 0x1050, IsTerm: true, Instrs: []Instr{
+		{Op: OpOther, Src: "mov x0, #0x2", DefRegs: []string{"x0"}}, {Op: OpReturn, Src: "ret"}}})
+
+	art := EmitPseudocode(fir, nil, nil)
+	if art.VerifiedIR == nil {
+		t.Fatalf("fixture no longer triggers tail duplication; the test does not exercise the swap:\n%s", art.Source)
+	}
+	if !strings.Contains(art.Source, "arg0") {
+		t.Fatalf("fixture no longer names the stack parameter:\n%s", art.Source)
+	}
+	if fir.stackParamBase != "" || fir.stackParamSlots != nil {
+		t.Fatalf("caller FuncIR kept emission state: stackParamBase=%q stackParamSlots=%v", fir.stackParamBase, fir.stackParamSlots)
+	}
+}
+
 func TestFormatDispatchSelectorCallFailsClosedOnBadArityAndInvalidIdent(t *testing.T) {
 	if _, ok := formatDispatchSelectorCall(DispatchSelectorInfo{Name: "[]"}, []string{"a"}); ok {
 		t.Fatalf("expected [] with 1 arg to fail closed")
