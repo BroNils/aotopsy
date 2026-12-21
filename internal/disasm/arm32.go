@@ -234,24 +234,7 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 		raw := inst.Raw
 		cond := (raw >> 28) & 0xf
 
-		// Direct BL (cond != 0xf, bits 27..24 == 1011) or unconditional BLX imm (cond == 0xf, bits 27..25 == 101).
-		if cond != 0xf && ((raw>>24)&0xf) == 0xb {
-			target := arm32BranchTarget(inst.Addr, raw)
-			tname := ""
-			if lookup != nil {
-				tname, _ = lookup(target)
-			}
-			res.Edges = append(res.Edges, CallEdge{
-				FromPC:      inst.Addr,
-				Kind:        "bl",
-				TargetPC:    target,
-				TargetValid: true,
-				TargetName:  tname,
-			})
-			continue
-		}
-		if cond == 0xf && ((raw>>25)&0x7) == 0x5 {
-			target := arm32BLXImmTarget(inst.Addr, raw)
+		if target, ok := ARM32CallTarget(raw, inst.Addr); ok {
 			tname := ""
 			if lookup != nil {
 				tname, _ = lookup(target)
@@ -368,6 +351,28 @@ func arm32FlowInfo(raw uint32, addr uint64) FlowInfo {
 		return FlowInfo{Kind: FlowIndirect}
 	}
 	return FlowInfo{Kind: FlowNormal}
+}
+
+// ARM32CallTarget decodes a direct call at pc: BL (cond != 0xf, bits 27..24 ==
+// 1011) or the unconditional BLX imm (cond == 0xf, bits 27..25 == 101).
+func ARM32CallTarget(raw uint32, pc uint64) (uint64, bool) {
+	cond := (raw >> 28) & 0xf
+	switch {
+	case cond != 0xf && ((raw>>24)&0xf) == 0xb:
+		return arm32BranchTarget(pc, raw), true
+	case cond == 0xf && ((raw>>25)&0x7) == 0x5:
+		return arm32BLXImmTarget(pc, raw), true
+	}
+	return 0, false
+}
+
+// ARM32BranchTarget decodes a plain B imm at pc (cond != 0xf, bits 27..24 ==
+// 1010), the encoding of a tail call when the target lies outside the function.
+func ARM32BranchTarget(raw uint32, pc uint64) (uint64, bool) {
+	if (raw>>28)&0xf != 0xf && ((raw>>24)&0xf) == 0xa {
+		return arm32BranchTarget(pc, raw), true
+	}
+	return 0, false
 }
 
 func arm32BranchTarget(addr uint64, raw uint32) uint64 {
