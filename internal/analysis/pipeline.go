@@ -795,7 +795,7 @@ func runPipeline(opts Opts) (*Result, error) {
 			return nil, fmt.Errorf("decompile: %w", err)
 		}
 		result.DecompiledCount = count
-	} else {
+	} else if !isARM32 { // ARM32 has no decompiler (ErrARM32DecompileUnsupported): do not advertise one
 		opts.logf("  %sdecompile:%s skipped -- pass --decompile to write per-function Dart pseudocode to %s/dart/\n",
 			cli.Muted, cli.Reset, opts.OutDir)
 	}
