@@ -134,6 +134,85 @@ func TestScanARM32PoolLoadsBaseClobbered(t *testing.T) {
 	}
 }
 
+// D-C-04: Dart's ARM backend exits conditionally -- `bx<cc> lr` in asm
+// intrinsics (asm_intrinsifier_arm.cc @3.14.0) and `ldrne pc, [THR, #miss]`
+// at every AOT monomorphic checked entry (assembler_arm.cc:3521-3535). Each
+// must end its block with only the fall-through successor.
+func TestBuildARM32CFGConditionalExits(t *testing.T) {
+	// 0x1000 cmp r0, #0 ; bxne lr | 0x1008 ldrne pc, [r10, #0x10] | 0x100c mov r0, #1 ; bx lr
+	insts := DisassembleARM32(encodeARM32Words(0xe3500000, 0x112fff1e, 0x159af010, 0xe3a00001, 0xe12fff1e), Options{BaseAddr: 0x1000})
+	cfg := BuildARM32CFG("A.f", insts)
+	if len(cfg.Blocks) != 3 {
+		t.Fatalf("blocks = %+v, want 3 (each conditional exit ends a block)", cfg.Blocks)
+	}
+	for i, b := range cfg.Blocks[:2] {
+		if b.IsTerm || len(b.Succs) != 1 || b.Succs[0].BlockID != i+1 || b.Succs[0].Cond != "F" {
+			t.Errorf("block %d = %+v, want only a fall-through edge to block %d", i, b, i+1)
+		}
+	}
+	if !cfg.Blocks[2].IsTerm {
+		t.Errorf("block 2 (bx lr) not terminal: %+v", cfg.Blocks[2])
+	}
+
+	// A data-processing write to PC is a computed jump: `add pc, r1, r2` ends
+	// the function's straight-line flow, `addne pc, r1, r2` ends the block.
+	for _, tc := range []struct {
+		raw      uint32
+		wantTerm bool
+	}{{0xe081f002, true}, {0x1081f002, false}} {
+		insts := DisassembleARM32(encodeARM32Words(tc.raw, 0xe12fff1e), Options{BaseAddr: 0x2000})
+		cfg := BuildARM32CFG("A.g", insts)
+		if len(cfg.Blocks) != 2 || cfg.Blocks[0].IsTerm != tc.wantTerm {
+			t.Errorf("%s: blocks = %+v, want 2 with first IsTerm=%v", insts[0].Text, cfg.Blocks, tc.wantTerm)
+		}
+	}
+}
+
+// D-C-04: IndirectGotoInstr (il_arm.cc:7231-7253 @3.14.0, same tail since
+// 2.10.0) computes `mov rT, pc; sub rT, rT, #(CodeSize()+8); add rT, rT, rO;
+// bx rT`, i.e. payload start + offsets_[index], where offsets_ is a
+// pool-loaded Int32Array.
+func TestWireARM32JumpTables(t *testing.T) {
+	code := encodeARM32Words(
+		0xe595200b, // 0x1000 ldr r2, [r5, #0xb]   PP[1] = offsets_
+		0xe0822080, // 0x1004 add r2, r2, r0, lsl #1
+		0xe5922007, // 0x1008 ldr r2, [r2, #7]
+		0xe1a0100f, // 0x100c mov r1, pc
+		0xe2411014, // 0x1010 sub r1, r1, #0x14
+		0xe0811002, // 0x1014 add r1, r1, r2
+		0xe12fff11, // 0x1018 bx r1
+		0xe3a00000, // 0x101c case 0: mov r0, #0
+		0xe12fff1e, // 0x1020 bx lr
+		0xe3a00001, // 0x1024 case 1: mov r0, #1
+		0xe12fff1e, // 0x1028 bx lr
+	)
+	res := ScanARM32Function(code, 0x1000, "A.f", nil, nil)
+	cfg := BuildARM32CFG("A.f", res.Insts)
+	tables := map[int][]byte{1: encodeARM32Words(0x24, 0x1c, 0x24)}
+	WireARM32JumpTables(&cfg, res.PoolLoads, func(poolIdx int) ([]byte, bool) {
+		b, ok := tables[poolIdx]
+		return b, ok
+	})
+	disp := cfg.Blocks[0]
+	if disp.IsTerm || len(disp.Succs) != 2 {
+		t.Fatalf("dispatch block = %+v, want 2 case successors", disp)
+	}
+	for i, want := range []uint64{0x1024, 0x101c} {
+		got := cfg.Insts[cfg.Blocks[disp.Succs[i].BlockID].Start].Addr
+		if got != want {
+			t.Errorf("succ %d -> 0x%x, want 0x%x", i, got, want)
+		}
+	}
+
+	// One offset off a block start invalidates the table: a partial switch
+	// would silently renumber the cases after the gap.
+	cfg = BuildARM32CFG("A.f", res.Insts)
+	WireARM32JumpTables(&cfg, res.PoolLoads, func(int) ([]byte, bool) { return encodeARM32Words(0x1c, 0x20), true })
+	if !cfg.Blocks[0].IsTerm || len(cfg.Blocks[0].Succs) != 0 {
+		t.Fatalf("dispatch block wired through a table with a mid-block target: %+v", cfg.Blocks[0])
+	}
+}
+
 func TestDisassembleARM32TruncatedTailAndMOVW(t *testing.T) {
 	// movw r0, #0x1234 -> cond=e, 0011 0000 0001 0000 0010 0011 0100 = 0xe3010234
 	// bx lr            -> 0xe12fff1e

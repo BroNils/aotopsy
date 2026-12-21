@@ -16,6 +16,7 @@ type ARM32ScanResult struct {
 	Insts      []Inst
 	Edges      []CallEdge
 	StringRefs []StringRefRecord
+	PoolLoads  map[uint64]int // load PC -> ObjectPool index (ScanARM32PoolLoads)
 }
 
 var arm32CondSuffix = [16]string{
@@ -286,6 +287,7 @@ func ScanARM32Function(data []byte, baseAddr uint64, funcName string, lookup Sym
 		poolByPC[pc] = poolIdx
 		return true
 	})
+	res.PoolLoads = poolByPC
 
 	for i := range insts {
 		inst := &insts[i]
@@ -380,6 +382,77 @@ func BuildARM32CFG(name string, insts []Inst) FuncCFG {
 	}
 }
 
+// WireARM32JumpTables gives each IndirectGotoInstr dispatch block in cfg the
+// blocks of its switch cases as successors. The dispatch tail is
+// `mov rT, pc; AddImmediate(rT, -(CodeSize()+8)); add rT, rT, rO; bx rT`
+// (il_arm.cc:7231-7253 @3.14.0, the same tail since 2.10.0), so rT is the
+// payload start plus offsets_[index], and offsets_ is a pool-loaded
+// Int32Array: case i starts at payload start + offsets_[i].
+//
+// poolLoads is ARM32ScanResult.PoolLoads; int32Array returns the captured
+// payload of the Int32Array at a pool index. A table with any offset that is
+// not a block start is ignored as a whole: a partially wired switch would
+// renumber the cases after the gap.
+func WireARM32JumpTables(cfg *FuncCFG, poolLoads map[uint64]int, int32Array func(poolIdx int) ([]byte, bool)) {
+	if len(cfg.Insts) == 0 || len(poolLoads) == 0 || int32Array == nil {
+		return
+	}
+	payloadStart := cfg.Insts[0].Addr
+	blockAt := make(map[uint64]int, len(cfg.Blocks))
+	for _, b := range cfg.Blocks {
+		blockAt[cfg.Insts[b.Start].Addr] = b.ID
+	}
+	for bi := range cfg.Blocks {
+		blk := &cfg.Blocks[bi]
+		last := blk.End - 1
+		raw := cfg.Insts[last].Raw
+		if cfg.Insts[last].Bad || raw&0xfffffff0 != 0xe12fff10 || raw&0xf == sdk.ARM32LinkReg {
+			continue // not an unconditional `bx rT`
+		}
+		movPC := uint32(0xe1a0000f) | (raw&0xf)<<12 // mov rT, pc
+		movIdx := -1
+		// AddImmediate takes one to three instructions, then the add.
+		for i := last - 1; i >= blk.Start && i >= last-5; i-- {
+			if cfg.Insts[i].Raw == movPC {
+				movIdx = i
+				break
+			}
+		}
+		if movIdx < 0 {
+			continue
+		}
+		// offsets_ is the nearest Int32Array pool load before the PC read:
+		// from 2.14.0 IndirectGotoInstr loads it itself, in 2.10-2.13 a
+		// separate Constant(offsets) may sit in an earlier block.
+		var table []byte
+		for i := movIdx - 1; i >= 0 && table == nil; i-- {
+			if idx, ok := poolLoads[cfg.Insts[i].Addr]; ok {
+				if t, ok := int32Array(idx); ok && len(t) >= 8 && len(t)%4 == 0 {
+					table = t
+				}
+			}
+		}
+		var succs []Succ
+		seen := make(map[int]bool)
+		for i := 0; i+4 <= len(table); i += 4 {
+			target := payloadStart + uint64(int64(int32(binary.LittleEndian.Uint32(table[i:]))))
+			id, ok := blockAt[target]
+			if !ok {
+				succs = nil
+				break
+			}
+			if !seen[id] {
+				seen[id] = true
+				succs = append(succs, Succ{BlockID: id, Cond: fmt.Sprintf("case %d", i/4)})
+			}
+		}
+		if len(succs) > 0 {
+			blk.Succs = succs
+			blk.IsTerm = false
+		}
+	}
+}
+
 func arm32FlowInfo(raw uint32, addr uint64) FlowInfo {
 	cond := (raw >> 28) & 0xf
 	if cond == 0xf {
@@ -394,37 +467,44 @@ func arm32FlowInfo(raw uint32, addr uint64) FlowInfo {
 		}
 		return FlowInfo{Kind: FlowCondJump, Target: target, HasTarget: true}
 	}
+	// A conditional exit (`bx<cc> lr` in asm intrinsics, `ldrne pc, [THR, ...]`
+	// at monomorphic checked entries) ends the block but falls through when
+	// the condition fails: a conditional jump with no in-function target.
+	exit := func(kind FlowKind) FlowInfo {
+		if cond != 0xe {
+			return FlowInfo{Kind: FlowCondJump}
+		}
+		return FlowInfo{Kind: kind}
+	}
+	rd := (raw >> 12) & 0xf
 	// BX reg (bits 27..4 == 0x12fff1)
 	if (raw & 0x0ffffff0) == 0x012fff10 {
-		rm := raw & 0xf
-		if cond == 0xe {
-			if rm == sdk.ARM32LinkReg {
-				return FlowInfo{Kind: FlowRet}
-			}
-			return FlowInfo{Kind: FlowIndirect}
+		if raw&0xf == sdk.ARM32LinkReg {
+			return exit(FlowRet)
 		}
-		return FlowInfo{Kind: FlowNormal}
+		return exit(FlowIndirect)
 	}
-	// POP {..., pc} / LDMIA ..., {..., pc}: bits 27..25=100, L=1(bit20), bit15(pc)=1
+	// POP {..., pc} / LDM ..., {..., pc}: bits 27..25=100, L=1(bit20), bit15(pc)=1
 	if ((raw>>25)&0x7) == 0x4 && ((raw>>20)&1) == 1 && ((raw>>15)&1) == 1 {
-		if cond == 0xe {
-			return FlowInfo{Kind: FlowRet}
-		}
-		return FlowInfo{Kind: FlowNormal}
+		return exit(FlowRet)
 	}
-	// Unconditional MOV pc, rm: cond=0xe, bits[27:12]=0x01a0f, bit[4]=0
-	if cond == 0xe && (raw&0x0ffffff0) == 0x01a0f000 {
-		if (raw & 0xf) == sdk.ARM32LinkReg {
-			return FlowInfo{Kind: FlowRet}
+	// Data processing with Rd = pc (`mov pc, lr`, `add pc, ...`). Test opcodes
+	// never write Rd (S=1) or are the misc space (S=0, BX handled above);
+	// bit7&bit4 with I=0 is the multiply / extra load-store space.
+	if ((raw>>26)&0x3) == 0 && rd == sdk.ARM32PCReg && !((raw>>25)&1 == 0 && raw&0x90 == 0x90) {
+		if op := (raw >> 21) & 0xf; op < 8 || op > 11 {
+			if (raw & 0x0ffffff0) == (0x01a0f000 | sdk.ARM32LinkReg) {
+				return exit(FlowRet)
+			}
+			return exit(FlowIndirect)
 		}
-		return FlowInfo{Kind: FlowIndirect}
 	}
-	// Unconditional LDR pc, [...] (includes single-reg `pop {pc}` = `ldr pc, [sp], #4` = 0xe49df004)
-	if cond == 0xe && ((raw>>26)&0x3) == 0x1 && ((raw>>20)&1) == 1 && ((raw>>12)&0xf) == sdk.ARM32PCReg {
-		if raw == 0xe49df004 {
-			return FlowInfo{Kind: FlowRet}
+	// LDR pc, [...] (includes single-reg `pop {pc}` = `ldr pc, [sp], #4` = 0xe49df004)
+	if ((raw>>26)&0x3) == 0x1 && ((raw>>20)&1) == 1 && rd == sdk.ARM32PCReg && !((raw>>25)&1 == 1 && (raw>>4)&1 == 1) {
+		if (raw & 0x0fffffff) == 0x049df004 {
+			return exit(FlowRet)
 		}
-		return FlowInfo{Kind: FlowIndirect}
+		return exit(FlowIndirect)
 	}
 	// BKPT is only architecturally defined with cond == 0xe.
 	if cond == 0xe && (raw&0x0ff000f0) == 0x01200070 {

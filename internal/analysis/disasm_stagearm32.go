@@ -62,6 +62,20 @@ func RunDisasmStageARM32(
 		}
 	}
 
+	// Switch jump tables (IndirectGotoInstr offsets_) by pool index, for
+	// wiring case edges into cfg/*.dot. Read-only once the workers start.
+	jumpTables := make(map[int][]byte)
+	if opts.Graph {
+		for _, pe := range clResult.Pool {
+			if pe.Kind != cluster.PoolTagged {
+				continue
+			}
+			if t, ok := clResult.Int32Arrays[pe.RefID]; ok {
+				jumpTables[pe.Index] = t
+			}
+		}
+	}
+
 	n := len(ranges)
 	if opts.Limit > 0 && opts.Limit < n {
 		n = opts.Limit
@@ -201,6 +215,10 @@ func RunDisasmStageARM32(
 
 		if opts.Graph {
 			dcfg := disasm.BuildARM32CFG(name, scan.Insts)
+			disasm.WireARM32JumpTables(&dcfg, scan.PoolLoads, func(poolIdx int) ([]byte, bool) {
+				t, ok := jumpTables[poolIdx]
+				return t, ok
+			})
 			if len(dcfg.Blocks) > 1 {
 				out.cfgDot = render.CFGDOT(dcfg, out.edgeRecs, render.NASA)
 				out.cfgPath = "cfg/" + relName + ".dot"

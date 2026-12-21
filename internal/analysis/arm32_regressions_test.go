@@ -24,14 +24,14 @@ func arm32Words(ws ...uint32) []byte {
 	return b
 }
 
-func runSyntheticARM32Stage(t *testing.T, code []byte, ranges []cluster.CodeRange, pl *naming.PoolLookups) (*DisasmResult, string) {
+func runSyntheticARM32Stage(t *testing.T, code []byte, ranges []cluster.CodeRange, pl *naming.PoolLookups, clResult *cluster.Result) (*DisasmResult, string) {
 	t.Helper()
 	p := snapshot.ProfileForVersion("3.12.2")
 	p.Is32Bit = true
 	p.BuildMode = snapshot.BuildProduct
 	outDir := t.TempDir()
 	opts := &Opts{OutDir: outDir, Graph: true, Quiet: true}
-	dr, err := RunDisasmStageARM32(opts, pl, nil, &cluster.Result{}, ranges, code, 0, 0x1000,
+	dr, err := RunDisasmStageARM32(opts, pl, nil, clResult, ranges, code, 0, 0x1000,
 		&snapshot.Info{Version: p}, nil, dartfmt.Options{Mode: dartfmt.ModeBestEffort}, nil)
 	if err != nil {
 		t.Fatalf("RunDisasmStageARM32: %v", err)
@@ -48,7 +48,7 @@ func TestARM32IndirectCallIsSharedIndirectKind(t *testing.T) {
 	ranges := []cluster.CodeRange{{RefID: 1, PCOffset: 0, Size: uint32(len(code))}}
 	pl := &naming.PoolLookups{CodeNames: map[int]naming.CodeNameInfo{1: {FuncName: "run", OwnerName: "App"}}}
 
-	dr, outDir := runSyntheticARM32Stage(t, code, ranges, pl)
+	dr, outDir := runSyntheticARM32Stage(t, code, ranges, pl, &cluster.Result{})
 	if dr.TotalBLR != 1 || dr.BLRUnannotated != 1 {
 		t.Fatalf("TotalBLR=%d BLRUnannotated=%d, want 1/1", dr.TotalBLR, dr.BLRUnannotated)
 	}
@@ -67,6 +67,44 @@ func TestARM32IndirectCallIsSharedIndirectKind(t *testing.T) {
 		}
 		if strings.Contains(string(dot), "unsupported") {
 			t.Fatalf("%s renders the ARM32 indirect call as unsupported:\n%s", path, dot)
+		}
+	}
+}
+
+// D-C-04: with --graph, the ARM32 stage wires an IndirectGotoInstr switch to
+// its case blocks from the captured Int32Array the pool load names.
+func TestARM32StageWiresJumpTableCases(t *testing.T) {
+	code := arm32Words(
+		0xe595200b, // 0x1000 ldr r2, [r5, #0xb]   PP[1] = offsets_
+		0xe0822080, // add r2, r2, r0, lsl #1
+		0xe5922007, // ldr r2, [r2, #7]
+		0xe1a0100f, // mov r1, pc
+		0xe2411014, // sub r1, r1, #0x14
+		0xe0811002, // add r1, r1, r2
+		0xe12fff11, // bx r1
+		0xe3a00000, // 0x101c case 0
+		0xe12fff1e,
+		0xe3a00001, // 0x1024 case 1
+		0xe12fff1e,
+	)
+	ranges := []cluster.CodeRange{{RefID: 1, PCOffset: 0, Size: uint32(len(code))}}
+	pl := &naming.PoolLookups{CodeNames: map[int]naming.CodeNameInfo{1: {FuncName: "sw", OwnerName: "App"}}}
+	clResult := &cluster.Result{
+		Pool:        []cluster.PoolEntry{{Index: 1, Kind: cluster.PoolTagged, RefID: 42}},
+		Int32Arrays: map[int][]byte{42: arm32Words(0x1c, 0x24)},
+	}
+	_, outDir := runSyntheticARM32Stage(t, code, ranges, pl, clResult)
+	cfgDots, err := filepath.Glob(filepath.Join(outDir, "cfg", "*", "*.dot"))
+	if err != nil || len(cfgDots) != 1 {
+		t.Fatalf("cfg dots = %v, err=%v; want one", cfgDots, err)
+	}
+	dot, err := os.ReadFile(cfgDots[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, edge := range []string{"bb0 -> bb1 ", "bb0 -> bb2 "} {
+		if !strings.Contains(string(dot), edge) {
+			t.Fatalf("cfg dot lacks case edge %q:\n%s", edge, dot)
 		}
 	}
 }
