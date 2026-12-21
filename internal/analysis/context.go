@@ -854,8 +854,8 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	}
 
 	// Signature enrichment (parameter types, generics, named params) + the pool
-	// index needed for SuspendState async detection — the same maps the cmd
-	// funcIRBuilder builds, so FuncIRFor produces an equally-enriched FuncIR.
+	// index needed for SuspendState async detection, so every FuncIRFor caller
+	// gets an equally-enriched FuncIR.
 	c.Enrichment.ParamFuncTypeByRef = make(map[int]*cluster.FuncTypeInfo, len(result.FuncTypes))
 	for i := range result.FuncTypes {
 		c.Enrichment.ParamFuncTypeByRef[result.FuncTypes[i].RefID] = &result.FuncTypes[i]
