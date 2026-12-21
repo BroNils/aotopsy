@@ -152,37 +152,77 @@ func (n *SemanticNormalizer) hashARM32(h interface{ Write([]byte) (int, error) }
 		return true
 	})
 	fnEnd := fnVA + uint64(len(fnCode))
+	writeRaw := func(raw uint32) {
+		var buf [6]byte
+		buf[0] = 'R'
+		buf[1] = ':'
+		binary.LittleEndian.PutUint32(buf[2:], raw)
+		_, _ = h.Write(buf[:])
+	}
+	// poolToken is the token of a word load from pool slot idx into rt; a split
+	// `add rd, pp, #hi; ldr rt, [rd, #lo]` and a direct `ldr rt, [pp, #off]`
+	// of the same object share it, so pool renumbering across the ldr offset
+	// limit (LoadWordFromPoolIndex, assembler_arm.cc @3.14.0:1603-1628) does
+	// not change the hash.
+	poolToken := func(raw uint32, idx int) bool {
+		disp, ok := stablePoolDisplay(n.PoolDisplay[idx])
+		if !ok {
+			return false
+		}
+		_, _ = fmt.Fprintf(h, "PP:R%d:%s\n", (raw>>12)&0xf, disp)
+		return true
+	}
 	insts := disasm.DisassembleARM32(fnCode, disasm.Options{BaseAddr: fnVA})
-	for _, inst := range insts {
+	for i := 0; i < len(insts); i++ {
+		inst := insts[i]
+		raw := inst.Raw
 		if poolIdx, ok := poolByPC[inst.Addr]; ok {
-			if disp, okD := stablePoolDisplay(n.PoolDisplay[poolIdx]); okD {
-				_, _ = fmt.Fprintf(h, "PP:%s\n", disp)
-				continue
+			if !poolToken(raw, poolIdx) {
+				writeRaw(raw)
 			}
-			_, _ = h.Write([]byte("PP:<slot>\n"))
 			continue
 		}
-		raw := inst.Raw
+		// The high half of a split pool load feeds the reported ldr right after
+		// it (ScanARM32PoolLoads tracks exactly this unconditional add from PP).
+		if rd, ok := arm32AddFromPP(raw); ok && i+1 < len(insts) {
+			next := insts[i+1]
+			if poolIdx, okP := poolByPC[next.Addr]; okP && int((next.Raw>>16)&0xf) == rd && poolToken(next.Raw, poolIdx) {
+				i++
+				continue
+			}
+		}
 		cond := (raw >> 28) & 0xf
-		// Normalize direct B/BL targets to symbol name or intra-function relative offset.
+		// Normalize direct B/BL targets to symbol name or intra-function relative
+		// offset; an unnamed external target keeps its raw word.
 		if cond != 0xf && ((raw>>25)&0x7) == 0x5 {
 			imm24 := int32(raw&0x00ffffff) << 8 >> 8
 			target := uint64(uint32(int32(inst.Addr) + 8 + imm24*4))
+			op := fmt.Sprintf("B%d", cond)
 			if ((raw >> 24) & 1) != 0 {
-				if sym := n.Symbols[target]; sym != "" {
-					_, _ = fmt.Fprintf(h, "BL:%s\n", sym)
-				} else {
-					_, _ = h.Write([]byte("BL:<sym>\n"))
-				}
-			} else if target >= fnVA && target < fnEnd {
-				_, _ = fmt.Fprintf(h, "B%d:+%d\n", cond, int64(target)-int64(inst.Addr))
-			} else {
-				_, _ = fmt.Fprintf(h, "B%d:<ext>\n", cond)
+				op = fmt.Sprintf("BL%d", cond)
+			}
+			switch {
+			case target >= fnVA && target < fnEnd:
+				_, _ = fmt.Fprintf(h, "%s:+%d\n", op, int64(target)-int64(inst.Addr))
+			case n.Symbols[target] != "":
+				_, _ = fmt.Fprintf(h, "%s:sym:%s\n", op, n.Symbols[target])
+			default:
+				writeRaw(raw)
 			}
 			continue
 		}
 		_, _ = fmt.Fprintf(h, "%s %s\n", inst.Mnemonic, inst.Operands)
 	}
+}
+
+// arm32AddFromPP reports `add rd, r5, #imm` (condition AL), the high half of
+// a split pool load as ScanARM32PoolLoads recognizes it.
+func arm32AddFromPP(raw uint32) (rd int, ok bool) {
+	if raw>>28 != 0xe || (raw>>25)&0x7 != 0x1 || (raw>>21)&0xf != 4 || int((raw>>16)&0xf) != sdk.ARM32PoolReg {
+		return 0, false
+	}
+	rd = int((raw >> 12) & 0xf)
+	return rd, rd != sdk.ARM32PoolReg && rd != sdk.ARM32PCReg
 }
 
 func (n *SemanticNormalizer) hashARM64(h interface{ Write([]byte) (int, error) }, fnCode []byte, fnVA uint64) {
