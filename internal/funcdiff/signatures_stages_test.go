@@ -1,6 +1,7 @@
 package funcdiff
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,9 +57,10 @@ func TestSignaturesExtractSaveLoadAndObfuscatedMatch(t *testing.T) {
 		t.Fatalf("round-trip mismatch: got %+v, want count=%d ver=%s arch=%s", loaded, db.Count, db.DartVersion, db.Arch)
 	}
 
-	// Simulate an obfuscated target binary by wiping all canonical symbol names
-	// to `sub_<hex>` and verifying MatchSignaturesInContext recovers them without
-	// relying on symbol names.
+	// Simulate an obfuscated target: wipe the symbol names and rename every
+	// Code's display name (the normalizer and portableFuncName read
+	// Pool.CodeNames first), so neither matching nor the target's NormHash
+	// call tokens can lean on the real names.
 	ctx, err := analysis.LoadContext(path)
 	if err != nil {
 		t.Fatalf("LoadContext: %v", err)
@@ -66,6 +68,12 @@ func TestSignaturesExtractSaveLoadAndObfuscatedMatch(t *testing.T) {
 	defer func() { _ = ctx.Close() }()
 	for va := range ctx.SymbolNames {
 		ctx.SymbolNames[va] = ""
+	}
+	for ref, ci := range ctx.Pool.CodeNames {
+		ci.OwnerName = fmt.Sprintf("o%d", ref)
+		ci.FuncName = fmt.Sprintf("f%d", ref)
+		ci.EnclosingFunction = ""
+		ctx.Pool.CodeNames[ref] = ci
 	}
 
 	rep := MatchSignaturesInContext(ctx, loaded)
