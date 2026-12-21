@@ -629,7 +629,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	if tiOut != nil {
 		selectorTargets = tiOut.SelectorTargets
 	}
-	if err := writeXrefJSONL(opts.OutDir, clResult, pl, funcs, edges, stringRefs, selectorTargets, info.Version.CompressedPointers); err != nil {
+	if err := writeXrefJSONL(opts.OutDir, clResult, pl, funcs, edges, stringRefs, selectorTargets); err != nil {
 		return nil, fmt.Errorf("xref: %w", err)
 	}
 
