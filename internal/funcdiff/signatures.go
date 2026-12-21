@@ -25,7 +25,9 @@ import (
 )
 
 // SignatureDBSchemaVersion is the JSON format version for `aotopsy signatures`.
-const SignatureDBSchemaVersion = 1
+// Version 2 records callees as entry indices instead of names: portable names
+// are not unique, so a name could not say which neighbour was called.
+const SignatureDBSchemaVersion = 2
 
 // MaxSignatureDBBytes caps signature DB JSON reads against pathological files.
 const MaxSignatureDBBytes = 128 << 20 // 128 MiB
@@ -44,19 +46,21 @@ type SignatureDB struct {
 // SignatureEntry describes one named Dart function's structural & semantic
 // fingerprint for obfuscation-resilient matching.
 type SignatureEntry struct {
-	Name         string   `json:"name"`
-	LibraryURI   string   `json:"library_uri,omitempty"`
-	Owner        string   `json:"owner,omitempty"`
-	Kind         string   `json:"kind,omitempty"`
-	CodeSize     int64    `json:"code_size"`
-	InstrHash    string   `json:"instr_hash,omitempty"`
-	NormHash     string   `json:"norm_hash,omitempty"`
-	StringAnchor string   `json:"string_anchor,omitempty"`
-	StringCount  int      `json:"string_count,omitempty"`
-	BlockCount   int      `json:"block_count,omitempty"`
-	BranchCount  int      `json:"branch_count,omitempty"`
-	CallCount    int      `json:"call_count,omitempty"`
-	Callees      []string `json:"callees,omitempty"`
+	Name         string `json:"name"`
+	LibraryURI   string `json:"library_uri,omitempty"`
+	Owner        string `json:"owner,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	CodeSize     int64  `json:"code_size"`
+	InstrHash    string `json:"instr_hash,omitempty"`
+	NormHash     string `json:"norm_hash,omitempty"`
+	StringAnchor string `json:"string_anchor,omitempty"`
+	StringCount  int    `json:"string_count,omitempty"`
+	BlockCount   int    `json:"block_count,omitempty"`
+	BranchCount  int    `json:"branch_count,omitempty"`
+	CallCount    int    `json:"call_count,omitempty"`
+	// Callees are the indices into SignatureDB.Entries of the non-stub
+	// functions this one calls directly, ascending.
+	Callees []int `json:"callees,omitempty"`
 }
 
 // SignatureMatch records one unambiguous recovery of a target function's
@@ -97,7 +101,6 @@ type FunctionFeatures struct {
 	BlockCount   int
 	BranchCount  int
 	CallCount    int
-	Callees      []string
 	CalleeVAs    []uint64
 }
 
@@ -241,7 +244,6 @@ func ExtractFunctionFeatures(norm *SemanticNormalizer, fnCode []byte, fnVA uint6
 
 	fnEnd := fnVA + uint64(len(fnCode))
 	strSet := make(map[string]struct{})
-	calleeNameSet := make(map[string]struct{})
 	calleeVASet := make(map[uint64]struct{})
 	intraTargets := make(map[uint64]struct{})
 
@@ -260,15 +262,12 @@ func ExtractFunctionFeatures(norm *SemanticNormalizer, fnCode []byte, fnVA uint6
 	addCallTarget := func(target uint64) {
 		f.CallCount++
 		if target < fnVA || target >= fnEnd {
-			// Exclude VM/isolate stubs from CalleeVAs/Callees so callgraph
+			// Exclude VM/isolate stubs from CalleeVAs so callgraph
 			// propagation is strictly symmetric between DB and target.
 			if stubVAs != nil && stubVAs[target] {
 				return
 			}
 			calleeVASet[target] = struct{}{}
-			if sym := norm.Symbols[target]; sym != "" {
-				calleeNameSet[sym] = struct{}{}
-			}
 		}
 	}
 
@@ -424,13 +423,6 @@ func ExtractFunctionFeatures(norm *SemanticNormalizer, fnCode []byte, fnVA uint6
 		f.StringAnchor = hex.EncodeToString(sh.Sum(nil))
 		f.StringCount = len(strs)
 	}
-	if len(calleeNameSet) > 0 {
-		f.Callees = make([]string, 0, len(calleeNameSet))
-		for c := range calleeNameSet {
-			f.Callees = append(f.Callees, c)
-		}
-		sort.Strings(f.Callees)
-	}
 	if len(calleeVASet) > 0 {
 		f.CalleeVAs = make([]uint64, 0, len(calleeVASet))
 		for va := range calleeVASet {
@@ -500,6 +492,12 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 		}
 	}
 
+	type extracted struct {
+		entry     SignatureEntry
+		va        uint64
+		calleeVAs []uint64
+	}
+	var all []extracted
 	for _, it := range orderedNonStubRanges(ctx) {
 		r, fs := it.Range, it.Slice
 		name := portableFuncName(ctx, r, fs.VA)
@@ -517,7 +515,6 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 			BlockCount:   feat.BlockCount,
 			BranchCount:  feat.BranchCount,
 			CallCount:    feat.CallCount,
-			Callees:      feat.Callees,
 		}
 		if r.RefID >= 0 {
 			if ctx.Info.Version.CodeIndexOneBased {
@@ -528,11 +525,11 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 				entry.LibraryURI, entry.Owner, entry.Kind = m.lib, m.owner, m.kind
 			}
 		}
-		db.Entries = append(db.Entries, entry)
+		all = append(all, extracted{entry: entry, va: fs.VA, calleeVAs: feat.CalleeVAs})
 	}
 
-	sort.Slice(db.Entries, func(i, j int) bool {
-		a, b := db.Entries[i], db.Entries[j]
+	sort.Slice(all, func(i, j int) bool {
+		a, b := all[i].entry, all[j].entry
 		if a.LibraryURI != b.LibraryURI {
 			return a.LibraryURI < b.LibraryURI
 		}
@@ -545,8 +542,32 @@ func ExtractSignaturesFromContext(ctx *analysis.AnalysisContext) *SignatureDB {
 		if a.CodeSize != b.CodeSize {
 			return a.CodeSize < b.CodeSize
 		}
-		return a.InstrHash < b.InstrHash
+		if a.InstrHash != b.InstrHash {
+			return a.InstrHash < b.InstrHash
+		}
+		return all[i].va < all[j].va
 	})
+	idxByVA := make(map[uint64]int, len(all)+len(ctx.EntryAliases))
+	for i, e := range all {
+		idxByVA[e.va] = i
+	}
+	for aliasVA, startVA := range ctx.EntryAliases {
+		if i, ok := idxByVA[startVA]; ok {
+			idxByVA[aliasVA] = i
+		}
+	}
+	db.Entries = make([]SignatureEntry, len(all))
+	for i, e := range all {
+		seen := make(map[int]bool, len(e.calleeVAs))
+		for _, cva := range e.calleeVAs {
+			if ci, ok := idxByVA[cva]; ok && !seen[ci] {
+				seen[ci] = true
+				e.entry.Callees = append(e.entry.Callees, ci)
+			}
+		}
+		sort.Ints(e.entry.Callees)
+		db.Entries[i] = e.entry
+	}
 	db.Count = len(db.Entries)
 	return db
 }
@@ -657,16 +678,12 @@ func MatchSignaturesInContext(ctx *analysis.AnalysisContext, db *SignatureDB) *S
 
 	matchedTarget := make(map[int]int) // targetIdx -> dbIdx
 	matchedDB := make(map[int]bool)
-	matchedDBNames := make(map[string]bool)
 	ambiguous := make(map[int]bool)
 
 	recordMatch := func(ti, di int, stage string, conf float64) {
 		matchedTarget[ti] = di
 		matchedDB[di] = true
 		e := db.Entries[di]
-		if e.Name != "" {
-			matchedDBNames[e.Name] = true
-		}
 		delete(ambiguous, ti)
 		rep.Matches = append(rep.Matches, SignatureMatch{
 			TargetVA:    fmt.Sprintf("0x%x", targets[ti].VA),
@@ -772,45 +789,40 @@ func MatchSignaturesInContext(ctx *analysis.AnalysisContext, db *SignatureDB) *S
 
 	// Stage 4: symmetric call-graph neighbor propagation (up to 3 bounded rounds).
 	// Both target AND DB project their non-stub callee sets onto the EXACT SAME
-	// set of already-matched DB names (requiring >= 2 distinct matched callees),
-	// preventing both 0-hit asymmetry and subset false-positives.
+	// set of already-matched DB entries, by index (requiring >= 2 distinct
+	// matched callees), preventing both 0-hit asymmetry and subset
+	// false-positives. Names would not do: they are not unique.
+	neighbourKey := func(ids []int) string {
+		if len(ids) < 2 {
+			return ""
+		}
+		sort.Ints(ids)
+		return fmt.Sprint(ids)
+	}
 	for round := 0; round < 3; round++ {
 		before := len(rep.Matches)
 		matchUniqueKey("callgraph_propagation", 0.75,
 			func(ti int) string {
-				var names []string
-				seen := make(map[string]bool)
+				var ids []int
+				seen := make(map[int]bool)
 				for _, cva := range targets[ti].Feat.CalleeVAs {
 					if cti, ok := vaToTargetIdx[cva]; ok {
-						if cdi, okM := matchedTarget[cti]; okM {
-							cn := db.Entries[cdi].Name
-							if cn != "" && !seen[cn] {
-								seen[cn] = true
-								names = append(names, cn)
-							}
+						if cdi, okM := matchedTarget[cti]; okM && !seen[cdi] {
+							seen[cdi] = true
+							ids = append(ids, cdi)
 						}
 					}
 				}
-				if len(names) < 2 {
-					return ""
-				}
-				sort.Strings(names)
-				return strings.Join(names, "\x00")
+				return neighbourKey(ids)
 			},
 			func(di int) string {
-				var names []string
-				seen := make(map[string]bool)
-				for _, cn := range db.Entries[di].Callees {
-					if cn != "" && matchedDBNames[cn] && !seen[cn] {
-						seen[cn] = true
-						names = append(names, cn)
+				var ids []int
+				for _, cdi := range db.Entries[di].Callees {
+					if matchedDB[cdi] {
+						ids = append(ids, cdi)
 					}
 				}
-				if len(names) < 2 {
-					return ""
-				}
-				sort.Strings(names)
-				return strings.Join(names, "\x00")
+				return neighbourKey(ids)
 			},
 			sizeWithin25Pct,
 		)

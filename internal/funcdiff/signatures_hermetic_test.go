@@ -89,3 +89,45 @@ func TestSignaturesDoNotFingerprintTruncatedRange(t *testing.T) {
 		t.Fatalf("truncated range was fingerprinted from a prefix: %+v", e)
 	}
 }
+
+// arm64BL encodes `bl target` at pc.
+func arm64BL(pc, target uint32) uint32 { return 0x94000000 | (((target - pc) / 4) & 0x3ffffff) }
+
+// Two reference functions share the portable name "A.x" (same-named classes in
+// different libraries). Callgraph propagation must key neighbours by exact DB
+// identity, not by name: P' calls the matched A.x, so it must not be named Q,
+// whose A.x neighbour is the other one and stayed unmatched.
+func TestMatchSignaturesCallgraphIgnoresDuplicateNames(t *testing.T) {
+	// Layout (16 bytes each): A1 0x00, A2 0x10, B 0x20, Z 0x30, P 0x40, Q 0x50.
+	ref := syntheticARM64Context(t, []synthFunc{
+		{"A.x", []uint32{arm64MovzX0(1), arm64RET, arm64NOP, arm64NOP}},
+		{"A.x", []uint32{arm64MovzX0(2), arm64RET, arm64NOP, arm64NOP}},
+		{"B", []uint32{arm64MovzX0(3), arm64RET, arm64NOP, arm64NOP}},
+		{"Z", []uint32{arm64MovzX0(4), arm64RET, arm64NOP, arm64NOP}},
+		{"P", []uint32{arm64BL(0x40, 0x00), arm64BL(0x44, 0x20), arm64BL(0x48, 0x30), arm64RET}},
+		{"Q", []uint32{arm64BL(0x50, 0x10), arm64BL(0x54, 0x20), arm64MovzX0(6), arm64RET}},
+	})
+	db := ExtractSignaturesFromContext(ref)
+
+	// Obfuscated rebuild: no names; the second A.x changed, P dropped its Z
+	// call, Q changed too.
+	tgt := syntheticARM64Context(t, []synthFunc{
+		{"", []uint32{arm64MovzX0(1), arm64RET, arm64NOP, arm64NOP}},
+		{"", []uint32{arm64MovzX0(9), arm64RET, arm64NOP, arm64NOP}},
+		{"", []uint32{arm64MovzX0(3), arm64RET, arm64NOP, arm64NOP}},
+		{"", []uint32{arm64MovzX0(4), arm64RET, arm64NOP, arm64NOP}},
+		{"", []uint32{arm64BL(0x40, 0x00), arm64BL(0x44, 0x20), arm64MovzX0(5), arm64RET}},
+		{"", []uint32{arm64BL(0x50, 0x10), arm64BL(0x54, 0x20), arm64MovzX0(7), arm64RET}},
+	})
+	rep := MatchSignaturesInContext(tgt, db)
+	got := map[string]string{}
+	for _, m := range rep.Matches {
+		got[m.TargetVA] = m.MatchedName
+	}
+	if got["0x10000"] != "A.x" || got["0x10020"] != "B" || got["0x10030"] != "Z" {
+		t.Fatalf("exact-bytes anchors not matched: %v", got)
+	}
+	if name, ok := got["0x10040"]; ok {
+		t.Fatalf("P' was matched to %q through a same-named but different neighbour", name)
+	}
+}
