@@ -17,8 +17,9 @@
 // chosen by the seed (3/8 Smi, 3/8 pointer, 1/8 null, 1/8 raw) unless SetKind
 // learned it. A seeded Smi is 0..7. Compressed builds still have full-width
 // pointers (the static field table, SDK @3.13.0 runtime/vm/field_table.h:110),
-// so a kind learned for an 8-byte aligned address covers all 8 bytes, unless one
-// was also learned for the upper 4. How a 32-bit machine side addresses the heap
+// so SetKind takes the width of the load the value came from: an 8-byte load
+// covers 8 bytes, anything narrower one slot. Load, Store and Set take 1 to 8
+// bytes; a wider access is several. How a 32-bit machine side addresses the heap
 // window, which starts above 4 GiB, is not settled here.
 //
 // Headers. The first word of every page in the heap window is an object header
@@ -28,12 +29,19 @@
 //
 // Epochs. Mutate starts the next epoch, which is what a call did to memory: a
 // seeded half of all slots gets a new value of the same kind, whether or not
-// anyone has read them, except headers, Protect-ed ranges and Set content. Such
+// anyone has read them, except headers, protected ranges and Set content. Such
 // an overwrite also replaces what either side stored there in an earlier epoch.
 // Each Side sees its own stores and never the other's.
 //
+// Protection has two forms, and both cover every slot they touch. ProtectImage is
+// part of the image: all epochs of all runs, and only before a run starts (its
+// first Mutate, Page or Load). Protect belongs to the current run: it stops the
+// mutations of later epochs until Unprotect, and leaves alone what was already
+// readable.
+//
 // Reset starts another run of the same vector: epoch 0, no stores, no access
-// log, no handed-out pages. Set, SetClass, SetKind and Protect stay.
+// log, no handed-out pages, no Protect. Set, SetClass, SetKind and ProtectImage
+// stay.
 //
 // With Unicorn. Page is the Machine side's image at the current epoch. After
 // Mutate, Changed lists the 4-byte units of the pages handed out that must be
@@ -87,11 +95,12 @@ const (
 )
 
 // Loc names where a value came from: register, stack slot or call number N, or
-// the memory address Addr.
+// the load of Width bytes at the memory address Addr.
 type Loc struct {
-	Kind LocKind
-	N    int
-	Addr uint64
+	Kind  LocKind
+	N     int
+	Addr  uint64
+	Width int
 }
 
 // Side is one of the two executions that are compared.
@@ -123,6 +132,24 @@ type stored struct {
 	b     byte
 }
 
+// learnedSlot is what SetKind knows about the memory starting at an address.
+type learnedSlot struct {
+	width uint64
+	kind  SlotKind
+}
+
+// span is the address range [from, to).
+type span struct{ from, to uint64 }
+
+func (s span) overlaps(o span) bool { return max(s.from, o.from) < min(s.to, o.to) }
+
+// guard is one Protect (on) or Unprotect, made at epoch.
+type guard struct {
+	span
+	epoch int
+	on    bool
+}
+
 // Memory is one vector's memory.
 type Memory struct {
 	seed            uint64
@@ -131,10 +158,14 @@ type Memory struct {
 	cidPos, cidSize int
 
 	// Stay across Reset.
-	fixed     map[uint64]byte
-	kinds     map[Loc]SlotKind
-	protected [][2]uint64
+	fixed map[uint64]byte
+	slots map[uint64]learnedSlot // learned memory
+	kinds map[Loc]SlotKind       // learned registers, stack slots, call results
+	image []span                 // ProtectImage
 
+	// Of the current run.
+	started  bool // Mutate, Page or Load has been called
+	guards   []guard
 	epoch    int
 	stores   [2]map[uint64][]stored // by Side, then byte address
 	accesses []Access
@@ -154,7 +185,8 @@ func New(seed uint64, l Layout) *Memory {
 	}
 	m := &Memory{
 		seed: seed, layout: l, slot: slot, cidPos: pos, cidSize: size,
-		fixed: map[uint64]byte{}, kinds: map[Loc]SlotKind{}, pages: map[uint64]bool{},
+		fixed: map[uint64]byte{}, slots: map[uint64]learnedSlot{}, kinds: map[Loc]SlotKind{},
+		pages: map[uint64]bool{},
 	}
 	m.Reset()
 	return m
@@ -165,16 +197,25 @@ func (m *Memory) Pointer(id uint32) uint64 {
 	return HeapBase + uint64(id)*PageSize + uint64(sdk.HeapObjectTag)
 }
 
-// SetKind fixes the kind a location holds, learned from a faulting run.
+// SetKind fixes the kind a location holds, learned from a faulting run. The last
+// call wins where two of them cover the same memory.
 func (m *Memory) SetKind(at Loc, k SlotKind) {
-	if at.Kind == MemSlot {
-		at = Loc{Kind: MemSlot, Addr: at.Addr &^ (m.slot - 1)}
+	if at.Kind != MemSlot {
+		m.kinds[Loc{Kind: at.Kind, N: at.N}] = k
+		return
 	}
-	m.kinds[at] = k
+	checkWidth(at.Width)
+	base, width := at.Addr&^(m.slot-1), m.slot
+	if uint64(at.Width) > m.slot {
+		width = 8
+		delete(m.slots, base+4)
+	}
+	m.slots[base] = learnedSlot{width, k}
 }
 
 // Set fixes width bytes of content at addr, for both sides and every epoch.
 func (m *Memory) Set(addr uint64, width int, v uint64) {
+	checkWidth(width)
 	for i := range width {
 		m.fixed[addr+uint64(i)] = byte(v >> (8 * i))
 	}
@@ -199,10 +240,15 @@ func (m *Memory) SetClass(objAddr uint64, cid uint32) {
 func (m *Memory) Epoch() int { return m.epoch }
 
 // Mutate starts the next epoch (R7).
-func (m *Memory) Mutate() { m.epoch++ }
+func (m *Memory) Mutate() {
+	m.started = true
+	m.epoch++
+}
 
 // Load is the value side reads at epoch at.
 func (m *Memory) Load(addr uint64, width int, at int, side Side) uint64 {
+	checkWidth(width)
+	m.started = true
 	var v uint64
 	for i := range width {
 		v |= uint64(m.byteAt(addr+uint64(i), at, side)) << (8 * i)
@@ -212,6 +258,7 @@ func (m *Memory) Load(addr uint64, width int, at int, side Side) uint64 {
 
 // Store records that side wrote v at epoch at.
 func (m *Memory) Store(addr uint64, width int, v uint64, at int, side Side) {
+	checkWidth(width)
 	for i := range width {
 		a := addr + uint64(i)
 		m.stores[side][a] = append(m.stores[side][a], stored{at, byte(v >> (8 * i))})
@@ -223,9 +270,9 @@ func (m *Memory) Store(addr uint64, width int, v uint64, at int, side Side) {
 // read as the machine side would at the current epoch.
 func (m *Memory) Value(at Loc) uint64 {
 	if at.Kind == MemSlot {
-		return m.Load(at.Addr, m.layout.WordSize, m.epoch, Machine)
+		return m.Load(at.Addr, at.Width, m.epoch, Machine)
 	}
-	kind, learned := m.kinds[at]
+	kind, learned := m.kinds[Loc{Kind: at.Kind, N: at.N}]
 	if !learned {
 		kind = seededKind(mix(m.seed, saltKind, uint64(at.Kind), uint64(at.N)))
 	}
@@ -236,10 +283,26 @@ func (m *Memory) Value(at Loc) uint64 {
 	return v
 }
 
-// Protect keeps [from, to) from ever being mutated: the pool, the frame, THR and
-// fresh objects that have not escaped.
+// ProtectImage keeps [from, to) from ever being mutated, in every run: the pool,
+// THR and whatever else is part of the image. It panics once the run has started,
+// where it would rewrite what was read.
+func (m *Memory) ProtectImage(from, to uint64) {
+	if m.started {
+		panic("mem: ProtectImage after the run has started, use Protect")
+	}
+	m.image = append(m.image, span{from, to})
+}
+
+// Protect keeps [from, to) from being mutated by the calls that follow, until
+// Unprotect or Reset: the frame, fresh objects that have not escaped.
 func (m *Memory) Protect(from, to uint64) {
-	m.protected = append(m.protected, [2]uint64{from, to})
+	m.guards = append(m.guards, guard{span{from, to}, m.epoch, true})
+}
+
+// Unprotect lets the calls that follow mutate [from, to) again. It does not lift
+// ProtectImage.
+func (m *Memory) Unprotect(from, to uint64) {
+	m.guards = append(m.guards, guard{span{from, to}, m.epoch, false})
 }
 
 // Record logs one load by the machine side at the current epoch (R6).
@@ -253,6 +316,7 @@ func (m *Memory) Accesses() []Access { return m.accesses }
 // Page is the image of the page holding addr, as the machine side sees it now.
 func (m *Memory) Page(addr uint64) []byte {
 	base := addr &^ (PageSize - 1)
+	m.started = true
 	m.pages[base] = true
 	img := make([]byte, PageSize)
 	for i := range img {
@@ -284,6 +348,8 @@ func (m *Memory) Changed() []uint64 {
 
 // Reset starts another run of the same vector.
 func (m *Memory) Reset() {
+	m.started = false
+	m.guards = nil
 	m.epoch = 0
 	m.stores = [2]map[uint64][]stored{{}, {}}
 	m.accesses = nil
@@ -307,14 +373,7 @@ func (m *Memory) shared(addr uint64, at int) (byte, int) {
 	if b, ok := m.fixed[addr]; ok {
 		return b, 0
 	}
-	base := addr &^ (m.slot - 1)
-	kind, learned := m.kinds[Loc{Kind: MemSlot, Addr: base}]
-	if !learned && m.slot == 4 && m.layout.WordSize == 8 && base%8 == 4 {
-		// The upper half of a full word learned 4 bytes below is part of it.
-		if k, ok := m.kinds[Loc{Kind: MemSlot, Addr: base - 4}]; ok {
-			base, kind, learned = base-4, k, true
-		}
-	}
+	base, width, kind, learned := m.slotAt(addr)
 	header := addr-HeapBase < heapSize && addr%PageSize < uint64(m.layout.WordSize)
 	switch {
 	case header:
@@ -323,26 +382,55 @@ func (m *Memory) shared(addr uint64, at int) (byte, int) {
 		kind = seededKind(mix(m.seed, saltKind, base))
 	}
 	written := 0
-	if !header && !m.isProtected(addr) {
-		written = m.lastMutation(base, at)
+	if !header {
+		written = m.lastMutation(base, width, at)
 	}
 	word := m.value(kind, mix(m.seed, saltValue, base, uint64(written)))
 	return byte(word >> (8 * (addr - base))), written
 }
 
-func (m *Memory) isProtected(addr uint64) bool {
-	return slices.ContainsFunc(m.protected, func(r [2]uint64) bool { return addr >= r[0] && addr < r[1] })
+// slotAt is the slot holding addr, and its kind if one was learned.
+func (m *Memory) slotAt(addr uint64) (base, width uint64, kind SlotKind, learned bool) {
+	base = addr &^ (m.slot - 1)
+	if s, ok := m.slots[base]; ok {
+		return base, s.width, s.kind, true
+	}
+	// The upper half of a full word learned 4 bytes below is part of it.
+	if below, ok := m.slots[base-4]; ok && below.width > m.slot {
+		return base - 4, below.width, below.kind, true
+	}
+	return base, m.slot, 0, false
 }
 
-// lastMutation is the newest epoch up to at whose call overwrote the slot at
-// base, 0 if none did.
-func (m *Memory) lastMutation(base uint64, at int) int {
+// lastMutation is the newest epoch up to at whose call overwrote the slot
+// [base, base+width), 0 if none did.
+func (m *Memory) lastMutation(base, width uint64, at int) int {
+	slot := span{base, base + width}
+	if slices.ContainsFunc(m.image, slot.overlaps) {
+		return 0
+	}
 	for e := at; e > 0; e-- {
-		if mix(m.seed, saltMutate, base, uint64(e))&1 == 1 {
+		on, since := false, 0
+		for _, g := range m.guards {
+			if g.epoch < e && g.overlaps(slot) {
+				on, since = g.on, g.epoch
+			}
+		}
+		switch {
+		case on:
+			e = since + 1 // no call mutated it in (since, e]
+		case mix(m.seed, saltMutate, base, uint64(e))&1 == 1:
 			return e
 		}
 	}
 	return 0
+}
+
+// checkWidth rejects what does not fit a word.
+func checkWidth(width int) {
+	if width < 1 || width > 8 {
+		panic(fmt.Sprintf("mem: width %d, want 1 to 8 bytes", width))
+	}
 }
 
 // value is the word of kind k that h picks.

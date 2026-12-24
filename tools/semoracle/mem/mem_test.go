@@ -3,7 +3,9 @@ package mem
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"aotopsy/internal/snapshot"
@@ -72,7 +74,7 @@ func TestPageAndLoadAgree(t *testing.T) {
 		m.Set(base+24, 8, 0x1122334455667788)
 		m.Store(base+40, 4, 0xdeadbeef, 0, Machine)
 		m.Store(base+48, 4, 0xfeedface, 0, Text)
-		m.SetKind(Loc{Kind: MemSlot, Addr: base + 64}, SlotPointer)
+		m.SetKind(Loc{Kind: MemSlot, Addr: base + 64, Width: 8}, SlotPointer)
 		for epoch := range 3 {
 			page := m.Page(base + 100)
 			for off := uint64(0); off < 256; off += 8 {
@@ -106,7 +108,7 @@ func TestSlotKinds(t *testing.T) {
 		for i := range uint64(64) {
 			addr := object(m, 2) + 16 + i*16
 			for _, k := range []SlotKind{SlotSmi, SlotPointer, SlotNull, SlotRaw} {
-				m.SetKind(Loc{Kind: MemSlot, Addr: addr}, k)
+				m.SetKind(Loc{Kind: MemSlot, Addr: addr, Width: width}, k)
 				w := m.Load(addr, width, 0, Machine)
 				switch k {
 				case SlotSmi:
@@ -153,41 +155,49 @@ func TestSlotKinds(t *testing.T) {
 }
 
 // A compressed build still has full-width slots (the static field table, stack
-// slots): a kind learned for one must read right at 8 bytes too.
+// slots): a kind learned from an 8-byte load must read right at 8 bytes.
 func TestLearnedKindCoversAFullWord(t *testing.T) {
 	m := New(5, compressed)
 	for i := range uint64(32) {
-		addr := object(m, 3) + 16 + i*8
-		m.SetKind(Loc{Kind: MemSlot, Addr: addr}, SlotPointer)
+		// Also at 4 modulo 8: the width comes from the load, not the address.
+		addr := object(m, 3) + 16 + i*12
+		at := Loc{Kind: MemSlot, Addr: addr, Width: 8}
+		m.SetKind(at, SlotPointer)
 		w := m.Load(addr, 8, 0, Machine)
 		if w < HeapBase || w >= HeapBase+window || w%PageSize != 1 {
 			t.Fatalf("8-byte pointer load gives %#x", w)
 		}
-		if low := m.Load(addr, 4, 0, Machine); low != uint64(uint32(w)) {
+		if low := m.Load(addr, 4, 0, Machine); low != w&(window-1) {
 			t.Fatalf("4-byte load %#x is not the low half of %#x", low, w)
 		}
-		m.SetKind(Loc{Kind: MemSlot, Addr: addr}, SlotNull)
+		m.SetKind(at, SlotNull)
 		if w := m.Load(addr, 8, 0, Machine); w != Null {
 			t.Fatalf("8-byte null load gives %#x", w)
 		}
-		m.SetKind(Loc{Kind: MemSlot, Addr: addr}, SlotSmi)
+		m.SetKind(at, SlotSmi)
 		if w := m.Load(addr, 8, 0, Machine); w%2 != 0 || w>>1 > 7 {
 			t.Fatalf("8-byte Smi load gives %#x", w)
 		}
 	}
 
-	// A kind learned for the upper half itself takes those four bytes back.
+	// Where an 8-byte and a 4-byte load disagree, the one learned last holds.
 	addr := object(m, 3) + 512
-	m.SetKind(Loc{Kind: MemSlot, Addr: addr}, SlotPointer)
-	m.SetKind(Loc{Kind: MemSlot, Addr: addr + 4}, SlotSmi)
+	full := Loc{Kind: MemSlot, Addr: addr, Width: 8}
+	upper := Loc{Kind: MemSlot, Addr: addr + 4, Width: 4}
+	m.SetKind(full, SlotPointer)
+	m.SetKind(upper, SlotSmi)
 	if w := m.Load(addr+4, 4, 0, Machine); w%2 != 0 || w > 14 {
 		t.Fatalf("upper slot learned as Smi holds %#x", w)
+	}
+	m.SetKind(full, SlotPointer)
+	if w := m.Load(addr, 8, 0, Machine); w>>32 != HeapBase>>32 {
+		t.Fatalf("the full word learned again reads %#x", w)
 	}
 
 	// The whole 8 bytes change together, and Changed reports both halves.
 	raw := object(m, 4) + 16
 	for i := range uint64(32) {
-		m.SetKind(Loc{Kind: MemSlot, Addr: raw + i*8}, SlotRaw)
+		m.SetKind(Loc{Kind: MemSlot, Addr: raw + i*8, Width: 8}, SlotRaw)
 	}
 	before := m.Page(raw)
 	m.Mutate()
@@ -416,7 +426,7 @@ func TestProtectedRangeNeverMutates(t *testing.T) {
 	m := New(23, compressed)
 	base := object(m, 12)
 	from, to := base+64, base+128
-	m.Protect(from, to)
+	m.ProtectImage(from, to)
 	before := m.Page(base)
 	for range 16 {
 		m.Mutate()
@@ -440,6 +450,213 @@ func TestProtectedRangeNeverMutates(t *testing.T) {
 	if !bytes.Equal(before[64:128], m.Page(base)[64:128]) {
 		t.Fatal("protection did not survive Reset")
 	}
+}
+
+// words reads the 4-byte units of [from, to) as the machine side did at epoch at.
+func words(m *Memory, from, to uint64, at int) []uint64 {
+	var out []uint64
+	for a := from; a < to; a += 4 {
+		out = append(out, m.Load(a, 4, at, Machine))
+	}
+	return out
+}
+
+func TestProtectStartsAtTheCurrentEpoch(t *testing.T) {
+	m := New(23, compressed)
+	base := object(m, 12)
+	from, to := base+64, base+128
+	m.Page(base)
+	m.Mutate()
+	m.Mutate()
+	past := [][]uint64{words(m, from, to, 0), words(m, from, to, 1), words(m, from, to, 2)}
+	image := m.Page(base)
+	m.Protect(from, to)
+	for epoch, want := range past {
+		if got := words(m, from, to, epoch); !slices.Equal(got, want) {
+			t.Fatalf("Protect rewrote epoch %d: %#x, was %#x", epoch, got, want)
+		}
+	}
+	if !bytes.Equal(image, m.Page(base)) {
+		t.Fatal("Protect changed a page already handed out")
+	}
+
+	// From here on nothing in the range mutates.
+	for range 8 {
+		m.Mutate()
+		for _, a := range m.Changed() {
+			if a >= from && a < to {
+				t.Fatalf("Changed reports protected slot %#x", a)
+			}
+		}
+	}
+	if got := words(m, from, to, 10); !slices.Equal(got, past[2]) {
+		t.Fatalf("a protected range mutated: %#x, was %#x", got, past[2])
+	}
+
+	// Unprotect frees it from the current epoch on, and no earlier one.
+	m.Unprotect(from, to)
+	for epoch := 3; epoch <= 10; epoch++ {
+		if got := words(m, from, to, epoch); !slices.Equal(got, past[2]) {
+			t.Fatalf("Unprotect rewrote epoch %d: %#x", epoch, got)
+		}
+	}
+	reported := false
+	for range 8 {
+		m.Mutate()
+		for _, a := range m.Changed() {
+			reported = reported || a >= from && a < to
+		}
+	}
+	if !reported || slices.Equal(words(m, from, to, 18), past[2]) {
+		t.Fatal("the range does not mutate again after Unprotect")
+	}
+	if got := words(m, from, to, 10); !slices.Equal(got, past[2]) {
+		t.Fatalf("later mutations rewrote epoch 10: %#x", got)
+	}
+}
+
+func TestProtectAcrossReset(t *testing.T) {
+	m := New(23, compressed)
+	base := object(m, 12)
+	image, early, late := base+64, base+128, base+192
+	at0 := func(from uint64) []uint64 { return words(New(23, compressed), from, from+64, 0) }
+	mutated := func(from uint64) bool {
+		for range 16 {
+			m.Mutate()
+		}
+		return !slices.Equal(words(m, from, from+64, m.Epoch()), at0(from))
+	}
+
+	m.ProtectImage(image, image+64)
+	m.Protect(early, early+64) // before the run starts, but still this run's only
+	m.Page(base)
+	m.Mutate()
+	m.Protect(late, late+64)
+	for name, from := range map[string]uint64{"image": image, "early": early} {
+		if mutated(from) {
+			t.Fatalf("%s range mutated while protected", name)
+		}
+	}
+	m.Unprotect(image, image+64)
+	if mutated(image) {
+		t.Fatal("Unprotect lifted an image protection")
+	}
+
+	m.Reset()
+	if mutated(image) {
+		t.Fatal("image protection did not survive Reset")
+	}
+	for name, from := range map[string]uint64{"early": early, "late": late} {
+		m.Reset()
+		if !mutated(from) {
+			t.Fatalf("%s run protection survived Reset", name)
+		}
+	}
+}
+
+func TestProtectImageOnlyBeforeTheRunStarts(t *testing.T) {
+	m := New(23, compressed)
+	addr := object(m, 12) + 64
+	for name, start := range map[string]func(){
+		"Mutate": m.Mutate,
+		"Page":   func() { m.Page(addr) },
+		"Load":   func() { m.Load(addr, 4, 0, Text) },
+	} {
+		m.Reset()
+		if got := panicText(func() { m.ProtectImage(addr, addr+8) }); got != "" {
+			t.Fatalf("ProtectImage right after Reset panics: %s", got)
+		}
+		start()
+		if got := panicText(func() { m.ProtectImage(addr, addr+8) }); !strings.Contains(got, "ProtectImage") {
+			t.Errorf("ProtectImage after %s: panic %q", name, got)
+		}
+	}
+}
+
+func TestLearningAFieldLeavesItsNeighbour(t *testing.T) {
+	m, clean := New(5, compressed), New(5, compressed)
+	for i := range uint64(32) {
+		addr := object(m, 3) + 16 + i*8
+		for _, k := range []SlotKind{SlotSmi, SlotPointer, SlotNull, SlotRaw} {
+			m.SetKind(Loc{Kind: MemSlot, Addr: addr, Width: 4}, k)
+			for epoch := range 4 {
+				if got, want := m.Load(addr+4, 4, epoch, Machine), clean.Load(addr+4, 4, epoch, Machine); got != want {
+					t.Fatalf("field %d kind %d epoch %d: the neighbour reads %#x, want %#x", i, k, epoch, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestProtectRoundsOutwardsToSlots(t *testing.T) {
+	for _, l := range []Layout{compressed, full} {
+		width := uint64(slotWidth(l))
+		m := New(23, l)
+		base := object(m, 12)
+		m.Protect(base+66, base+67) // inside the slot at 64
+		slot, next := words(m, base+64, base+64+width, 0), words(m, base+64+width, base+128, 0)
+		for range 16 {
+			m.Mutate()
+		}
+		if got := words(m, base+64, base+64+width, 16); !slices.Equal(got, slot) {
+			t.Fatalf("%+v: part of a protected slot changed: %#x, was %#x", l, got, slot)
+		}
+		if slices.Equal(words(m, base+64+width, base+128, 16), next) {
+			t.Fatalf("%+v: protection reaches past the slot", l)
+		}
+		m.Unprotect(base+65, base+66) // one byte frees the whole slot
+		for range 16 {
+			m.Mutate()
+		}
+		if got := words(m, base+64, base+64+width, 32); slices.Equal(got, slot) {
+			t.Fatalf("%+v: the slot stays protected after Unprotect", l)
+		}
+	}
+
+	// A slot learned as a full word is one slot.
+	m := New(23, compressed)
+	full := object(m, 12) + 128
+	m.SetKind(Loc{Kind: MemSlot, Addr: full, Width: 8}, SlotRaw)
+	m.ProtectImage(full+6, full+7)
+	was := words(m, full, full+8, 0)
+	for range 16 {
+		m.Mutate()
+	}
+	if got := words(m, full, full+8, 16); !slices.Equal(got, was) {
+		t.Fatalf("part of a protected full word changed: %#x, was %#x", got, was)
+	}
+}
+
+func TestWidthsAboveEightPanic(t *testing.T) {
+	m := New(1, compressed)
+	addr := object(m, 1) + 16
+	for name, call := range map[string]func(){
+		"Load":  func() { m.Load(addr, 16, 0, Machine) },
+		"Store": func() { m.Store(addr, 16, 1, 0, Machine) },
+		"Set":   func() { m.Set(addr, 16, 1) },
+		"SetKind": func() {
+			m.SetKind(Loc{Kind: MemSlot, Addr: addr, Width: 16}, SlotRaw)
+		},
+	} {
+		if got := panicText(call); !strings.Contains(got, "16") {
+			t.Errorf("%s of 16 bytes: panic %q, want one that names the width", name, got)
+		}
+	}
+	// A memory slot without the width of its access has no slot to name.
+	if got := panicText(func() { m.SetKind(Loc{Kind: MemSlot, Addr: addr}, SlotRaw) }); !strings.Contains(got, "width 0") {
+		t.Errorf("SetKind without a width: panic %q", got)
+	}
+}
+
+// panicText is what call panics with, "" if it returns.
+func panicText(call func()) (text string) {
+	defer func() {
+		if r := recover(); r != nil {
+			text = fmt.Sprint(r)
+		}
+	}()
+	call()
+	return ""
 }
 
 func TestValueOfLocationsOutsideMemory(t *testing.T) {
@@ -468,9 +685,11 @@ func TestValueOfLocationsOutsideMemory(t *testing.T) {
 	if w := m.Value(at); kindOf(w, 8) != SlotSmi {
 		t.Fatalf("learned Smi register holds %#x", w)
 	}
-	mem := Loc{Kind: MemSlot, Addr: object(m, 13) + 16}
-	if got, want := m.Value(mem), m.Load(mem.Addr, 8, 0, Machine); got != want {
-		t.Fatalf("Value of a memory slot = %#x, Load = %#x", got, want)
+	for _, width := range []int{4, 8} {
+		mem := Loc{Kind: MemSlot, Addr: object(m, 13) + 16, Width: width}
+		if got, want := m.Value(mem), m.Load(mem.Addr, width, 0, Machine); got != want {
+			t.Fatalf("Value of a %d-byte memory slot = %#x, Load = %#x", width, got, want)
+		}
 	}
 }
 
