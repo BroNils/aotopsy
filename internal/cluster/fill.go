@@ -911,7 +911,10 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 			result.FfiTrampolines = append(result.FfiTrampolines, refs.FfiTrampolines...)
 
 		case FillDouble:
-			if err := skipFillDouble(s, cm, profile.PreCanonicalSplit); err != nil {
+			if result.DoubleValues == nil {
+				result.DoubleValues = make(map[int]float64)
+			}
+			if err := readFillDouble(s, cm, profile.PreCanonicalSplit, result.DoubleValues); err != nil {
 				return fmt.Errorf("fill: cluster %d (Double): %w", i, err)
 			}
 
@@ -1187,6 +1190,8 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 			fixed = 192
 		case FillString, FillInlineBytes, FillROData:
 			fixed = 48
+		case FillDouble:
+			fixed = 24 // one DoubleValues entry, counted like MintValues
 		}
 		if fixed != 0 {
 			n, err := mul(count, fixed)
@@ -1424,7 +1429,7 @@ func fillOneCluster(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefU
 		_, err := readFillRefs(s, cm, spec, fillRefUnsigned, profile)
 		return err
 	case FillDouble:
-		return skipFillDouble(s, cm, profile.PreCanonicalSplit)
+		return readFillDouble(s, cm, profile.PreCanonicalSplit, nil)
 	case FillCode:
 		_, err := readFillCode(s, cm, fillRefUnsigned, *instrIdx, profile.CodeNumRefs, profile.CodeTextOffsetDelta, profile.CodeStateBitsAfterRef, profile.CodeStateBitsAtEnd, profile.CodeFillHasIndexRefs)
 		*instrIdx += int(cm.MainCount)

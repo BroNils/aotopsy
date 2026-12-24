@@ -294,6 +294,91 @@ func TestStubsOfTheVMSnapshot(t *testing.T) {
 	}
 }
 
+// From 2.18 to 3.12 the snapshot names some of the isolate's stub copies nowhere;
+// the symbol table does: "_iso_stub_InitAsyncStub".
+func TestIsolateStubNamesMatchSymtab(t *testing.T) {
+	eachBinary(t, []string{"dart-3.12.2-arm64.so", "dart-3.12.2-x64.so"}, func(t *testing.T, img *Image) {
+		copies := 0
+		for va, symbol := range img.Symtab() {
+			s, ok := img.StubAt(va)
+			name, isStub := strings.CutPrefix(symbol, "stub ")
+			if isolate, isCopy := strings.CutPrefix(name, "_iso_stub_"); isCopy {
+				copies++
+				name = strings.TrimSuffix(isolate, "Stub")
+			}
+			plain := ok && s.Class < 0 && s.TypeRef < 0
+			switch {
+			case isStub && s.Name != name:
+				t.Errorf("stub at %#x is %q, symbol table says %q", va, s.Name, symbol)
+			case !isStub && plain && s.Name != "UnknownDartCode":
+				t.Errorf("%s at %#x is taken for the stub %q", symbol, va, s.Name)
+			}
+		}
+		if copies < 80 {
+			t.Errorf("only %d stub copies in the symbol table", copies)
+		}
+	})
+}
+
+// In 2.18.0 the isolate's InitAsync loads its descriptor from another pool slot
+// than the VM's: LDR X4, [PP, #0x38] and [PP, #0x30].
+func TestIsolateStubsWithOtherPoolSlots(t *testing.T) {
+	eachBinary(t, []string{"dart-2.18.0-arm64.so", "dart-2.18.0-x64.so"}, func(t *testing.T, img *Image) {
+		count := map[string]int{}
+		for _, s := range img.stubs {
+			count[s.Name]++
+		}
+		for _, name := range []string{"InitAsync", "InitAsyncStar", "InitSyncStar", "Await", "ReturnAsync", "YieldSyncStar", "Resume"} {
+			if count[name] != 2 {
+				t.Errorf("%d stubs %s, want the VM's and the isolate's", count[name], name)
+			}
+		}
+	})
+}
+
+// A copy may load its objects from other pool slots, and nothing else may differ.
+func TestVMStubByCode(t *testing.T) {
+	words := func(ws ...uint32) []byte {
+		var out []byte
+		for _, w := range ws {
+			out = binary.LittleEndian.AppendUint32(out, w)
+		}
+		return out
+	}
+	const ret = 0xd65f03c0
+	for _, x := range []struct {
+		name  string
+		arch  binfmt.Arch
+		stubs map[string][]byte
+		code  []byte
+		want  string
+	}{
+		{"the same code", binfmt.ArchARM64, map[string][]byte{"A": words(0xd2800000, ret)}, words(0xd2800000, ret), "A"},
+		{"another pool slot", binfmt.ArchARM64, map[string][]byte{"A": words(0xf9401b64, ret)}, words(0xf9401f64, ret), "A"},
+		{"another register", binfmt.ArchARM64, map[string][]byte{"A": words(0xf9401b64, ret)}, words(0xf9401f65, ret), ""},
+		{"another Thread slot", binfmt.ArchARM64, map[string][]byte{"A": words(0xf943235e, ret)}, words(0xf943275e, ret), ""},
+		{"one more instruction", binfmt.ArchARM64, map[string][]byte{"A": words(ret)}, words(ret, ret), ""},
+		{"two stubs fit", binfmt.ArchARM64, map[string][]byte{
+			"A": words(0xf9401b64, ret), "B": words(0xf9401f64, ret),
+		}, words(0xf9402364, ret), ""},
+		// mov r10, [r15+0x2f]; ret, with another slot, register, base and opcode.
+		{"another pool slot", binfmt.ArchX86_64, map[string][]byte{"A": {0x4d, 0x8b, 0x57, 0x2f, 0xc3}}, []byte{0x4d, 0x8b, 0x57, 0x37, 0xc3}, "A"},
+		{"another register", binfmt.ArchX86_64, map[string][]byte{"A": {0x4d, 0x8b, 0x57, 0x2f, 0xc3}}, []byte{0x4d, 0x8b, 0x5f, 0x37, 0xc3}, ""},
+		{"another Thread slot", binfmt.ArchX86_64, map[string][]byte{"A": {0x4d, 0x8b, 0x56, 0x2f, 0xc3}}, []byte{0x4d, 0x8b, 0x56, 0x37, 0xc3}, ""},
+		{"a store", binfmt.ArchX86_64, map[string][]byte{"A": {0x4d, 0x89, 0x57, 0x2f, 0xc3}}, []byte{0x4d, 0x89, 0x57, 0x37, 0xc3}, ""},
+	} {
+		img := &Image{Arch: x.arch, vmStubs: map[string]uint64{}}
+		for name, code := range x.stubs {
+			va := uint64(0x1000 * (len(img.funcs) + 1))
+			img.vmStubs[name] = va
+			img.funcs = append(img.funcs, Func{VA: va, Size: len(code), Code: code})
+		}
+		if got := img.vmStubByCode(x.code); got != x.want {
+			t.Errorf("%s, %s: %q, want %q", x.arch, x.name, got, x.want)
+		}
+	}
+}
+
 func TestStubClass(t *testing.T) {
 	img := open(t, arm313)
 	const newBwVec = 0x2cf570 // the target of the BL at 0x2cf530 in BwVec.plus

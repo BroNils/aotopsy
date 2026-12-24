@@ -1,9 +1,15 @@
 package facts
 
 import (
+	"bytes"
+	"encoding/binary"
 	"slices"
 
+	"aotopsy/internal/arch/arm64"
+	"aotopsy/internal/arch/x86"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/vmtables"
 )
 
@@ -19,8 +25,7 @@ type Stub struct {
 	TypeRef int   // type-testing stubs: the snapshot reference of the type, else -1
 }
 
-// StubAt is the stub that va lies in. The isolate's own copies of the suspend
-// stubs in 2.18 to 3.12 have no name in the snapshot, and so no entry here.
+// StubAt is the stub that va lies in.
 func (i *Image) StubAt(va uint64) (Stub, bool) {
 	f, ok := i.Func(va)
 	if !ok {
@@ -95,9 +100,10 @@ func (l *loader) nameStubs(vmNames []string) {
 			types[t.RefID] = t
 		}
 	}
-	// Code::owner is the class of an allocation stub and the type of a testing
-	// stub (SDK @3.13.0 runtime/vm/raw_object.h:2049-2052,
-	// runtime/vm/type_testing_stubs.cc:302).
+	// Code::owner is the class of an allocation stub, the type of a testing stub
+	// and null for a regular stub (SDK @3.13.0 runtime/vm/raw_object.h:2049-2052,
+	// runtime/vm/type_testing_stubs.cc:302). A regular stub that no root has named
+	// so far is one of the isolate's.
 	for _, c := range l.iso.Codes {
 		va, ok := l.codeVA[c.RefID]
 		if !ok {
@@ -105,8 +111,14 @@ func (l *loader) nameStubs(vmNames []string) {
 		}
 		s := Stub{Class: -1, TypeRef: -1}
 		switch l.cids[c.OwnerRef] {
-		case 0: // no owner, or one in the VM snapshot's base objects
-			continue
+		case 0:
+			if c.OwnerRef != cluster.RefNull {
+				continue // discarded
+			}
+			f, _ := img.Func(va)
+			if s.Name = img.vmStubByCode(f.Code); s.Name == "" {
+				continue
+			}
 		case l.ct.Class:
 			s.Name, s.Class = "new "+l.className(c.OwnerRef), l.classByRef[c.OwnerRef]
 		case l.ct.Type, l.ct.FunctionType, l.ct.RecordType, l.ct.TypeParameter:
@@ -119,6 +131,64 @@ func (l *loader) nameStubs(vmNames []string) {
 			img.stubs[va] = s
 		}
 	}
+}
+
+// vmStubByCode names a stub of the isolate by the VM stub with the same code, ""
+// when there is none or when several fit.
+//
+// The precompiler does not copy the VM's stubs. It runs the generator of each
+// again, with the isolate's object pool instead of the VM's (SDK @3.12.2
+// runtime/vm/compiler/aot/precompiler.cc:522-531, runtime/vm/stub_code.h:121-129).
+// So the instructions are the same, except that an object may lie in another pool
+// slot: InitAsync loads an arguments descriptor (SDK @2.18.0
+// runtime/vm/compiler/stub_code_compiler.cc:1631-1633). These stubs call through
+// the Thread and have no relative calls to relocate. The roots name the isolate's
+// stubs only up to slow_tts_stub (SDK @2.18.0 runtime/vm/object_store.h:575-582,
+// @3.12.2 runtime/vm/object_store.h:622-629).
+func (i *Image) vmStubByCode(code []byte) string {
+	same := samePoolLoadsARM64
+	if i.Arch == binfmt.ArchX86_64 {
+		same = samePoolLoadsX64
+	}
+	found := ""
+	for name, va := range i.vmStubs {
+		if f, _ := i.Func(va); len(f.Code) != len(code) || !same(f.Code, code) {
+			continue
+		}
+		if found != "" {
+			return ""
+		}
+		found = name
+	}
+	return found
+}
+
+// samePoolLoadsARM64 reports whether a and b, of equal length, differ at most in
+// the slot of LDR Xt, [PP, #slot].
+func samePoolLoadsARM64(a, b []byte) bool {
+	const slot = 0xfff << 10 // imm12
+	for ; len(a) >= 4; a, b = a[4:], b[4:] {
+		x, y := binary.LittleEndian.Uint32(a), binary.LittleEndian.Uint32(b)
+		base, _, isLoad := arm64.LDR64UnsignedOffset(x)
+		if x != y && !(isLoad && base == sdk.ARM64PP && x&^slot == y&^slot) {
+			return false
+		}
+	}
+	return bytes.Equal(a, b)
+}
+
+// samePoolLoadsX64 is the same for MOV r64, [PP+slot]: REX.W and REX.B, opcode 8B,
+// a ModRM byte with base R15 (PP) and a displacement, which is the rest.
+func samePoolLoadsX64(a, b []byte) bool {
+	same := true
+	x86.Walk(a, 0, func(d x86.Decoded) bool {
+		x, y := a[d.VA:][:d.Len], b[d.VA:][:d.Len]
+		const head = 3
+		isLoad := d.Len > head && x[0]&^0b100 == 0x49 && x[1] == 0x8B && x[2]>>6 != 0b11 && x[2]&0b111 == sdk.X86PP&0b111
+		same = bytes.Equal(x, y) || isLoad && bytes.Equal(x[:head], y[:head])
+		return same
+	})
+	return same
 }
 
 // typeTestName spells the testing stub of a type that is a class without type
