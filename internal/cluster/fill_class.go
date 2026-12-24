@@ -7,20 +7,25 @@ import (
 	"aotopsy/internal/sdk"
 )
 
+// topLevelCidOffset is ClassTable::kTopLevelCidOffset: 1<<16 up to 2.18 and
+// 1<<20 from 2.19. TestWordLayoutsMatchSDK compares it with class_table.h.
+func topLevelCidOffset(topLevelCid16 bool) int64 {
+	if topLevelCid16 {
+		return 1 << 16
+	}
+	return 1 << 20
+}
+
 // readFillClass parses Class fill data with conditional bitmap read.
 // Predefined classes (i < mainCount): bitmap always read.
 // New classes (i >= mainCount): bitmap only if !IsTopLevelCid(class_id).
-// ≤2.18: kTopLevelCidOffset = 1<<16. ≥2.19: kTopLevelCidOffset = 1<<20.
 func readFillClass(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUnsigned, topLevelCid16, classHasTokenPos bool) ([]NamedObject, []ClassInfo, error) {
 	count := int(cm.Count)
 	if count <= 0 {
 		return nil, nil, nil
 	}
 
-	topLevelOffset := int64(1 << 20)
-	if topLevelCid16 {
-		topLevelOffset = 1 << 16
-	}
+	topLevelOffset := topLevelCidOffset(topLevelCid16)
 
 	capHint := initialCaptureCap(cm.Count, s.Remaining())
 	named := make([]NamedObject, 0, capHint)

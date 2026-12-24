@@ -72,8 +72,8 @@ func TestWordLayoutsMatchSDK(t *testing.T) {
 			if offset == nil {
 				t.Fatal("ClassTable::kTopLevelCidOffset not found")
 			}
-			wantOffset := map[string]int{"(1 << 16)": 1 << 16, "kClassIdTagMax + 1": 1 << profile.ClassIdTagSize}[offset[1]]
-			if got := map[bool]int{true: 1 << 16, false: 1 << 20}[profile.TopLevelCid16]; got != wantOffset {
+			wantOffset := map[string]int64{"(1 << 16)": 1 << 16, "kClassIdTagMax + 1": 1 << profile.ClassIdTagSize}[offset[1]]
+			if got := topLevelCidOffset(profile.TopLevelCid16); got != wantOffset {
 				t.Errorf("top-level CID offset = %#x, SDK %s = %#x", got, offset[1], wantOffset)
 			}
 
