@@ -15,6 +15,12 @@ new `Bytecode`/`ApiError`/`UnwindError`/`LocalVarDescriptors`) is fully
 recognized — verified against `runtime/vm/app_snapshot.cc@3.13.2` and by the
 clean 3.13.0 parse below.
 
+Dart 3.14.0 is not in the table because the corpus has no sample of it yet. Six
+unstripped 3.14.0 builds outside the corpus (two apps; arm64, x64, ARM32) parse to
+the last byte, and the recovered names agree with their `.symtab` at 95.9-96.1%
+(`go test ./internal/analysis -run Dart314`, skipped without the builds). 3.14.1 to
+3.14.5 are covered from the SDK sources only: they share 3.14.0's snapshot hash.
+
 | Dart version | arm64 | x64 | Functions (max) |
 |--------------|:-----:|:---:|-----------------|
 | 2.10.0 | ✅ | ✅ | 7657 |

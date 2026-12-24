@@ -116,7 +116,9 @@ Central name-resolution, pool lookup, and stub symbolization surface:
 
 ### `internal/snapshot`
 
-Parses snapshot headers (magic `0xf5f5dcdc`, 32-byte version hash, features string) and selects a `VersionProfile` covering **Dart 2.10 through 3.14** (`3.14.0`–`3.14.4` SDK-verified) — a struct of per-Dart-version format flags declaring how each object type is encoded. `DetectVersion` returns a copy to prevent concurrent data races.
+Parses snapshot headers (magic `0xf5f5dcdc`, 32-byte version hash, features string) and selects a `VersionProfile` covering **Dart 2.10 through 3.14** (`3.14.0` also stands for `3.14.1`–`3.14.5`, which have the same snapshot hash) — a struct of per-Dart-version format flags declaring how each object type is encoded. `DetectVersion` returns a copy to prevent concurrent data races.
+
+What the profile and `internal/cluster` read from the object clusters is derived from the serializer by two SDK drift gates: `TestClusterShapesMatchSDK` compares the `WriteAlloc`/`WriteFill` stream shape of every cluster `Serializer::NewClusterForClass` can create, and `TestWordLayoutsMatchSDK` the bit positions inside the packed words. Dart 3.14.0 passed every earlier gate and could not be read, because a bit of the Code cluster's state word moved and nothing derived it.
 
 ### `internal/dartfmt`
 
