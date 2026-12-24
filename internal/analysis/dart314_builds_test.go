@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,6 +109,30 @@ func TestDart314BuildsParseWithoutLoss(t *testing.T) {
 			}
 			if _, err := cluster.ParseDispatchTable(sc.Info.IsolateData.Data[:end-1], sc.Result, sc.Info.Version, sc.Table, opts); err == nil {
 				t.Error("the dispatch table ended before the last byte of the snapshot")
+			}
+		})
+	}
+}
+
+// ARM32 is Tier 0 to 2: the whole default run completes, pseudocode is refused.
+func TestDart314ARM32RunCompletes(t *testing.T) {
+	for _, path := range dart314Builds(t) {
+		if !strings.HasSuffix(path, "-arm32.so") {
+			continue
+		}
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "out")
+			if _, err := Run(Opts{LibPath: path, OutDir: out, Signal: true, Meta: MetaIfSupported, Quiet: true}); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"functions.jsonl", "call_edges.jsonl", "string_refs.jsonl", "signal_cfg.dot"} {
+				if st, err := os.Stat(filepath.Join(out, name)); err != nil || st.Size() == 0 {
+					t.Errorf("%s missing or empty: %v", name, err)
+				}
+			}
+			_, err := RunExportDart(ExportDartOptions{LibPath: path, OutDir: filepath.Join(t.TempDir(), "dart")})
+			if !errors.Is(err, ErrARM32DecompileUnsupported) {
+				t.Errorf("export-dart error = %v, want ErrARM32DecompileUnsupported", err)
 			}
 		})
 	}
