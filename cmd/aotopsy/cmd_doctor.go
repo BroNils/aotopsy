@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 
 	"aotopsy/internal/analysis"
@@ -73,16 +74,17 @@ func cmdDoctor(args []string) error {
 
 	if profile != nil {
 		_, _ = fmt.Fprintf(os.Stdout, "Dart:        %s\n", profile.DartVersion)
-		if profile.CompressedPointers {
+		switch {
+		case profile.CompressedPointers:
 			_, _ = fmt.Fprintf(os.Stdout, "Pointers:    compressed (4 bytes)\n")
-		} else {
+		case profile.Is32Bit:
+			_, _ = fmt.Fprintf(os.Stdout, "Pointers:    uncompressed (4 bytes)\n")
+		default:
 			_, _ = fmt.Fprintf(os.Stdout, "Pointers:    uncompressed (8 bytes)\n")
 		}
-		if !profile.Supported {
-			_, _ = fmt.Fprintf(os.Stdout, "Support:     UNSUPPORTED\n")
-			return fmt.Errorf("unsupported dart version: %s", profile.DartVersion)
+		if err := doctorSupport(os.Stdout, info, opts); err != nil {
+			return err
 		}
-		_, _ = fmt.Fprintf(os.Stdout, "Support:     OK\n")
 	}
 
 	if info.VmHeader != nil {
@@ -105,6 +107,22 @@ func cmdDoctor(args []string) error {
 		}
 	}
 
+	return nil
+}
+
+// doctorSupport prints the Support line. OK means the object clusters were
+// read, not only that the snapshot hash maps to a profile: a profile can be
+// wrong about a release nobody has opened yet.
+func doctorSupport(w io.Writer, info *snapshot.Info, opts dartfmt.Options) error {
+	if !info.Version.Supported {
+		_, _ = fmt.Fprintf(w, "Support:     UNSUPPORTED\n")
+		return fmt.Errorf("unsupported dart version: %s", info.Version.DartVersion)
+	}
+	if _, err := analysis.ReadIsolateClusters(info, opts); err != nil {
+		_, _ = fmt.Fprintf(w, "Support:     FAIL (object clusters cannot be read: %v)\n", err)
+		return fmt.Errorf("clusters: %w", err)
+	}
+	_, _ = fmt.Fprintf(w, "Support:     OK\n")
 	return nil
 }
 

@@ -69,7 +69,7 @@ Features:    product no-code_comments dwarf_stack_traces_mode dedup_instructions
 
 The `Features:` line reveals build-time flags. `dwarf_stack_traces_mode` means the compiler discarded most `Code` objects to shrink the snapshot — AOTopsy still recovers their names, but `_debug refinfo` will show fewer Code entries than the real function count.
 
-If `Support: UNSUPPORTED` appears, the Dart version isn't recognized. Check the version table in `ARCHITECTURE.md`. For a container input a `Container:` line names the entry that was opened. To check a whole analysis rather than the header, `aotopsy verify libapp.so` runs the self-verification gates (see the README).
+If `Support: UNSUPPORTED` appears, the Dart version isn't recognized. Check the version table in `ARCHITECTURE.md`. For a container input a `Container:` line names the entry that was opened. `Support: OK` means the version is recognized and the snapshot's object clusters were read; `Support: FAIL (...)`, with exit 1, means the version is recognized but they could not be. To check a whole analysis, `aotopsy verify libapp.so` runs the self-verification gates (see the README).
 
 ## Step 2: Broad pass — what does the app do?
 
