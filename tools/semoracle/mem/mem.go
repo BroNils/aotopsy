@@ -4,12 +4,14 @@
 // pseudocode) read the same bytes whoever reads first (docs/rsi/ORACLE.md R2,
 // R5, R6, R7). Nothing is allocated up front.
 //
-// Addresses. Latent object id lives at HeapBase + id*PageSize and is referred to
-// by its tagged address, one above (kHeapObjectTag = 1, SDK @3.13.0
-// runtime/vm/pointer_tagging.h:89-90). Object 0 is null, and no seeded pointer
-// picks it. HeapBase is 4 GiB aligned, so the low 32 bits of a heap pointer are
-// its compressed form and HeapBase|low32 gets it back, as generated code does
-// with HEAP_BITS (SDK @3.13.0
+// Addresses. The heap window is 4 GiB. Its first ImageSize bytes belong to the
+// objects of the snapshot: null at HeapBase, then whatever facts places there.
+// Latent object id lives behind them, at HeapBase + ImageSize + id*PageSize.
+// Objects are referred to by their tagged address, one above (kHeapObjectTag = 1,
+// SDK @3.13.0 runtime/vm/pointer_tagging.h:89-90). Seeded pointers pick latent
+// objects only, never null or the image. HeapBase is 4 GiB aligned, so the low 32
+// bits of a heap pointer are its compressed form and HeapBase|low32 gets it back,
+// as generated code does with HEAP_BITS (SDK @3.13.0
 // runtime/vm/compiler/assembler/assembler_arm64.cc:1148-1150).
 //
 // Slots. Contents are cut into slots the size of a tagged field: 4 bytes with
@@ -37,11 +39,12 @@
 // part of the image: all epochs of all runs, and only before a run starts (its
 // first Mutate, Page or Load). Protect belongs to the current run: it stops the
 // mutations of later epochs until Unprotect, and leaves alone what was already
-// readable.
+// readable. MapImage is ProtectImage for a range whose bytes are known: every
+// vector shares them, only Set overrides them.
 //
 // Reset starts another run of the same vector: epoch 0, no stores, no access
-// log, no handed-out pages, no Protect. Set, SetClass, SetKind and ProtectImage
-// stay.
+// log, no handed-out pages, no Protect. Set, SetClass, SetKind, ProtectImage and
+// MapImage stay.
 //
 // With Unicorn. Page is the Machine side's image at the current epoch. After
 // Mutate, Changed lists the 4-byte units of the pages handed out that must be
@@ -68,9 +71,11 @@ const (
 	PageSize = 4096
 	// Null is the tagged address of the null object.
 	Null = HeapBase + uint64(sdk.HeapObjectTag)
+	// ImageSize is the part of the window that holds the snapshot's objects.
+	ImageSize = 256 << 20
 
 	heapSize = uint64(1) << 32
-	objects  = heapSize / PageSize
+	objects  = (heapSize - ImageSize) / PageSize
 )
 
 // SlotKind is what a slot holds in this vector.
@@ -143,6 +148,12 @@ type span struct{ from, to uint64 }
 
 func (s span) overlaps(o span) bool { return max(s.from, o.from) < min(s.to, o.to) }
 
+// mapped is content that starts at from.
+type mapped struct {
+	from    uint64
+	content []byte
+}
+
 // guard is one Protect (on) or Unprotect, made at epoch.
 type guard struct {
 	span
@@ -162,6 +173,7 @@ type Memory struct {
 	slots map[uint64]learnedSlot // learned memory
 	kinds map[Loc]SlotKind       // learned registers, stack slots, call results
 	image []span                 // ProtectImage
+	bytes []mapped               // MapImage
 
 	// Of the current run.
 	started  bool // Mutate, Page or Load has been called
@@ -192,9 +204,13 @@ func New(seed uint64, l Layout) *Memory {
 	return m
 }
 
-// Pointer is the tagged address of latent object id, id < 1<<20.
+// Pointer is the tagged address of latent object id. It panics when the window
+// has no such object.
 func (m *Memory) Pointer(id uint32) uint64 {
-	return HeapBase + uint64(id)*PageSize + uint64(sdk.HeapObjectTag)
+	if uint64(id) >= objects {
+		panic(fmt.Sprintf("mem: latent object %d, the window holds %d", id, objects))
+	}
+	return HeapBase + ImageSize + uint64(id)*PageSize + uint64(sdk.HeapObjectTag)
 }
 
 // SetKind fixes the kind a location holds, learned from a faulting run. The last
@@ -293,6 +309,14 @@ func (m *Memory) ProtectImage(from, to uint64) {
 	m.image = append(m.image, span{from, to})
 }
 
+// MapImage puts content into the image at from. The bytes are not copied, and
+// the caller must not change them afterwards. Like ProtectImage it panics once
+// the run has started.
+func (m *Memory) MapImage(from uint64, content []byte) {
+	m.ProtectImage(from, from+uint64(len(content)))
+	m.bytes = append(m.bytes, mapped{from, content})
+}
+
 // Protect keeps [from, to) from being mutated by the calls that follow, until
 // Unprotect or Reset: the frame, fresh objects that have not escaped.
 func (m *Memory) Protect(from, to uint64) {
@@ -373,6 +397,11 @@ func (m *Memory) shared(addr uint64, at int) (byte, int) {
 	if b, ok := m.fixed[addr]; ok {
 		return b, 0
 	}
+	for _, r := range m.bytes {
+		if off := addr - r.from; off < uint64(len(r.content)) {
+			return r.content[off], 0
+		}
+	}
 	base, width, kind, learned := m.slotAt(addr)
 	header := addr-HeapBase < heapSize && addr%PageSize < uint64(m.layout.WordSize)
 	switch {
@@ -439,7 +468,7 @@ func (m *Memory) value(k SlotKind, h uint64) uint64 {
 	case SlotSmi:
 		return (h % 8) << 1 // kSmiTagShift, SDK @3.13.0 runtime/vm/pointer_tagging.h:93
 	case SlotPointer:
-		return m.Pointer(uint32(1 + h%(objects-1)))
+		return m.Pointer(uint32(h % objects))
 	case SlotNull:
 		return Null
 	}

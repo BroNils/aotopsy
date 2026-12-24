@@ -1,0 +1,876 @@
+package facts
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf16"
+
+	"aotopsy/internal/binfmt"
+	"aotopsy/internal/cluster"
+	"aotopsy/internal/sdk"
+	"aotopsy/internal/snapshot"
+	"aotopsy/internal/vmtables"
+	"aotopsy/tools/semoracle/mem"
+)
+
+const (
+	arm313 = "dart-3.13.0-arm64.so"
+	x64313 = "dart-3.13.0-x64.so"
+	arm210 = "dart-2.10.0-arm64.so"
+)
+
+var binaries = []string{arm313, x64313, arm210}
+
+var opened = map[string]*Image{}
+
+func samplePath(t *testing.T, name string) string {
+	t.Helper()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, "dev", "backward_gt", "out", name)
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("sample %s is absent", path)
+	}
+	return path
+}
+
+// open returns the facts of a sample. An Image never changes, so the tests share
+// it, and the process ends before the file needs closing.
+func open(t *testing.T, name string) *Image {
+	t.Helper()
+	path := samplePath(t, name)
+	if opened[name] == nil {
+		img, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened[name] = img
+	}
+	return opened[name]
+}
+
+func eachBinary(t *testing.T, names []string, f func(t *testing.T, img *Image)) {
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) { f(t, open(t, name)) })
+	}
+}
+
+func classNamed(t *testing.T, img *Image, name string) Class {
+	t.Helper()
+	for _, c := range img.classes {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("no class %s", name)
+	return Class{}
+}
+
+func funcNamed(t *testing.T, img *Image, name string) Func {
+	t.Helper()
+	for _, f := range img.Funcs() {
+		if f.Name == name {
+			return f
+		}
+	}
+	t.Fatalf("no function %s", name)
+	return Func{}
+}
+
+func layoutOf(img *Image) mem.Layout {
+	return mem.Layout{Compressed: img.Compressed, WordSize: img.WordSize, DartVersion: img.Version}
+}
+
+func populated(img *Image, seed uint64) *mem.Memory {
+	m := mem.New(seed, layoutOf(img))
+	img.Populate(m)
+	return m
+}
+
+func read(m *mem.Memory, addr uint64, width int) uint64 { return m.Load(addr, width, 0, mem.Machine) }
+
+func TestEntriesMatchSymtab(t *testing.T) {
+	eachBinary(t, []string{arm313, x64313}, func(t *testing.T, img *Image) {
+		sizes := symbolSizes(t, img)
+		starts := map[uint64]bool{}
+		for _, f := range img.Funcs() {
+			starts[f.VA] = true
+		}
+		matched := 0
+		for va, name := range img.Symtab() {
+			if !starts[va] {
+				t.Errorf("symbol %s at %#x starts no code range", name, va)
+				continue
+			}
+			f, ok := img.Func(va)
+			if !ok || f.VA != va {
+				t.Errorf("Func(%#x) = %#x, %v for symbol %s", va, f.VA, ok, name)
+				continue
+			}
+			matched++
+			size := int(sizes[va])
+			pad := f.Size - size
+			switch {
+			case len(f.Code) != f.Size:
+				t.Errorf("%s: %d bytes of code, size %d", name, len(f.Code), f.Size)
+			case img.Arch == binfmt.ArchARM64 && pad != 0, pad < 0, pad > 3:
+				t.Errorf("%s: size %d, symbol says %d", name, f.Size, size)
+			case bytes.Count(f.Code[size:], []byte{0xCC}) != pad:
+				t.Errorf("%s: padding %x", name, f.Code[size:])
+			}
+			for _, inside := range []uint64{va + 1, va + uint64(f.Size) - 1} {
+				if g, ok := img.Func(inside); !ok || g.VA != va {
+					t.Errorf("Func(%#x) = %#x, %v, want %s", inside, g.VA, ok, name)
+				}
+			}
+		}
+		if matched < 8000 || matched != len(img.Funcs()) {
+			t.Errorf("%d symbols matched, %d functions", matched, len(img.Funcs()))
+		}
+		if _, ok := img.Func(img.Funcs()[0].VA - 1); ok {
+			t.Error("there is a function in front of the first one")
+		}
+	})
+}
+
+func symbolSizes(t *testing.T, img *Image) map[uint64]uint64 {
+	t.Helper()
+	symbols, err := img.file.StaticExecutableSymbols()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes := map[uint64]uint64{}
+	for _, s := range symbols {
+		sizes[s.Addr] = s.Size
+	}
+	return sizes
+}
+
+// userVisible spells an internal name like the symbol table does: the class by
+// Class::GenerateUserVisibleName, a mixin application by its mixin, the member by
+// String::ScrubName (SDK @3.13.0 runtime/vm/object.cc:206-343, 5642-5770,
+// 11357-11367).
+func userVisible(name string) string {
+	if class, member, ok := strings.Cut(name, "."); ok && !strings.HasPrefix(name, "new ") {
+		if n := strings.LastIndexByte(class, '&'); n >= 0 {
+			class = class[n+1:]
+		}
+		public := map[string]string{
+			"_Smi": "int", "_Mint": "int", "_IntegerImplementation": "int", "_Double": "double",
+			"_OneByteString": "String", "_TwoByteString": "String", "_List": "List", "_GrowableList": "List",
+			"_LibraryPrefix": "LibraryPrefix", "_Float32x4": "Float32x4", "_Int32x4": "Int32x4", "_Float64x2": "Float64x2",
+			"FixedLengthListBase": "FixedLengthListMixin",                                   // a named mixin application
+			"ListMixin":           "ListBase", "SetMixin": "SetBase", "MapMixin": "MapBase", // typedefs of dart:collection
+		}
+		if external := strings.TrimPrefix(class, "_External"); external != class && strings.HasSuffix(external, "Array") {
+			class = "_" + strings.TrimSuffix(external, "Array") + "List"
+		}
+		if typedList.MatchString(class) {
+			public[class] = class[1:]
+		}
+		if p, ok := public[class]; ok {
+			class = p
+		}
+		name = class + "." + member
+	}
+	name = strings.Replace(strings.Replace(name, "|get#", ".", 1), "|", ".", 1) // extension members
+	for _, prefix := range []string{"get:", "init:", "dyn:"} {
+		name = strings.ReplaceAll(name, prefix, "")
+	}
+	if before, after, ok := strings.Cut(name, "set:"); ok {
+		if member, closure, inner := strings.Cut(after, "."); inner {
+			return before + member + "=." + closure
+		}
+		return before + after + "="
+	}
+	return name
+}
+
+var typedList = regexp.MustCompile(`^_(Int|Uint|Float)\d+(x\d|Clamped)?List$`)
+
+func TestFuncNamesMatchSymtab(t *testing.T) {
+	eachBinary(t, []string{arm313, x64313}, func(t *testing.T, img *Image) {
+		named, wrong, unnamed := 0, 0, 0
+		for _, f := range img.Funcs() {
+			if _, isStub := img.stubs[f.VA]; isStub {
+				if f.Name != "" && img.stubs[f.VA].Name != "UnknownDartCode" {
+					t.Errorf("stub at %#x has the function name %q", f.VA, f.Name)
+				}
+				continue
+			}
+			want := img.Symtab()[f.VA]
+			switch {
+			case f.Name == "":
+				unnamed++
+			case userVisible(f.Name) == want:
+				named++
+			default:
+				if wrong++; wrong <= 20 {
+					t.Logf("%#x: %q, symbol table says %q", f.VA, f.Name, want)
+				}
+			}
+		}
+		t.Logf("%d names agree, %d differ, %d functions without a name", named, wrong, unnamed)
+		if wrong > 0 || unnamed > 100 {
+			t.Errorf("%d names differ, %d functions without a name", wrong, unnamed)
+		}
+	})
+}
+
+func TestStubNamesMatchSymtab(t *testing.T) {
+	eachBinary(t, []string{arm313, x64313}, func(t *testing.T, img *Image) {
+		stubs, typeTests := 0, 0
+		seen := map[string]bool{}
+		for va, symbol := range img.Symtab() {
+			s, ok := img.StubAt(va)
+			want, isStub := strings.CutPrefix(symbol, "stub ")
+			if !ok {
+				if isStub || strings.HasPrefix(symbol, "assert type is ") {
+					t.Errorf("%q at %#x is no stub", symbol, va)
+				}
+				continue
+			}
+			switch {
+			case s.TypeRef >= 0 && s.Name == "":
+				typeTests++
+				if !strings.HasPrefix(symbol, "assert type is ") {
+					t.Errorf("type-testing stub at %#x, symbol table says %q", va, symbol)
+				}
+			case s.Name == "UnknownDartCode":
+				// Its owner pretends that it is a function (SDK @3.13.0
+				// runtime/vm/stub_code.cc:67-86), hence no "stub ".
+				if symbol != "void.<optimized out>" {
+					t.Errorf("UnknownDartCode is %q", symbol)
+				}
+			case s.Name != want:
+				t.Errorf("stub at %#x is %q, symbol table says %q", va, s.Name, symbol)
+			case isStub:
+				stubs++
+				seen[s.Name] = true
+			}
+		}
+		if stubs < 100 {
+			t.Errorf("only %d stubs named", stubs)
+		}
+		for _, name := range []string{"AllocateObject", "WriteBarrier", "InitAsync", "SwitchableCallMiss"} {
+			if !seen[name] {
+				t.Errorf("no stub %s", name)
+			}
+		}
+		t.Logf("%d stubs, %d type-testing stubs without a spelling", stubs, typeTests)
+	})
+}
+
+// Below 3.13 the VM's stubs lie in an image of their own.
+func TestStubsOfTheVMSnapshot(t *testing.T) {
+	img := open(t, arm210)
+	// The isolate has its own copy of some of them, which is named too.
+	count := map[string]int{}
+	for _, s := range img.stubs {
+		count[s.Name]++
+	}
+	for name, want := range map[string]int{"SwitchableCallMiss": 1, "WriteBarrier": 1, "AllocateObject": 2, "NullErrorSharedWithoutFPURegs": 2} {
+		if count[name] != want {
+			t.Errorf("%d stubs %s, want %d", count[name], name, want)
+		}
+	}
+	// GetCStackPointer: the first of VM_STUB_CODE_LIST lies last (SDK @2.10.0
+	// runtime/vm/stub_code_list.h), and is `mov x0, csp; ret`.
+	va := img.stubVA("GetCStackPointer")
+	f, ok := img.Func(va)
+	want := []byte{0xe0, 0x03, 0x00, 0x91, 0xc0, 0x03, 0x5f, 0xd6}
+	if !ok || !bytes.HasPrefix(f.Code, want) {
+		t.Errorf("GetCStackPointer at %#x: % x", va, f.Code)
+	}
+}
+
+func TestStubClass(t *testing.T) {
+	img := open(t, arm313)
+	const newBwVec = 0x2cf570 // the target of the BL at 0x2cf530 in BwVec.plus
+	for _, va := range []uint64{newBwVec, newBwVec + 4} {
+		s, ok := img.StubAt(va)
+		if !ok {
+			t.Fatalf("no stub at %#x", va)
+		}
+		// The stub loads the tags of the new object, 0xbc21c.
+		if c := classNamed(t, img, "BwVec"); s.Class != c.ID || c.ID != 0xbc21c>>12 || s.Name != "new BwVec" {
+			t.Errorf("stub %+v, BwVec has id %d", s, c.ID)
+		}
+	}
+	if s, ok := img.StubAt(funcNamed(t, img, "BwVec.plus").VA); ok {
+		t.Errorf("a function is the stub %+v", s)
+	}
+}
+
+func TestPoolStringsAreInTheImage(t *testing.T) {
+	eachBinary(t, binaries, func(t *testing.T, img *Image) {
+		file, err := os.ReadFile(samplePath(t, sampleOf(img)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for idx := range img.pool {
+			s, _ := img.Pool(idx)
+			if !s.IsStr {
+				continue
+			}
+			n++
+			var one, two []byte
+			for _, u := range utf16.Encode([]rune(s.Str)) {
+				one = append(one, byte(u))
+				two = append(two, byte(u), byte(u>>8))
+			}
+			oneByte := int(s.Class) == snapshot.ProfileForVersion(img.Version).CIDs.OneByteString
+			if raw := map[bool][]byte{true: one, false: two}[oneByte]; !bytes.Contains(file, raw) {
+				t.Errorf("pool entry %d: %q is not in the file", idx, s.Str)
+			}
+		}
+		if n < 2000 {
+			t.Errorf("only %d strings", n)
+		}
+	})
+}
+
+func sampleOf(img *Image) string {
+	return "dart-" + img.Version + "-" + img.Arch.String() + ".so"
+}
+
+func TestBwVecLayout(t *testing.T) {
+	eachBinary(t, []string{arm313, x64313}, func(t *testing.T, img *Image) {
+		c := classNamed(t, img, "BwVec")
+		if c.SizeBytes != 32 || len(c.Fields) != 0 {
+			t.Errorf("BwVec has %d bytes and fields %v", c.SizeBytes, c.Fields)
+		}
+		if want := map[int]bool{8: true, 16: true}; !reflect.DeepEqual(c.Unboxed, want) {
+			t.Errorf("BwVec has raw slots %v, want %v", c.Unboxed, want)
+		}
+		if super, ok := img.Class(c.Super); !ok || super.Name != "Object" || super.Super != -1 {
+			t.Errorf("BwVec extends %+v", super)
+		}
+		square, shape, vec := classNamed(t, img, "BwSquare"), classNamed(t, img, "BwShape"), c
+		for _, x := range []struct {
+			id, of int32
+			want   bool
+		}{{square.ID, shape.ID, true}, {square.ID, square.ID, true}, {shape.ID, square.ID, false}, {vec.ID, shape.ID, false}} {
+			if got := img.IsSubclass(x.id, x.of); got != x.want {
+				t.Errorf("IsSubclass(%d, %d) = %v", x.id, x.of, got)
+			}
+		}
+		if _, ok := img.Class(1 << 30); ok {
+			t.Error("there is a class with id 1<<30")
+		}
+	})
+}
+
+// Without compressed pointers the slots are 8 bytes and one bit each.
+func TestLayoutWithoutCompressedPointers(t *testing.T) {
+	img := open(t, arm210)
+	c := classNamed(t, img, "BwVec")
+	if want := map[int]bool{8: true, 16: true}; c.SizeBytes != 32 || !reflect.DeepEqual(c.Unboxed, want) {
+		t.Errorf("BwVec: %+v", c)
+	}
+}
+
+// Field objects that survive name their slots, inside the instance and not on a
+// raw slot's upper half.
+func TestFields(t *testing.T) {
+	eachBinary(t, binaries, func(t *testing.T, img *Image) {
+		n := 0
+		for _, c := range img.classes {
+			for off, name := range c.Fields {
+				n++
+				if name == "" || off < 8 || c.SizeBytes > 0 && off >= c.SizeBytes || off%img.slotSize() != 0 {
+					t.Errorf("%s: field %q at %d of %d bytes", c.Name, name, off, c.SizeBytes)
+				}
+			}
+		}
+		if n < 10 {
+			t.Errorf("only %d fields", n)
+		}
+	})
+}
+
+func TestStaticNames(t *testing.T) {
+	eachBinary(t, binaries, func(t *testing.T, img *Image) {
+		for idx := range img.statics {
+			if name, ok := img.StaticName(idx); !ok || name == "" {
+				t.Errorf("static %d has name %q", idx, name)
+			}
+		}
+		if name, ok := img.StaticName(-1); ok {
+			t.Errorf("static -1 is %q", name)
+		}
+	})
+	// bwNReadLateTop loads [table, #0x11c0] at 0x2cdb14 and bwNReadLateFinalTop
+	// [table, #0x11c8] at 0x2cdab0. The Field of BwRegistry.hits is gone in 3.13.0.
+	for offset, want := range map[int]string{0x11c0: "bwNLateTop", 0x11c8: "bwNLateFinalTop"} {
+		if got, _ := open(t, arm313).StaticName(offset / sdk.FieldTableSlotBytes); got != want {
+			t.Errorf("the static at %#x is %q, want %q", offset, got, want)
+		}
+	}
+	found := false
+	for _, name := range open(t, arm210).statics {
+		found = found || name == "BwRegistry.hits"
+	}
+	if !found {
+		t.Error("no static BwRegistry.hits in 2.10.0")
+	}
+}
+
+func TestEntryOffset(t *testing.T) {
+	eachBinary(t, binaries, func(t *testing.T, img *Image) {
+		want, _ := sdk.CodeEntryOffsets(img.Version, img.Arch == binfmt.ArchARM64, 1)
+		mono := 0
+		for _, f := range img.Funcs() {
+			if f.Entry == 0 {
+				continue
+			}
+			mono++
+			if f.Entry != uint64(want) {
+				t.Fatalf("%s enters at %d, want %d", f.Name, f.Entry, want)
+			}
+			if g, ok := img.Func(f.VA + f.Entry); !ok || g.VA != f.VA {
+				t.Fatalf("Func(%#x) = %#x, want %#x", f.VA+f.Entry, g.VA, f.VA)
+			}
+		}
+		if mono == 0 {
+			t.Error("no Code with a monomorphic entry")
+		}
+	})
+	// The method bwDynCall reaches through a switchable call; its body starts at
+	// 0x2d0528, after the class check.
+	if f, _ := open(t, arm313).Func(0x2d0510); f.Entry != 24 || f.Name != "BwA.dyn:compute" {
+		t.Errorf("%s enters at %d", f.Name, f.Entry)
+	}
+}
+
+func TestHandlers(t *testing.T) {
+	eachBinary(t, binaries, func(t *testing.T, img *Image) {
+		for name, want := range map[string]bool{"bwMultiCatch": true, "bwRethrow": true, "bwDot": false, "bwSwitchDense": false} {
+			if f := funcNamed(t, img, name); f.HasHandlers != want {
+				t.Errorf("%s: handlers %v", name, f.HasHandlers)
+			}
+		}
+	})
+}
+
+func TestDispatchTargets(t *testing.T) {
+	img := open(t, arm313)
+	origin, _ := sdk.DispatchTableOriginElement(img.Version, true)
+	// bwCastShape calls area(): SUB X30, X0, #0xfda at 0x2d0580. The getter has the
+	// same selector offset, and no class has both.
+	got := img.DispatchTargets(origin - 0xfda)
+	var want []uint64
+	for _, name := range []string{"BwCircle.area", "BwRect.area", "RenderMouseRegion.get:validForMouseTracker"} {
+		want = append(want, funcNamed(t, img, name).VA)
+	}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("area() reaches %#x, want %#x", got, want)
+	}
+	if got := img.DispatchTargets(1 << 40); got != nil {
+		t.Errorf("a selector outside the table reaches %#x", got)
+	}
+	if n := len(open(t, arm210).dispatch); n == 0 {
+		t.Error("no dispatch table in 2.10.0")
+	}
+}
+
+func TestAddressMapRoundTrips(t *testing.T) {
+	eachBinary(t, binaries, func(t *testing.T, img *Image) {
+		strs, arrays, tables := 0, 0, 0
+		for idx, want := range img.pool {
+			w := img.PoolWord(idx)
+			if want.Kind != cluster.PoolTagged || want.IsSmi {
+				continue
+			}
+			got, ok := img.ObjectAt(w)
+			if !ok || got.Ref != want.Ref || want.IsStr && !reflect.DeepEqual(got, want) {
+				t.Fatalf("ObjectAt(PoolWord(%d)) = %+v, %v, want %+v", idx, got, ok, want)
+			}
+			if w < mem.HeapBase || w >= mem.HeapBase+mem.ImageSize || w%16 != 1 {
+				t.Fatalf("pool entry %d lies at %#x", idx, w)
+			}
+			if want.IsStr {
+				strs++
+			}
+			if want.ArgsDesc != nil {
+				arrays++
+			}
+			if want.Data != nil {
+				tables++
+			}
+		}
+		if strs < 2000 || arrays < 3 || tables == 0 {
+			t.Errorf("%d strings, %d descriptors, %d typed data in the pool", strs, arrays, tables)
+		}
+		if _, ok := img.ObjectAt(mem.HeapBase + mem.ImageSize + 1); ok {
+			t.Error("a latent object is in the image")
+		}
+
+		for name, w := range map[string]uint64{"Null": img.Null(), "bool": img.Bool(true)} {
+			s, ok := img.ObjectAt(w)
+			if c, known := img.Class(s.Class); !ok || !known || c.Name != name {
+				t.Errorf("the object at %s is %+v", name, s)
+			}
+		}
+
+		// null, true and false: 16, then two times 16 bytes from null + 32.
+		type region struct {
+			name     string
+			from, to uint64
+		}
+		regions := []region{
+			{"null", img.Null() - 1, img.Null() + 15},
+			{"true", img.Bool(true) - 1, img.Bool(true) + 15},
+			{"false", img.Bool(false) - 1, img.Bool(false) + 15},
+			{"THR", img.ThrBase(), img.ThrBase() + thrSize},
+			{"pool", img.PoolBase(), img.PoolBase() + uint64(img.PoolOffset(len(img.pool)))},
+			{"statics", img.StaticBase(), img.StaticBase() + 8*uint64(len(img.statics))},
+		}
+		for w, s := range img.objects {
+			if w != img.Null() && w != img.Bool(true) && w != img.Bool(false) {
+				regions = append(regions, region{s.Str, w - 1, w + 15})
+			}
+		}
+		code := img.Funcs()[len(img.Funcs())-1]
+		regions = append(regions, region{"code", img.Funcs()[0].VA, code.VA + uint64(code.Size)})
+		slices.SortFunc(regions, func(a, b region) int { return int(int64(a.from - b.from)) })
+		for n := 1; n < len(regions); n++ {
+			if a, b := regions[n-1], regions[n]; a.to > b.from {
+				t.Errorf("%s [%#x, %#x) overlaps %s at %#x", a.name, a.from, a.to, b.name, b.from)
+			}
+		}
+	})
+}
+
+// The switch table of bwSwitchDense, followed by the first case's string: LDR X1,
+// [X27, #0x65c8] at 0x2cffb0 and LDR X0, [X27, #0x65d0] at 0x2cffc8 on arm64.
+func TestJumpTable(t *testing.T) {
+	img := open(t, arm313)
+	const idx = 3255
+	if img.PoolOffset(idx) != 0x65c8 {
+		t.Fatalf("PoolOffset(%d) = %#x", idx, img.PoolOffset(idx))
+	}
+	table, _ := img.Pool(idx)
+	f := funcNamed(t, img, "bwSwitchDense")
+	if len(table.Data) != 18*4 {
+		t.Fatalf("the jump table has %d bytes", len(table.Data))
+	}
+	if first := binary.LittleEndian.Uint32(table.Data); f.VA+uint64(first) != 0x2cffc8 {
+		t.Errorf("case 0 is at %#x", f.VA+uint64(first))
+	}
+	if s, _ := img.Pool(idx + 1); s.Str != "zero" {
+		t.Errorf("case 0 returns %+v", s)
+	}
+
+	// As the code reads it: LDURSW X1, [table, #0x17 + 4*case].
+	m := populated(img, 1)
+	w := read(m, img.PoolBase()+uint64(img.PoolOffset(idx)), 8)
+	for n := range 18 {
+		off := read(m, w+0x17+4*uint64(n), 4)
+		if off != uint64(binary.LittleEndian.Uint32(table.Data[4*n:])) || off >= uint64(f.Size) {
+			t.Errorf("case %d jumps to %#x", n, off)
+		}
+	}
+}
+
+// What generated code finds in memory: headers, lengths and payloads at the
+// offsets the SDK gives.
+func TestPopulate(t *testing.T) {
+	eachBinary(t, binaries, func(t *testing.T, img *Image) {
+		m := populated(img, 7)
+		ct := snapshot.ProfileForVersion(img.Version).CIDs
+		core, _ := sdk.CoreVMObjectLayout(img.Version, img.Compressed)
+		pos, size, _ := snapshot.ClassIdTagLayout(img.Version)
+		slot := img.slotSize()
+		classAt := func(w uint64) int32 {
+			return int32(read(m, w-1, 8) >> pos & (1<<size - 1))
+		}
+		pointer := func(at uint64) uint64 {
+			w := read(m, at, slot)
+			if slot == 4 {
+				w |= mem.HeapBase
+			}
+			return w
+		}
+		if n := read(m, img.PoolBase()+8, 8); n != uint64(len(img.pool)) || classAt(img.PoolBase()+1) != int32(ct.ObjectPool) {
+			t.Errorf("the pool has length %d", n)
+		}
+		var doubles, mints, descriptors, arrays, codes, types int
+		for idx, s := range img.pool {
+			w := read(m, img.PoolBase()+uint64(img.PoolOffset(idx)), 8)
+			if w != img.PoolWord(idx) {
+				t.Fatalf("pool entry %d holds %#x, PoolWord says %#x", idx, w, img.PoolWord(idx))
+			}
+			switch {
+			case s.IsSmi:
+				if int64(w)>>1 != s.Smi || w&1 != 0 {
+					t.Fatalf("Smi %d is %#x", s.Smi, w)
+				}
+				continue
+			case s.Kind == cluster.PoolImmediate:
+				if w != uint64(s.Imm) {
+					t.Fatalf("immediate %d is %#x", s.Imm, w)
+				}
+				continue
+			case s.Kind != cluster.PoolTagged:
+				continue
+			}
+			if s.Class > 0 && classAt(w) != s.Class {
+				t.Fatalf("pool entry %d has class %d in memory, want %d", idx, classAt(w), s.Class)
+			}
+			if tags := read(m, w-1, 1); tags != 0 {
+				t.Fatalf("pool entry %d has GC bits %#x", idx, tags)
+			}
+			at := w - 1
+			switch {
+			case s.IsStr:
+				units := utf16.Encode([]rune(s.Str))
+				if n := read(m, at+uint64(core.StringLengthOff), slot); n != uint64(len(units))<<1 {
+					t.Fatalf("%q has length %#x", s.Str, n)
+				}
+				width := 1
+				if s.Class == int32(ct.TwoByteString) {
+					width = 2
+				}
+				for n, u := range units {
+					if got := read(m, at+uint64(core.OneByteStringData)+uint64(n*width), width); got != uint64(u) {
+						t.Fatalf("%q[%d] = %#x", s.Str, n, got)
+					}
+				}
+			case s.ArgsDesc != nil:
+				descriptors++
+				d := s.ArgsDesc
+				want := []uint64{uint64(d.TypeArgs), uint64(d.Count), uint64(d.Size), uint64(d.Positional)}
+				for n, v := range want {
+					if got := read(m, at+uint64(core.ArrayDataOff)+uint64(n*slot), slot); got != v<<1 {
+						t.Fatalf("%+v[%d] = %#x", d, n, got)
+					}
+				}
+				for n, name := range d.Names {
+					at := at + uint64(core.ArrayDataOff) + uint64((4+2*n)*slot)
+					if got, ok := img.ObjectAt(pointer(at)); !ok || got.Str != name {
+						t.Fatalf("%+v: name %d is %+v", d, n, got)
+					}
+				}
+				length := 5 + 2*len(d.Names)
+				if n := read(m, at+uint64(core.ArrayLengthOff), slot); n != uint64(length)<<1 {
+					t.Fatalf("%+v has length %#x", d, n)
+				}
+				if last := pointer(at + uint64(core.ArrayDataOff) + uint64((length-1)*slot)); last != img.Null() {
+					t.Fatalf("%+v ends with %#x", d, last)
+				}
+			case s.Class == int32(ct.Double):
+				doubles++
+				if got := read(m, at+uint64(core.DoubleValueOff), 8); got != uint64(s.Imm) {
+					t.Fatalf("double %#x is %#x in memory", s.Imm, got)
+				}
+			case s.Class == int32(ct.Mint):
+				mints++
+				if got := read(m, at+uint64(core.MintValueOff), 8); got != uint64(s.Imm) || isSmi(s.Imm, img.Compressed) {
+					t.Fatalf("Mint %d is %#x in memory", s.Imm, got)
+				}
+			case s.Class == int32(ct.ImmutableArray) || s.Class == int32(ct.Array):
+				arrays++
+				length := read(m, at+uint64(core.ArrayLengthOff), slot)
+				if length&1 != 0 || length > 1<<16 {
+					t.Fatalf("pool entry %d: an array of length %#x", idx, length)
+				}
+				for n := range length >> 1 {
+					e := pointer(at + uint64(core.ArrayDataOff) + n*uint64(slot))
+					if _, ok := img.ObjectAt(e); e&1 == 1 && !ok {
+						t.Fatalf("pool entry %d[%d] is %#x, no object", idx, n, e)
+					}
+				}
+			case s.Class == int32(ct.Code):
+				codes++
+				f, _ := img.Func(s.StubVA)
+				if got := read(m, at+8, 8); f.VA != s.StubVA || got != f.VA+f.Entry {
+					t.Fatalf("pool entry %d: a Code at %#x with entry %#x", idx, s.StubVA, got)
+				}
+			case img.typeTests[s.Ref] != 0:
+				types++
+				if stub, _ := img.StubAt(read(m, at+8, 8)); stub.TypeRef < 0 {
+					t.Fatalf("pool entry %d: a type tested by %+v", idx, stub)
+				}
+			}
+		}
+		for name, n := range map[string]int{
+			"doubles": doubles, "Mints": mints, "descriptors": descriptors, "arrays": arrays, "Codes": codes, "types": types,
+		} {
+			if n == 0 {
+				t.Errorf("no %s in the pool", name)
+			}
+		}
+
+		target := vmtables.TargetProfile{
+			DartVersion: img.Version, Architecture: vmtables.ArchitectureARM64,
+			CompressedPointers: img.Compressed, BuildMode: snapshot.BuildProduct,
+		}
+		if img.Arch == binfmt.ArchX86_64 {
+			target.Architecture = vmtables.ArchitectureX64
+		}
+		seen := map[string]bool{}
+		for off, field := range vmtables.THRFields(target) {
+			w := read(m, img.ThrBase()+uint64(off), 8)
+			seen[field] = true
+			switch field {
+			case "object_null":
+				if w != img.Null() {
+					t.Errorf("THR.%s = %#x", field, w)
+				}
+			case "field_table_values":
+				if w != img.StaticBase() {
+					t.Errorf("THR.%s = %#x", field, w)
+				}
+			case "heap_base":
+				if img.Compressed && w != mem.HeapBase {
+					t.Errorf("THR.%s = %#x", field, w)
+				}
+			case "object_sentinel":
+				if s, ok := img.ObjectAt(w); !ok || s.Ref == 0 {
+					t.Errorf("THR.%s = %#x, %+v", field, w, s)
+				}
+			case "switchable_call_miss_entry":
+				if s, _ := img.StubAt(w); s.Name != "SwitchableCallMiss" {
+					t.Errorf("THR.%s = %#x, %+v", field, w, s)
+				}
+			}
+		}
+		if !seen["object_null"] || !seen["field_table_values"] {
+			t.Errorf("no such Thread fields: %v", seen)
+		}
+	})
+}
+
+// The pool, its objects and the Thread stay in every epoch, for both sides;
+// static fields do not.
+func TestImageDoesNotMutate(t *testing.T) {
+	img := open(t, arm313)
+	m := populated(img, 11)
+	addrs := []uint64{img.Null() - 1, img.ThrBase() + 0x48, img.ThrBase() + 0x700}
+	for idx, s := range img.pool {
+		addrs = append(addrs, img.PoolBase()+uint64(img.PoolOffset(idx)))
+		if s.Kind == cluster.PoolTagged && !s.IsSmi {
+			addrs = append(addrs, img.PoolWord(idx)-1, img.PoolWord(idx)+7)
+		}
+	}
+	before := map[uint64]uint64{}
+	for _, a := range addrs {
+		before[a] = m.Load(a, 8, 0, mem.Machine)
+	}
+	for range 4 {
+		m.Mutate()
+	}
+	for _, a := range addrs {
+		for _, side := range []mem.Side{mem.Machine, mem.Text} {
+			if got := m.Load(a, 8, 4, side); got != before[a] {
+				t.Fatalf("%#x changed from %#x to %#x", a, before[a], got)
+			}
+		}
+	}
+	changed := false
+	for n := range uint64(16) {
+		a := img.StaticBase() + 8*n
+		changed = changed || m.Load(a, 8, 0, mem.Machine) != m.Load(a, 8, 4, mem.Machine)
+	}
+	if !changed {
+		t.Error("no static field changed in four calls")
+	}
+}
+
+func TestDoublesAreRead(t *testing.T) {
+	// bwPiTimes loads pi: as an object of the pool in 2.10.0, a raw word later.
+	found := false
+	for _, s := range open(t, arm210).pool {
+		found = found || uint64(s.Imm) == math.Float64bits(math.Pi)
+	}
+	if !found {
+		t.Error("pi is not in the pool of 2.10.0")
+	}
+}
+
+func TestSynthetic(t *testing.T) {
+	desc := &ArgsDescriptor{Count: 3, Size: 3, Positional: 1, Names: []string{"x", "y"}}
+	pool := []PoolSlot{
+		{IsStr: true, Str: "héllo", Ref: 40, Class: -1},
+		{IsStr: true, Str: "π", Class: -1},
+		{IsSmi: true, Smi: -5, Class: -1},
+		{Kind: cluster.PoolImmediate, Imm: 77, Class: -1},
+		{Kind: cluster.PoolNative, StubVA: 0x5000, Class: -1},
+		{Kind: cluster.PoolNative, Class: -1},
+		{ArgsDesc: desc, Class: -1},
+		{Data: []byte{1, 0, 0, 0, 2, 0, 0, 0}, Class: -1},
+		{IsStr: true, Str: "héllo", Ref: 40, Class: -1},
+		{Ref: 1, Class: -1},
+	}
+	funcs := []Func{{VA: 0x2000, Size: 16, Name: "g"}, {VA: 0x1000, Size: 8, Name: "f"}}
+	classes := []Class{{ID: 500, Name: "A", Super: -1, SizeBytes: 16}, {ID: 501, Name: "B", Super: 500, SizeBytes: 16}}
+	for _, version := range []string{"2.10.0", "3.13.0"} {
+		for _, arch := range []binfmt.Arch{binfmt.ArchARM64, binfmt.ArchX86_64} {
+			compressed := version == "3.13.0"
+			img := Synthetic(version, arch, compressed, funcs, classes, pool)
+			m := populated(img, 3)
+			if f, ok := img.Func(0x1007); !ok || f.Name != "f" {
+				t.Errorf("Func(0x1007) = %+v", f)
+			}
+			if _, ok := img.Func(0x1008); ok {
+				t.Error("a gap between functions is a function")
+			}
+			if !img.IsSubclass(501, 500) || img.IsSubclass(500, 501) {
+				t.Error("B extends A is not known")
+			}
+			if s, ok := img.ObjectAt(img.PoolWord(0)); !ok || !reflect.DeepEqual(s, pool[0]) {
+				t.Errorf("entry 0 is %+v", s)
+			}
+			if got := read(m, img.PoolWord(0)-1+16, 2); got != 'h'|0xe9<<8 {
+				t.Errorf("a Latin-1 string starts with %#x", got)
+			}
+			if got := read(m, img.PoolWord(1)-1+16, 2); got != 'π' {
+				t.Errorf("a UTF-16 string starts with %#x", got)
+			}
+			if w := img.PoolWord(2); int64(w) != -10 {
+				t.Errorf("Smi -5 is %#x", w)
+			}
+			if img.PoolWord(3) != 77 || img.PoolWord(4) != 0x5000 || img.PoolWord(8) != img.PoolWord(0) || img.PoolWord(9) != img.Null() {
+				t.Errorf("words %#x", img.words)
+			}
+			if _, ok := img.Func(img.PoolWord(5)); ok || img.PoolWord(5) == 0 {
+				t.Errorf("a native entry is %#x", img.PoolWord(5))
+			}
+			if s, ok := img.ObjectAt(img.PoolWord(6)); !ok || !reflect.DeepEqual(s.ArgsDesc, desc) {
+				t.Errorf("entry 6 is %+v", s)
+			}
+			if got := read(m, img.PoolWord(7)-1+24, 8); got != 1|2<<32 {
+				t.Errorf("typed data holds %#x", got)
+			}
+			if err := img.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+}
+
+func TestOpenRejects(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "libapp.so")
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), path) {
+		t.Errorf("a missing file gives %v", err)
+	}
+	if err := os.WriteFile(path, []byte("no ELF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), path) {
+		t.Errorf("a text file gives %v", err)
+	}
+}

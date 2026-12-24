@@ -573,6 +573,54 @@ func TestProtectImageOnlyBeforeTheRunStarts(t *testing.T) {
 	}
 }
 
+// The snapshot's objects and the latent ones share the window, not an address.
+func TestSeededPointersLeaveTheImageAlone(t *testing.T) {
+	m := New(37, full)
+	latent := HeapBase + ImageSize
+	if p := m.Pointer(0); p <= latent || p == Null {
+		t.Fatalf("latent object 0 is at %#x", p)
+	}
+	if got := panicText(func() { m.Pointer(1 << 20) }); !strings.Contains(got, "latent object") {
+		t.Errorf("Pointer(1<<20): panic %q", got)
+	}
+	for n := range 4096 {
+		at := Loc{Kind: CallResult, N: n}
+		m.SetKind(at, SlotPointer)
+		if p := m.Value(at); p <= latent || p >= HeapBase+window {
+			t.Fatalf("a seeded pointer is %#x, the latent objects start at %#x", p, latent)
+		}
+	}
+}
+
+func TestMapImage(t *testing.T) {
+	m := New(41, compressed)
+	from := HeapBase + 0x1ffc // across a page start, where a header would be
+	content := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	m.MapImage(from, content)
+	m.Set(from+1, 1, 0xAA)
+	check := func(when string) {
+		t.Helper()
+		for _, side := range []Side{Machine, Text} {
+			if got := m.Load(from, 8, m.Epoch(), side); got != 0x08070605_0403AA01 {
+				t.Errorf("%s: side %d reads %#x", when, side, got)
+			}
+		}
+	}
+	check("before the run")
+	for range 8 {
+		m.Mutate()
+	}
+	check("after eight calls")
+	if got := panicText(func() { m.MapImage(from, content) }); !strings.Contains(got, "ProtectImage") {
+		t.Errorf("MapImage after the start: panic %q", got)
+	}
+	m.Reset()
+	check("in the next run")
+	if page := m.Page(from + 4); page[0] != 5 {
+		t.Errorf("the page starts with %d", page[0])
+	}
+}
+
 func TestLearningAFieldLeavesItsNeighbour(t *testing.T) {
 	m, clean := New(5, compressed), New(5, compressed)
 	for i := range uint64(32) {
