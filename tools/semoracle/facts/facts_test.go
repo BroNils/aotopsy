@@ -3,6 +3,8 @@ package facts
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"unicode/utf16"
 
+	"aotopsy/internal/arch/arm64"
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/sdk"
@@ -566,8 +569,195 @@ func TestDispatchTargets(t *testing.T) {
 	if got := img.DispatchTargets(1 << 40); got != nil {
 		t.Errorf("a selector outside the table reaches %#x", got)
 	}
-	if n := len(open(t, arm210).dispatch); n == 0 {
-		t.Error("no dispatch table in 2.10.0")
+}
+
+// Only concrete classes have slots of their own; in the slot of an abstract one
+// lies whatever fitted there. In each of these rows such a class inherits the
+// member and finds a stranger.
+func TestDispatchTargetsBelowAbstractClasses(t *testing.T) {
+	img := open(t, arm313)
+	origin, _ := sdk.DispatchTableOriginElement(img.Version, true)
+	for _, x := range []struct {
+		call   uint64
+		offset int
+		target uint64
+		name   string
+	}{
+		{0x2aaea8, origin - 0xf01, 0x2a5300, "_IntegerImplementation._addFromInteger"},
+		{0x1e033c, origin + 0xaff, 0x241834, "DragGestureRecognizer.addAllowedPointer"},
+		{0x151bf4, origin + 0x746, 0x251508, "_IntegerImplementation.compareTo"},
+	} {
+		if f, _ := img.Func(x.target); f.Name != x.name {
+			t.Errorf("%#x is %q, want %s", x.target, f.Name, x.name)
+		}
+		if got := img.DispatchTargets(x.offset); !slices.Contains(got, x.target) {
+			t.Errorf("the call at %#x does not reach %s: %#x", x.call, x.name, got)
+		}
+	}
+}
+
+// calledOffsets are the selector offsets of the dispatch table calls in ARM64 code
+// from 2.13 on: LR = class id + immediate, then LDR LR, [X21, LR, LSL #3] (SDK
+// @3.13.0 runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc:618-642).
+func calledOffsets(t *testing.T, img *Image) map[int]bool {
+	t.Helper()
+	origin, _ := sdk.DispatchTableOriginElement(img.Version, true)
+	offsets := map[int]bool{}
+	for _, f := range img.Funcs() {
+		word := func(at int) uint32 { return binary.LittleEndian.Uint32(f.Code[at:]) }
+		for at := 12; at+4 <= len(f.Code); at += 4 {
+			if word(at) != 0xf87e7abe {
+				continue
+			}
+			def := word(at - 4)
+			if rd, _, imm, ok := arm64.ADD64Immediate(def); ok && rd == 30 {
+				offsets[origin+imm] = true
+			} else if rd, _, imm, ok := arm64.SUB64Immediate(def); ok && rd == 30 {
+				offsets[origin-imm] = true
+			} else if rd, _, ok := arm64.MOVOrr(def); ok && rd == 30 {
+				offsets[origin] = true
+			} else if _, _, rm, _, _, ok := arm64.ADD64Register(def); ok {
+				high, shift := 0, 0
+				at := at - 8
+				if rd, imm, s, ok := arm64.MOVK64(word(at)); ok && rd == rm {
+					high, shift = imm, s
+					at -= 4
+				}
+				if rd, imm, s, ok := arm64.MOVZ64Shifted(word(at)); ok && rd == rm {
+					offsets[origin+imm<<s+high<<shift] = true
+					continue
+				}
+				if rd, imm, ok := arm64.ORR64ImmediateFromZR(word(at)); ok && rd == rm {
+					offsets[origin+int(imm)] = true
+					continue
+				}
+				t.Fatalf("%s+%#x: the offset is not a constant", f.Name, at)
+			} else {
+				t.Fatalf("%s+%#x: LR is not set in front of the load", f.Name, at)
+			}
+		}
+	}
+	return offsets
+}
+
+// The precompiler makes rows only for selectors that are called through the table,
+// so the calls in the code have to list nearly all of its code between them. What
+// they do not list is of two sorts, 1 to 2 percent together: rows whose calls are
+// no longer in the binary (InkFeature.dispose has offset 419 in 3.13.0, which no
+// instruction adds), and slots of classes that the snapshot no longer has, which
+// no object can be of (OneSequenceGestureRecognizer.addAllowedPointer lies in the
+// slot of class 1002). A few of the latter have no possible offset left at all:
+// ShapeBorder.lerpTo only has slots of the missing classes 522 to 529.
+func TestDispatchCallsReachTheTable(t *testing.T) {
+	names := []string{arm313, "dart-3.12.2-arm64.so", "dart-3.4.3-arm64.so", "dart-2.19.0-arm64.so", "dart-2.13.0-arm64.so"}
+	eachBinary(t, names, func(t *testing.T, img *Image) {
+		offsets := calledOffsets(t, img)
+		listed := map[uint64]bool{}
+		most := 0
+		for offset := range offsets {
+			targets := img.DispatchTargets(offset)
+			most = max(most, len(targets))
+			for _, va := range targets {
+				listed[va] = true
+			}
+		}
+		anywhere := map[uint64]bool{}
+		for offset := -1 << 13; offset < len(img.dispatch); offset++ {
+			for _, va := range img.DispatchTargets(offset) {
+				anywhere[va] = true
+			}
+		}
+		table, lost, nowhere := map[uint64]bool{}, 0, 0
+		for _, s := range img.dispatch {
+			if s.va == 0 || table[s.va] {
+				continue
+			}
+			table[s.va] = true
+			if !listed[s.va] {
+				lost++
+			}
+			if !anywhere[s.va] {
+				nowhere++
+				t.Logf("no offset lists %#x %+v", s.va, s.members)
+			}
+		}
+		if len(table) < 1000 || len(offsets) < 300 || lost*50 > len(table) || nowhere > 6 {
+			t.Errorf("%d targets, %d of them listed by none of the %d offsets, %d by no offset at all", len(table), lost, len(offsets), nowhere)
+		}
+		t.Logf("%d offsets, %d targets, %d of them not called, %d nowhere, at most %d for one offset", len(offsets), len(table), lost, nowhere, most)
+	})
+}
+
+// Which entries make a function a target at offset 10. Class 500 declares m, 501
+// and 502 extend it, 503 only implements it.
+func TestDispatchRows(t *testing.T) {
+	classes := []Class{
+		{ID: 500, Name: "A", Super: -1}, {ID: 501, Name: "B", Super: 500}, {ID: 502, Name: "C", Super: 500},
+		{ID: 503, Name: "Impl", Super: -1},
+	}
+	slot := func(va uint64, members ...member) dispatchSlot { return dispatchSlot{va, members} }
+	aM, bM, stranger := member{500, "m"}, member{501, "m"}, member{503, "other"}
+	for _, x := range []struct {
+		name     string
+		dispatch map[int]dispatchSlot
+		abstract map[int]bool
+		idle     map[int32]bool
+		want     []uint64
+	}{
+		{"inherited and overridden", map[int]dispatchSlot{510: slot(1, aM), 511: slot(2, bM), 512: slot(1, aM)}, nil, nil, []uint64{1, 2}},
+		{"an implementor inherits nothing", map[int]dispatchSlot{513: slot(1, aM)}, nil, nil, nil},
+		{"the declaring class has something else", map[int]dispatchSlot{510: slot(3), 512: slot(1, aM)}, nil, nil, []uint64{3}},
+		{"it is abstract", map[int]dispatchSlot{510: slot(3), 512: slot(1, aM)}, map[int]bool{500: true}, nil, []uint64{1}},
+		{"an override lies elsewhere", map[int]dispatchSlot{511: slot(1, aM), 512: slot(1, aM), 530: slot(2, bM)}, map[int]bool{500: true}, nil, nil},
+		{"its class is never allocated", map[int]dispatchSlot{511: slot(1, aM), 512: slot(1, aM), 530: slot(2, bM)}, map[int]bool{500: true}, map[int32]bool{501: true}, []uint64{1}},
+		{"an override without a Function shares a stranger's code", map[int]dispatchSlot{510: slot(1, aM), 511: slot(4, stranger)}, nil, nil, []uint64{1}},
+	} {
+		img := Synthetic("3.13.0", binfmt.ArchARM64, true, nil, classes, nil)
+		img.hierarchy.Parents[503] = []int{500}
+		img.hierarchy.Abstract, img.idle = x.abstract, x.idle
+		img.dispatch = make([]dispatchSlot, 600)
+		for n, s := range x.dispatch {
+			img.dispatch[n] = s
+		}
+		img.indexDispatch()
+		if got := img.DispatchTargets(10); !slices.Equal(got, x.want) {
+			t.Errorf("%s: %#x, want %#x", x.name, got, x.want)
+		}
+	}
+}
+
+// extent is the size of the object at the tagged address w, from its length in
+// memory or its class.
+func extent(img *Image, m *mem.Memory, w uint64, s PoolSlot) uint64 {
+	ct := snapshot.ProfileForVersion(img.Version).CIDs
+	core, _ := sdk.CoreVMObjectLayout(img.Version, img.Compressed)
+	length := func(off int64) uint64 { return read(m, w-1+uint64(off), img.slotSize()) >> 1 }
+	switch {
+	case s.IsStr && s.Class == int32(ct.TwoByteString):
+		return uint64(core.TwoByteStringData) + 2*length(core.StringLengthOff)
+	case s.IsStr:
+		return uint64(core.OneByteStringData) + length(core.StringLengthOff)
+	case s.Data != nil:
+		return 24 + uint64(len(s.Data))
+	case s.Class == int32(ct.Array) || s.Class == int32(ct.ImmutableArray):
+		return uint64(core.ArrayDataOff) + uint64(img.slotSize())*length(core.ArrayLengthOff)
+	}
+	return max(16, uint64(img.classes[s.Class].SizeBytes))
+}
+
+// The first word of a page in the heap window is a header, and stays random until
+// it is written. No object of the image may have a field there.
+func TestPagesStartWithObjects(t *testing.T) {
+	big := Class{ID: 500, Name: "Big", Super: -1, SizeBytes: 272}
+	img := Synthetic("3.13.0", binfmt.ArchARM64, true, nil, []Class{big}, slices.Repeat([]PoolSlot{{Class: 500}, {Class: 7}}, 40))
+	for _, img := range []*Image{img, open(t, arm313), open(t, arm210)} {
+		next := uint64(opaqueBase)
+		for _, o := range img.opaque {
+			if o.addr < next || o.addr/mem.PageSize != (o.addr+o.size-1)/mem.PageSize && o.addr%mem.PageSize != 0 {
+				t.Fatalf("%s: an object of %d bytes at %#x, the one before ends at %#x", img.Version, o.size, o.addr, next)
+			}
+			next = o.addr + o.size
+		}
 	}
 }
 
@@ -621,11 +811,12 @@ func TestAddressMapRoundTrips(t *testing.T) {
 			{"false", img.Bool(false) - 1, img.Bool(false) + 15},
 			{"THR", img.ThrBase(), img.ThrBase() + thrSize},
 			{"pool", img.PoolBase(), img.PoolBase() + uint64(img.PoolOffset(len(img.pool)))},
-			{"statics", img.StaticBase(), img.StaticBase() + 8*uint64(len(img.statics))},
+			{"statics", img.StaticBase(), img.StaticBase() + sdk.FieldTableSlotBytes*(1+uint64(slices.Max(slices.Collect(maps.Keys(img.statics)))))},
 		}
+		m := populated(img, 5)
 		for w, s := range img.objects {
 			if w != img.Null() && w != img.Bool(true) && w != img.Bool(false) {
-				regions = append(regions, region{s.Str, w - 1, w + 15})
+				regions = append(regions, region{fmt.Sprintf("%+v", s), w - 1, w - 1 + extent(img, m, w, s)})
 			}
 		}
 		code := img.Funcs()[len(img.Funcs())-1]

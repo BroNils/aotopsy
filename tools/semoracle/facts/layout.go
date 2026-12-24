@@ -297,8 +297,12 @@ func (l *layout) typedData(s PoolSlot) uint64 {
 // opaque places an object of which generated code may only trust the header, and
 // the code addresses in a Code or a type.
 func (l *layout) opaque(s PoolSlot) uint64 {
-	const atLeast = 256 // more than any fixed-size VM object
-	size := uint64(max(l.img.classes[s.Class].SizeBytes, atLeast)+objectAlignment-1) &^ (objectAlignment - 1)
+	const unit = 256 // more than any fixed-size VM object
+	size := uint64(max(l.img.classes[s.Class].SizeBytes, 1)+unit-1) &^ (unit - 1)
+	// A page starts with an object: mem takes the first word of a page for a header.
+	if room := mem.PageSize - l.next%mem.PageSize; size > room {
+		l.next += room
+	}
 	o := opaqueObject{addr: l.next, size: size, words: []opaqueWord{{0, l.tags(s.Class)}}}
 	l.next += size
 	if l.next > opaqueEnd {

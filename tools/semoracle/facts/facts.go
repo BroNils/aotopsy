@@ -21,6 +21,11 @@
 // PoolBase and ThrBase are untagged. ARM64 code holds the pool pointer untagged,
 // x86-64 code holds it tagged, one higher (SDK @3.13.0
 // runtime/vm/compiler/assembler/assembler_x64.cc:1420-1425, assembler_arm64.cc:509-517).
+//
+// Not known: the text of a string with a surrogate pair or a U+FFFD.
+// internal/cluster decodes every UTF-16 code unit by itself and keeps U+FFFD for a
+// surrogate, not the unit. Such a string has IsStr false, and in memory only its
+// class is right; its length and contents are seeded.
 package facts
 
 import (
@@ -106,6 +111,8 @@ type Image struct {
 	statics   map[int]string
 	symtab    map[uint64]string
 	dispatch  []dispatchSlot
+	rows      dispatchRows
+	idle      map[int32]bool    // classes that the program never allocates
 	vmStubs   map[string]uint64 // stubs of the VM snapshot's own image
 	typeTests map[int]uint64    // type reference to its testing stub
 
@@ -115,19 +122,6 @@ type Image struct {
 	opaque  []opaqueObject
 	poolImg []byte
 	thr     map[int]uint64
-}
-
-// dispatchSlot is one element of the dispatch table: the payload it leads to, 0
-// for the null error stub, and the functions that share it.
-type dispatchSlot struct {
-	va      uint64
-	members []member
-}
-
-// member is a function by its class and its name in there.
-type member struct {
-	owner int32
-	name  string
 }
 
 // Open reads the snapshot in the ELF file at path.
@@ -179,6 +173,7 @@ func newImage(p *snapshot.VersionProfile, arch binfmt.Arch) *Image {
 		Version: p.DartVersion, Arch: arch, Compressed: p.CompressedPointers, WordSize: arch.WordSize(),
 		stubs: map[uint64]Stub{}, classes: map[int32]Class{}, statics: map[int]string{},
 		objects: map[uint64]PoolSlot{}, vmStubs: map[string]uint64{}, typeTests: map[int]uint64{},
+		idle: map[int32]bool{},
 	}
 }
 
@@ -239,54 +234,6 @@ func (i *Image) StaticName(fieldTableIndex int) (string, bool) {
 
 // Symtab maps addresses to the function symbols of the file, nil when stripped.
 func (i *Image) Symtab() map[uint64]string { return i.symtab }
-
-// DispatchTargets lists the payloads a dispatch table call can reach, by address.
-// selectorOffset is the SDK's: the table index is class id + selectorOffset, and
-// the immediate in the code is lower by sdk.DispatchTableOriginElement (SDK
-// @3.13.0 runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc:627).
-//
-// The table packs the rows of all selectors into each other, so a class that does
-// not have the selector finds another one's entry. An entry belongs to the row
-// only if one of its functions is a member the class inherits, and every other
-// class that inherits it finds a member of that name in the row too. No target is
-// missing, but there can be others: two selectors that no class has in common may
-// get the same offset, and only the receiver's static type tells them apart.
-func (i *Image) DispatchTargets(selectorOffset int) []uint64 {
-	slot := func(class int32) dispatchSlot {
-		if at := int(class) + selectorOffset; at >= 0 && at < len(i.dispatch) {
-			return i.dispatch[at]
-		}
-		return dispatchSlot{}
-	}
-	inRow := map[member]bool{}
-	fits := func(m member) bool {
-		known, seen := inRow[m]
-		if !seen {
-			known = true
-			for id := range i.classes {
-				s := slot(id)
-				if s.va != 0 && len(s.members) > 0 && i.IsSubclass(id, m.owner) &&
-					!slices.ContainsFunc(s.members, func(o member) bool { return o.name == m.name }) {
-					known = false
-					break
-				}
-			}
-			inRow[m] = known
-		}
-		return known
-	}
-	var out []uint64
-	for id := range i.classes {
-		s := slot(id)
-		if s.va != 0 && (len(s.members) == 0 || slices.ContainsFunc(s.members, func(m member) bool {
-			return i.IsSubclass(id, m.owner) && fits(m)
-		})) {
-			out = append(out, s.va)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
 
 // Loading.
 
@@ -525,6 +472,7 @@ func (l *loader) addClasses() {
 		for _, c := range r.Classes {
 			l.classByRef[c.RefID] = c.ClassID
 			l.generic[c.ClassID] = c.TypeParamsRefID != cluster.RefNull
+			l.img.idle[c.ClassID] = c.StateBits>>allocatedBit(l.profile.DartVersion)&1 == 0
 			super := int32(-1)
 			if id, ok := superOf[c.SuperTypeRefID]; ok {
 				super = id
@@ -557,6 +505,16 @@ func (l *loader) addClasses() {
 			}
 		}
 	}
+}
+
+// allocatedBit is the position of Class::IsAllocatedBit in the state bits, which
+// the precompiler sets for a class it has seen allocated, and for its
+// superclasses.
+func allocatedBit(version string) int {
+	if snapshot.VersionAtLeast(version, "3.6.2") {
+		return 11 // SDK @3.6.2 runtime/vm/object.h:2063-2081, @3.13.0 :2021-2039
+	}
+	return 13 // SDK @2.10.0 runtime/vm/object.h:1671-1685, @3.5.0 :2020-2034
 }
 
 // slotSize is kCompressedWordSize, the unit of instance sizes and field offsets
@@ -715,10 +673,11 @@ func (l *loader) addDispatchTable(data []byte) error {
 		}
 		s := dispatchSlot{va: va}
 		for _, f := range l.owners[va] {
-			s.members = append(s.members, member{l.ownerClass(f.OwnerRefID), l.str(f.NameRefID)})
+			s.members = append(s.members, member{l.ownerClass(f.OwnerRefID), l.strings[f.NameRefID].Value})
 		}
 		l.img.dispatch[n] = s
 	}
+	l.img.indexDispatch()
 	return nil
 }
 
