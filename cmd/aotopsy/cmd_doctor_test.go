@@ -54,3 +54,49 @@ func TestDoctorSupportReadsTheClusters(t *testing.T) {
 		t.Errorf("unreadable snapshot prints %q", got)
 	}
 }
+
+// A step limit that is too low says nothing about the release.
+func TestDoctorSupportNamesAStepLimit(t *testing.T) {
+	twoDoubles := []byte{128, 130, 129, 128, 128, 0x00, 0x60, 0x0f + 192, 130, 192, 192}
+
+	var out bytes.Buffer
+	err := doctorSupport(&out, doctorInfo(twoDoubles), dartfmt.Options{MaxSteps: 1})
+	if err == nil || !strings.Contains(err.Error(), "--max-steps 1 ") {
+		t.Errorf("error = %v, want it to name the limit", err)
+	}
+	if got := out.String(); !strings.HasPrefix(got, "Support:     NOT CHECKED (") || strings.Contains(got, "FAIL") {
+		t.Errorf("a step limit prints %q", got)
+	}
+
+	// The limit is not blamed for a snapshot that is unreadable without it.
+	out.Reset()
+	if err := doctorSupport(&out, doctorInfo(twoDoubles[:len(twoDoubles)-1]), dartfmt.Options{MaxSteps: 1}); err == nil {
+		t.Error("a snapshot whose clusters cannot be read passed")
+	}
+	if got := out.String(); !strings.HasPrefix(got, "Support:     FAIL (") || !strings.Contains(got, "end of data") {
+		t.Errorf("unreadable snapshot under a step limit prints %q", got)
+	}
+}
+
+// The lines that identify the build matter most when it cannot be read.
+func TestDoctorReportKeepsIdentityOnFailure(t *testing.T) {
+	info := doctorInfo([]byte{128, 129, 129, 128, 128, 0x00, 0x60, 0x0f + 192, 129})
+	info.IsolateHeader.SnapshotHash = "6b959e9909a17b8e29b0663a6d99e646"
+	info.IsolateHeader.Features = "product arm64 android compressed-pointers"
+	info.Diags = []dartfmt.Diag{{Kind: dartfmt.DiagInvalid, Msg: "a diagnostic"}}
+
+	var out bytes.Buffer
+	if err := doctorReport(&out, info, dartfmt.Options{}); err == nil {
+		t.Error("a snapshot whose clusters cannot be read passed")
+	}
+	for _, want := range []string{
+		"Dart:        3.14.0\n", "Support:     FAIL (",
+		"Hash:        6b959e9909a17b8e29b0663a6d99e646\n",
+		"Features:    product arm64 android compressed-pointers\n",
+		"Diagnostics: 1\n", "a diagnostic\n",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("report lacks %q:\n%s", want, out.String())
+		}
+	}
+}
