@@ -205,7 +205,7 @@ ANSI color constants and logging helpers (`MakeLogf`, `MakeStagef`) for CLI stag
 
 - `tools/extract_thr.go`: SDK THR & ObjectStore table extractor and drift checker.
 - `tools/tagwatch/`: Dart SDK snapshot-hash release watcher.
-- `tools/semoracle/`: the execution oracle, which compares the machine code of a function, run in Unicorn 2.x, with the pseudocode printed for it. What runs machine code is behind `//go:build semoracle`, and the pure-Go `aotopsy` binary does not link any of it. Its packages are described in `tools/semoracle/README.md` and its rules in `RULES.md`.
+- `tools/semoracle/`: the execution oracle, which compares the machine code of a function, run in Unicorn 2.x, with the pseudocode printed for it. What runs machine code is behind `//go:build semoracle`, and the pure-Go `aotopsy` binary does not link any of it. `tools/semoracle/README.md` says what it reports and how to run it, `RULES.md` there gives its rules, and each package is described in its package comment.
 
 ### `cmd/aotopsy`
 

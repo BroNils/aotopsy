@@ -349,6 +349,8 @@ only a note: a function that goes from `honest` or `thin` to `unmodelled` or `un
 
 **Recording an improvement.** What a change of the decompiler has made better is recorded in a commit of its own that
 holds only the baseline, after the commit of the change, and only if nothing has left `equal` and nothing newly differs.
+A `differs` that has changed its reason fails the gate too. Such a run may be recorded only if the new reason was read
+in the disassembly and is named in the commit message.
 
 Why: Per-function verdicts are tracked only for `bw`, so for `wide` and `held-out` a function that leaves `equal` while
 another enters is invisible. The rule also forbids improving the oracle: a new vector that turns an `equal` into
