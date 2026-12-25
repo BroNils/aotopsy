@@ -51,9 +51,9 @@ type dispatchRows struct {
 // function that a class can inherit is known for the code, it is listed wherever a
 // concrete class has it in its slot.
 //
-// There can be too many targets: selectors that no class has in common can have
-// the same offset, and where a class only inherits, a neighbouring row can look
-// like its own.
+// The result can be empty for a real call. There can also be too many targets:
+// selectors that no class has in common can have the same offset, and where a class
+// only inherits, a neighbouring row can look like its own.
 func (i *Image) DispatchTargets(selectorOffset int) []uint64 {
 	out := slices.Clone(i.rows.targets[selectorOffset])
 	for n, va := range i.rows.unexplained {
