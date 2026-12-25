@@ -223,7 +223,7 @@ func (in *inputs) flipped(u use, v *vector, n int, d machine.Decision) []uint64 
 	s := u.tr.Sources[n]
 	mask := d.Right.Bits
 	switch {
-	case mask == tagMask && u.tested>>n&1 == 1 && in.isTagged(s.At):
+	case mask == tagMask && (u.tested>>n&1 == 1 && in.isTagged(s.At) || in.testsTags(u.tr, d)>>n&1 == 1 && !in.computed[place{d.PC, s.At}]):
 		if s.Word&1 == 1 {
 			return []uint64{hashOf(v.seed, s.At) % 64 << 1}
 		}
@@ -250,9 +250,17 @@ func (in *inputs) otherBool(w uint64) uint64 {
 	return in.img.Bool(uint32(w) != uint32(in.img.Bool(true)))
 }
 
-// object is the tagged address that an operand of d can be, 0 for a number. A comparison of
-// 4 bytes is one of compressed words, in which an odd one is a pointer.
-func (in *inputs) object(d machine.Decision, bits uint64) uint64 {
+// object is the tagged address that an operand x of d can be, 0 for a number. A comparison of
+// 4 bytes is one of compressed words, in which an odd one is a pointer, unless the vector has
+// put a number there.
+func (in *inputs) object(u use, d machine.Decision, x machine.Operand) uint64 {
+	bits := x.Bits
+	if x.From != 0 && x.From&(x.From-1) == 0 {
+		s := u.tr.Sources[index(x.From)]
+		if in.isMintValue(u, s.At) || s.At.Kind != mem.MemSlot && uint32(s.Word) == uint32(bits) && !in.isObject(s.Word) {
+			return 0
+		}
+	}
 	switch {
 	case bits&1 == 0:
 		return 0
@@ -273,7 +281,7 @@ func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, a
 		mine, other = other, mine
 	}
 	// Null, a bool or another object is the same or it is not.
-	full := in.object(d, other.Bits)
+	full := in.object(u, d, other)
 	if _, isConstant := in.img.ObjectAt(full); isConstant || latentObject(full) != 0 && s.Word&1 == 1 {
 		if d.Left.Bits != d.Right.Bits {
 			add(flip, full)

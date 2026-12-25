@@ -286,6 +286,32 @@ func TestNumbersThatHaveToBeSmis(t *testing.T) {
 	}
 }
 
+// The code of bwNEqNullable takes its first argument tagged and the second one as an integer.
+// It tests both tags at once, so that it goes through the first one only if the second is no
+// Smi, and until then only the comparison with the Smi of the second shows what the first is.
+func TestTagOfTwoWordsAtOnce(t *testing.T) {
+	for _, sample := range []string{"dart-2.12.0-x64", "dart-2.13.0-arm64", "dart-2.15.0-arm64", "dart-2.19.0-x64", "dart-3.6.2-x64"} {
+		s := searched(t, sample, "bwNEqNullable", "int f(dynamic arg0, dynamic arg1) {\n  goto nowhere;\n}\n")
+		odd := 0
+		for n, j := range s.seen {
+			m := s.memory(j.v)
+			a, b := m.Value(s.params[0].at), m.Value(s.params[1].at)
+			if a&1 == 1 && !s.isObject(a) {
+				t.Errorf("%s: vector %d has %#x for a tagged word", sample, n+1, a)
+			}
+			if b&1 == 1 {
+				odd++
+			}
+			if b >= mem.HeapBase && b < machine.StackTop {
+				t.Errorf("%s: vector %d has %#x for an integer", sample, n+1, b)
+			}
+		}
+		if odd == 0 {
+			t.Errorf("%s: no vector of %d has an odd integer", sample, len(s.seen))
+		}
+	}
+}
+
 // Integers for the code are never addresses of the oracle, an object never has the class of
 // a Smi, and what a place holds follows from how the code uses it.
 func TestVectorsAreInputsOfAProgram(t *testing.T) {
@@ -325,7 +351,7 @@ func TestVectorsAreInputsOfAProgram(t *testing.T) {
 						src.At.Addr == object-1+uint64(s.core.MintValueOff) && s.isSmi(int64(src.Word)) {
 						t.Errorf("%s: a _Mint with %d, which is a Smi", name, int64(src.Word))
 					}
-					if f := s.formOf(u, n); f == anyNumber && src.Word >= mem.HeapBase && src.Word < machine.StackTop {
+					if f := s.formOf(u, n); (f == anyNumber || f == inMint) && src.Word >= mem.HeapBase && src.Word < machine.StackTop {
 						t.Errorf("%s: the number %#x in %+v", name, src.Word, src.At)
 					} else if f == smi && src.Word&1 == 1 && !s.isObject(s.full(src)) {
 						t.Errorf("%s: %#x for a tagged word in %+v", name, src.Word, src.At)

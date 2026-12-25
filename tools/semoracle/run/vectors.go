@@ -77,6 +77,11 @@ type inputs struct {
 	// conventions has it. A vector puts the same word into them.
 	places map[mem.Loc][]mem.Loc
 	tagged map[mem.Loc]bool // see isTagged
+	// computed are the sources of tests of tags out of which the code has computed the word
+	// that it tests, together the pcs of these tests. A box that the code has made has no
+	// source, and leaves the other word as the only one.
+	computed map[place]bool
+	together map[uint64]bool
 	// params are the parameters, by their first place, printed how many the text has, and
 	// receiver the class of the first argument, 0 if that is not known or one of numbers,
 	// null or bools.
@@ -97,7 +102,7 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, plain: plainClass(img),
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[place]bool{}, together: map[uint64]bool{}, plain: plainClass(img),
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
@@ -281,7 +286,7 @@ func (in *inputs) uses(v *vector, tr *machine.Trace) use {
 			switch {
 			case d.Kind == machine.Bits && other.Bits == tagMask && same && !s.FP:
 				u.tested |= from
-			case d.Kind == machine.Bits && other.Bits == boolMask && same, d.Kind == machine.Integers && same && in.isBool(in.object(d, other.Bits)):
+			case d.Kind == machine.Bits && other.Bits == boolMask && same, d.Kind == machine.Integers && same && in.isBool(in.object(u, d, other)):
 				u.bools |= from
 			}
 		}
@@ -349,6 +354,7 @@ func (in *inputs) isTagged(at mem.Loc) bool {
 // learn notes the places outside memory that a run has gone through, or has failed to. It
 // returns whether they were not known before.
 func (in *inputs) learn(tr *machine.Trace) bool {
+	changed := in.learnComputed(tr)
 	var found []mem.Loc
 	for _, s := range tr.Sources {
 		if s.Address {
@@ -358,7 +364,6 @@ func (in *inputs) learn(tr *machine.Trace) bool {
 	if tr.BadBase != nil {
 		found = append(found, tr.BadBase.From...)
 	}
-	changed := false
 	for _, at := range found {
 		if at.Kind == mem.MemSlot || in.tagged[at] {
 			continue
@@ -367,6 +372,60 @@ func (in *inputs) learn(tr *machine.Trace) bool {
 		in.tagged[at] = true
 		for _, place := range in.places[at] {
 			in.tagged[place] = true
+		}
+	}
+	return changed
+}
+
+// place is a source of a test of tags at a pc.
+type place struct {
+	pc uint64
+	at mem.Loc
+}
+
+// testsTags are the registers and stack slots among the sources of d if that tests the tags
+// of several words at once, 0 if not. The compiler does so, with an AND or an OR, before it
+// compares two boxes. It has made some of the words itself, out of integers: otherwise d can
+// also be the program's question whether x & y is even.
+func (in *inputs) testsTags(tr *machine.Trace, d machine.Decision) uint64 {
+	from := d.Left.From
+	if d.Kind != machine.Bits || d.Right.Bits != tagMask || from&(from-1) == 0 && !in.together[d.PC] {
+		return 0
+	}
+	and, or := ^uint64(0), uint64(0)
+	for n, s := range tr.Sources {
+		if from>>n&1 == 0 {
+			continue
+		}
+		if s.At.Kind == mem.MemSlot {
+			from &^= 1 << n
+		}
+		and, or = and&in.full(s), or|in.full(s)
+	}
+	unused := 64 - 8*d.Width
+	if !in.together[d.PC] && (and<<unused == d.Left.Bits<<unused || or<<unused == d.Left.Bits<<unused) {
+		return 0
+	}
+	return from
+}
+
+// learnComputed notes which sources of tests of tags are not themselves the words that are
+// tested: they lack a bit that the AND has, or have one that the OR lacks. It returns
+// whether that was not known before.
+func (in *inputs) learnComputed(tr *machine.Trace) bool {
+	changed := false
+	for _, d := range tr.Decisions {
+		tests := in.testsTags(tr, d)
+		unused := 64 - 8*d.Width
+		for n, s := range tr.Sources {
+			at := place{d.PC, s.At}
+			if tests>>n&1 == 0 || in.computed[at] {
+				continue
+			}
+			if word, bits := s.Word<<unused, d.Left.Bits<<unused; bits&^word != 0 && word&^bits != 0 {
+				in.computed[at], in.together[d.PC] = true, true
+				changed = true
+			}
 		}
 	}
 	return changed
@@ -386,6 +445,13 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 		return false
 	}
 	for _, d := range tr.Decisions {
+		// Of several words whose tags are tested at once, those that the code has not computed
+		// are tagged.
+		for n, s := range tr.Sources {
+			if in.testsTags(tr, d)>>n&1 == 1 && !in.computed[place{d.PC, s.At}] && !in.fits(smi, s.Word, 8) && !in.isObject(s.Word) {
+				return false
+			}
+		}
 		if d.Kind != machine.Integers || d.Width != 4 || !in.img.Compressed {
 			continue
 		}
@@ -431,10 +497,10 @@ func (in *inputs) formOf(u use, n int) form {
 	switch {
 	case s.FP && (s.At.Kind != mem.MemSlot || s.At.Width == 8):
 		return double
+	case !s.FP && in.isMintValue(u, s.At):
+		return inMint // also where the code only compares or copies it
 	case s.FP || s.Address || !isNumber || u.bools>>n&1 == 1 || isHeader(s.At):
 		return noNumber
-	case in.isMintValue(u, s.At):
-		return inMint
 	case in.isTagged(s.At):
 		return smi
 	case s.At.Kind != mem.MemSlot:
