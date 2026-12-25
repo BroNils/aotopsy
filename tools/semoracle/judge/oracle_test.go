@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"aotopsy/internal/binfmt"
@@ -214,6 +215,46 @@ func TestComparisonInFrontOfACallOfTheSameOperator(t *testing.T) {
 	}
 	want(t, "the source", judged(t, "dart-2.10.0-x64", "bwDoubleMin", src("2.5"), vectors...), "thin coverage")
 	want(t, "wrong behind the calls", judged(t, "dart-2.10.0-x64", "bwDoubleMin", src("3.5"), vectors...), "differs result")
+}
+
+// The same function as below, with a text that prints both of its checks. Whatever else the
+// text does in front of a throw is found, also next to vectors that do not throw. 2.10.0
+// is not here: nothing tells the text of its lengths from words.
+func TestPrintedRangeErrors(t *testing.T) {
+	const (
+		name  = "bwSmiConstStore"
+		throw = "    RangeErrorSharedWithoutFPURegs();\n  }\n"
+		first = "  if (0 >= n) {\n"
+	)
+	vector := func(n uint64) func(m *mem.Memory) []any {
+		return func(m *mem.Memory) []any {
+			list, elements := m.Pointer(1), m.Pointer(2)
+			m.Set(list+11, 4, n<<1)
+			m.Set(list+15, 4, elements)
+			m.Set(elements+11, 4, n<<1)
+			return []any{list}
+		}
+	}
+	all := []func(m *mem.Memory) []any{vector(3), vector(1), vector(0)}
+	src := func(atFirst, atSecond string) string {
+		return "int f(dynamic arg0) {\n  final n = arg0.f11.toSigned(32) >> 1;\n  final a = arg0.f15;\n" +
+			first + atFirst + throw + "  a.f15 = 21;\n  if (1 >= n) {\n" + atSecond + throw + "  a.f19 = -5;\n  return n;\n}\n"
+	}
+	for _, sample := range []string{
+		"dart-3.13.0-arm64", "dart-3.13.0-x64", "dart-3.4.3-arm64", "dart-3.4.3-x64", "dart-2.19.0-arm64", "dart-2.19.0-x64",
+	} {
+		want(t, sample, judged(t, sample, name, src("", ""), all...), "equal")
+		for _, extra := range []string{"    arg0.f7 = 99;\n", "    bwHelper(3);\n"} {
+			for _, damaged := range []string{src(extra, ""), src("", extra)} {
+				if f := judged(t, sample, name, damaged, all...); f.Verdict != Differs {
+					t.Errorf("%s: %+v\n%s", sample, f, damaged)
+				}
+			}
+		}
+		// With one of the checks printed nobody knows which one it is.
+		one := strings.Replace(src("", ""), first+throw, "", 1)
+		want(t, sample+", one check printed", judged(t, sample, name, one, all...), "honest implicit-check")
+	}
 }
 
 // The function stores into elements 0 and 1 of a list, and checks both indexes. With one

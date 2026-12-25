@@ -555,6 +555,20 @@ func TestDifferencesBehindAnUnsureCall(t *testing.T) {
 	want(t, "one of two", run(rival+"return 1;"), "equal")
 	want(t, "one of two, a call too many", run(rival+"none(); return 1;"), "honest call-or-load")
 	want(t, "one of two, another result", run(rival+"return 3;"), "honest call-or-load")
+
+	// If each of them is a call of the machine, none can be the wrong one.
+	both := func(calls int, body string) Finding {
+		w := newWorld(t).arg(0, 12).arg(1, 13)
+		for n := range calls {
+			w.call(0x3000, 12+uint64(n), 13-uint64(n))
+			w.last().Result = w.img.Bool(true)
+		}
+		return w.text(1, "dynamic arg0, dynamic arg1", "final a = arg0 < arg1; final b = arg1 < arg0; "+body+"return 1;")
+	}
+	want(t, "both", both(2, ""), "equal")
+	want(t, "both, a call too many", both(2, "none(); "), "differs call-extra")
+	want(t, "both, a call missing", both(3, ""), "differs call-missing")
+	want(t, "one of them inline, a call too many", both(1, "none(); "), "honest call-or-load")
 }
 
 // Stores between two calls can be printed in any order, but not across a call, and not
@@ -805,9 +819,21 @@ func TestImplicitChecks(t *testing.T) {
 	want(t, "one place", run("arg0.side = 3; "+printed, false, divisionError...), "differs store-extra")
 	const skipThrow = 0xb4000081 // CBZ X1, +16
 	twice := slices.Concat([]uint32{skipThrow}, divisionError, divisionError)
-	want(t, "a store that another check can have stopped", run("arg0.side = 3; "+printed, false, twice...), "thin implicit-check")
-	want(t, "a call that another check can have stopped", run("none(); "+printed, false, twice...), "thin implicit-check")
-	want(t, "two places, and the same up to there", run(printed, false, twice...), "equal")
+	want(t, "a store that another check can have stopped", run("arg0.side = 3; "+printed, false, twice...), "honest implicit-check")
+	want(t, "a call that another check can have stopped", run("none(); "+printed, false, twice...), "honest implicit-check")
+	want(t, "two places, and the same up to there", run(printed, false, twice...), "honest implicit-check")
+	want(t, "two places, content stored again", run(object("3")+"a.f7 = 9; "+printed, true, twice...), "honest implicit-check")
+	want(t, "two places, another content", run(object("4")+printed, true, twice...), "differs object-slot")
+	// If the text prints both, it is one of them.
+	const second = "if (arg1 > 100) { IntegerDivisionByZeroException(); } "
+	want(t, "both printed", run(printed+second, false, twice...), "equal")
+	want(t, "both printed, a store too many", run("arg0.side = 3; "+printed+second, false, twice...), "differs store-extra")
+	want(t, "both printed, a call too many", run("none(); "+printed+second, false, twice...), "differs call-extra")
+	want(t, "both printed, content stored again", run(object("3")+"a.f7 = 9; "+printed+second, true, twice...), "differs object-slot")
+	want(t, "one printed three times", run("arg0.side = 3; "+printed+second+second, false, twice...), "honest implicit-check")
+	if f := Combine([]Finding{run("arg0.side = 3; "+printed, false, twice...), {Verdict: Equal}}, 1, 1); f.Verdict != Honest {
+		t.Errorf("next to a vector that is equal: %+v", f)
+	}
 
 	// Not printed.
 	want(t, "not printed", run(object("3")+"arg0.side = 5; ", true), "thin implicit-check")
