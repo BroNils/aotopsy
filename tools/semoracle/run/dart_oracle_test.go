@@ -62,7 +62,18 @@ func TestTextsMeanWhatTheyMeanInDart(t *testing.T) {
 			"a code unit of an argument, one byte",
 			"420840923000028b003e4039c0035fd6", "4883e6070fb644370fc3",
 			nil, "dynamic arg0, int arg1",
-			map[string]judge.Verdict{`arg0.codeUnitAt(arg1 & 7)`: judge.Equal, `arg0[arg1 & 7]`: judge.Honest},
+			map[string]judge.Verdict{
+				`arg0.codeUnitAt(arg1 & 7)`:             judge.Equal,
+				`arg0[arg1 & 7]`:                        judge.Honest,
+				`(arg0 as String).codeUnitAt(arg1 & 7)`: judge.Honest,
+				`arg0.codeUnitAt(nobody)`:               judge.Honest,
+			},
+		},
+		{
+			"a code unit of a field",
+			"237040b863801c8b420840927000028b003e4039c0035fd6", "8b4f0749034e584883e6070fb644310fc3",
+			nil, "dynamic arg0, int arg1",
+			map[string]judge.Verdict{`arg0.f7.codeUnitAt(arg1 & 7)`: judge.Equal, `arg0.source.codeUnitAt(arg1 & 7)`: judge.Honest},
 		},
 		{
 			"a code unit of an argument, two bytes",
@@ -75,7 +86,34 @@ func TestTextsMeanWhatTheyMeanInDart(t *testing.T) {
 			"the same object",
 			"3f0002eb61000054a00780d2c0035fd6200580d2c0035fd6", "4839f77506b83d000000c3b829000000c3",
 			nil, "dynamic arg0, dynamic arg1",
-			map[string]judge.Verdict{"identical(arg0, arg1) ? 61 : 41": judge.Equal, "arg0 == arg1 ? 61 : 41": judge.Honest},
+			map[string]judge.Verdict{
+				"identical(arg0, arg1) ? 61 : 41": judge.Equal,
+				"arg0 == arg1 ? 61 : 41":          judge.Honest,
+				"arg0 == arg1 ? 61 : 42":          judge.Differs, // for any two objects that are not equal
+			},
+		},
+		{
+			// cmp [arg0, #7], [arg1, #7]
+			"the same object in two fields",
+			"237040b8447040b87f00046b61000054a00780d2c0035fd6200580d2c0035fd6", "8b4f078b560739d17506b83d000000c3b829000000c3",
+			nil, "dynamic arg0, dynamic arg1",
+			// identical(arg0.f7, arg1.f7) is honest for a few seeds: the upper half of a compressed
+			// negative number is undefined.
+			map[string]judge.Verdict{"arg0.f7 == arg1.f7 ? 61 : 41": judge.Honest, "arg0.f7 != arg1.f7 ? 42 : 61": judge.Differs},
+		},
+		{
+			// cset x0, eq; x0 * 4 + 3. The code computes with the outcome, not with the words.
+			"the same object, as a number",
+			"3f0002ebe0179f9a00f47ed3000c0091c0035fd6", "31c04839f70f94c048c1e0024883c003c3",
+			nil, "dynamic arg0, dynamic arg1",
+			map[string]judge.Verdict{"identical(arg0, arg1) ? 7 : 3": judge.Equal, "arg0 == arg1 ? 7 : 3": judge.Honest},
+		},
+		{
+			// (cset x0, ne) - 1 & 4 + 3
+			"the same object, as a mask",
+			"3f0002ebe0079f9a000400d100007e92000c0091c0035fd6", "31c04839f70f95c04883e8014883e0044883c003c3",
+			nil, "dynamic arg0, dynamic arg1",
+			map[string]judge.Verdict{"identical(arg0, arg1) ? 7 : 3": judge.Equal, "arg0 == arg1 ? 7 : 3": judge.Honest},
 		},
 		{
 			// arg1 |= 511; strb arg1, [arg0, #23]; return arg1. The byte in memory is not the number.

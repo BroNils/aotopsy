@@ -27,7 +27,8 @@
 //
 // Meaning (R22). An expression means what it does in Dart, unless it is one of the printer's
 // notations: `s[i]` is a String, and what a narrow list gives back has been cut. Where a class
-// decides that and is not known, the value is tainted ("string-element", "object-equality").
+// decides that and is not known, the value is tainted ("string-element"), or the outcome says
+// what has been taken for granted (Outcome.UnequalFrom).
 //
 // Classes. The name of a field, the place of an element and the number behind a pointer
 // depend on the class of the object: the printed one, that of a constant, or one that is
@@ -153,6 +154,10 @@ type Outcome struct {
 	// in a box which is one only because the vector says so, -1 when there is none. All
 	// that follows counts as resting on it.
 	BoxFrom int
+	// UnequalFrom is the number of effects in front of the first `==` or `!=` that has taken two
+	// objects for unequal because they are not the same, -1 when there is none. Their class can
+	// say otherwise. As there are always two that are unequal, a difference behind it is one.
+	UnequalFrom int
 	// MayThrow are the stubs that an operation of the text can throw through whose result is
 	// open. The replay has gone on as if it did not.
 	MayThrow []string
@@ -193,7 +198,7 @@ type replayer struct {
 	pushed  []Value
 	around  []string // members of the printed calls whose arguments are being evaluated
 	objects []*object
-	pairs   [][2]Value
+	pairs   []pair
 	cells   map[uint64]cell // the text's stores, by address
 	marks   uint32
 
@@ -220,7 +225,7 @@ type replayer struct {
 // maxSteps, whichever is most.
 func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int) Outcome {
 	r := &replayer{
-		fn: fn, syntax: syntaxOf(fn), tr: tr, m: m, img: img, in: in, out: Outcome{RawFrom: -1, BoxFrom: -1},
+		fn: fn, syntax: syntaxOf(fn), tr: tr, m: m, img: img, in: in, out: Outcome{RawFrom: -1, BoxFrom: -1, UnequalFrom: -1},
 		loads: map[uint64][]mem.Access{}, storeWidth: map[uint64]int{}, pool: map[string][]uint64{},
 		cells: map[uint64]cell{}, sites: map[any]uint64{}, vars: map[string]Value{},
 		labels: map[text.Stmt]map[string]int{}, tested: map[uint64]bool{},
@@ -297,8 +302,8 @@ func (r *replayer) returned(v Value) {
 	if v.Kind == Pair {
 		p := r.pairs[v.Bits]
 		r.out.Pair = true
-		r.out.Ret = r.hand(p[0], counterpart{[]uint64{r.tr.X0}, d0, epoch})
-		r.out.Ret2 = r.hand(p[1], counterpart{[]uint64{r.tr.X1}, d0, epoch})
+		r.out.Ret = r.hand(p[0].v, counterpart{[]uint64{r.tr.X0}, d0, epoch})
+		r.out.Ret2 = r.hand(p[1].v, counterpart{[]uint64{r.tr.X1}, d0, epoch})
 		return
 	}
 	r.out.Ret = r.hand(v, counterpart{[]uint64{r.tr.X0}, d0, epoch})

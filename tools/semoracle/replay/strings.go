@@ -76,21 +76,23 @@ func (r *replayer) character(unit Value) Value {
 }
 
 // codeUnitAt is s.codeUnitAt(i) where the code computes it itself. ok is false where the text
-// says that it calls the method.
+// says that it calls the method. If the code does not, and s or i is open, so is the number.
 func (r *replayer) codeUnitAt(s, i Value, at any) (v Value, ok bool) {
-	if r.fits("codeUnitAt") == yes {
+	fits := r.fits("codeUnitAt")
+	if fits == yes {
 		return Value{}, false
 	}
 	v, ok = r.codeUnit(s, i, at)
-	return v, ok || r.stoppedInCheck()
+	isOpen := s.Kind == Tainted || i.Kind == Tainted || s.Kind == Str && s.Origin == Literal && len(r.strings(s.Str)) == 0
+	return v, ok || fits == no && isOpen || r.stoppedInCheck()
 }
 
-// fromCharCode is String.fromCharCode(n) in the same way.
-func (r *replayer) fromCharCode(x *text.Call) (v Value, ok bool) {
-	if len(x.Args) != 1 || r.fits("fromCharCode") != no {
+// fromCharCode is String.fromCharCode(n), with or without `new`, in the same way.
+func (r *replayer) fromCharCode(args []text.Arg) (v Value, ok bool) {
+	if len(args) != 1 || r.fits("fromCharCode") != no {
 		return Value{}, false
 	}
-	n, why := r.integer(r.unbox(r.eval(x.Args[0].Value)), "[]")
+	n, why := r.integer(r.unbox(r.eval(args[0].Value)), "[]")
 	if why != "" {
 		return tainted(why), true
 	}

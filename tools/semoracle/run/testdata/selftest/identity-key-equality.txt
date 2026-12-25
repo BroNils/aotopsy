@@ -1,0 +1,8 @@
+# What the decompiler prints for either field. The classes of both have an == of their own.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: identity-key
+verdict: honest
+reason: object-equality
+damage: identical(arg1.f7, arg0.f7) => arg1.f7 == arg0.f7
+damage: identical(arg1.f11, arg0.f11) => arg1.f11 == arg0.f11
+---

@@ -46,7 +46,21 @@ type vector struct {
 	limitHit, inline bool
 	assigned         []assignment
 	classes          map[uint64]int32 // by the tagged address of the object
-	objects          []mem.Loc        // that have been given an object only because two are compared
+	objects          []home           // that have been given an object only because two are compared
+}
+
+// home is where a word comes from in every vector: an argument or the result of a call by its
+// place, and a word of memory by the instruction that loads it and its place in the object.
+type home struct {
+	at   mem.Loc
+	load lengthLoad
+}
+
+func homeOf(s machine.Source) home {
+	if s.At.Kind == mem.MemSlot {
+		return home{load: lengthLoadOf(s)}
+	}
+	return home{at: s.At}
 }
 
 func (v *vector) clone() *vector {
@@ -86,10 +100,10 @@ type inputs struct {
 	computed map[tagTest]bool
 	together map[uint64]bool
 	lengths  map[lengthLoad]certainty
-	// numbers are the places that a call or a caller gives a number: the text declares a
-	// parameter as one, or some run has used the word so. paired are those that a vector has
-	// given an object, see vector.objects.
-	numbers, paired map[mem.Loc]bool
+	// numbers are the words that are numbers: the text declares a parameter as one, or some run
+	// has used the word so. paired are those that a vector has given an object, see
+	// vector.objects.
+	numbers, paired map[home]bool
 	// params are the parameters, by their first place, printed how many the text has, and
 	// receiver the class of the first argument, 0 if that is not known or one of numbers,
 	// null or bools.
@@ -112,7 +126,7 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, numbers: map[mem.Loc]bool{}, paired: map[mem.Loc]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, numbers: map[home]bool{}, paired: map[home]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
@@ -134,7 +148,7 @@ func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text
 		}
 		for _, place := range at {
 			in.places[place] = at
-			in.numbers[place] = slices.Contains([]string{"int", "double", "num", "bool"}, ast.Params[n].Type)
+			in.numbers[home{at: place}] = slices.Contains([]string{"int", "double", "num", "bool"}, ast.Params[n].Type)
 		}
 		if len(at) > 0 {
 			in.params = append(in.params, parameter{n, at[0], ast.Params[n].Type == "double"})
@@ -368,9 +382,9 @@ func (in *inputs) learn(v *vector, tr *machine.Trace) bool {
 		if s.Address {
 			found = append(found, s.At)
 		}
-		if (s.Computed || u.ordered>>n&1 == 1) && in.isGiven(s.At) && !in.numbers[s.At] {
-			in.numbers[s.At] = true
-			changed = changed || in.paired[s.At] // else no vector is less plausible for it
+		if h := homeOf(s); (s.Computed || u.ordered>>n&1 == 1) && !in.numbers[h] {
+			in.numbers[h] = true
+			changed = changed || in.paired[h] // else no vector is less plausible for it
 		}
 	}
 	if tr.BadBase != nil {
@@ -546,7 +560,7 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 			return false
 		}
 	}
-	if in.negativeLength(v, tr) == isLength || slices.ContainsFunc(v.objects, func(at mem.Loc) bool { return in.numbers[at] }) {
+	if in.negativeLength(v, tr) == isLength || slices.ContainsFunc(v.objects, func(h home) bool { return in.numbers[h] }) {
 		return false
 	}
 	// An object ends with its page. What the code finds behind that is another one.
@@ -621,7 +635,7 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 // isObject reports whether a full word is the tagged address of an object.
 func (in *inputs) isObject(w uint64) bool {
 	_, isConstant := in.img.ObjectAt(w)
-	return isConstant || latentObject(w) == w
+	return isConstant || w != 0 && latentObject(w) == w
 }
 
 // formOf says which numbers source n can be, noNumber if it is not used as one.

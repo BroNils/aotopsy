@@ -334,7 +334,7 @@ func (r *replayer) named(name string, x *text.Call) Value {
 	case "bitField":
 		return tainted(name)
 	case "String.fromCharCode":
-		if v, ok := r.fromCharCode(x); ok {
+		if v, ok := r.fromCharCode(x.Args); ok {
 			return v
 		}
 	case "assertAssignable":
@@ -591,6 +591,11 @@ func (r *replayer) construct(x *text.New) Value {
 	if len(x.Args) == 0 && r.allocates(name) {
 		r.pushed = nil
 		return r.allocate("new "+name, r.classIDOf(name), "")
+	}
+	if name == "String.fromCharCode" {
+		if v, ok := r.fromCharCode(x.Args); ok {
+			return v
+		}
 	}
 	return r.invoke(r.unlessGuessed("new "+name), r.arguments(x.Args), x)
 }

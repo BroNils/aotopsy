@@ -3,6 +3,7 @@
 package machine
 
 import (
+	"encoding/hex"
 	"math"
 	"reflect"
 	"slices"
@@ -170,6 +171,47 @@ func TestSources(t *testing.T) {
 			t.Errorf("bwDivVar: %+v", tr.Sources)
 		}
 	})
+}
+
+// Code that computes with the outcome of a comparison does not compute with what it has
+// compared, whether the outcome stays in registers or lies on the stack in between.
+func TestComputedWithTheOutcome(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		arch     binfmt.Arch
+		code     string
+		computed bool
+	}{
+		{"x0 = (x1 == x2) * 4 + 3", binfmt.ArchARM64, "3f0002ebe0179f9a00f47ed3000c0091c0035fd6", false},
+		{"rax = (rdi == rsi) * 4 + 3", binfmt.ArchX86_64, "31c04839f70f94c048c1e0024883c003c3", false},
+		{"the same with rdi in rax before", binfmt.ArchX86_64, "4889f84839f00f94c00fb6c048c1e0024883c003c3", false},
+		{"over the stack", binfmt.ArchARM64, "3f0002ebe0179f9ae08d1ff8e08540f8000c0091c0035fd6", false},
+		{"rdx = rdi, cleared, = (rdi == rsi) * 4 + 3", binfmt.ArchX86_64, "4889fa4831d24839f70f94c248c1e2024883c2034889d0c3", false},
+		{"rax = (rdi == rsi) + rdi + rsi", binfmt.ArchX86_64, "31c04839f70f94c04801f84801f0c3", true},
+		{"x0 = (x1 == x2 ? x1 : x2) + 3", binfmt.ArchARM64, "3f0002eb2000829a000c0091c0035fd6", true},
+	} {
+		code, err := hex.DecodeString(c.code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		regs := map[int]uint64{1: 70, 2: 90}
+		if c.arch == binfmt.ArchX86_64 {
+			regs = map[int]uint64{7: 70, 6: 90}
+		}
+		tr, _ := runSynthetic(t, c.arch, code, 1, Input{Regs: regs})
+		seen := 0
+		for _, s := range tr.Sources {
+			if _, isGiven := regs[s.At.N]; !isGiven {
+				continue // sete reads the rest of its register
+			}
+			if seen++; s.Computed != c.computed {
+				t.Errorf("%s: %+v", c.name, s)
+			}
+		}
+		if seen != 2 || tr.Exit != Returned {
+			t.Errorf("%s: %s %q, %+v", c.name, tr.Exit, tr.Reason, tr.Sources)
+		}
+	}
 }
 
 // bwListGet adds the index to what it takes for the array before it goes through it. If the

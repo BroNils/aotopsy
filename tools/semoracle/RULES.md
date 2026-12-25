@@ -408,10 +408,13 @@ an expression means and nobody knows the class, the expression is open.
 
 - `s[i]` is a String of one character if `s` is a String: a literal, a constant, or an object whose class is known. If
   only the code says so, by going to elements where only a String has them, it is open, reason `string-element`.
-  `s.codeUnitAt(i)` is the number of that character. Both are a call where the code calls the method, and so is
-  `String.fromCharCode(n)`. The check of the index belongs to them, whether the text prints it or not (R21).
-- `a == b` can be a method of the class of `a`. If the code compares two different objects without a call, it is open,
-  reason `object-equality`, unless both are constant strings or one is the VM's sentinel. `identical(a, b)` is not.
+  `s.codeUnitAt(i)` is the number of that character, and open if `s` or `i` is. Both are a call where the code calls the
+  method, and so is `String.fromCharCode(n)`, with `new` or without. The check of the index belongs to them, whether the
+  text prints it or not (R21).
+- `a == b` can be a method of the class of `a`. If the code compares two different objects without a call, the text goes
+  on as if they were not equal. Two such objects always exist, so a difference behind that is one. Agreement is
+  `honest`, reason `object-equality`, unless both are constant strings or one is the VM's sentinel. `identical(a, b)` is
+  not affected.
 - A list of numbers keeps what fits an element: `b[0] = 300; return b[0];` gives 44 for a `Uint8List`, 255 for a
   `Uint8ClampedList`, and a `Float32List` rounds.
 - Behind `a?.b`, all that is selected from it is not evaluated if `a` is null, and an assignment to it is not made.
@@ -433,12 +436,23 @@ an expression means and nobody knows the class, the expression is open.
   constructor.
 - `s[i] = c` on a String stores a code unit. Dart has no such operator.
 - `a == 5`, `a == null` and `a == true` are false for any other object, and not a call of a method.
+- `dispatchCall(selector: 38, [a, b])` is a call through the dispatch table, whose method the text does not name.
+- The arguments of a factory begin with its type arguments, `null` if it has none, where the code passes them:
+  `new String.fromCharCode(null, n)`.
+- Parentheses do not end a chain, as the reader of the text does not keep them: `(a?.f7).f11` is `a?.f7.f11`, and null
+  if `a` is null, where Dart throws.
 - `goto`, and a value that is used without a declaration.
 
-**Not compared.** The declared types of the result, of parameters and of variables: `String bwHelper(int arg0)` is
-`equal` if the body is right. A parameter declared as a number only gets no objects from the search.
+**Not compared.**
+
+- The declared types of the result, of parameters and of variables: `String bwHelper(int arg0)` is `equal` if the body
+  is right. A parameter declared as a number only gets no objects from the search.
+- The shape of a record that a function returns. The code returns two values, and nothing in it says what they are
+  called: `(arg0, arg0 << 1)` and `(x: arg0, y: arg0 << 1)` are both `equal` for `bwRNamed`. The values are compared in
+  the order in which they lie, those without a name first and then the others by name.
 
 Why: the text `return "backward"[arg0];` of `bwCodeAt` was `equal` on all 48 binaries. In Dart it is the String "b" for
 0, while the code returns the integer 98. The right text, `"backward".codeUnitAt(arg0)`, was `differs`.
 `DialogThemeData.lerp` (3.13.0) prints `arg0 == arg1` where the code compares two pointers (0x23b2bc on arm64), although
-the class has an `==` of its own in the same binary.
+the class has an `==` of its own in the same binary. `_IdentityThemeDataCacheKey.==`, whose source has `identical` for
+both fields, was `equal` with `==` for them, as long as only arguments were made two different objects.

@@ -5,6 +5,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"aotopsy/internal/binfmt"
@@ -303,17 +304,31 @@ func (r *replayer) cascade(x *text.Cascade) Value {
 	return of
 }
 
+// pair are the fields of a record of two, in the order in which they lie: those without a name
+// first, and then the others by name (SDK @3.13.0 runtime/vm/object.h:11683).
+type pair [2]field
+
+type field struct {
+	name string // $1 and $2 of those without one
+	v    Value
+}
+
 func (r *replayer) record(x *text.Record) Value {
-	var fields []Value
-	named := false
+	var fields []field
+	positional := 0
 	for _, a := range x.Fields {
-		fields = append(fields, r.eval(a.Value))
-		named = named || a.Name != ""
+		f := field{a.Name, r.eval(a.Value)}
+		if f.name == "" {
+			positional++
+			f.name = "$" + strconv.Itoa(positional) // which is less than any letter
+		}
+		fields = append(fields, f)
 	}
-	if named || len(fields) != 2 {
+	if len(fields) != 2 {
 		return tainted("record")
 	}
-	r.pairs = append(r.pairs, [2]Value{fields[0], fields[1]})
+	slices.SortStableFunc(fields, func(a, b field) int { return strings.Compare(a.name, b.name) })
+	r.pairs = append(r.pairs, pair(fields))
 	return Value{Kind: Pair, Bits: uint64(len(r.pairs) - 1), Origin: Computed}
 }
 
@@ -346,8 +361,12 @@ func (r *replayer) member(x *text.Field) Value {
 		r.asking.operands[x] = [2]Value{of, double(0)} // of isNaN
 		return r.converted(x.Name, of, nil, x)
 	}
-	if of.Kind == Pair && (x.Name == "$1" || x.Name == "$2") {
-		return r.pairs[of.Bits][x.Name[1]-'1']
+	if of.Kind == Pair {
+		for _, f := range r.pairs[of.Bits] {
+			if f.name == x.Name {
+				return f.v
+			}
+		}
 	}
 	off, why := r.offsetOf(of, x.Name)
 	if displacement.MatchString(x.Name) {
@@ -573,7 +592,9 @@ func (r *replayer) unlessPure(x text.Expr, why string) (b bool, bad string, undo
 		r.out = out
 		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
 	}
-	return b, bad, func() { r.raw, r.out.RawFrom, r.out.BoxFrom = raw, out.RawFrom, out.BoxFrom }
+	return b, bad, func() {
+		r.raw, r.out.RawFrom, r.out.BoxFrom, r.out.UnequalFrom = raw, out.RawFrom, out.BoxFrom, out.UnequalFrom
+	}
 }
 
 // computes reports whether x can be evaluated without calling, allocating or

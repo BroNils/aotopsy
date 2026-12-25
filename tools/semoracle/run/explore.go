@@ -224,9 +224,8 @@ func (in *inputs) signsAsDoubles(u use, d machine.Decision) []signOf {
 	return out
 }
 
-// pair are the two sources that d asks whether they are the same, if at least one of them is
-// an argument or the result of a call and neither is a number for all that is known. In memory a
-// seed makes objects of itself. reached says that they are two objects.
+// pair are the two sources that d asks whether they are the same, if neither is a number for all
+// that is known. reached says that they are two objects.
 func (in *inputs) pair(tr *machine.Trace, d machine.Decision) (l, r machine.Source, reached, ok bool) {
 	if d.Kind != machine.Integers || !d.Equality || d.Left.From&(d.Left.From-1)|d.Right.From&(d.Right.From-1) != 0 ||
 		d.Left.From == 0 || d.Right.From == 0 || d.Left.From == d.Right.From {
@@ -235,10 +234,10 @@ func (in *inputs) pair(tr *machine.Trace, d machine.Decision) (l, r machine.Sour
 	l, r = tr.Sources[index(d.Left.From)], tr.Sources[index(d.Right.From)]
 	unused := 64 - 8*d.Width
 	canBeObject := func(s machine.Source, x machine.Operand) bool {
-		isWord := x.Bits<<unused == in.full(s)<<unused
-		return isWord && !s.FP && !isHeader(s.At) && !in.numbers[s.At] && (in.isGiven(s.At) || s.At.Kind == mem.MemSlot && in.isTagged(s.At))
+		isWord, isNumber := x.Bits<<unused == in.full(s)<<unused, in.numbers[homeOf(s)] || in.lengths[lengthLoadOf(s)] == isLength
+		return isWord && !s.FP && !isHeader(s.At) && !isNumber && (in.isGiven(s.At) || s.At.Kind == mem.MemSlot && in.isTagged(s.At))
 	}
-	ok = canBeObject(l, d.Left) && canBeObject(r, d.Right) && (in.isGiven(l.At) || in.isGiven(r.At))
+	ok = canBeObject(l, d.Left) && canBeObject(r, d.Right)
 	isObject := func(w uint64) bool { return in.isObject(w) && w != in.img.Null() && !in.isBool(w) }
 	return l, r, isObject(in.full(l)) && isObject(in.full(r)) && in.full(l) != in.full(r), ok
 }
@@ -250,14 +249,16 @@ func (in *inputs) proposePair(v *vector, tr *machine.Trace, d machine.Decision) 
 		return nil
 	}
 	v = v.clone()
-	for _, s := range []machine.Source{l, r} {
-		if in.isGiven(s.At) {
-			v.objects = append(v.objects, s.At)
-			in.paired[s.At] = true
+	pointer := func(s machine.Source) assignment {
+		h, a := homeOf(s), in.pointerAt(v, s.At, chosen)
+		v.objects, in.paired[h] = append(v.objects, h), true
+		if s.At.Kind == mem.MemSlot && s.At.Width < 8 {
+			a.word &= 1<<(8*s.At.Width) - 1
 		}
+		return a
 	}
-	in.assign(v, in.pointerAt(v, l.At, chosen))
-	return []proposal{{goal: goal{pc: d.PC, objects: true}, from: v, at: r.At, word: in.pointerAt(v, r.At, chosen).word}}
+	in.assign(v, pointer(l))
+	return []proposal{{goal: goal{pc: d.PC, objects: true}, from: v, at: r.At, word: pointer(r).word}}
 }
 
 func (g goal) ordered(order int) goal {

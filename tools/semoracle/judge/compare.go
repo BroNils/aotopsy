@@ -172,6 +172,8 @@ func (c *comparer) agreement() Finding {
 	switch {
 	case c.open.Verdict != "":
 		return c.open
+	case c.out.UnequalFrom >= 0:
+		return Finding{Verdict: Honest, Reason: "object-equality", Detail: "agrees if two different objects are not equal", Line: c.out.At}
 	case len(c.rests) > 0:
 		return Finding{Verdict: Honest, Reason: "smi-notation", Detail: "nothing in this vector says which integers are tagged", rests: c.rests, early: c.early}
 	case c.early != "":

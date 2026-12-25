@@ -355,6 +355,16 @@ func TestMarks(t *testing.T) {
 		t.Errorf("agrees on a box: %+v", f)
 	}
 	want(t, "differs in front of a box", boxed(1, "one(7); "), "differs argument")
+
+	// UnequalFrom: agreement is open wherever the text has asked, and a difference is one.
+	pair := func(x0 uint64, body string) Finding {
+		w := newWorld(t)
+		return w.arg(0, w.m.Pointer(3)).arg(1, w.m.Pointer(4)).text(x0, "dynamic arg0, dynamic arg1", body)
+	}
+	want(t, "two objects", pair(5, "return arg0 == arg1 ? 3 : 5;"), "honest object-equality")
+	want(t, "two objects, and nothing comes of it", pair(5, "arg0 == arg1; return 5;"), "honest object-equality")
+	want(t, "differs behind two objects", pair(7, "return arg0 == arg1 ? 3 : 5;"), "differs result")
+	want(t, "the same question to identical", pair(5, "return identical(arg0, arg1) ? 3 : 5;"), "equal")
 }
 
 func TestArguments(t *testing.T) {

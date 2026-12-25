@@ -235,6 +235,53 @@ func TestEqualityOfObjects(t *testing.T) {
 	}
 }
 
+// The outcome says from where on the text rests on two objects not being equal.
+func TestUnequalFrom(t *testing.T) {
+	for body, from := range map[string]int{
+		"g(1); return arg0 == arg1;":                  1,
+		"g(1); if (arg0 == arg1) { h(2); } return 0;": 1,
+		"g(1); return arg0 == arg0;":                  -1,
+		"g(1); return identical(arg0, arg1);":         -1,
+		"g(1); return arg0 == null;":                  -1,
+		"g(1); return nobody && arg0 == arg1;":        1,  // false, whatever nobody is
+		"g(1); return nobody && arg0 != arg1;":        -1, // nothing comes of it
+		"return arg0 == arg1 && g(1) == 2;":           0,
+		`g(1); g(2); return arg0 == "alpha" ? 1 : 0;`: 2,
+		"g(1); return arg0 != arg1 && arg0 != 5;":     1,
+	} {
+		w := newWorld(t)
+		o := w.arg(0, w.m.Pointer(6)).arg(1, w.m.Pointer(7)).run("dynamic arg0, dynamic arg1", body)
+		if o.UnequalFrom != from {
+			t.Errorf("%s: from %d, want %d", body, o.UnequalFrom, from)
+		}
+	}
+}
+
+// The fields of a record lie in the order of their names, behind those without one.
+func TestRecords(t *testing.T) {
+	for body, s := range map[string]string{
+		"return (1, 2);":                             "returned 1, 2",
+		"return (x: 1, y: 2);":                       "returned 1, 2",
+		"return (y: g(5), x: h(6));":                 "g[5]; h[6]; returned second, first",
+		"return (x: 1, 2);":                          "returned 2, 1",
+		"return (1, 2, x: 3);":                       "returned tainted record",
+		"final t1 = (y: 1, x: 2); return t1.x;":      "returned 2",
+		"final t1 = (y: 1, x: 2); return t1.$1;":     "returned tainted field $1",
+		"final t1 = (7, x: 2); return t1.$1 + t1.x;": "returned 9",
+	} {
+		w := newWorld(t)
+		if body == "return (y: g(5), x: h(6));" {
+			first, second := w.calls(0x2000, 5), w.calls(0x2100, 6)
+			o := w.run("", body)
+			if !o.Pair || o.Ret.Bits != second || o.Ret2.Bits != first || len(o.Effects) != 2 || o.Effects[0].Callee != "g" {
+				t.Errorf("%s: %v", body, o)
+			}
+			continue
+		}
+		want(t, w.run("", body), s)
+	}
+}
+
 // Nothing of a program is equal to the VM's sentinel, however the text gets at it.
 func TestEqualityWithTheSentinel(t *testing.T) {
 	for _, body := range []string{"return arg0 == THR.object_sentinel;", "final t1 = THR.object_sentinel; return t1 == arg0;"} {

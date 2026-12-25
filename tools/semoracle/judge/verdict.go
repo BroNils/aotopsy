@@ -79,7 +79,8 @@
 // Combine finds another vector that proves it: that `<` stands for `<=` can show for one
 // number only, and that one can be even. Behind Outcome.BoxFrom agreement leaves the verdict open
 // (box-assumed), and a difference is one: the vector has made the object a box, and the
-// text is wrong for it. Differences in front of the marks are never touched.
+// text is wrong for it. Outcome.UnequalFrom is like that (object-equality): some two objects are
+// not equal, and the text is wrong for those. Differences in front of the marks are never touched.
 //
 // # Reasons
 //
@@ -115,7 +116,8 @@
 //	                                          the code has another number than the text
 //	            type-test                     a type test that the text leaves out
 //	            store-order                   see above
-//	            smi-notation, box-assumed     see above
+//	            smi-notation, box-assumed,    see above
+//	            object-equality
 //	            return-location               nobody says where the result is (R3)
 //	            string-content                a string whose characters nobody knows
 //	            no-return                     the text goes on behind a call that does not
