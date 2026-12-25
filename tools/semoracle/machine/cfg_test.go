@@ -368,6 +368,29 @@ func TestModel(t *testing.T) {
 	}
 }
 
+// Only the variants for a closure with instantiator type arguments read them, and only
+// from 3.13 on is there a length.
+func TestOperandsOfAllocateClosure(t *testing.T) {
+	for _, x := range []struct {
+		version, stub string
+		arm, x64      []int
+	}{
+		{"2.14.0", "AllocateClosure", []int{1, 2}, []int{3, 2}},
+		{"3.1.0", "AllocateClosure", []int{1, 2}, []int{3, 2}},
+		{"3.4.3", "AllocateClosure", []int{1, 2}, []int{3, 2}},
+		{"3.12.2", "AllocateClosure", []int{1, 2}, []int{3, 2}},
+		{"3.4.3", "AllocateClosureTA", []int{1, 2, 3}, []int{3, 2, 1}},
+		{"3.12.2", "AllocateClosureTA", []int{1, 2, 3}, []int{3, 2, 1}},
+		{"3.13.0", "AllocateClosure1", []int{1, 3, 2}, []int{3, 1, 2}},
+	} {
+		for arch, want := range map[binfmt.Arch][]int{binfmt.ArchARM64: x.arm, binfmt.ArchX86_64: x.x64} {
+			if m, ok := Model(x.version, arch, x.stub); !ok || !slices.Equal(m.Args, want) {
+				t.Errorf("%s %s on %s: operands %v, want %v", x.version, x.stub, arch, m.Args, want)
+			}
+		}
+	}
+}
+
 // bwMultiCatch keeps X2 and X4 alive across the BL at 0x2cfda8. BoxInt64Instr
 // reserves only kTempReg, R1 or RBX.
 func TestSharedStubPreservesRegisters(t *testing.T) {

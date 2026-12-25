@@ -46,7 +46,10 @@ func named(t *testing.T, img *facts.Image, name string) facts.Func {
 // If a function reads a register that a caller has lost, the rule about lost registers is
 // wrong: what the function would have read there is nothing.
 func TestNoFunctionReadsWhatACallerHasLost(t *testing.T) {
-	for _, sample := range []string{"dart-3.13.0-arm64", "dart-3.13.0-x64"} {
+	for _, sample := range []string{
+		"dart-3.13.0-arm64", "dart-3.13.0-x64", "dart-3.12.2-arm64", "dart-3.12.2-x64",
+		"dart-3.8.1-arm64", "dart-3.8.1-x64", "dart-3.4.3-arm64", "dart-3.4.3-x64",
+	} {
 		t.Run(sample, func(t *testing.T) {
 			img := load(t, sample)
 			r := newReader(img)

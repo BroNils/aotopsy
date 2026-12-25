@@ -155,7 +155,10 @@ func (r *runner) allocateFor(t Target, s facts.Stub, model StubModel) {
 	default: // AllocateClosure*
 		class = int32(r.ct.Closure)
 		layout, _ := sdk.ClosureObjectLayout(r.img.Version, r.img.Compressed)
-		function, context, third := operand(0), operand(1), operand(2)
+		function, context, third := operand(0), operand(1), uint64(0)
+		if len(model.Args) > 2 {
+			third = operand(2)
+		}
 		size = int(layout.EntryPointOff) + 8
 		if layout.ElementsStart >= 0 {
 			elements, _ := strconv.Atoi(strings.TrimPrefix(t.Stub, "AllocateClosure"))
