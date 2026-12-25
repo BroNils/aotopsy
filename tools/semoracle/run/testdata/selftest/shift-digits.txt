@@ -1,9 +1,8 @@
 # The arguments are Uint32Lists: their elements start 24 bytes behind the object, which the
-# code adds to the index. The search finds no list that is long enough for all of it.
+# code adds to the index. The search needs lists that are long enough, and two different ones.
 sample: dart-3.13.0-arm64
 function: _BigIntImpl._dlShiftDigits
-verdict: thin
-reason: coverage
+verdict: equal
 ---
 dynamic dlShiftDigits(dynamic arg0, dynamic arg1, dynamic arg2, dynamic arg3) {
   var i;
