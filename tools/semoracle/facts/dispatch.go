@@ -1,6 +1,7 @@
 package facts
 
 import (
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -69,8 +70,14 @@ func (i *Image) DispatchTargets(selectorOffset int) []uint64 {
 	return slices.Compact(out)
 }
 
-// indexDispatch works out i.rows from i.dispatch.
-func (i *Image) indexDispatch() {
+// maxSuperChain bounds the classes of a chain of superclasses. The rows are worked out
+// from the heirs of every class, which grow with the square of that length. No class of
+// the sample corpus has more than 30 ancestors, its interfaces included.
+const maxSuperChain = 256
+
+// indexDispatch works out i.rows from i.dispatch. It refuses a longer chain than
+// maxSuperChain, which a cycle of a malformed snapshot is too.
+func (i *Image) indexDispatch() error {
 	// The concrete classes that inherit from each class, itself included.
 	heirs := map[int32][]int32{}
 	for _, id := range slices.Sorted(maps.Keys(i.classes)) {
@@ -78,10 +85,13 @@ func (i *Image) indexDispatch() {
 			continue
 		}
 		at := id
-		for range len(i.classes) { // a malformed snapshot can have a cycle
+		for n := 0; ; n++ {
 			c, ok := i.classes[at]
 			if !ok {
 				break
+			}
+			if n == maxSuperChain {
+				return fmt.Errorf("class %d has more than %d superclasses", id, maxSuperChain-1)
 			}
 			heirs[at] = append(heirs[at], id)
 			at = c.Super
@@ -131,4 +141,5 @@ func (i *Image) indexDispatch() {
 			}
 		}
 	}
+	return nil
 }

@@ -282,15 +282,9 @@ func (i *Image) Subclasses(of int32) []int32 {
 	return out
 }
 
-// StaticName names the static field in a slot of the isolate's static field
-// table: Class.field, or the bare name of a top-level variable. Fields shared
-// between isolates have a table of their own and are not covered.
-func (i *Image) StaticName(fieldTableIndex int) (string, bool) {
-	name, ok := i.statics[fieldTableIndex]
-	return name, ok
-}
-
-// StaticNamed is the inverse of StaticName: every slot with that name, in order.
+// StaticNamed are the slots of the isolate's static field table that hold the static
+// field with that name, in order: Class.field, or the bare name of a top-level variable.
+// Fields shared between isolates have a table of their own and are not covered.
 func (i *Image) StaticNamed(name string) []int {
 	var out []int
 	for slot, n := range i.statics {
@@ -434,6 +428,7 @@ func (l *loader) parse(data []byte, header *snapshot.Header, isVM bool) (*cluste
 	if err != nil {
 		return nil, err
 	}
+	r.DoubleValues = map[int]float64{} // for the pool
 	if err := cluster.ReadFill(data, r, l.profile, isVM, header.TotalSize, strict); err != nil {
 		return nil, err
 	}
@@ -791,8 +786,7 @@ func (l *loader) addDispatchTable(data []byte) error {
 		}
 		l.img.dispatch[n] = s
 	}
-	l.img.indexDispatch()
-	return nil
+	return l.img.indexDispatch()
 }
 
 func (l *loader) addPool() error {

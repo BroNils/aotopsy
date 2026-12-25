@@ -70,15 +70,26 @@ func TestTypeClassIDDecode(t *testing.T) {
 	}
 
 	for _, c := range []struct {
-		name  string
-		shift uint
-		null  uint32
+		name    string
+		version string
+		shift   uint
+		null    uint32
 	}{
-		{"2.19.0-3.4.3 (nullability 2 bits)", 4, 0b11},
-		{"3.5.0+ (nullability 1 bit)", 3, 0b1},
+		{"2.19.0-3.4.3 (nullability 2 bits)", "3.4.3", 4, 0b11},
+		{"3.5.0+ (nullability 1 bit)", "3.5.0", 3, 0b1},
 	} {
 		flags := pack(c.shift, c.null, 0b10)
-		got := int32((flags >> c.shift) & 0xFFFFF)
+		// decode reads the word as the fill of a Type cluster reads it.
+		decode := func(shift uint) int32 {
+			var state scalarState
+			s := dartfmt.NewStream(encUnsigned(int64(flags)))
+			info, err := readTypeScalar(s, 0, 1, &state, 0, 1, OpUnsigned, false, shift, c.version)
+			if err != nil || info == nil {
+				t.Fatalf("%s: shift %d: info %v, error %v", c.name, shift, info, err)
+			}
+			return info.ClassID
+		}
+		got := decode(c.shift)
 		if got != classID {
 			t.Errorf("%s: decoded %d, want %d", c.name, got, classID)
 		}
@@ -89,7 +100,7 @@ func TestTypeClassIDDecode(t *testing.T) {
 		if c.shift == 3 {
 			other = 4
 		}
-		if wrong := int32((flags >> other) & 0xFFFFF); wrong == classID {
+		if wrong := decode(other); wrong == classID {
 			t.Errorf("%s: shift %d also yields %d, so the shifts are indistinguishable",
 				c.name, other, classID)
 		}

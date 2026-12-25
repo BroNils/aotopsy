@@ -638,19 +638,19 @@ func TestFields(t *testing.T) {
 
 func TestStaticNames(t *testing.T) {
 	eachBinary(t, binaries, func(t *testing.T, img *Image) {
-		for idx := range img.statics {
-			if name, ok := img.StaticName(idx); !ok || name == "" {
-				t.Errorf("static %d has name %q", idx, name)
+		for idx, name := range img.statics {
+			if name == "" || !slices.Contains(img.StaticNamed(name), idx) {
+				t.Errorf("static %d has name %q, which is static %v", idx, name, img.StaticNamed(name))
 			}
 		}
-		if name, ok := img.StaticName(-1); ok {
+		if name, ok := img.statics[-1]; ok {
 			t.Errorf("static -1 is %q", name)
 		}
 	})
 	// bwNReadLateTop loads [table, #0x11c0] at 0x2cdb14 and bwNReadLateFinalTop
 	// [table, #0x11c8] at 0x2cdab0. The Field of BwRegistry.hits is gone in 3.13.0.
 	for offset, want := range map[int]string{0x11c0: "bwNLateTop", 0x11c8: "bwNLateFinalTop"} {
-		if got, _ := open(t, arm313).StaticName(offset / sdk.FieldTableSlotBytes); got != want {
+		if got := open(t, arm313).statics[offset/sdk.FieldTableSlotBytes]; got != want {
 			t.Errorf("the static at %#x is %q, want %q", offset, got, want)
 		}
 		if got := open(t, arm313).StaticNamed(want); !slices.Equal(got, []int{offset / sdk.FieldTableSlotBytes}) {

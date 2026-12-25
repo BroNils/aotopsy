@@ -50,9 +50,9 @@ sudo apt-get install -y libunicorn-dev
 go test -tags semoracle -v ./tools/semoracle/...
 ```
 
-Tests that need a binary skip when it is absent: the reference binaries in `~/dev/backward_gt/out`, and `samples/` for
-the leaf getters. The CI job `semoracle` (Ubuntu 24.04, `libunicorn-dev` 2.0.1) runs the tagged tests. It has neither,
-so there only code that the tests bring themselves is executed.
+Tests that need a binary skip when it is absent: the reference binaries in `~/dev/backward_gt/out`, those of Dart 3.14.0
+in `~/dev/rsi_samples`, and `samples/` for the leaf getters. The CI job `semoracle` (Ubuntu 24.04, `libunicorn-dev`
+2.0.1) runs the tagged tests. It has none of these, so there only code that the tests bring themselves is executed.
 
 ## The gate
 

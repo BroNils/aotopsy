@@ -1,6 +1,10 @@
 package cluster
 
-import "testing"
+import (
+	"testing"
+
+	"aotopsy/internal/dartfmt"
+)
 
 // TestPackedParameterCountsLayout locks the bit layout this package decodes
 // out of UntaggedFunctionType::packed_parameter_counts_.
@@ -57,16 +61,17 @@ func TestPackedParameterCountsLayout(t *testing.T) {
 		{"max widths", pack(false, false, 0x3FFF, 0x3FFF), 0x3FFF, 0x3FFF, false, false},
 	}
 
+	layout := packedParamLayoutFor("3.12.2")
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			packed := tc.packed
-			hasImplicit := (packed & 1) != 0
-			hasNamedOptional := (packed & 2) != 0
-			numFixed := int((packed >> 2) & 0x3FFF)
-			numOptional := int((packed >> 16) & 0x3FFF)
-			if hasImplicit && numFixed > 0 {
-				numFixed--
+			// The word is the scalar at index 1 of a FunctionType, here its last one.
+			s := dartfmt.NewStream(encTagged64(int64(tc.packed)))
+			got, err := readFuncTypeScalar(s, 1, 2, 0, 0, 0, 0, 0, &scalarState{}, 0, 1, OpTagged32, layout)
+			if err != nil || got == nil {
+				t.Fatalf("readFuncTypeScalar: %v, %v", got, err)
 			}
+			hasImplicit, hasNamedOptional := got.HasImplicit, got.HasNamedOptional
+			numFixed, numOptional := got.NumFixed, got.NumOptional
 			if hasImplicit != tc.wantImplicit {
 				t.Errorf("hasImplicit = %v, want %v", hasImplicit, tc.wantImplicit)
 			}

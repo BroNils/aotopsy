@@ -5,6 +5,10 @@ it, and compares what both do. The code cites these rules as R1 to R21. Each nam
 so that it can be tested on that function. `bw...` and `Bw...` are functions of reference binaries that are not in the
 repository.
 
+The rules are the elaboration of the agent that built the oracle, from a review of its specification and from rulings
+made on the way, not decisions of the project's owner. A rule may be changed when evidence shows it wrong: the machine
+code, the Dart SDK at the version in question, or a test.
+
 ## Verdicts
 
 A vector and a function each get one verdict. A function gets the one of its vectors' verdicts that stands first here,
@@ -39,6 +43,9 @@ explain`, before anyone changes the decompiler.
 R1 to R11, R15, R16 and R19 to R21, for ARM64 and x86-64. A function that needs R12, R13 or R14 is `unmodelled`, with
 reason `handlers`, `suspend` or `inlined-continuation`. R17 and R18 are about populations other than `bw`, which do not
 exist yet; of R18, the stored verdicts of `bw` and their comparison are built.
+
+The generic allocation stub `AllocateObject` has no model. The allocation stub of a class, which jumps to it from 2.19.0
+on, is therefore `unmodelled` with reason `stub AllocateObject`, and that is the largest reason of `unmodelled`.
 
 ## R1. Integer notation
 
@@ -313,10 +320,12 @@ symbol in the symtab, where there is one. That the two contradict each other is 
 `names-unverified`.
 
 **The second reader.** Writing a second snapshot deserializer for 24 versions is not worth its cost. The oracle reads
-classes, fields, pool, dispatch table and handlers from `internal/snapshot`, `internal/elfx` and `internal/cluster`,
-whose layouts are gated against the SDK. It does not import `internal/naming`, `internal/typetrack`,
-`internal/callgraph`, or any enrichment in `internal/analysis`; the only product call it makes above that layer is the
-one that produces the text (R19).
+classes, fields, pool, dispatch table and handlers with the product's parsers (`internal/elfx`, `internal/binfmt`,
+`internal/dartfmt`, `internal/snapshot`, `internal/cluster`), whose layouts are gated against the SDK, and shares the
+SDK facts and instruction decoders with it (`internal/sdk`, `internal/vmtables`, `internal/arch`). A fault in any of
+these can hit both sides alike. It does not import `internal/naming`, `internal/typetrack`, `internal/callgraph`, or any
+enrichment in `internal/analysis`; the only product call it makes above that layer is the one that produces the text
+(R19).
 
 Why: The text needs facts the format layer alone does not give. Field names to offsets (`arg0.state`, `captured_0`, and
 `t2.hashCode = t3`, a store at offset 11 that carries the name of a getter), static names (`BwRegistry.hits`,
@@ -335,6 +344,15 @@ Why: A wide population includes the two real apps of `internal/samplecorpus`. Li
 
 **Rule.** store per-function verdicts of all populations, keyed as in 17; for `held-out` the gate prints only totals. A
 commit that changes only the oracle may re-record verdicts; a commit that changes the decompiler may not.
+
+**What the gate fails on.** `check` fails when a binary or the set of functions is not the recorded one, when a function
+is no longer `equal`, and when one `differs` that did not, or for another reason than recorded. Every other change is
+only a note: a function that goes from `honest` or `thin` to `unmodelled` or `unreadable` does not fail the gate.
+
+**Recording an improvement.** What a change of the decompiler has made better is recorded in a commit of its own that
+holds only the baseline, after the commit of the change, and only if nothing has left `equal` and nothing newly differs.
+A `differs` that has changed its reason fails the gate too. Such a run may be recorded only if the new reason was read
+in the disassembly and is named in the commit message.
 
 Why: Per-function verdicts are tracked only for `bw`, so for `wide` and `held-out` a function that leaves `equal` while
 another enters is invisible. The rule also forbids improving the oracle: a new vector that turns an `equal` into
