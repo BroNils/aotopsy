@@ -433,7 +433,7 @@ func RunSignalStage(inDir, outDir string, k int, noAsm bool, quiet bool, log io.
 
 // BuildSignalContent re-disassembles signal functions from bin files and extracts
 // interesting calls and string refs for each function.
-// arch is the provenance architecture ("arm64" or "x64"); it selects the
+// arch is the provenance architecture ("arm64", "x64" or "arm32"); it selects the
 // decoder outright. This used to be guessed: decode every function as
 // ARM64, and if not one instruction address lined up with a known call
 // edge, assume x86_64 and redo it. That guess silently misfires on any
@@ -458,7 +458,7 @@ func BuildSignalContent(
 	if !hasSignal {
 		return map[string]*render.SignalFuncContent{}, nil
 	}
-	if arch != "arm64" && arch != "x64" {
+	if arch != "arm64" && arch != "x64" && arch != "arm32" {
 		return nil, fmt.Errorf("signal CFG: unsupported or unknown provenance architecture %q", arch)
 	}
 	edgesByFunc := make(map[string]map[uint64][]disasm.CallEdgeRecord)
@@ -511,11 +511,16 @@ func BuildSignalContent(
 		edgeByPC := edgesByFunc[sf.Name]
 
 		var instAddrs []uint64
-		if arch == "x64" {
+		switch arch {
+		case "x64":
 			for _, inst := range disasm.DecodeX86Simple(data, baseAddr) {
 				instAddrs = append(instAddrs, inst.VA)
 			}
-		} else {
+		case "arm32":
+			for _, inst := range disasm.DisassembleARM32(data, disasm.Options{BaseAddr: baseAddr}) {
+				instAddrs = append(instAddrs, inst.Addr)
+			}
+		default:
 			for _, inst := range disasm.Disassemble(data, disasm.Options{BaseAddr: baseAddr}) {
 				instAddrs = append(instAddrs, inst.Addr)
 			}

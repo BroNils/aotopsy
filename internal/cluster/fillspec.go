@@ -1130,7 +1130,8 @@ func typeClassIDShift(dartVersion string) uint {
 // eight bits:
 //
 //	<= 2.13.0  packed_fields_            parentTypeArgs 0..7, implicit 8,
-//	                                     hasNamedOptional 9,
+//	                                     hasNamedOptional 9 (the other way
+//	                                     round in 2.12.0),
 //	                                     fixed 10..19 (10 bits),
 //	                                     optional 20..29 (10 bits)
 //	>= 2.14.0  packed_parameter_counts_  implicit 0, hasNamedOptional 1,
@@ -1139,7 +1140,7 @@ func typeClassIDShift(dartVersion string) uint {
 //	                                     (parent type args moved to
 //	                                      packed_type_parameter_counts_)
 //
-// Verified in raw_object.h at 2.12.0, 2.13.0, 2.14.0, 2.15.0 and 3.12.2.
+// TestWordLayoutsMatchSDK derives it from raw_object.h at every tag.
 // UntaggedFunction.packed_fields_ keeps the <= 2.13 shape throughout, which is
 // why readFunctionScalar already shifts by 10 and 20 and only the FunctionType
 // path was reading the wrong bits.
@@ -1152,9 +1153,16 @@ type PackedParamLayout struct {
 	OptionalMask  uint64
 }
 
-// packedParamsPre214 is the Dart <= 2.13.0 layout; packedParams214 is 2.14.0+.
+// packedParams212 is Dart 2.12.0, where the two single-bit fields are the other
+// way round (SDK @2.12.0 runtime/vm/raw_object.h:2321-2342, @2.13.0 :2491-2512);
+// packedParams213 is 2.13.0; packedParams214 is 2.14.0+.
 var (
-	packedParamsPre214 = PackedParamLayout{
+	packedParams212 = PackedParamLayout{
+		ImplicitShift: 9, NamedShift: 8,
+		FixedShift: 10, FixedMask: 0x3FF,
+		OptionalShift: 20, OptionalMask: 0x3FF,
+	}
+	packedParams213 = PackedParamLayout{
 		ImplicitShift: 8, NamedShift: 9,
 		FixedShift: 10, FixedMask: 0x3FF,
 		OptionalShift: 20, OptionalMask: 0x3FF,
@@ -1168,10 +1176,14 @@ var (
 
 // packedParamLayoutFor picks the layout for a Dart version.
 func packedParamLayoutFor(dartVersion string) PackedParamLayout {
-	if snapshot.VersionAtLeast(dartVersion, "2.14.0") {
+	switch {
+	case snapshot.VersionAtLeast(dartVersion, "2.14.0"):
 		return packedParams214
+	case snapshot.VersionAtLeast(dartVersion, "2.13.0"):
+		return packedParams213
+	default:
+		return packedParams212
 	}
-	return packedParamsPre214
 }
 
 // FuncPackedFieldsLayout is the bit layout of UntaggedFunction.packed_fields_,

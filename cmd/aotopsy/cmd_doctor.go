@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 
 	"aotopsy/internal/analysis"
@@ -64,29 +65,33 @@ func cmdDoctor(args []string) error {
 		_, _ = fmt.Fprintf(os.Stdout, "Snapshot:    FAIL (%v)\n", err)
 		return fmt.Errorf("snapshot: %w", err)
 	}
-	profile, err := doctorVersionProfile(info)
-	if err != nil {
+	if _, err := doctorVersionProfile(info); err != nil {
 		_, _ = fmt.Fprintf(os.Stdout, "Snapshot:    FAIL (%v)\n", err)
 		return err
 	}
 	_, _ = fmt.Fprintf(os.Stdout, "Snapshot:    OK\n")
+	return doctorReport(os.Stdout, info, opts)
+}
 
-	if profile != nil {
-		_, _ = fmt.Fprintf(os.Stdout, "Dart:        %s\n", profile.DartVersion)
-		if profile.CompressedPointers {
-			_, _ = fmt.Fprintf(os.Stdout, "Pointers:    compressed (4 bytes)\n")
-		} else {
-			_, _ = fmt.Fprintf(os.Stdout, "Pointers:    uncompressed (8 bytes)\n")
-		}
-		if !profile.Supported {
-			_, _ = fmt.Fprintf(os.Stdout, "Support:     UNSUPPORTED\n")
-			return fmt.Errorf("unsupported dart version: %s", profile.DartVersion)
-		}
-		_, _ = fmt.Fprintf(os.Stdout, "Support:     OK\n")
+// doctorReport prints the lines below "Snapshot: OK" for a snapshot whose
+// version was resolved.
+func doctorReport(w io.Writer, info *snapshot.Info, opts dartfmt.Options) error {
+	profile := info.Version
+	_, _ = fmt.Fprintf(w, "Dart:        %s\n", profile.DartVersion)
+	switch {
+	case profile.CompressedPointers:
+		_, _ = fmt.Fprintf(w, "Pointers:    compressed (4 bytes)\n")
+	case profile.Is32Bit:
+		_, _ = fmt.Fprintf(w, "Pointers:    uncompressed (4 bytes)\n")
+	default:
+		_, _ = fmt.Fprintf(w, "Pointers:    uncompressed (8 bytes)\n")
 	}
+	// The remaining lines identify the build, which is what a report about an
+	// unreadable one needs, so they follow a failure too.
+	supportErr := doctorSupport(w, info, opts)
 
-	if info.VmHeader != nil {
-		_, _ = fmt.Fprintf(os.Stdout, "Hash:        %s\n", info.VmHeader.SnapshotHash)
+	if hash := info.SnapshotHash(); hash != "" {
+		_, _ = fmt.Fprintf(w, "Hash:        %s\n", hash)
 	}
 	if info.IsolateHeader != nil && info.IsolateHeader.Features != "" {
 		// Reveals build-time flags relevant to RE (e.g.
@@ -95,16 +100,43 @@ func cmdDoctor(args []string) error {
 		// snapshot, see ARCHITECTURE.md's "Discarded-Code function
 		// naming" section) without needing the separate `inventory`
 		// command's JSONL output.
-		_, _ = fmt.Fprintf(os.Stdout, "Features:    %s\n", info.IsolateHeader.Features)
+		_, _ = fmt.Fprintf(w, "Features:    %s\n", info.IsolateHeader.Features)
 	}
 
 	if len(info.Diags) > 0 {
-		_, _ = fmt.Fprintf(os.Stdout, "Diagnostics: %d\n", len(info.Diags))
+		_, _ = fmt.Fprintf(w, "Diagnostics: %d\n", len(info.Diags))
 		for _, d := range info.Diags {
-			_, _ = fmt.Fprintf(os.Stdout, "  %s\n", d)
+			_, _ = fmt.Fprintf(w, "  %s\n", d)
 		}
 	}
 
+	return supportErr
+}
+
+// doctorSupport prints the Support line. OK means the object clusters were
+// read, not only that the snapshot hash maps to a profile: a profile can be
+// wrong about a release nobody has opened yet.
+func doctorSupport(w io.Writer, info *snapshot.Info, opts dartfmt.Options) error {
+	if !info.Version.Supported {
+		_, _ = fmt.Fprintf(w, "Support:     UNSUPPORTED\n")
+		return fmt.Errorf("unsupported dart version: %s", info.Version.DartVersion)
+	}
+	_, err := analysis.ReadIsolateClusters(info, opts)
+	if err != nil && opts.MaxSteps > 0 && opts.MaxSteps < dartfmt.DefaultMaxSteps {
+		// Tell a limit that was hit from a snapshot that cannot be read: without
+		// the limit only the second one fails.
+		limit := opts.MaxSteps
+		opts.MaxSteps = 0
+		if _, err = analysis.ReadIsolateClusters(info, opts); err == nil {
+			_, _ = fmt.Fprintf(w, "Support:     NOT CHECKED (--max-steps %d stopped the object cluster read)\n", limit)
+			return fmt.Errorf("object clusters not checked: --max-steps %d is too low for this snapshot", limit)
+		}
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(w, "Support:     FAIL (object clusters cannot be read: %v)\n", err)
+		return fmt.Errorf("clusters: %w", err)
+	}
+	_, _ = fmt.Fprintf(w, "Support:     OK\n")
 	return nil
 }
 

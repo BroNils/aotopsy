@@ -82,3 +82,24 @@ func TestPackedParameterCountsLayout(t *testing.T) {
 		})
 	}
 }
+
+// 2.12.0 has the two single-bit fields the other way round from 2.13.0: named
+// at bit 8, implicit receiver at bit 9 (SDK @2.12.0 runtime/vm/raw_object.h:
+// 2321-2342, @2.13.0 :2491-2512). Read with the 2.13 order, an instance method
+// counts its receiver as a declared parameter.
+func TestPackedParamLayoutImplicitAndNamedSwappedIn213(t *testing.T) {
+	for _, tc := range []struct {
+		version         string
+		implicit, named uint
+	}{
+		{"2.12.0", 9, 8},
+		{"2.13.0", 8, 9},
+		{"2.14.0", 0, 1},
+	} {
+		got := packedParamLayoutFor(tc.version)
+		if got.ImplicitShift != tc.implicit || got.NamedShift != tc.named {
+			t.Errorf("%s: implicit at bit %d, named at bit %d; want %d and %d",
+				tc.version, got.ImplicitShift, got.NamedShift, tc.implicit, tc.named)
+		}
+	}
+}

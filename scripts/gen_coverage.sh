@@ -70,6 +70,12 @@ versions="$(cut -f1 "$ROWS" | sort -uV | wc -l | tr -d ' ')"
   echo "recognized — verified against \`runtime/vm/app_snapshot.cc@3.13.2\` and by the"
   echo "clean 3.13.0 parse below."
   echo
+  echo "Dart 3.14.0 is not in the table because the corpus has no sample of it yet. Six"
+  echo "unstripped 3.14.0 builds outside the corpus (two apps; arm64, x64, ARM32) parse to"
+  echo "the last byte, and the recovered names agree with their \`.symtab\` at 95.9-96.1%"
+  echo "(\`go test ./internal/analysis -run Dart314\`, skipped without the builds). 3.14.1 to"
+  echo "3.14.5 are covered from the SDK sources only: they share 3.14.0's snapshot hash."
+  echo
   echo "| Dart version | arm64 | x64 | Functions (max) |"
   echo "|--------------|:-----:|:---:|-----------------|"
   for v in $(cut -f1 "$ROWS" | sort -uV); do

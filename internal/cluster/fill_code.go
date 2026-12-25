@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"aotopsy/internal/dartfmt"
+	"aotopsy/internal/snapshot"
 )
 
 // readFillCode reads Code fill data, extracting owner refs and instruction metadata.
@@ -18,9 +19,12 @@ import (
 // stateBitsAfterRef: 0 = no interleaved state_bits in fill (v2.10, v2.12,
 // v2.14+). v2.10 instead uses stateBitsAtEnd; v2.12 also has state_bits at
 // the end but the profile routes it through stateBitsAtEnd. N>0 means
-// state_bits is read after first N refs (v2.13: N=1). DiscardedBit (bit 3) of
+// state_bits is read after first N refs (v2.13: N=1). DiscardedBit of
 // state_bits determines whether remaining refs are skipped.
-func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, fillRefUnsigned bool, instrIdxBase int, codeNumRefs int, textOffsetDelta bool, stateBitsAfterRef int, stateBitsAtEnd bool, hasIndexRefs bool) ([]CodeEntry, error) {
+func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, profile *snapshot.VersionProfile, instrIdxBase int) ([]CodeEntry, error) {
+	fillRefUnsigned := profile.FillRefUnsigned
+	stateBitsAfterRef := profile.CodeStateBitsAfterRef
+
 	// Dart 3.13.0+: the Code cluster's ReadFill opens with two ReadRefId
 	// values before the per-Code loop --
 	//
@@ -30,7 +34,7 @@ func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, fillRefUnsigned bool, inst
 	// (CodeDeserializationCluster::ReadFill @3.13.0). They are cluster-level,
 	// not per-object, so they are read exactly once here. Skipping them would
 	// shift every Code record by two refs.
-	if hasIndexRefs {
+	if profile.CodeFillHasIndexRefs {
 		if _, err := s.ReadRefId(); err != nil {
 			return nil, fmt.Errorf("code lazy_compile_index: %w", err)
 		}
@@ -38,7 +42,7 @@ func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, fillRefUnsigned bool, inst
 			return nil, fmt.Errorf("code unknown_dart_code_index: %w", err)
 		}
 	}
-	numRefs := codeNumRefs
+	numRefs := profile.CodeNumRefs
 	if numRefs == 0 {
 		numRefs = 6 // default: owner, exception_handlers, pc_descriptors, catch_entry, inlined_id_to_function, code_source_map
 	}
@@ -76,7 +80,7 @@ func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, fillRefUnsigned bool, inst
 		// v2.16+: ReadUnsigned(payload_info) only.
 		// Deferred codes: ReadInstructions does nothing (early return).
 		if i < cm.MainCount {
-			if textOffsetDelta {
+			if profile.CodeTextOffsetDelta {
 				tod, err := s.ReadUnsigned()
 				if err != nil {
 					return codes, fmt.Errorf("code %d/%d text_offset_delta: %w", i, cm.Count, err)
@@ -113,7 +117,7 @@ func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, fillRefUnsigned bool, inst
 		}
 
 		// v2.13 (stateBitsAfterRef > 0): compressed_stackmaps → state_bits → [if discarded: stop] → 6 refs.
-		// All codes read compressed_stackmaps and state_bits. DiscardedBit (bit 3) of state_bits
+		// All codes read compressed_stackmaps and state_bits. DiscardedBit of state_bits
 		// determines whether remaining refs are read. This is different from v2.14+ where
 		// discarded status comes from the alloc phase.
 		var ownerRef int
@@ -159,12 +163,11 @@ func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, fillRefUnsigned bool, inst
 				}
 				return codes, fmt.Errorf("code %d/%d state_bits: %w", i, cm.Count, err)
 			}
+			discarded = profile.CodeDiscardedBit > 0 && (sb>>profile.CodeDiscardedBit)&1 != 0
 			if debugFill && (i%1000 == 0 || (i >= 21595 && i <= 21610)) {
 				fmt.Fprintf(os.Stderr, "  code[%d] pos=0x%x sb=0x%x discarded=%v cumDisc=%d\n",
-					i, posStart, sb, (sb>>3)&1 != 0, discardedCount)
+					i, posStart, sb, discarded, discardedCount)
 			}
-			// DiscardedBit = bit 3 of state_bits.
-			discarded = (sb>>3)&1 != 0
 			if discarded {
 				discardedCount++
 				if traceCode {
@@ -258,7 +261,7 @@ func readFillCode(s *dartfmt.Stream, cm *ClusterMeta, fillRefUnsigned bool, inst
 		}
 
 		// v2.10: state_bits_ = Read<int32_t>() after ALL refs, unconditionally (no discarded check).
-		if stateBitsAtEnd {
+		if profile.CodeStateBitsAtEnd {
 			if _, err := s.ReadTagged32(); err != nil {
 				return codes, fmt.Errorf("code %d/%d state_bits_at_end: %w", i, cm.Count, err)
 			}
