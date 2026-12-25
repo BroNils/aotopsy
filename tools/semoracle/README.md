@@ -30,6 +30,10 @@ Each function gets one verdict:
   try every value.
 - Calls are not entered. What a callee returns and what it changes in memory are chosen by the oracle, the same for both
   sides. Whether the callee does what its name says is not checked.
+- Declared types are not compared: neither that of the result nor those of parameters and variables. `String
+  bwHelper(int arg0)` is `equal` where `int` would be right, if the body is.
+- A text can be `equal` and still not compile. The printer has notations that are no Dart, such as `arg0.f7` for a word
+  at an offset, and those are read as what they stand for (`RULES.md` R22).
 - Where the binary names no function at a call target, the printed callee cannot be checked (`names-unverified`).
 - Classes, fields, the object pool and the dispatch table come from the same snapshot parsers that aotopsy uses
   (`internal/elfx`, `internal/binfmt`, `internal/dartfmt`, `internal/snapshot`, `internal/cluster`), and the oracle
@@ -70,8 +74,11 @@ scripts/oracle.sh record bw             # make the results the baseline
 
 Among other things, `check` fails when a binary or the set of functions is not the recorded one, when a function is no
 longer `equal`, and when one `differs` that did not or for another reason than recorded. A change of the oracle alone may
-record a new baseline; a change of the decompiler may not (R18). Exit codes: 0 ok, 1 the gate has failed or the run broke
-off, 2 a wrong command line or something is missing.
+record a new baseline; a change of the decompiler may not (R18).
+
+Exit codes: 0 ok. 1 the gate has failed or the run broke off; a pinned binary that is missing or has changed is a failed
+gate. 2 a wrong command line, which includes a file for `explain` that does not exist, or a missing tool, list of pins
+or baseline.
 
 ### What the gate does not see
 
