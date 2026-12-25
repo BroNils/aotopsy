@@ -30,6 +30,7 @@ func TestReadFillKeepsDoubles(t *testing.T) {
 			FillStart:     1,
 			AllocComplete: true,
 			Clusters:      []ClusterMeta{{CID: profile.CIDs.Double, Count: 2, StartRef: 7, StopRef: 9}},
+			DoubleValues:  map[int]float64{},
 		}
 		if err := ReadFill(data, result, profile, false, 0, dartfmt.Options{Mode: dartfmt.ModeStrict}); err != nil {
 			t.Fatalf("%s: %v", version, err)
