@@ -10,9 +10,11 @@ import (
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
+	"aotopsy/internal/sdk"
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/judge"
 	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/mem"
 	"aotopsy/tools/semoracle/replay"
 	"aotopsy/tools/semoracle/text"
 )
@@ -27,6 +29,19 @@ const (
 	longRun    = 300 // events
 	longRuns   = 2   // that are judged
 )
+
+func (c Config) withDefaults() Config {
+	if c.Vectors == 0 {
+		c.Vectors = 48
+	}
+	if c.MaxSteps == 0 {
+		c.MaxSteps = 20000
+	}
+	if c.Seed == 0 {
+		c.Seed = 1
+	}
+	return c
+}
 
 // Function judges the text src of the function fn: it makes vectors, runs the machine code
 // and the text on each, compares them and combines the findings. The result depends on its
@@ -262,10 +277,16 @@ func (s *search) try(v *vector) {
 			s.recount()
 		}
 		if tr.Exit == machine.Fault {
-			if faults++; faults > maxRepairs || tr.BadBase == nil || !s.repairFault(v, tr.BadBase) {
-				return
+			if faults++; faults <= maxRepairs && s.repairFault(v, tr.BadBase) {
+				continue
 			}
-			continue
+			if faults <= maxRepairs && s.repairTested(v, tr) {
+				continue
+			}
+			if s.excuse(tr.BadBase); len(s.seen) == 0 {
+				s.propose(v, tr) // another class, or another outcome, may lead out of here
+			}
+			return
 		}
 		others++
 		mayRepair := others <= maxRepairs
@@ -287,12 +308,62 @@ func (s *search) try(v *vector) {
 			return
 		}
 		s.record(judged{v, tr, judge.Compare(s.img, s.fn, m, tr, out, s.loc)})
-		for _, p := range s.proposals(v, tr) {
-			if !s.met(p.goal) {
-				s.queue = append(s.queue, p)
-			}
-		}
+		s.propose(v, tr)
 		return
+	}
+}
+
+func (s *search) propose(v *vector, tr *machine.Trace) {
+	for _, p := range s.proposals(v, tr) {
+		if !s.met(p.goal) {
+			s.queue = append(s.queue, p)
+		}
+	}
+}
+
+// excuse takes an outcome out of what has to be covered if every run that has it ends in the
+// fault b: the straight line of code behind it puts null into a register and goes through
+// that. So ends a switch over a sealed class for an object of no class in it.
+func (s *search) excuse(b *machine.BadBase) {
+	if b.Base != mem.Null || len(b.From) > 0 {
+		return
+	}
+	at, ok := s.code.At(b.After.PC)
+	if !ok || len(at.Next) != 2 {
+		return
+	}
+	dead := at.Next[0]
+	if b.After.Held {
+		dead = at.Next[1]
+	}
+	reserved := uint32(1<<sdk.X86THR | 1<<sdk.X86PP)
+	if s.img.Arch == binfmt.ArchARM64 {
+		reserved = 1<<sdk.ARM64NullReg | 1<<sdk.ARM64THR | 1<<sdk.ARM64PP
+	}
+	var made uint32 // registers that the line has set to constants
+	va := dead
+	for n := 0; va != b.PC; n++ {
+		i, _ := s.code.At(va)
+		if len(i.Next) != 1 || i.Call || n > 32 {
+			return
+		}
+		if made &^= i.Writes; i.Reads&^(reserved|made) == 0 {
+			made |= i.Writes
+		}
+		va = i.Next[0]
+	}
+	if i, _ := s.code.At(b.PC); i.Reads&made == 0 {
+		return
+	}
+	delete(s.points, goal{pc: b.After.PC, outcome: true, held: b.After.Held})
+	entries := 0
+	for _, from := range s.code.All() {
+		if i, _ := s.code.At(from); slices.Contains(i.Next, dead) {
+			entries++
+		}
+	}
+	if entries == 1 {
+		delete(s.blocks, dead)
 	}
 }
 

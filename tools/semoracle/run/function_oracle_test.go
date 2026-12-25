@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -107,6 +108,40 @@ func TestDivisionByZeroCounts(t *testing.T) {
 		s := searched(t, sample, "bwDivVar", "int f(int arg0, int arg1) {\n  return arg0 ~/ arg1;\n}\n")
 		if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Exit == machine.Threw }) || s.reached() != s.reachable() {
 			t.Errorf("%s: %d of %d covered in %d vectors", sample, s.reached(), s.reachable(), len(s.seen))
+		}
+	}
+}
+
+// The vectors reach everything that the code of these functions can do, whatever the text
+// says: both sides of a bound, null and other values, each class of a sealed one, all
+// cases of a switch, an argument that is even and one that is not.
+func TestVectorsReachEverything(t *testing.T) {
+	for _, sample := range []string{arm313, x64313, arm210, x64210} {
+		for _, name := range []string{
+			"bwSignOf", "bwPickConst", "bwSwitchSparse", "bwSwitchDense", "bwSwitchStr", "bwListGet", "bwListSet", "bwSumBytes", "bwDivVar",
+			"bwPick", "bwAndOr", "bwSame", "bwDoubleLess", "bwNMaybe", "bwNNullSum", "bwNReadLate", "bwRArea", "bwRUshr", "bwRListPattern",
+		} {
+			img, err := openSample(sample)
+			if err != nil {
+				t.Skip(err)
+			}
+			if strings.HasPrefix(name, "bwN") || strings.HasPrefix(name, "bwR") {
+				if img.WordSize == 8 && !img.Compressed {
+					continue // the source needs Dart 2.12 or 3
+				}
+			}
+			// The text gives up at once, so no vector ends the search by showing it to be wrong.
+			s := searched(t, sample, name, "int f(dynamic arg0, dynamic arg1) {\n  goto nowhere;\n}\n")
+			for g, counts := range s.points {
+				if !counts && !s.had[g] {
+					t.Errorf("%s %s: no vector with %#x %v, %d tried", sample, name, g.pc, g.held, len(s.seen))
+				}
+			}
+			for va := range s.blocks {
+				if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Blocks[va] }) {
+					t.Errorf("%s %s: no vector in the block %#x, %d tried", sample, name, va, len(s.seen))
+				}
+			}
 		}
 	}
 }

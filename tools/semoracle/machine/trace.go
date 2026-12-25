@@ -195,6 +195,8 @@ type BadBase struct {
 	// read it. It is empty when no
 	// location explains the value, and when the Fault has a reason.
 	From []mem.Loc
+	// After is the last decision in front of the access.
+	After Outcome
 }
 
 // Input is one vector. A register or stack slot that is not given holds

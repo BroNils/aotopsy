@@ -196,6 +196,26 @@ func TestFaultNamesOnlyWhatTheCodeWentThrough(t *testing.T) {
 	})
 }
 
+// The last way out of the switch in bwRArea is for no class of the sealed one. The code goes
+// through its own null there, which no input can change, and which is not the null that an
+// argument happens to hold.
+func TestFaultOfTheCodeItself(t *testing.T) {
+	each(t, []string{arm313, x64313}, func(t *testing.T, img *facts.Image) {
+		m := memory(img, 1)
+		shape := m.Pointer(1)
+		m.SetClass(shape, uint32(classNamed(t, img, "BwVec").ID))
+		tr := runTo(t, Fault, img, "bwRArea", m, Input{Regs: map[int]uint64{arg(img, 0): shape}})
+		b := tr.BadBase
+		if b.Base != mem.Null || len(b.From) != 0 || !slices.ContainsFunc(tr.Decisions, func(d Decision) bool { return d.Outcome == b.After }) {
+			t.Errorf("%+v behind %+v", b, tr.Decisions)
+		}
+		last := tr.Decisions[len(tr.Decisions)-1]
+		if b.After != last.Outcome || last.Kind != Integers {
+			t.Errorf("behind %+v, the last decision is %+v", b.After, last)
+		}
+	})
+}
+
 // A vector can say what a call returns, in either register.
 func TestResultsOfAVector(t *testing.T) {
 	each(t, both, func(t *testing.T, img *facts.Image) {

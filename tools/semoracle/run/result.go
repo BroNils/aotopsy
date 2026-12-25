@@ -9,19 +9,6 @@ type Config struct {
 	Seed     uint64 // 1
 }
 
-func (c Config) withDefaults() Config {
-	if c.Vectors == 0 {
-		c.Vectors = 48
-	}
-	if c.MaxSteps == 0 {
-		c.MaxSteps = 20000
-	}
-	if c.Seed == 0 {
-		c.Seed = 1
-	}
-	return c
-}
-
 // Result is what the oracle says about one function. Function leaves Sample and TextPath,
 // where the text came from (R19), to its caller.
 type Result struct {

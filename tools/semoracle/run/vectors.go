@@ -380,10 +380,12 @@ func (in *inputs) isObject(w uint64) bool {
 // formOf says which numbers source n can be, noNumber if it is not used as one.
 func (in *inputs) formOf(u use, n int) form {
 	s := u.tr.Sources[n]
+	// Whether a word is even is a question about a number, unless the word has a tag.
+	isNumber := s.Number || u.tested>>n&1 == 1 && !in.isTagged(s.At)
 	switch {
 	case s.FP && (s.At.Kind != mem.MemSlot || s.At.Width == 8):
 		return double
-	case s.FP || s.Address || !s.Number || u.bools>>n&1 == 1 || isHeader(s.At):
+	case s.FP || s.Address || !isNumber || u.bools>>n&1 == 1 || isHeader(s.At):
 		return noNumber
 	case in.isTagged(s.At):
 		return smi

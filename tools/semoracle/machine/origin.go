@@ -14,9 +14,11 @@ import (
 	"aotopsy/tools/semoracle/mem"
 )
 
+const maxSources = 64 // the bits of an Operand's From
+
 // origins follows the words from outside through registers and memory, to say what a
-// decision was about. A set of sources is a mask over Trace.Sources, which has at most 64;
-// later ones are not followed. All of this is a hint for the search for inputs. Only that
+// decision was about. A set of sources is a mask over Trace.Sources; when there are
+// maxSources, further ones are not followed. All of this is a hint for the search for inputs. Only that
 // an Outcome was had has to be right, and that comes from the CPU's flags.
 type origins struct {
 	gprs, fprs [32]uint64
@@ -46,6 +48,7 @@ type origins struct {
 	flags   evaluated // the comparison that has left the flags
 	goesTo  uint64    // where cur, a branch, says that it goes, 0 when it is none
 	decided map[relation]bool
+	last    Outcome
 }
 
 // evaluated is a comparison with its operands.
@@ -126,7 +129,7 @@ func (r *runner) source(at mem.Loc, word uint64, fp bool) uint64 {
 	key := Source{At: at, Word: word, FP: fp}
 	n, ok := r.org.index[key]
 	if !ok {
-		if n = len(r.tr.Sources); n == 64 {
+		if n = len(r.tr.Sources); n == maxSources {
 			return 0
 		}
 		r.org.index[key] = n
@@ -450,6 +453,7 @@ func (r *runner) goTo(i *insn, held bool) {
 // decide notes an outcome, unless there is one with operands in the same relation.
 func (r *runner) decide(i *insn, held bool, c evaluated, unsigned bool) {
 	d := Decision{Outcome: Outcome{i.va, held}, Kind: c.kind, Width: c.width, Unsigned: unsigned, Left: c.l, Right: c.r}
+	r.org.last = d.Outcome
 	key := relation{d.Outcome, 0}
 	switch c.kind {
 	case Table:

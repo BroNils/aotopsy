@@ -630,7 +630,12 @@ func (r *runner) fault(addr uint64) {
 		r.end(Unmodelled, field, "thr-content")
 		return
 	}
-	b := &BadBase{PC: r.cur.va, Addr: addr, Base: base}
+	b := &BadBase{PC: r.cur.va, Addr: addr, Base: base, After: r.org.last}
+	if r.hasBase && r.org.base == 0 && base == mem.Null && len(r.tr.Sources) < maxSources {
+		r.tr.BadBase = b // the code's own null
+		r.end(Fault, "", "")
+		return
+	}
 	add := func(at mem.Loc) {
 		if !slices.Contains(b.From, at) {
 			b.From = append(b.From, at)
