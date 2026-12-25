@@ -802,51 +802,6 @@ func (r *runner) trackTableLoad(i *insn) {
 	}
 }
 
-// selectorOffset is what the code in front of a dispatch table load adds to the
-// class id to get the index in reg, plus the table's origin. The load comes right
-// behind Assembler::AddImmediate, which emits nothing for 0 in place, one ADD or
-// SUB, or a constant and an ADD (SDK @2.10.0
-// runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc:1201, @3.13.0 :618-642,
-// @3.13.0 assembler/assembler_arm64.cc:866-894).
-func (r *runner) selectorOffset(load uint64, reg int) (int64, bool) {
-	origin, _ := sdk.DispatchTableOriginElement(r.img.Version, sdk.ArchARM64)
-	offset := int64(origin)
-	raw := func(va uint64) uint32 {
-		if i := r.insns[va]; i != nil {
-			return i.raw
-		}
-		return 0
-	}
-	add := raw(load - 4)
-	if rd, _, imm, ok := arm64.ADD64Immediate(add); ok && rd == reg {
-		return offset + int64(imm), true
-	}
-	if rd, _, imm, ok := arm64.SUB64Immediate(add); ok && rd == reg {
-		return offset - int64(imm), true
-	}
-	if rd, _, ok := arm64.MOVOrr(add); ok && rd == reg {
-		return offset, true
-	}
-	rd, _, rm, _, amount, ok := arm64.ADD64Register(add)
-	if !ok || rd != reg || amount != 0 {
-		// 2.10 and 2.12 change the class id in place, so that nothing is to be seen
-		// of an offset of 0.
-		return offset, !snapshot.VersionAtLeast(r.img.Version, "2.13.0")
-	}
-	at, high := load-8, int64(0)
-	if rd, imm, shift, ok := arm64.MOVK64(raw(at)); ok && rd == rm {
-		high = int64(imm) << shift
-		at -= 4
-	}
-	if rd, imm, shift, ok := arm64.MOVZ64Shifted(raw(at)); ok && rd == rm {
-		return offset + int64(imm)<<shift + high, true
-	}
-	if rd, imm, ok := arm64.ORR64ImmediateFromZR(raw(at)); ok && rd == rm {
-		return offset + int64(imm), true
-	}
-	return 0, false
-}
-
 // enter does what the callee does.
 func (r *runner) enter(c callee) {
 	if c.selector {
@@ -963,9 +918,16 @@ func (r *runner) call(t Target) int {
 	if !r.isARM64() && r.cur.flow != call {
 		args += 8 // our own return address
 	}
+	frame := r.e.reg(sdk.X86FrameReg)
+	if r.isARM64() {
+		frame = r.e.reg(sdk.ARM64FrameReg)
+	}
 	for n := range e.Stack {
 		if at := args + 8*uint64(n); at >= StackBase && at < StackTop {
 			e.Stack[n] = r.load(at, 8)
+			if r.outgoing[at] && at < frame || r.cur.flow != call {
+				e.Passed |= 1 << n
+			}
 		}
 	}
 	r.tr.Events = append(r.tr.Events, e)

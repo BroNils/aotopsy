@@ -106,9 +106,13 @@ type Target struct {
 //
 // A Call has Target, Regs, FP and Stack as they are at the call: Regs by register
 // number (X0 to X30, or RAX to R15 as X86RegName counts), FP the low 64 bits, and
-// Stack the words from the last outgoing argument up. Result, ResultFP and Result2
-// are what X0, D0 and X1 (RAX, XMM0 and RDX) hold afterwards; the n-th Call takes
-// them from mem.Loc{Kind: mem.CallResult, N: n} and N: n+SecondResult. A type test
+// Stack the words from the last outgoing argument up. Bit n of Passed is set if the
+// code has put word n of Stack there as an argument: it has written it last through the
+// stack pointer, and not through the frame pointer like its own slots (SDK @3.13.0
+// runtime/vm/compiler/backend/il_arm64.cc:438-481, or by a push), below the frame; or it
+// jumps and leaves its own arguments to the callee. Result, ResultFP and Result2 are what
+// X0, D0 and X1 (RAX, XMM0 and RDX) hold afterwards; the n-th Call takes them from
+// mem.Loc{Kind: mem.CallResult, N: n} and N: n+SecondResult. A type test
 // (StubModel.Effect TypeTest) is a Call that changes no memory.
 //
 // A Store has the byte address Addr, Width, Value and FPValue. Stores that no
@@ -130,6 +134,7 @@ type Event struct {
 	Regs       [32]uint64
 	FP         [16]uint64
 	Stack      [16]uint64
+	Passed     uint16
 	Result     uint64
 	ResultFP   uint64
 	Result2    uint64

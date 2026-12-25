@@ -467,6 +467,14 @@ func TestDispatchTableCall(t *testing.T) {
 		if !e.Target.Indirect || e.Target.VA != 0 || !slices.Contains(img.DispatchTargets(int(e.Target.Slot)), area) {
 			t.Errorf("target %+v does not reach BwCircle.area", e.Target)
 		}
+		d, err := Decode(img, funcNamed(t, img, "bwCastShape"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		i, _ := d.At(e.PC)
+		if offset, dispatches, known := d.Selector(i); offset != e.Target.Slot || !dispatches || !known {
+			t.Errorf("the code shows selector %d (%v, %v), called was %d", offset, dispatches, known, e.Target.Slot)
+		}
 		if img == opened[arm313] && e.Target.Slot != 38 { // SUB X30, X0, #0xfda
 			t.Errorf("selector offset %d", e.Target.Slot)
 		}
@@ -494,6 +502,17 @@ func TestSwitchableCall(t *testing.T) {
 		}
 		if e.Stack[0] != 6 || e.Stack[1] != m.Pointer(1) || tr.X0 != e.Result>>1 {
 			t.Errorf("arguments %#x, returns %#x", e.Stack[:2], tr.X0)
+		}
+		d, err := Decode(img, funcNamed(t, img, "bwDynCall"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		i, _ := d.At(e.PC)
+		if _, dispatches, _ := d.Selector(i); dispatches {
+			t.Error("a switchable call goes through the dispatch table")
+		}
+		if e.Passed != 3 {
+			t.Errorf("passes stack words %b", e.Passed)
 		}
 	})
 }
@@ -765,7 +784,7 @@ func TestCallsThatAreNoBL(t *testing.T) {
 	// The same on x86-64: jmp g, and test rdi, rdi; je g; mov eax, 1; ret.
 	jmp := []byte{0xe9, 0, 0, 0, 0}
 	binary.LittleEndian.PutUint32(jmp[1:], gVA-(fVA+5))
-	if tr, _ := runSynthetic(t, binfmt.ArchX86_64, jmp, 1, Input{Stack: []uint64{77}}); len(tr.Events) != 1 || tr.Exit != Returned || tr.Events[0].Stack[0] != 77 {
+	if tr, _ := runSynthetic(t, binfmt.ArchX86_64, jmp, 1, Input{Stack: []uint64{77}}); len(tr.Events) != 1 || tr.Exit != Returned || tr.Events[0].Stack[0] != 77 || tr.Events[0].Passed&1 == 0 {
 		t.Errorf("jmp: %s, events %+v", tr.Exit, tr.Events)
 	}
 	je := []byte{0x48, 0x85, 0xff, 0x0f, 0x84, 0, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3}

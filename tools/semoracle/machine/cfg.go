@@ -190,11 +190,29 @@ func (c *code) run(va uint64) []uint64 {
 				if m, ok := Model(c.img.Version, c.img.Arch, name); ok && m.Effect == Throws {
 					return nil
 				}
+				if to, ok := c.resumes(i, name); ok {
+					return []uint64{i.end(), to}
+				}
 			}
 		}
 		va = i.end()
 	}
 	return nil
+}
+
+// resumes is where a function goes on after it was suspended at the call i. On x86-64 an
+// epilogue lies in between, SuspendStubABI::kResumePcDistance bytes long, which hands the
+// caller the future (SDK @2.18.0 runtime/vm/constants_x64.h:352-354, @3.13.0 :398-401,
+// runtime/vm/compiler/backend/il.cc:9000-9015). On ARM64 the code goes on at once.
+func (c *code) resumes(i *insn, stub string) (uint64, bool) {
+	if c.isARM64() {
+		return 0, false
+	}
+	switch sdk.ClassifyStubRole(c.img.Version, stub) {
+	case sdk.StubRoleAsyncAwait, sdk.StubRoleAsyncStarYield, sdk.StubRoleSyncStarSuspend:
+		return i.end() + 5, true
+	}
+	return 0, false
 }
 
 func (c *code) decodeAt(va uint64) (*insn, bool) {
@@ -287,6 +305,51 @@ func (c *code) closureCall(line []*insn) bool {
 	}
 	s, _ := c.img.Pool(idx)
 	return s.ArgsDesc != nil
+}
+
+// selectorOffset is what the ARM64 code in front of a dispatch table load adds to the
+// class id to get the index in reg, plus the table's origin. The load comes right
+// behind Assembler::AddImmediate, which emits nothing for 0 in place, one ADD or
+// SUB, or a constant and an ADD (SDK @2.10.0
+// runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc:1201, @3.13.0 :618-642,
+// @3.13.0 assembler/assembler_arm64.cc:866-894).
+func (c *code) selectorOffset(load uint64, reg int) (int64, bool) {
+	origin, _ := sdk.DispatchTableOriginElement(c.img.Version, sdk.ArchARM64)
+	offset := int64(origin)
+	raw := func(va uint64) uint32 {
+		if i := c.insns[va]; i != nil {
+			return i.raw
+		}
+		return 0
+	}
+	add := raw(load - 4)
+	if rd, _, imm, ok := arm64.ADD64Immediate(add); ok && rd == reg {
+		return offset + int64(imm), true
+	}
+	if rd, _, imm, ok := arm64.SUB64Immediate(add); ok && rd == reg {
+		return offset - int64(imm), true
+	}
+	if rd, _, ok := arm64.MOVOrr(add); ok && rd == reg {
+		return offset, true
+	}
+	rd, _, rm, _, amount, ok := arm64.ADD64Register(add)
+	if !ok || rd != reg || amount != 0 {
+		// 2.10 and 2.12 change the class id in place, so that nothing is to be seen
+		// of an offset of 0.
+		return offset, !snapshot.VersionAtLeast(c.img.Version, "2.13.0")
+	}
+	at, high := load-8, int64(0)
+	if rd, imm, shift, ok := arm64.MOVK64(raw(at)); ok && rd == rm {
+		high = int64(imm) << shift
+		at -= 4
+	}
+	if rd, imm, shift, ok := arm64.MOVZ64Shifted(raw(at)); ok && rd == rm {
+		return offset + int64(imm)<<shift + high, true
+	}
+	if rd, imm, ok := arm64.ORR64ImmediateFromZR(raw(at)); ok && rd == rm {
+		return offset + int64(imm), true
+	}
+	return 0, false
 }
 
 // threadLoad is the offset of the Thread field that the line loads into reg last,
