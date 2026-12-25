@@ -1,0 +1,1456 @@
+=== 0x39cf0
+// also: BwRegistry.init:hits, CustomSemanticsAction.init:_nextId@365082469, Dart_CObject.init:#sizeOf, EmptyIterable.get:length, FlutterError.init:_errorCount@90022608, SemanticsNode.init:_lastIdentifier@365082469, _ImmutableMapValueIterable@0150898.get:length, _Timer@1026248.init:_idCount@1026248, _Timer@1026248.init:_scheduledWakeupTime@1026248, _TypedList@7027147.get:offsetInBytes, init:_debugPrintedCharacters@107110992, init:_port@17205832 (+1 more)
+int _Double_0150898_init__cacheEvictIndex_0150898_2acf0_5f2434a1e9f3758aceb54ddd2b5ab686() {
+  return 0;
+}
+=== 0xf4ec0
+// also: ArgumentError.get:_errorExplanation@0150898, BwRegistry.init:last, EmptyIterable.join
+String init__ip_17205832_e5ec0_cde26ec3b9c60be7a4fa7f696d47c684() {
+  return "";
+}
+=== 0x17da84
+double BwCircle_area_16ea84_01cd9f59d0dd85713898d49d910b2e19(dynamic arg0) {
+  return 3.0 * arg0.f7 * arg0.f7;
+}
+=== 0x17daac
+dynamic BwCircle_16eaac_d0cb47c4ad43593a9e1cd8b008c555c0() {
+  return AllocateObject(); // Thread-cached stub tail-jump
+}
+// CFG verification: blocks=1 coverage=100.0% branches=0/0 edges=0/0 returns=0/0 loops=0 ast_unbal=0 dangling_gotos=0
+=== 0x17dabc
+List<int> init_bwTable_16eabc_d09e45b75c202209a47772fc73782b54() {
+  return bwMakeTable();
+}
+=== 0x17dae8
+List<int> bwMakeTable_16eae8() {
+  final t1 = AllocateArray();
+  t1[0] = 3;
+  t1[1] = 1;
+  t1[2] = 4;
+  t1[3] = 1;
+  t1[4] = 5;
+  t1[5] = 9;
+  t1[6] = 2;
+  t1[7] = 6;
+  return new List._fromLiteral(TypeArgs: <int>, t1);
+}
+=== 0x17db6c
+int bwWithNamed_16eb6c() {
+  var phi_b3_x1;
+  if (argsDesc[4] != "b") {
+    phi_b3_x1 = 6;
+  } else {
+    phi_b3_x1 = (SP + (argsDesc[1] - argsDesc[5] << 2)).f8;
+  }
+  return (SP + (argsDesc[1] - 2 << 2)).f16 * phi_b3_x1;
+}
+=== 0x17dbdc
+double bwDot_16ebdc(dynamic arg0, dynamic arg1) {
+  return arg0.f7 * arg1.f7 + arg0.f15 * arg1.f15;
+}
+=== 0x17dc14
+String bwFromCode_16ec14(dynamic arg0) {
+  return new String.fromCharCode_b00(null, arg0);
+}
+=== 0x17dc50
+int bwPickConst_16ec50(dynamic arg0) {
+  var phi_b3_x2;
+  if (arg0 > 10) {
+    phi_b3_x2 = true;
+  } else {
+    phi_b3_x2 = false;
+  }
+  return ((!phi_b3_x2 ? 1 : 0) - 1 & 8) + 6 >> 1;
+}
+=== 0x17dc94
+_Closure bwCounterFn_16ec94(dynamic arg0) {
+  final t1 = AllocateContext();
+  local_m8 = t1;
+  t1.captured_0 = arg0;
+  final t2 = new _Closure();
+  t2.function = bwCounterFn.<anonymous closure>;
+  t2.context = t1;
+  return t2;
+}
+=== 0x17dce8
+void bwFillFloats_16ece8(dynamic arg0, dynamic arg1) {
+  var phi_b1_x2;
+  for (phi_b1_x2 = 0; phi_b1_x2 < arg0.f15 >> 1; phi_b1_x2 = phi_b1_x2 + 1) {
+    arg0[phi_b1_x2] = arg1 * phi_b1_x2.toDouble();
+  }
+  return;
+}
+=== 0x17dd4c
+Uint8List bwCopyBytes_16ed4c(dynamic arg0) {
+  local_m8 = arg0.f15 >> 1;
+  final t1 = new Uint8List.(null, (arg0.f15 >> 1) + 4);
+  local_m16 = t1;
+  final t2 = __Uint8List & ….setRange(t1, 2, local_m8 + 2, arg0);
+  return t1;
+}
+=== 0x17ddd4
+int bwBigConst_16edd4(dynamic arg0) {
+  return arg0 ^ 81985529216486895;
+}
+=== 0x17ddf4
+int bwHelper_16edf4(dynamic arg0) {
+  return arg0 * arg0 + 1;
+}
+=== 0x17de14
+double bwDoubleAccumulate_16ee14(dynamic arg0) {
+  var phi_b1_x1;
+  for (phi_b1_x1 = 1; phi_b1_x1 <= arg0; phi_b1_x1 = phi_b1_x1 + 1) {
+  }
+  return arg0;
+}
+=== 0x17de70
+int bwListGet_16ee70(dynamic arg0, dynamic arg1) {
+  return arg0.f23[arg1];
+}
+=== 0x17deb0
+bool bwDoubleLess_16eeb0(dynamic arg0, dynamic arg1) {
+  var phi_b4_x0;
+  if (arg0.isNaN || arg0 >= 1.5) {
+    phi_b4_x0 = false;
+  } else {
+    phi_b4_x0 = true;
+  }
+  return phi_b4_x0;
+}
+=== 0x17dee4
+int bwSwitchStr_16eee4(dynamic arg0) {
+  push("alpha");
+  final t1 = _OneByteString.==();
+  if (t1) {
+    return 2;
+  }
+  push("beta");
+  final t2 = _OneByteString.==();
+  if (t2) {
+    return 4;
+  }
+  push("gamma");
+  final t3 = _OneByteString.==();
+  if (!t3) {
+    return 0;
+  } else {
+    return 6;
+  }
+}
+=== 0x17df88
+int bwBits_16ef88(dynamic arg0) {
+  return arg0 & 255 | (arg0 >> 8 ^ 90) << 8;
+}
+=== 0x17dfcc
+int bwDynCall_16efcc(dynamic arg0, dynamic arg1) {
+  return arg0.compute(arg1) /* dynamic */;
+}
+=== 0x17e03c
+String bwClassify_16f03c(dynamic arg0) {
+  var phi_b21_x2;
+  local_m8 = classId(arg0);
+  if (classId(arg0) >= 52 /* cid 52 = _Smi@0150898 */) {
+    if (classId(arg0) <= 53 /* cid 53 = _Mint@0150898 */) {
+      return "int";
+    }
+  }
+  if (classId(arg0) >= 81 /* cid 81 = _OneByteString@0150898 */) {
+    if (classId(arg0) <= 84 /* cid 84 = _ExternalTwoByteString@0150898 */) {
+      return "str";
+    }
+  }
+  push(null);
+  push(null);
+  if (arg0 is List<int>) {
+    return "list<int>";
+  }
+  if (classId(arg0) >= 165 /* cid 165 = BwRect */) {
+    phi_b21_x2 = true;
+  } else {
+    phi_b21_x2 = false;
+  }
+  if (phi_b21_x2) {
+    if (classId(arg0) <= 166 /* cid 166 = BwSquare */) {
+      return "rect";
+    }
+  }
+  if (!phi_b21_x2) {
+    return "other";
+  }
+  if (classId(arg0) > 167 /* cid 167 = BwCircle */) {
+    return "other";
+  } else {
+    return "shape";
+  }
+}
+=== 0x17e17c
+Iterable<int> bwEvens_16f17c(dynamic arg0) sync* {
+  // pre-2.18 sync* body inlined from :sync_op_gen.<anonymous closure>_193a3c (0x1a2a3c)
+  // captured params: captured_0 = arg0
+  var phi_b16_x2;
+  var phi_b16_x3;
+  local_m8 = arg0.context;
+  if (arg0.context.captured_0 != 0) {
+    block_7:;
+    final t1 = CloneContext();
+    final _t3 = t1.captured_0 + 1;
+    t1.captured_0 = t1.captured_0 + 1;
+    phi_b16_x2 = _t3;
+    phi_b16_x3 = t1;
+  } else {
+    if (classId(arg1) != 1745 /* cid 1745 = _SyncIterator@0150898 */) {
+      final t2 = DefaultNullableTypeTest();
+    }
+    final t3 = AllocateContext()..parent = local_m8..captured_0 = 0;
+    phi_b16_x2 = 0;
+    phi_b16_x3 = t3;
+  }
+  local_m24 = phi_b16_x3;
+  local_m16 = phi_b16_x3.parent;
+  if (phi_b16_x2 >= phi_b16_x3.parent.captured_2) {
+    return;
+  }
+  if ((phi_b16_x2 & 1) != 0) {
+    goto block_7;
+  } else {
+    local_m8 = phi_b16_x2;
+    if (arg1.f7 != null) {
+      final t4 = assertAssignable(phi_b16_x2, T);
+    }
+    yield phi_b16_x2;
+  }
+}
+=== 0x17e1e4
+bool bwSame_16f1e4(dynamic arg0, dynamic arg1) {
+  var phi_b3_x0;
+  if (identical(arg0, arg1)) {
+    phi_b3_x0 = true;
+  } else {
+    phi_b3_x0 = false;
+  }
+  return phi_b3_x0;
+}
+=== 0x17e224
+int bwFib_16f224(dynamic arg0) {
+  var phi_b1_x0;
+  var phi_b1_x3;
+  var phi_b1_x4;
+  phi_b1_x0 = 0;
+  phi_b1_x3 = 0;
+  phi_b1_x4 = 1;
+  while (phi_b1_x3 < arg0) {
+    phi_b1_x3 = phi_b1_x3 + 1;
+    final _t1 = phi_b1_x0;
+    phi_b1_x0 = phi_b1_x4;
+    phi_b1_x4 = _t1 + phi_b1_x4;
+  }
+  return phi_b1_x0;
+}
+=== 0x17e294
+Future<int> bwAwaitTry_16f294(dynamic arg0) async {
+  // pre-2.18 async body inlined from bwAwaitTry.:async_op_19386c (0x1a286c)
+  // captured params: captured_2 = arg0
+  var phi_b7_x0;
+  var phi_b8_x0;
+  var phi_b8_x2;
+  var phi_b9_x2;
+  var phi_b9_x3;
+  var phi_b9_x4;
+  // 5 try region(s) recovered from PcDescriptors + ExceptionHandlers:
+  //   try #1: PCs in [0x1a2a30, 0x1a2a3c) -> catch (e) at 0x1a2998 catch_all outer_try=0
+  //   try #0: PCs in [0x1a2a30, 0x1a2a3c) -> catch (e, st) at 0x1a29e0 catch_all compiler_generated
+  //   try #0: PCs in [0x1a29cc, 0x1a2a30) -> catch (e, st) at 0x1a29e0 catch_all compiler_generated
+  //   try #1: PCs in [0x1a2948, 0x1a29cc) -> catch (e) at 0x1a2998 catch_all outer_try=0
+  //   try #0: PCs in [0x1a2948, 0x1a29cc) -> catch (e, st) at 0x1a29e0 catch_all compiler_generated
+  // NOTE ranges are block-aligned LOWER BOUNDS. PcDescriptors only mark call
+  // sites, so a raw range can be one instruction; it is widened to whole basic
+  // blocks (sound: a block has one entry). A try may therefore cover less than
+  // the source's, and nested trys can merge, so region count != try-block count.
+  // Handler code is emitted inside the catch; it is suppressed at its
+  // natural CFG position to avoid duplication.
+  try {
+    local_m184 = (SP + (argsDesc[1] - 2 << 2)).f16;
+    if (argsDesc[1] - 2 < 2) {
+      phi_b7_x0 = null;
+      block_7:;
+      phi_b8_x0 = null;
+      phi_b8_x2 = phi_b7_x0;
+      phi_b9_x2 = null;
+      phi_b9_x3 = phi_b8_x0;
+      phi_b9_x4 = phi_b8_x2;
+    } else if (argsDesc[1] - 2 < 4) {
+      phi_b7_x0 = (SP + (argsDesc[1] - 2 << 2)).f8;
+      goto block_7;
+    } else if (argsDesc[1] - 2 < 6) {
+      phi_b9_x2 = null;
+      phi_b9_x3 = *(SP + (argsDesc[1] - 2 << 2));
+      phi_b9_x4 = (SP + (argsDesc[1] - 2 << 2)).f8;
+    } else {
+      phi_b9_x2 = (SP + (argsDesc[1] - 2 << 2)).m8;
+      phi_b9_x3 = *(SP + (argsDesc[1] - 2 << 2));
+      phi_b9_x4 = (SP + (argsDesc[1] - 2 << 2)).f8;
+    }
+    local_m192 = phi_b9_x3;
+    local_m200 = phi_b9_x2;
+    if ((SP + (argsDesc[1] - 2 << 2)).f16.f39.f23 == 0) {
+      try {
+        final _t1 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+        final _t2 = (SP + (argsDesc[1] - 2 << 2)).f16;
+        final _t3 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+        (SP + (argsDesc[1] - 2 << 2)).f16.f39.f79 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+        _t1.f87 = _t1;
+        _t1.f23 = 1;
+        _t1.f71 = _t1;
+        await _t1.f39;
+      } catch (e) {
+        local_m8.f39.f87.f47 = -1;
+        block_18:;
+        local_m112 = local_m8;
+        return -2;
+      }
+    }
+    if (phi_b9_x3 != null) {
+      // [still in try #1 -> catch (e) at 0x1a2998]
+      final t3 = ReThrow();
+    }
+    final _t4 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71;
+    final _t5 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+    (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f47 = phi_b9_x4;
+    goto block_18;
+  } catch (e, st) { // compiler-generated unwind
+    final t4 = _AsyncAwaitCompleter.completeError(local_m8.f39.f79.f31, e, st);
+    return null;
+  }
+}
+=== 0x17e3e4
+dynamic bwFirstOf_16f3e4(dynamic arg0) {
+  return arg0.f23.f23;
+}
+=== 0x17e41c
+int bwDivConst_16f41c(dynamic arg0) {
+  return arg0 ~/ 7;
+}
+=== 0x17e43c
+int bwDoubleBranch_16f43c(dynamic arg0, dynamic arg1) {
+  if (!(arg0.isNaN || arg1.isNaN) && (arg0 < arg1 || arg0.isNaN || arg1.isNaN)) {
+    return 1;
+  }
+  if (!(arg0.isNaN || arg1.isNaN) && (arg0 <= arg1 || arg0.isNaN || arg1.isNaN)) {
+    return 2;
+  }
+  if (!(arg0.isNaN || arg1.isNaN) && arg0 > arg1) {
+    return 3;
+  }
+  if (arg0.isNaN || arg1.isNaN) {
+    return 5;
+  }
+  if (arg0 >= arg1) {
+    return 4;
+  } else {
+    return 5;
+  }
+}
+=== 0x17e4cc
+int bwMultiCatch_16f4cc(dynamic arg0, dynamic arg1) {
+  // 6 try region(s) recovered from PcDescriptors + ExceptionHandlers:
+  //   try #0: PCs in [0x17e764, 0x17e770) -> catch (e, st) at 0x17e6f4 catch_all compiler_generated
+  //   try #1: PCs in [0x17e754, 0x17e764) -> catch (e) at 0x17e590 catch_all outer_try=0
+  //   try #0: PCs in [0x17e754, 0x17e764) -> catch (e, st) at 0x17e6f4 catch_all compiler_generated
+  //   try #0: PCs in [0x17e648, 0x17e754) -> catch (e, st) at 0x17e6f4 catch_all compiler_generated
+  //   try #1: PCs in [0x17e4f8, 0x17e648) -> catch (e) at 0x17e590 catch_all outer_try=0
+  //   try #0: PCs in [0x17e4f8, 0x17e648) -> catch (e, st) at 0x17e6f4 catch_all compiler_generated
+  // NOTE ranges are block-aligned LOWER BOUNDS. PcDescriptors only mark call
+  // sites, so a raw range can be one instruction; it is widened to whole basic
+  // blocks (sound: a block has one entry). A try may therefore cover less than
+  // the source's, and nested trys can merge, so region count != try-block count.
+  // Handler code is emitted inside the catch; it is suppressed at its
+  // natural CFG position to avoid duplication.
+  try {
+    try {
+      final t1 = int.parse(arg0);
+      if (3 >= (arg1.f15 >> 1 & 0xffffffffffffffff)) {
+        final t2 = RangeErrorSharedWithoutFPURegs();
+      } else if (arg1.f23.f47 == null) {
+        final t3 = NullErrorSharedWithoutFPURegs();
+      } else if (BwRegistry.hits == null) {
+        final t4 = NullErrorSharedWithoutFPURegs();
+      } else {
+        BwRegistry.hits = BwRegistry.hits + 1;
+        return t1 + arg1.f23.f47;
+      }
+    } on FormatException catch (e) {
+      if (BwRegistry.hits == null) {
+        final t5 = NullErrorSharedWithoutFPURegs();
+      } else {
+        BwRegistry.hits = BwRegistry.hits + 1;
+        return -1;
+      }
+    } on RangeError catch (e) {
+      local_m120 = -2;
+      final t6 = e.f39.toString();
+      if (t6 == null) {
+        final t7 = NullErrorSharedWithoutFPURegs();
+      } else if (BwRegistry.hits == null) {
+        final t8 = NullErrorSharedWithoutFPURegs();
+      } else {
+        BwRegistry.hits = BwRegistry.hits + 1;
+        return -2 - (t6.f7 >> 1);
+      }
+    } catch (e) {
+      if (BwRegistry.hits == null) {
+        final t9 = NullErrorSharedWithoutFPURegs();
+      } else {
+        BwRegistry.hits = BwRegistry.hits + 1;
+        return -3;
+      }
+    }
+  } catch (e, st) { // compiler-generated unwind
+    if (BwRegistry.hits == null) {
+      final t10 = NullErrorSharedWithoutFPURegs();
+    } else {
+      BwRegistry.hits = BwRegistry.hits + 1;
+      final t11 = ReThrow();
+    }
+  }
+}
+=== 0x17e770
+int bwApply_16f770(dynamic arg0, dynamic arg1) {
+  return dynamicCall(indirectTarget_x2, [arg0, arg1]);
+}
+=== 0x17e7d8
+int bwSignOf_16f7d8(dynamic arg0) {
+  if (arg0 < 0) {
+    return -1;
+  }
+  if (arg0 != 0) {
+    return 1;
+  } else {
+    return 0;
+  }
+}
+=== 0x17e81c
+bool bwIsNaN_16f81c(dynamic arg0) {
+  var phi_b3_x0;
+  if (arg0.isNaN) {
+    phi_b3_x0 = true;
+  } else {
+    phi_b3_x0 = false;
+  }
+  return phi_b3_x0;
+}
+=== 0x17e848
+double bwPiTimes_16f848(dynamic arg0) {
+  return 3.141592653589793 * arg0;
+}
+=== 0x17e86c
+int bwCodeAt_16f86c(dynamic arg0, dynamic arg1) {
+  return "backward"[arg1];
+}
+=== 0x17e8a4
+Stream<int> bwCountStream_16f8a4(dynamic arg0) async* {
+  // pre-2.18 async* body inlined from bwCountStream.:async_op_193cb4 (0x1a2cb4)
+  // captured params: captured_2 = arg0
+  var phi_b24_x0;
+  var phi_b24_x2;
+  var phi_b6_x0;
+  var phi_b7_x2;
+  var phi_b7_x3;
+  // 6 try region(s) recovered from PcDescriptors + ExceptionHandlers:
+  //   try #0: PCs in [0x1a3044, 0x1a304c) -> catch (e, st) at 0x1a2fd8 catch_all compiler_generated
+  //   try #0: PCs in [0x1a2f98, 0x1a2fd4) -> catch (e, st) at 0x1a2fd8 catch_all compiler_generated
+  //   try #1: PCs in [0x1a2fd4, 0x1a3044) -> catch (e, st) at 0x1a2f54 catch_all outer_try=0 compiler_generated
+  //   try #0: PCs in [0x1a2fd4, 0x1a3044) -> catch (e, st) at 0x1a2fd8 catch_all compiler_generated
+  //   try #1: PCs in [0x1a2da8, 0x1a2f98) -> catch (e, st) at 0x1a2f54 catch_all outer_try=0 compiler_generated
+  //   try #0: PCs in [0x1a2da8, 0x1a2f98) -> catch (e, st) at 0x1a2fd8 catch_all compiler_generated
+  // NOTE ranges are block-aligned LOWER BOUNDS. PcDescriptors only mark call
+  // sites, so a raw range can be one instruction; it is widened to whole basic
+  // blocks (sound: a block has one entry). A try may therefore cover less than
+  // the source's, and nested trys can merge, so region count != try-block count.
+  // Handler code is emitted inside the catch; it is suppressed at its
+  // natural CFG position to avoid duplication.
+  local_m192 = (SP + (argsDesc[1] - 2 << 2)).f16;
+  if (argsDesc[1] - 2 < 2 || argsDesc[1] - 2 < 4) {
+    phi_b6_x0 = null;
+    phi_b7_x2 = null;
+    phi_b7_x3 = phi_b6_x0;
+  } else if (argsDesc[1] - 2 < 6) {
+    phi_b7_x2 = null;
+    phi_b7_x3 = *(SP + (argsDesc[1] - 2 << 2));
+  } else {
+    phi_b7_x2 = (SP + (argsDesc[1] - 2 << 2)).m8;
+    phi_b7_x3 = *(SP + (argsDesc[1] - 2 << 2));
+  }
+  local_m216 = phi_b7_x3;
+  local_m224 = phi_b7_x2;
+  local_m184 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+  if ((SP + (argsDesc[1] - 2 << 2)).f16.f39.f23 != 0) {
+    try {
+      try {
+        if (phi_b7_x3 != null) {
+          final t1 = ReThrow();
+        }
+        final t2 = CloneContext();
+        if (t2.captured_0 == null) {
+          final t3 = NullErrorSharedWithoutFPURegs();
+        } else {
+          final _t3 = t2.captured_0 + 1;
+          final _t4 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+          final _t5 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f55;
+          t2.captured_0 = t2.captured_0 + 1;
+          phi_b24_x0 = _t3;
+          phi_b24_x2 = t2;
+          block_24:;
+          local_m208 = phi_b24_x2;
+          local_m200 = phi_b24_x2.parent;
+          local_m184 = phi_b24_x2.parent.parent;
+          if (phi_b24_x2.parent.parent.captured_2 == null) {
+            final t4 = NullErrorSharedWithoutFPURegs();
+          } else if (phi_b24_x0 >= phi_b24_x2.parent.parent.captured_2) {
+            phi_b24_x2.parent.captured_0 = null;
+            if (phi_b24_x2.parent.parent.captured_1 != null) {
+              return;
+            }
+            final t6 = NullErrorSharedWithoutFPURegs();
+          } else if (phi_b24_x2.parent.parent.captured_1 == null) {
+            final t7 = NullErrorSharedWithoutFPURegs();
+          } else {
+            final t8 = _AsyncStarStreamController.add(phi_b24_x2.parent.parent.captured_1, phi_b24_x0 * 3);
+            if (!t8) {
+              local_m184.captured_0 = 1;
+              local_m184.captured_4 = phi_b24_x2;
+              return null;
+            } else {
+              local_m200.captured_0 = null;
+              if (local_m184.captured_1 != null) {
+                return;
+              }
+              final t10 = NullErrorSharedWithoutFPURegs();
+            }
+          }
+        }
+      } catch (e, st) { // compiler-generated unwind
+        local_m184 = e;
+        local_m192 = st;
+        local_m112 = local_m8.f39.f71.f15;
+        if (local_m8.f39.f71.f15.f31 == null) {
+          final t11 = NullErrorSharedWithoutFPURegs();
+        } else {
+          throw e;
+          if (local_m112.f31 != null) {
+            return;
+          }
+          final t14 = NullErrorSharedWithoutFPURegs();
+        }
+      }
+    } catch (e, st) { // compiler-generated unwind
+      local_m112 = e;
+      local_m120 = st;
+      if (local_m8.f39.f63.f15.f31 != null) {
+        final t15 = _AsyncStarStreamController.close(local_m8.f39.f63.f15.f31);
+        final t16 = ReThrow();
+      }
+      final t17 = NullErrorSharedWithoutFPURegs();
+    }
+  } else {
+    final t18 = AllocateContext();
+    local_m200 = t18;
+    t18.parent = local_m184;
+    final _t6 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+    local_m184.f63 = t18;
+    // [still in try #1 -> catch (e, st) at 0x1a2f54]
+    local_m184.f71 = t18;
+    // [still in try #1 -> catch (e, st) at 0x1a2f54]
+    final t19 = AllocateContext()..parent = t18..captured_0 = 0;
+    phi_b24_x0 = 0;
+    phi_b24_x2 = t19;
+    goto block_24;
+  }
+}
+// CFG verification: blocks=56 coverage=100.0% branches=26/26 edges=75/75 returns=4/4 loops=0 ast_unbal=0 dangling_gotos=0 dead_after_return=1
+=== 0x17e9d4
+bool bwAndOr_16f9d4(dynamic arg0, dynamic arg1, dynamic arg2) {
+  var phi_b4_x0;
+  if ((arg0 >> 4 & 1) != 0 || (arg1 >> 4 & 1) != 0) {
+    phi_b4_x0 = arg2 ^ 16;
+  } else {
+    phi_b4_x0 = true;
+  }
+  return phi_b4_x0;
+}
+=== 0x17ea0c
+int bwWithOpt_16fa0c() {
+  var phi_b3_x1;
+  if (argsDesc[1] - 2 < 2) {
+    phi_b3_x1 = 4;
+  } else {
+    phi_b3_x1 = (SP + (argsDesc[1] - 2 << 2)).f8;
+  }
+  return (SP + (argsDesc[1] - 2 << 2)).f16 + phi_b3_x1;
+}
+=== 0x17ea6c
+int bwMapLookup_16fa6c(dynamic arg0, dynamic arg1) {
+  var phi_b4_x1;
+  var phi_b6_x1;
+  push(arg0);
+  final t1 = __InternalLinkedHashMap & …._getValueOrData();
+  if (arg0.f31 != t1) {
+    phi_b4_x1 = t1;
+  } else {
+    phi_b4_x1 = null;
+  }
+  if (phi_b4_x1 != null) {
+    phi_b6_x1 = phi_b4_x1;
+  } else {
+    phi_b6_x1 = -2;
+  }
+  return phi_b6_x1;
+}
+=== 0x17eadc
+int bwModConst_16fadc(dynamic arg0) {
+  return arg0 % 10;
+}
+=== 0x17eb10
+int bwReadTable_16fb10(dynamic arg0) {
+  var phi_b4_x0;
+  if (global.bwTable == sentinel || global.bwTable == transition_sentinel) {
+    phi_b4_x0 = InitStaticField();
+  } else {
+    phi_b4_x0 = global.bwTable;
+  }
+  return phi_b4_x0.f23[arg0 & 7];
+}
+=== 0x17ed0c
+void bwListSet_16fd0c(dynamic arg0, dynamic arg1, dynamic arg2) {
+  final _t2 = arg0.f23 + (arg1 << 3) + 23;
+  arg0.f23[arg1] = arg2;
+  return;
+}
+=== 0x17ed74
+int bwSmiConstStore_16fd74(dynamic arg0) {
+  final _t1 = arg0.f23;
+  arg0.f23.f23 = 21;
+  _t1.f31 = -5;
+  return arg0.f15 >> 1;
+}
+=== 0x17edd4
+int bwBumpCounter_16fdd4(dynamic arg0) {
+  global.bwCounter = global.bwCounter + arg0;
+  return global.bwCounter + arg0;
+}
+=== 0x17ee28
+Future<int> bwAwaitLoop_16fe28(dynamic arg0) async {
+  // pre-2.18 async body inlined from bwAwaitLoop.:async_op_1933f4 (0x1a23f4)
+  // captured params: captured_2 = arg0
+  var phi_b23_x1;
+  var phi_b23_x2;
+  var phi_b7_x0;
+  var phi_b8_x0;
+  var phi_b8_x2;
+  var phi_b9_x0;
+  var phi_b9_x2;
+  var phi_b9_x3;
+  // 1 try region(s) recovered from PcDescriptors + ExceptionHandlers:
+  //   try #0: PCs in [0x1a24ac, 0x1a286c) -> catch (e, st) at 0x1a279c catch_all compiler_generated
+  // NOTE ranges are block-aligned LOWER BOUNDS. PcDescriptors only mark call
+  // sites, so a raw range can be one instruction; it is widened to whole basic
+  // blocks (sound: a block has one entry). A try may therefore cover less than
+  // the source's, and nested trys can merge, so region count != try-block count.
+  // Handler code is emitted inside the catch; it is suppressed at its
+  // natural CFG position to avoid duplication.
+  try {
+    local_m120 = (SP + (argsDesc[1] - 2 << 2)).f16;
+    if (argsDesc[1] - 2 < 2) {
+      phi_b7_x0 = null;
+      block_7:;
+      phi_b8_x0 = null;
+      phi_b8_x2 = phi_b7_x0;
+      phi_b9_x0 = phi_b8_x2;
+      phi_b9_x2 = null;
+      phi_b9_x3 = phi_b8_x0;
+    } else if (argsDesc[1] - 2 < 4) {
+      phi_b7_x0 = (SP + (argsDesc[1] - 2 << 2)).f8;
+      goto block_7;
+    } else if (argsDesc[1] - 2 < 6) {
+      phi_b9_x0 = (SP + (argsDesc[1] - 2 << 2)).f8;
+      phi_b9_x2 = null;
+      phi_b9_x3 = *(SP + (argsDesc[1] - 2 << 2));
+    } else {
+      phi_b9_x0 = (SP + (argsDesc[1] - 2 << 2)).f8;
+      phi_b9_x2 = (SP + (argsDesc[1] - 2 << 2)).m8;
+      phi_b9_x3 = *(SP + (argsDesc[1] - 2 << 2));
+    }
+    local_m168 = phi_b9_x3;
+    local_m176 = phi_b9_x2;
+    local_m112 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+    if ((SP + (argsDesc[1] - 2 << 2)).f16.f39.f23 != 0) {
+      if (phi_b9_x3 != null) {
+        final t1 = ReThrow();
+      }
+      local_m128 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15;
+      local_m112 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15;
+      if ((SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15.f87 == null) {
+        final t2 = NullErrorSharedWithoutFPURegs();
+      } else {
+        final t3 = _IntegerImplementation.+((SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15.f87, phi_b9_x0);
+        final _t1 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15;
+        final _t2 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15.f87;
+        final _t3 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71;
+        final _t4 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+        local_m128.f23 = t3;
+        phi_b23_x1 = local_m112;
+        phi_b23_x2 = local_m128;
+      }
+    } else {
+      final _t5 = (SP + (argsDesc[1] - 2 << 2)).f16;
+      final _t6 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+      final _t7 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+      (SP + (argsDesc[1] - 2 << 2)).f16.f39.f79 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+      final t4 = AllocateContext();
+      local_m136 = t4;
+      t4.parent = local_m112;
+      t4.captured_0 = 0;
+      local_m128 = local_m112.f39;
+      final ListIterator t5 = ListIterator();
+      local_m144 = t5;
+      t5.f15 = local_m128;
+      final _t8 = *(x21 + (classId(local_m128) - 3912 << 3));
+      t5.f23 = local_m128.length;
+      t5.f31 = 0;
+      local_m136.captured_1 = t5;
+      phi_b23_x1 = local_m112;
+      phi_b23_x2 = local_m136;
+    }
+    local_m136 = phi_b23_x2;
+    local_m144 = phi_b23_x1;
+    local_m128 = phi_b23_x2.f31;
+    local_m112 = phi_b23_x2.f31.f15;
+    final t7 = phi_b23_x2.f31.f15.length;
+    local_m152 = t7;
+    if (((local_m128.f23 | t7) >> 0 & 1) != 0) {
+      final t8 = local_m128.f23 == t7;
+      if (t8 == true) {
+      } else {
+        final ConcurrentModificationError_4a8 t9 = ConcurrentModificationError_4a8();
+        local_m160 = t9;
+        t9.f15 = local_m112;
+        final t10 = Throw();
+      }
+    } else if (local_m128.f23 != t7) {
+      final ConcurrentModificationError_4a8 t11 = ConcurrentModificationError_4a8();
+      local_m160 = t11;
+      final _t10 = *(x21 + (classId(phi_b23_x2.f31.f15) - 3912 << 3));
+      t11.f15 = local_m112;
+      final t12 = Throw();
+    }
+    if (t7 == null) {
+      final t13 = NullErrorSharedWithoutFPURegs();
+    } else if (local_m128.f31 < t7) {
+      final t14 = local_m112.elementAt(local_m128.f31);
+      final _t12 = *(x21 + (classId(local_m112) - 902 << 3));
+      local_m128.f39 = t14;
+      local_m128.f31 = local_m128.f31 + 1;
+      final t15 = AllocateContext()..parent = phi_b23_x2..captured_0 = phi_b23_x2.f31.f39;
+      phi_b23_x1.f87 = phi_b23_x2.f23;
+      phi_b23_x1.f23 = 1;
+      phi_b23_x1.f71 = t15;
+      await phi_b23_x2.f31.f39;
+    } else {
+      local_m128.f39 = null;
+      phi_b23_x1.f47 = phi_b23_x2.f23;
+      return phi_b23_x2.f23;
+    }
+  } catch (e, st) { // compiler-generated unwind
+    final t18 = _AsyncAwaitCompleter.completeError(local_m8.f39.f79.f31, e, st);
+    return null;
+  }
+}
+=== 0x17ef78
+_Closure bwAdder_16ff78(dynamic arg0, dynamic arg1) {
+  final t1 = AllocateContext();
+  local_m8 = t1;
+  t1.captured_0 = arg0;
+  t1.captured_1 = arg1;
+  final t2 = new _Closure();
+  t2.function = bwAdder.<anonymous closure>;
+  t2.context = t1;
+  return t2;
+}
+=== 0x17efe4
+_Closure bwTearOff_16ffe4(dynamic arg0) {
+  final t1 = AllocateContext();
+  local_m8 = t1;
+  final t2 = new _Closure();
+  t2.function = scale;
+  t2.context = t1;
+  t1.captured_0 = arg0;
+  return t2;
+}
+=== 0x17f024
+int BwBox_scale_170024_38b6844503814095a0bce212a3c65fd5(dynamic arg0, dynamic arg1) {
+  if ((arg1 >> 0 & 1) != 0 && classId(arg1) - 52 > 1) {
+    final t1 = TypeTestingStub_int * ();
+  }
+  block_6:;
+  return arg1 * arg0.context.captured_0.f7;
+  // --- code omitted by the structured walk, shown verbatim ---
+  // orphan block 4 @ 0x17f064
+  block_4:;
+  goto block_6;
+}
+=== 0x17f0cc
+dynamic BwBox_1700cc_c296b36f19fc45c82b67ac421faf0827() {
+  return AllocateObject(); // Thread-cached stub tail-jump
+}
+// CFG verification: blocks=1 coverage=100.0% branches=0/0 edges=0/0 returns=0/0 loops=0 ast_unbal=0 dangling_gotos=0
+=== 0x17f0dc
+int bwLoopWithCall_1700dc(dynamic arg0) {
+  var phi_b2_x1;
+  var phi_b2_x2;
+  var phi_b2_x3;
+  phi_b2_x1 = 0;
+  phi_b2_x2 = 1;
+  phi_b2_x3 = 0;
+  while (true) {
+    local_m8 = phi_b2_x3;
+    local_m16 = phi_b2_x2;
+    local_m24 = phi_b2_x1;
+    if (phi_b2_x1 >= arg0) {
+      break;
+    }
+    final t1 = bwHelper(phi_b2_x1);
+    phi_b2_x1 = phi_b2_x1 + 1;
+    phi_b2_x2 = phi_b2_x2 * 3 & 65535;
+    phi_b2_x3 = phi_b2_x3 + t1;
+  }
+  return phi_b2_x3 ^ phi_b2_x2.toSigned(32);
+}
+=== 0x17f190
+int bwCastLen_170190(dynamic arg0) {
+  return arg0.f7 >> 1;
+}
+=== 0x17f1bc
+int bwSwitchSparse_1701bc(dynamic arg0) {
+  switch (arg0) {
+    case 1:
+      return 20;
+    case 10:
+      return 40;
+    case 100:
+      return 60;
+    case 1000:
+      return 80;
+    case 10000:
+      return 100;
+    default:
+      return -2;
+  }
+}
+=== 0x17f254
+double bwDoubleMin_170254(dynamic arg0, dynamic arg1) {
+  var phi_b15_x0;
+  var phi_b16_v0;
+  if (arg0.isNaN || arg0 <= 2.5 || arg0.isNaN) {
+    if (arg0.isNaN || arg0 >= 2.5) {
+      if (arg0.isNaN || v2.isNaN || arg0 != v2) {
+        final t1 = new _Double();
+        t1.f7 = arg0;
+        final t2 = _Double.==(t1, 0);
+        if (!t2) {
+          phi_b15_x0 = t2;
+          phi_b16_v0 = arg0;
+        } else {
+          final t3 = _Double.get:isNegative(<Double>);
+          if (!t3) {
+            phi_b16_v0 = arg0;
+          } else {
+            phi_b16_v0 = 2.5;
+          }
+        }
+      } else {
+        phi_b16_v0 = 2.5;
+      }
+    } else {
+      phi_b16_v0 = 2.5;
+    }
+  } else {
+    phi_b16_v0 = 2.5;
+  }
+  return phi_b16_v0;
+}
+=== 0x17f33c
+int bwRotl32_17033c(dynamic arg0, dynamic arg1) {
+  var phi_b2_x3;
+  if ((arg1 & 0xffffffffffffffff) > 63) {
+    if (arg1 < 0) {
+      THR.unboxed_int64_runtime_arg = arg1;
+      ArgumentErrorUnboxedInt64(); // runtime entry, does not return
+    }
+    phi_b2_x3 = 0;
+  } else {
+    phi_b2_x3 = arg0 << arg1;
+  }
+  if ((32 - arg1 & 0xffffffffffffffff) > 63) {
+    if (32 - arg1 < 0) {
+      THR.unboxed_int64_runtime_arg = 32 - arg1;
+      ArgumentErrorUnboxedInt64(); // runtime entry, does not return
+    }
+    return (phi_b2_x3 & 0xffffffff | arg0 >> 63 & 0xffffffff) & 0xffffffff;
+  } else {
+    return (phi_b2_x3 & 0xffffffff | arg0 >> 32 - arg1 & 0xffffffff) & 0xffffffff;
+  }
+}
+=== 0x17f3e0
+String bwRegister_1703e0(dynamic arg0) {
+  local_m8 = BwRegistry.hits + 1;
+  BwRegistry.hits = BwRegistry.hits + 1;
+  BwRegistry.last = arg0;
+  final String t2 = "$local_m8:$arg0";
+  return t2;
+}
+=== 0x17f490
+String bwSwitchDense_170490(dynamic arg0) {
+  switch (arg0) {
+    case 0:
+      return "zero";
+    case 1:
+      return "one";
+    case 2:
+      return "two";
+    case 3:
+      return "three";
+    case 4:
+      return "four";
+    case 5:
+      return "five";
+    case 6:
+      return "six";
+    case 7:
+      return "seven";
+    case 8:
+      return "eight";
+    case 9:
+      return "nine";
+    case 10:
+      return "ten";
+    case 11:
+      return "eleven";
+    case 12:
+      return "twelve";
+    case 13:
+      return "thirteen";
+    case 14:
+      return "fourteen";
+    case 15:
+      return "fifteen";
+    case 16:
+      return "sixteen";
+    case 17:
+      return "seventeen";
+    default:
+      return "many";
+  }
+}
+=== 0x17f658
+String bwCharAt_170658(dynamic arg0, dynamic arg1) {
+  final t1 = arg0[arg1];
+  return t1;
+}
+=== 0x17f6a4
+int bwDivVar_1706a4(dynamic arg0, dynamic arg1) {
+  return arg0 ~/ arg1;
+}
+=== 0x17f6e4
+int bwHashPair_1706e4(dynamic arg0, dynamic arg1) {
+  final t1 = arg0.hashCode;
+  local_m8 = t1;
+  return t1 >> 1 ^ arg1.hashCode * 31;
+}
+=== 0x17f7a0
+int bwNegConst_1707a0(dynamic arg0) {
+  return arg0 - 123456789;
+}
+=== 0x17f7c4
+int bwSumBytes_1707c4(dynamic arg0) {
+  var phi_b1_x0;
+  var phi_b1_x2;
+  phi_b1_x0 = 0;
+  for (phi_b1_x2 = 0; phi_b1_x2 < arg0.f15 >> 1; phi_b1_x2 = phi_b1_x2 + 1) {
+    phi_b1_x0 = phi_b1_x0 + arg0[phi_b1_x2];
+  }
+  return phi_b1_x0;
+}
+=== 0x17f824
+int bwModVar_170824(dynamic arg0, dynamic arg1) {
+  return arg0 % arg1;
+}
+=== 0x17f884
+int bwPickPow2_170884(dynamic arg0) {
+  var phi_b3_x2;
+  if (arg0 > 10) {
+    phi_b3_x2 = true;
+  } else {
+    phi_b3_x2 = false;
+  }
+  return (phi_b3_x2 ? 1 : 0) << 3 >> 1;
+}
+=== 0x17f8c0
+int bwPick_1708c0(dynamic arg0, dynamic arg1, dynamic arg2) {
+  var phi_b3_x0;
+  if ((arg0 >> 4 & 1) != 0) {
+    phi_b3_x0 = arg2;
+  } else {
+    phi_b3_x0 = arg1;
+  }
+  return phi_b3_x0;
+}
+=== 0x17f8f0
+int bwRethrow_1708f0(dynamic arg0) {
+  // 1 try region(s) recovered from PcDescriptors + ExceptionHandlers:
+  //   try #0: PCs in [0x17f918, 0x17f94c) -> catch (e, st) at 0x17f934 catch_all
+  // NOTE ranges are block-aligned LOWER BOUNDS. PcDescriptors only mark call
+  // sites, so a raw range can be one instruction; it is widened to whole basic
+  // blocks (sound: a block has one entry). A try may therefore cover less than
+  // the source's, and nested trys can merge, so region count != try-block count.
+  // Handler code is emitted inside the catch; it is suppressed at its
+  // natural CFG position to avoid duplication.
+  if (arg0 > 100) {
+    try {
+      final StateError t1 = StateError();
+      local_m48 = t1;
+      t1.message = "big";
+      final t2 = Throw();
+    } catch (e, st) {
+      BwRegistry.last = "rethrow";
+      final t3 = ReThrow();
+    }
+  } else {
+    return arg0;
+  }
+}
+=== 0x17f94c
+BwVec bwPlus_17094c(dynamic arg0, dynamic arg1) {
+  push(arg0);
+  return BwVec.plus();
+}
+=== 0x17f988
+BwVec BwVec_plus_170988_14d1ff8a5024d8e7fcc59d06e44d0298(dynamic arg0, dynamic arg1) {
+  local_m16 = arg0.f7 + arg1.f7;
+  local_m8 = arg0.f15 + arg1.f15;
+  final t1 = BwVec()..f7 = local_m16..f15 = local_m8;
+  return local_m8;
+}
+=== 0x17f9dc
+dynamic BwVec_1709dc_db217a988517ca2f2c1c6eecb2bc0ca2() {
+  return AllocateObject(); // Thread-cached stub tail-jump
+}
+// CFG verification: blocks=1 coverage=100.0% branches=0/0 edges=0/0 returns=0/0 loops=0 ast_unbal=0 dangling_gotos=0
+=== 0x17f9ec
+double bwCastShape_1709ec(dynamic arg0) {
+  return arg0.area();
+}
+=== 0x17fa34
+String bwInterp_170a34(dynamic arg0, dynamic arg1, dynamic arg2) {
+  final t2 = new _Double();
+  t2.f7 = arg2;
+  final String t3 = "a=$arg0 b=$arg1 c=$t2";
+  return t3;
+}
+=== 0x17fb68
+dynamic BwA_170b68_c38416d7f78b45ec3562e51a233571ab() {
+  return AllocateObject(); // Thread-cached stub tail-jump
+}
+// CFG verification: blocks=1 coverage=100.0% branches=0/0 edges=0/0 returns=0/0 loops=0 ast_unbal=0 dangling_gotos=0
+=== 0x17fb78
+int BwA_dyn_compute_170b78_c7962891cd4a5c4f3245d4ca2367e90e(dynamic arg0, dynamic arg1) {
+  return arg1 + 1;
+}
+=== 0x17fbc4
+dynamic BwB_170bc4_c34d62df35fea0313b97ca05570414f5() {
+  return AllocateObject(); // Thread-cached stub tail-jump
+}
+// CFG verification: blocks=1 coverage=100.0% branches=0/0 edges=0/0 returns=0/0 loops=0 ast_unbal=0 dangling_gotos=0
+=== 0x17fbd4
+int BwB_dyn_compute_170bd4_d11fa9aa04a34b48b3dd610cbe4309fd(dynamic arg0, dynamic arg1) {
+  return arg1 << 1;
+}
+=== 0x17fc20
+dynamic BwRect_170c20_b724653b8391fea2a04efa7094c3e561() {
+  return AllocateObject(); // Thread-cached stub tail-jump
+}
+// CFG verification: blocks=1 coverage=100.0% branches=0/0 edges=0/0 returns=0/0 loops=0 ast_unbal=0 dangling_gotos=0
+=== 0x17fc30
+dynamic BwSquare_170c30_c64ee1bf8c3b3c8d037e4cb46a074635() {
+  return AllocateObject(); // Thread-cached stub tail-jump
+}
+// CFG verification: blocks=1 coverage=100.0% branches=0/0 edges=0/0 returns=0/0 loops=0 ast_unbal=0 dangling_gotos=0
+=== 0x17fc40
+double BwRect_area_170c40_f5e10c4752a27ebb713c6da8b4aa63bf(dynamic arg0) {
+  return arg0.f7 * arg0.f15;
+}
+=== 0x1a227c
+// closure declared in: bwCounterFn
+int bwCounterFn__anonymous_closure__19327c_53a43eba61e6a08d30f3347b9f5fe60b(dynamic arg0) {
+  final _t2 = arg0.context.captured_0 + 1;
+  arg0.context.captured_0 = arg0.context.captured_0 + 1;
+  return _t2;
+}
+=== 0x1a22f0
+// closure declared in: bwAdder
+int bwAdder__anonymous_closure__1932f0_11e7e46d4f9a8772786d0371e6a34c02(dynamic arg0, dynamic arg1) {
+  var phi_b8_x2;
+  var phi_b8_x3;
+  block_2:;
+  local_m16 = arg1;
+  local_m8 = arg0.context;
+  if (0 != 4) {
+    if ((arg1 >> 0 & 1) != 0 && classId(arg1) - 52 > 1) {
+      final t1 = TypeTestingStub_int * ();
+    }
+    phi_b8_x2 = arg1;
+    phi_b8_x3 = local_m8;
+  } else {
+    phi_b8_x2 = arg1;
+    phi_b8_x3 = arg0.context;
+  }
+  return phi_b8_x2 * phi_b8_x3.f23 + phi_b8_x3.f31;
+  // --- code omitted by the structured walk, shown verbatim ---
+  // orphan block 1 @ 0x1a2310
+  block_1:;
+  goto block_2;
+}
+=== 0x1a23f4
+// closure declared in: bwAwaitLoop
+dynamic bwAwaitLoop__async_op_1933f4_1d2bdef417f725f76f937e83f592b825() {
+  var phi_b23_x1;
+  var phi_b23_x2;
+  var phi_b7_x0;
+  var phi_b8_x0;
+  var phi_b8_x2;
+  var phi_b9_x0;
+  var phi_b9_x2;
+  var phi_b9_x3;
+  // 1 try region(s) recovered from PcDescriptors + ExceptionHandlers:
+  //   try #0: PCs in [0x1a24ac, 0x1a286c) -> catch (e, st) at 0x1a279c catch_all compiler_generated
+  // NOTE ranges are block-aligned LOWER BOUNDS. PcDescriptors only mark call
+  // sites, so a raw range can be one instruction; it is widened to whole basic
+  // blocks (sound: a block has one entry). A try may therefore cover less than
+  // the source's, and nested trys can merge, so region count != try-block count.
+  // Handler code is emitted inside the catch; it is suppressed at its
+  // natural CFG position to avoid duplication.
+  try {
+    local_m120 = (SP + (argsDesc[1] - 2 << 2)).f16;
+    if (argsDesc[1] - 2 < 2) {
+      phi_b7_x0 = null;
+      block_7:;
+      phi_b8_x0 = null;
+      phi_b8_x2 = phi_b7_x0;
+      phi_b9_x0 = phi_b8_x2;
+      phi_b9_x2 = null;
+      phi_b9_x3 = phi_b8_x0;
+    } else if (argsDesc[1] - 2 < 4) {
+      phi_b7_x0 = (SP + (argsDesc[1] - 2 << 2)).f8;
+      goto block_7;
+    } else if (argsDesc[1] - 2 < 6) {
+      phi_b9_x0 = (SP + (argsDesc[1] - 2 << 2)).f8;
+      phi_b9_x2 = null;
+      phi_b9_x3 = *(SP + (argsDesc[1] - 2 << 2));
+    } else {
+      phi_b9_x0 = (SP + (argsDesc[1] - 2 << 2)).f8;
+      phi_b9_x2 = (SP + (argsDesc[1] - 2 << 2)).m8;
+      phi_b9_x3 = *(SP + (argsDesc[1] - 2 << 2));
+    }
+    local_m168 = phi_b9_x3;
+    local_m176 = phi_b9_x2;
+    local_m112 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+    if ((SP + (argsDesc[1] - 2 << 2)).f16.f39.f23 != 0) {
+      if (phi_b9_x3 != null) {
+        final t1 = ReThrow();
+      }
+      local_m128 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15;
+      local_m112 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15;
+      if ((SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15.f87 == null) {
+        final t2 = NullErrorSharedWithoutFPURegs();
+      } else {
+        final t3 = _IntegerImplementation.+((SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15.f87, phi_b9_x0);
+        final _t1 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15;
+        final _t2 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f15.f15.f87;
+        final _t3 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71;
+        final _t4 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+        local_m128.f23 = t3;
+        phi_b23_x1 = local_m112;
+        phi_b23_x2 = local_m128;
+      }
+    } else {
+      final _t5 = (SP + (argsDesc[1] - 2 << 2)).f16;
+      final _t6 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+      final _t7 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+      (SP + (argsDesc[1] - 2 << 2)).f16.f39.f79 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+      final t4 = AllocateContext();
+      local_m136 = t4;
+      t4.parent = local_m112;
+      t4.captured_0 = 0;
+      local_m128 = local_m112.f39;
+      final ListIterator t5 = ListIterator();
+      local_m144 = t5;
+      t5.f15 = local_m128;
+      final _t8 = *(x21 + (classId(local_m128) - 3912 << 3));
+      t5.f23 = local_m128.length;
+      t5.f31 = 0;
+      local_m136.captured_1 = t5;
+      phi_b23_x1 = local_m112;
+      phi_b23_x2 = local_m136;
+    }
+    local_m136 = phi_b23_x2;
+    local_m144 = phi_b23_x1;
+    local_m128 = phi_b23_x2.f31;
+    local_m112 = phi_b23_x2.f31.f15;
+    final t7 = phi_b23_x2.f31.f15.length;
+    local_m152 = t7;
+    if (((local_m128.f23 | t7) >> 0 & 1) != 0) {
+      final t8 = local_m128.f23 == t7;
+      if (t8 == true) {
+      } else {
+        final ConcurrentModificationError_4a8 t9 = ConcurrentModificationError_4a8();
+        local_m160 = t9;
+        t9.f15 = local_m112;
+        final t10 = Throw();
+      }
+    } else if (local_m128.f23 != t7) {
+      final ConcurrentModificationError_4a8 t11 = ConcurrentModificationError_4a8();
+      local_m160 = t11;
+      final _t10 = *(x21 + (classId(phi_b23_x2.f31.f15) - 3912 << 3));
+      t11.f15 = local_m112;
+      final t12 = Throw();
+    }
+    if (t7 == null) {
+      final t13 = NullErrorSharedWithoutFPURegs();
+    } else if (local_m128.f31 < t7) {
+      final t14 = local_m112.elementAt(local_m128.f31);
+      final _t12 = *(x21 + (classId(local_m112) - 902 << 3));
+      local_m128.f39 = t14;
+      local_m128.f31 = local_m128.f31 + 1;
+      final t15 = AllocateContext()..parent = phi_b23_x2..captured_0 = phi_b23_x2.f31.f39;
+      phi_b23_x1.f87 = phi_b23_x2.f23;
+      phi_b23_x1.f23 = 1;
+      phi_b23_x1.f71 = t15;
+      await phi_b23_x2.f31.f39;
+    } else {
+      local_m128.f39 = null;
+      phi_b23_x1.f47 = phi_b23_x2.f23;
+      return phi_b23_x2.f23;
+    }
+  } catch (e, st) { // compiler-generated unwind
+    final t18 = _AsyncAwaitCompleter.completeError(local_m8.f39.f79.f31, e, st);
+    return null;
+  }
+}
+=== 0x1a286c
+// closure declared in: bwAwaitTry
+dynamic bwAwaitTry__async_op_19386c_375de906d83b8a0833e18767327111c2() {
+  var phi_b7_x0;
+  var phi_b8_x0;
+  var phi_b8_x2;
+  var phi_b9_x2;
+  var phi_b9_x3;
+  var phi_b9_x4;
+  // 5 try region(s) recovered from PcDescriptors + ExceptionHandlers:
+  //   try #1: PCs in [0x1a2a30, 0x1a2a3c) -> catch (e) at 0x1a2998 catch_all outer_try=0
+  //   try #0: PCs in [0x1a2a30, 0x1a2a3c) -> catch (e, st) at 0x1a29e0 catch_all compiler_generated
+  //   try #0: PCs in [0x1a29cc, 0x1a2a30) -> catch (e, st) at 0x1a29e0 catch_all compiler_generated
+  //   try #1: PCs in [0x1a2948, 0x1a29cc) -> catch (e) at 0x1a2998 catch_all outer_try=0
+  //   try #0: PCs in [0x1a2948, 0x1a29cc) -> catch (e, st) at 0x1a29e0 catch_all compiler_generated
+  // NOTE ranges are block-aligned LOWER BOUNDS. PcDescriptors only mark call
+  // sites, so a raw range can be one instruction; it is widened to whole basic
+  // blocks (sound: a block has one entry). A try may therefore cover less than
+  // the source's, and nested trys can merge, so region count != try-block count.
+  // Handler code is emitted inside the catch; it is suppressed at its
+  // natural CFG position to avoid duplication.
+  try {
+    local_m184 = (SP + (argsDesc[1] - 2 << 2)).f16;
+    if (argsDesc[1] - 2 < 2) {
+      phi_b7_x0 = null;
+      block_7:;
+      phi_b8_x0 = null;
+      phi_b8_x2 = phi_b7_x0;
+      phi_b9_x2 = null;
+      phi_b9_x3 = phi_b8_x0;
+      phi_b9_x4 = phi_b8_x2;
+    } else if (argsDesc[1] - 2 < 4) {
+      phi_b7_x0 = (SP + (argsDesc[1] - 2 << 2)).f8;
+      goto block_7;
+    } else if (argsDesc[1] - 2 < 6) {
+      phi_b9_x2 = null;
+      phi_b9_x3 = *(SP + (argsDesc[1] - 2 << 2));
+      phi_b9_x4 = (SP + (argsDesc[1] - 2 << 2)).f8;
+    } else {
+      phi_b9_x2 = (SP + (argsDesc[1] - 2 << 2)).m8;
+      phi_b9_x3 = *(SP + (argsDesc[1] - 2 << 2));
+      phi_b9_x4 = (SP + (argsDesc[1] - 2 << 2)).f8;
+    }
+    local_m192 = phi_b9_x3;
+    local_m200 = phi_b9_x2;
+    if ((SP + (argsDesc[1] - 2 << 2)).f16.f39.f23 == 0) {
+      try {
+        final _t1 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+        final _t2 = (SP + (argsDesc[1] - 2 << 2)).f16;
+        final _t3 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+        (SP + (argsDesc[1] - 2 << 2)).f16.f39.f79 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+        _t1.f87 = _t1;
+        _t1.f23 = 1;
+        _t1.f71 = _t1;
+        await _t1.f39;
+      } catch (e) {
+        local_m8.f39.f87.f47 = -1;
+        block_18:;
+        local_m112 = local_m8;
+        return -2;
+      }
+    }
+    if (phi_b9_x3 != null) {
+      // [still in try #1 -> catch (e) at 0x1a2998]
+      final t3 = ReThrow();
+    }
+    final _t4 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71;
+    final _t5 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+    (SP + (argsDesc[1] - 2 << 2)).f16.f39.f71.f47 = phi_b9_x4;
+    goto block_18;
+  } catch (e, st) { // compiler-generated unwind
+    final t4 = _AsyncAwaitCompleter.completeError(local_m8.f39.f79.f31, e, st);
+    return null;
+  }
+}
+=== 0x1a2c50
+// closure declared in: bwEvens
+_Closure bwEvens__sync_op_gen_193c50_f74ec7aadc87c2954c3eb7edff6fc587(dynamic arg0) {
+  local_m8 = arg0.context;
+  final t1 = AllocateContext();
+  local_m16 = t1;
+  t1.parent = local_m8;
+  t1.captured_0 = 0;
+  t1.captured_1 = null;
+  t1.captured_2 = local_m8.captured_0;
+  final t2 = new _Closure();
+  t2.function = :sync_op_gen.<anonymous closure>;
+  t2.context = t1;
+  return t2;
+}
+=== 0x1a2cb4
+// closure declared in: bwCountStream
+dynamic bwCountStream__async_op_193cb4_9e12aa3de58b6efecd11208b618f8351() {
+  var phi_b24_x0;
+  var phi_b24_x2;
+  var phi_b6_x0;
+  var phi_b7_x2;
+  var phi_b7_x3;
+  // 6 try region(s) recovered from PcDescriptors + ExceptionHandlers:
+  //   try #0: PCs in [0x1a3044, 0x1a304c) -> catch (e, st) at 0x1a2fd8 catch_all compiler_generated
+  //   try #0: PCs in [0x1a2f98, 0x1a2fd4) -> catch (e, st) at 0x1a2fd8 catch_all compiler_generated
+  //   try #1: PCs in [0x1a2fd4, 0x1a3044) -> catch (e, st) at 0x1a2f54 catch_all outer_try=0 compiler_generated
+  //   try #0: PCs in [0x1a2fd4, 0x1a3044) -> catch (e, st) at 0x1a2fd8 catch_all compiler_generated
+  //   try #1: PCs in [0x1a2da8, 0x1a2f98) -> catch (e, st) at 0x1a2f54 catch_all outer_try=0 compiler_generated
+  //   try #0: PCs in [0x1a2da8, 0x1a2f98) -> catch (e, st) at 0x1a2fd8 catch_all compiler_generated
+  // NOTE ranges are block-aligned LOWER BOUNDS. PcDescriptors only mark call
+  // sites, so a raw range can be one instruction; it is widened to whole basic
+  // blocks (sound: a block has one entry). A try may therefore cover less than
+  // the source's, and nested trys can merge, so region count != try-block count.
+  // Handler code is emitted inside the catch; it is suppressed at its
+  // natural CFG position to avoid duplication.
+  local_m192 = (SP + (argsDesc[1] - 2 << 2)).f16;
+  if (argsDesc[1] - 2 < 2 || argsDesc[1] - 2 < 4) {
+    phi_b6_x0 = null;
+    phi_b7_x2 = null;
+    phi_b7_x3 = phi_b6_x0;
+  } else if (argsDesc[1] - 2 < 6) {
+    phi_b7_x2 = null;
+    phi_b7_x3 = *(SP + (argsDesc[1] - 2 << 2));
+  } else {
+    phi_b7_x2 = (SP + (argsDesc[1] - 2 << 2)).m8;
+    phi_b7_x3 = *(SP + (argsDesc[1] - 2 << 2));
+  }
+  local_m216 = phi_b7_x3;
+  local_m224 = phi_b7_x2;
+  local_m184 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+  if ((SP + (argsDesc[1] - 2 << 2)).f16.f39.f23 != 0) {
+    try {
+      try {
+        if (phi_b7_x3 != null) {
+          final t1 = ReThrow();
+        }
+        final t2 = CloneContext();
+        if (t2.captured_0 == null) {
+          final t3 = NullErrorSharedWithoutFPURegs();
+        } else {
+          final _t3 = t2.captured_0 + 1;
+          final _t4 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+          final _t5 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f55;
+          t2.captured_0 = t2.captured_0 + 1;
+          phi_b24_x0 = _t3;
+          phi_b24_x2 = t2;
+          block_24:;
+          local_m208 = phi_b24_x2;
+          local_m200 = phi_b24_x2.parent;
+          local_m184 = phi_b24_x2.parent.parent;
+          if (phi_b24_x2.parent.parent.captured_2 == null) {
+            final t4 = NullErrorSharedWithoutFPURegs();
+          } else if (phi_b24_x0 >= phi_b24_x2.parent.parent.captured_2) {
+            phi_b24_x2.parent.captured_0 = null;
+            if (phi_b24_x2.parent.parent.captured_1 != null) {
+              return;
+            }
+            final t6 = NullErrorSharedWithoutFPURegs();
+          } else if (phi_b24_x2.parent.parent.captured_1 == null) {
+            final t7 = NullErrorSharedWithoutFPURegs();
+          } else {
+            final t8 = _AsyncStarStreamController.add(phi_b24_x2.parent.parent.captured_1, phi_b24_x0 * 3);
+            if (!t8) {
+              local_m184.captured_0 = 1;
+              local_m184.captured_4 = phi_b24_x2;
+              return null;
+            } else {
+              local_m200.captured_0 = null;
+              if (local_m184.captured_1 != null) {
+                return;
+              }
+              final t10 = NullErrorSharedWithoutFPURegs();
+            }
+          }
+        }
+      } catch (e, st) { // compiler-generated unwind
+        local_m184 = e;
+        local_m192 = st;
+        local_m112 = local_m8.f39.f71.f15;
+        if (local_m8.f39.f71.f15.f31 == null) {
+          final t11 = NullErrorSharedWithoutFPURegs();
+        } else {
+          throw e;
+          if (local_m112.f31 != null) {
+            return;
+          }
+          final t14 = NullErrorSharedWithoutFPURegs();
+        }
+      }
+    } catch (e, st) { // compiler-generated unwind
+      local_m112 = e;
+      local_m120 = st;
+      if (local_m8.f39.f63.f15.f31 != null) {
+        final t15 = _AsyncStarStreamController.close(local_m8.f39.f63.f15.f31);
+        final t16 = ReThrow();
+      }
+      final t17 = NullErrorSharedWithoutFPURegs();
+    }
+  } else {
+    final t18 = AllocateContext();
+    local_m200 = t18;
+    t18.parent = local_m184;
+    final _t6 = (SP + (argsDesc[1] - 2 << 2)).f16.f39.f23;
+    local_m184.f63 = t18;
+    // [still in try #1 -> catch (e, st) at 0x1a2f54]
+    local_m184.f71 = t18;
+    // [still in try #1 -> catch (e, st) at 0x1a2f54]
+    final t19 = AllocateContext()..parent = t18..captured_0 = 0;
+    phi_b24_x0 = 0;
+    phi_b24_x2 = t19;
+    goto block_24;
+  }
+}
+// CFG verification: blocks=56 coverage=100.0% branches=26/26 edges=75/75 returns=4/4 loops=0 ast_unbal=0 dangling_gotos=0 dead_after_return=1

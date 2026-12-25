@@ -1,0 +1,2 @@
+# The test cuts these files at "=== <va>\n"; a CRLF checkout would hide every section.
+*.txt text eol=lf
