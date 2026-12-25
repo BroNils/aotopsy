@@ -2,7 +2,7 @@
 // functions and their entries, stubs, the object pool, classes, static fields and
 // the dispatch table. It reads them through the format layer (elfx, snapshot,
 // cluster, vmtables, sdk) and never through the naming and inference of the
-// decompiler under test (docs/rsi/ORACLE.md R16).
+// decompiler under test (tools/semoracle/RULES.md R16).
 //
 // It also fixes the one address map the machine side, the replay and the judge
 // share, on top of the heap window of package mem:

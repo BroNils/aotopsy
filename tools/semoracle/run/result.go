@@ -1,6 +1,6 @@
 // Package run judges one function as a whole: it makes input vectors for its machine code,
 // runs code and text on each (packages machine and replay), compares them (package judge) and
-// combines the findings (docs/rsi/SPEC.md 1a, ORACLE.md R4 and R5). It also holds the
+// combines the findings (tools/semoracle/RULES.md R4 and R5). It also holds the
 // self-test, which shows that the oracle tells right texts from wrong ones. Function needs
 // the build tag semoracle.
 //
@@ -35,7 +35,7 @@
 // looking for them. Outcomes that no run has had come first. The others are tried in up to
 // six different ways through the function, the rarest first, because equal operands show a
 // wrong comparison only where the result depends on it. In turn with these, numbers are set
-// to the boundaries of SPEC.md 1a.
+// to boundary values (limits, doubles and extremes).
 //
 // The search ends with a difference; when the text is equal, after sixteen vectors at least;
 // or when the vectors of the Config are used up.

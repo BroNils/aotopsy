@@ -1,5 +1,5 @@
 // Package text reads the pseudocode aotopsy prints for a function into an AST
-// the oracle can evaluate (docs/rsi/ORACLE.md). It is its own reading of the
+// the oracle can evaluate (tools/semoracle/RULES.md). It is its own reading of the
 // text: it shares no code with internal/decompiler, which is what the oracle
 // judges.
 //
@@ -373,7 +373,7 @@ type MarkerForm struct {
 }
 
 // Markers is the fixed list of the forms the text uses for something it does not
-// say (docs/rsi/ORACLE.md R15). The first group stands for a value, the second
+// say (tools/semoracle/RULES.md R15). The first group stands for a value, the second
 // for control flow that is not printed. A name that is neither a parameter nor
 // assigned is unknown too, but is an Ident: only the evaluator can tell. So are
 // the forms that have their own node: `*(e)` is a Deref, and `dispatchCall`,

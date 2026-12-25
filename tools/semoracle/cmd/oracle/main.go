@@ -1,7 +1,7 @@
 //go:build semoracle
 
-// Command oracle runs the execution oracle (docs/rsi/SPEC.md 1a). scripts/oracle.sh builds
-// and starts it.
+// Command oracle runs the execution oracle (tools/semoracle/README.md). scripts/oracle.sh
+// builds and starts it.
 //
 // Exit codes: 0 is ok, 1 a gate that has failed or a run that has not come to its end, 2 a
 // wrong command line or something that is missing.

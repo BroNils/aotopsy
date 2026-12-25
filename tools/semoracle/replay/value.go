@@ -37,7 +37,7 @@ const (
 
 // Value is one value of the text. Bits is what comes out when every machine word
 // in the text's expressions is read as it is. A tagged word can also stand for the
-// Dart integer in it, and the text does not say which (docs/rsi/ORACLE.md R1):
+// Dart integer in it, and the text does not say which (tools/semoracle/RULES.md R1):
 // Alts are the results under the other readings, those equal to Bits left out. The
 // same goes for an integer that the text stores into a tagged field and reads again. The
 // Alts of a Ref are the integers in a _Mint. Alts is set in effects and results only.

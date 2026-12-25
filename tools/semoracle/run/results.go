@@ -11,7 +11,7 @@ import (
 	"aotopsy/tools/semoracle/judge"
 )
 
-// verdicts are all there are, in the order of SPEC.md 1a.
+// verdicts are all there are, in the order of tools/semoracle/RULES.md.
 var verdicts = []judge.Verdict{judge.Differs, judge.Unmodelled, judge.Unreadable, judge.Honest, judge.Thin, judge.Equal}
 
 func sorted(results []Result) []Result {
