@@ -754,8 +754,7 @@ func (l *loader) addDispatchTable(data []byte) error {
 		}
 		l.img.dispatch[n] = s
 	}
-	l.img.indexDispatch()
-	return nil
+	return l.img.indexDispatch()
 }
 
 func (l *loader) addPool() error {
