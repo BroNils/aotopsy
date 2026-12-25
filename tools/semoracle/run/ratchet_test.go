@@ -74,7 +74,7 @@ func TestRatchet(t *testing.T) {
 			change: set(0, judge.Unreadable, "syntax"), failure: []string{"left equal", "bwEqual", "unreadable", "syntax"},
 		},
 		"new differs": {
-			change: set(2, judge.Differs, "callee"), failure: []string{"new differs", "dart-1-arm64", "bwHonest", "callee", "0x3000", "0x1010", "the detail"},
+			change: set(2, judge.Differs, "callee"), failure: []string{"new differs", "dart-1-arm64", "bwHonest", "callee", "0x3000", "0x1010", "the detail", "explain /bin/dart-1-arm64.so 0x3000"},
 		},
 		// The number of differs is the same, but the text of one more function is wrong.
 		"one differs for another": {
@@ -84,6 +84,7 @@ func TestRatchet(t *testing.T) {
 			failure: []string{"new differs", "bwHonest"}, note: []string{"better", "bwDiffers"},
 		},
 		"differs to equal":  {change: set(1, judge.Equal, ""), note: []string{"better", "dart-1-arm64", "bwDiffers", "differs", "equal"}},
+		"differs to thin":   {change: set(1, judge.Thin, "coverage"), note: []string{"better", "bwDiffers", "thin"}},
 		"honest to equal":   {change: set(2, judge.Equal, ""), note: []string{"better", "bwHonest", "honest", "equal"}},
 		"differs to honest": {change: set(1, judge.Honest, "args"), note: []string{"left differs", "bwDiffers", "honest", "args"}},
 		"differs to unreadable": {
@@ -185,6 +186,8 @@ func TestReadBaselineRefuses(t *testing.T) {
 		"no address":     strings.Replace(good, "0x3000 bwHonest", "bwHonest", 1),
 		"other hash":     strings.Replace(good, hashA, "aa", 1),
 		"unknown fields": strings.Replace(good, `"population"`, `"people"`, 1),
+		"other total":    strings.Replace(good, `"equal": 2`, `"equal": 3`, 1),
+		"other count":    strings.Replace(good, `"equal": 1`, `"equal": 2`, 1),
 		"more behind it": good + good,
 	} {
 		if text == good {

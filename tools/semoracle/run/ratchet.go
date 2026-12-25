@@ -168,10 +168,10 @@ func (b *Baseline) Compare(bins []Binary, results []Result) Report {
 
 	// Of binaries that are not the recorded ones, the functions say nothing.
 	comparable := map[string]map[uint64]state{}
-	present := map[string]bool{}
+	paths := map[string]string{} // of the binaries that are here
 	for _, bin := range bins {
 		file := filepath.Base(bin.Path)
-		present[bin.Sample] = true
+		paths[bin.Sample] = bin.Path
 		switch s, ok := b.Samples[bin.Sample]; {
 		case !ok:
 			fail("extra binary %s: not in the baseline", file)
@@ -187,14 +187,14 @@ func (b *Baseline) Compare(bins []Binary, results []Result) Report {
 		}
 	}
 	for _, sample := range slices.Sorted(maps.Keys(b.Samples)) {
-		if !present[sample] {
+		if paths[sample] == "" {
 			fail("missing binary %s.so: in the baseline, not in this run", sample)
 		}
 	}
 
 	seen := map[place]bool{}
 	for _, r := range sorted(results) {
-		if !present[r.Sample] {
+		if paths[r.Sample] == "" {
 			fail("%s: a result of no binary", describe(r))
 			continue
 		}
@@ -209,14 +209,15 @@ func (b *Baseline) Compare(bins []Binary, results []Result) Report {
 		was, known := functions[r.VA]
 		now := r.Finding.Verdict
 		rank := func(v judge.Verdict) int { return slices.Index(verdicts, v) }
+		explain := fmt.Sprintf("\n  scripts/oracle.sh explain %s %#x", paths[r.Sample], r.VA)
 		switch {
 		case !known:
 			fail("not in the baseline: %s", describe(r))
 		case was.verdict == now:
 		case was.verdict == judge.Equal:
-			fail("left equal: %s", describe(r))
+			fail("left equal: %s%s", describe(r), explain)
 		case now == judge.Differs:
-			fail("new differs: %s, was %s %s", describe(r), was.verdict, was.reason)
+			fail("new differs: %s, was %s %s%s", describe(r), was.verdict, was.reason, explain)
 		case was.verdict == judge.Differs && now != judge.Equal && now != judge.Thin:
 			note("left differs: %s, was %s", describe(r), was.reason)
 		case rank(now) > rank(was.verdict):

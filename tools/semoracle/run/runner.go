@@ -347,9 +347,16 @@ func (r *Runner) SelfTest(w io.Writer, cases []Case, bins []Binary) (failed int,
 			return cases[n].Run(func(sample string) (*facts.Image, error) { return images[sample], nil }, Config{})
 		})
 	})
+	verdict := func(v judge.Verdict, reason string, line int) string {
+		out := strings.TrimSpace(string(v) + " " + reason)
+		if line != 0 {
+			out += fmt.Sprintf(", line %d", line)
+		}
+		return out
+	}
 	for n, c := range cases {
 		f := results[n].Finding
-		status, got := "ok  ", strings.TrimSpace(fmt.Sprintf("%s %s, line %d", f.Verdict, f.Reason, f.Line))
+		status, got := "ok  ", verdict(f.Verdict, f.Reason, f.Line)
 		if failures[n] != nil {
 			got = failures[n].Error()
 		}
@@ -357,11 +364,7 @@ func (r *Runner) SelfTest(w io.Writer, cases []Case, bins []Binary) (failed int,
 			status = "FAIL"
 			failed++
 		}
-		expected := strings.TrimSpace(fmt.Sprintf("%s %s", c.Verdict, c.Reason))
-		if c.Line != 0 {
-			expected += fmt.Sprintf(", line %d", c.Line)
-		}
-		_, _ = fmt.Fprintf(w, "%s %s %s: expected %s; actual %s\n", status, c.Name, c.Sample, expected, got)
+		_, _ = fmt.Fprintf(w, "%s %s %s: expected %s; actual %s\n", status, c.Name, c.Sample, verdict(c.Verdict, c.Reason, c.Line), got)
 	}
 	return failed, nil
 }
