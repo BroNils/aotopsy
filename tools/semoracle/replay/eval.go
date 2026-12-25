@@ -1,0 +1,560 @@
+package replay
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+
+	"aotopsy/internal/binfmt"
+	"aotopsy/internal/sdk"
+	"aotopsy/internal/snapshot"
+	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/text"
+)
+
+// Expressions. Operands are evaluated as Dart does, from left to right: the target
+// of an assignment before its value, a receiver before the arguments.
+
+// eval is the value of x. A nil x is the receiver of the cascade around it.
+func (r *replayer) eval(x text.Expr) Value {
+	switch x := x.(type) {
+	case nil:
+		return r.receiver
+	case *text.Int:
+		return Value{Kind: Int, Bits: uint64(x.Value), Origin: Literal}
+	case *text.Double:
+		return double(x.Value).as(Literal)
+	case *text.Bool:
+		return r.boolean(x.Value).as(Literal)
+	case *text.Null:
+		return r.object(r.img.Null(), Literal)
+	case *text.Str:
+		return r.str(x)
+	case *text.Ident:
+		return r.ident(x)
+	case *text.Field:
+		return r.member(x)
+	case *text.Index:
+		return r.subscript(x)
+	case *text.Deref:
+		return r.field(r.eval(x.X), 0, x)
+	case *text.Unary:
+		return r.unary(x.Op, r.eval(x.X))
+	case *text.Binary:
+		return r.operator(x)
+	case *text.Cond:
+		return r.conditional(x)
+	case *text.Is:
+		return r.is(x)
+	case *text.As:
+		return r.cast(x)
+	case *text.Assign:
+		return r.assign(x)
+	case *text.Cascade:
+		return r.cascade(x)
+	case *text.Call:
+		return r.call(x)
+	case *text.New:
+		return r.construct(x)
+	case *text.Record:
+		return r.record(x)
+	case *text.List:
+		for _, e := range x.Elems {
+			r.eval(e)
+		}
+		return tainted("collection literal")
+	case *text.Await:
+		r.eval(x.X)
+		r.end(machine.Unmodelled, "suspend", Value{})
+	case *text.Marker:
+		return tainted(x.Form)
+	}
+	return tainted("expression")
+}
+
+var (
+	// localName are the names the printer gives to registers, stack slots, results
+	// and parameters: without a value they are unknown, not names of the program.
+	localName  = regexp.MustCompile(`^(_?t\d+|(phi|local|stack)_\w+|f?arg\d+)$`)
+	fpArgument = regexp.MustCompile(`^farg(\d)$`)
+	libraryKey = regexp.MustCompile(`@\d+`)
+)
+
+func (r *replayer) isLocal(name string) bool {
+	_, ok := r.vars[name]
+	return ok || name == "argsDesc" || localName.MatchString(name)
+}
+
+func (r *replayer) ident(x *text.Ident) Value {
+	if v, ok := r.vars[x.Name]; ok {
+		return v
+	}
+	switch x.Name {
+	case "argsDesc":
+		reg := sdk.X86ArgsDesc
+		if r.isARM64() {
+			reg = sdk.ARM64ArgsDesc
+		}
+		return r.object(r.register(reg), Param)
+	case "sentinel", "transition_sentinel":
+		// One of the VM's objects, by its place among them.
+		ref := slices.Index(snapshot.BaseObjectNames(r.img.Version), x.Name) + 1
+		for n := 0; ref > 0; n++ {
+			p, ok := r.img.Pool(n)
+			if !ok {
+				break
+			}
+			if p.Ref == ref {
+				return r.object(r.img.PoolWord(n), Literal)
+			}
+		}
+	}
+	return tainted("unknown name " + x.Name)
+}
+
+// path spells an expression that is only names, such as `BwRegistry.hits`. ok is
+// false when it starts from a value, which a static field is too.
+func (r *replayer) path(x text.Expr) (string, bool) {
+	switch x := x.(type) {
+	case *text.Ident:
+		return x.Name, !r.isLocal(x.Name) && x.Name != "THR"
+	case *text.Field:
+		of, ok := r.path(x.X)
+		if ok && !x.NullAware && !displacement.MatchString(x.Name) && len(r.statics(of)) == 0 {
+			return of + "." + x.Name, true
+		}
+	}
+	return "", false
+}
+
+// statics are the slots of the static field that a path names.
+func (r *replayer) statics(path string) []int {
+	return r.img.StaticNamed(strings.TrimPrefix(libraryKey.ReplaceAllString(path, ""), "global."))
+}
+
+// place is what an assignable expression stands for: the slot off behind base, or,
+// if why says so, one that the text does not give. The operands are evaluated.
+type place struct {
+	base Value
+	off  int64
+	why  string
+	// method is the name of the call that can do the assignment instead, with the
+	// operand index if there is one (R10).
+	method string
+	index  []Value
+}
+
+func (r *replayer) place(x text.Expr) place {
+	switch x := x.(type) {
+	case *text.Deref:
+		return place{base: r.eval(x.X)}
+	case *text.Index:
+		base := r.eval(x.X)
+		i := r.eval(x.Index)
+		off, _, why := r.element(base, i)
+		return place{base: base, off: off, why: why, method: "[]=", index: []Value{i}}
+	case *text.Field:
+		if of, ok := x.X.(*text.Ident); ok && of.Name == "THR" {
+			off, ok := r.threadField(x.Name)
+			if !ok {
+				return place{why: "field " + x.Name}
+			}
+			return place{base: Value{Kind: Int, Bits: r.img.ThrBase(), Origin: Computed}, off: off}
+		}
+		if name, ok := r.path(x); ok {
+			slots := r.statics(name)
+			if len(slots) != 1 {
+				return place{why: "unknown name " + name}
+			}
+			return place{base: Value{Kind: Int, Bits: r.img.StaticBase(), Origin: Computed}, off: int64(slots[0] * sdk.FieldTableSlotBytes)}
+		}
+		base := r.eval(x.X)
+		off, why := r.offsetOf(base, x.Name)
+		if displacement.MatchString(x.Name) {
+			return place{base: base, off: off, why: why}
+		}
+		return place{base: base, off: off, why: why, method: "set:" + x.Name}
+	}
+	return place{why: "no place"}
+}
+
+func (r *replayer) assign(x *text.Assign) Value {
+	var old func() Value
+	var set func(v Value)
+	if id, ok := x.Target.(*text.Ident); ok {
+		old = func() Value { return r.ident(id) }
+		set = func(v Value) { r.vars[id.Name] = v }
+	} else {
+		p := r.place(x.Target)
+		old = func() Value {
+			if p.why != "" {
+				return tainted(p.why)
+			}
+			return r.field(p.base, p.off, x)
+		}
+		set = func(v Value) {
+			fits := no
+			if p.method != "" {
+				fits = r.fits(p.method, p.base)
+			}
+			switch {
+			case fits == yes && !r.storesAt(p):
+				r.invoke(p.method, append(append([]Value{p.base}, p.index...), v), x)
+			case fits == yes || fits == maybe && p.why != "":
+				r.end(machine.Unmodelled, "call-or-store", tainted(p.method))
+			case p.why != "":
+				r.end(machine.Unmodelled, "tainted-store", tainted(p.why))
+			default:
+				r.store(p.base, p.off, v)
+			}
+		}
+	}
+	var v Value
+	switch x.Op {
+	case "=":
+		v = r.eval(x.Value)
+	case "??=":
+		if v = old(); !r.decided(r.binary("==", v, r.object(r.img.Null(), Literal))) {
+			return v
+		}
+		v = r.eval(x.Value)
+	default:
+		left := old()
+		v = r.binary(strings.TrimSuffix(x.Op, "="), left, r.eval(x.Value))
+	}
+	set(v)
+	return v
+}
+
+// storesAt reports whether the machine stores at p.
+func (r *replayer) storesAt(p place) bool {
+	if p.why != "" {
+		return false
+	}
+	if p.base.Kind == Fresh {
+		return true
+	}
+	at, why := r.address(p.base)
+	return why == "" && r.storeWidth[at+uint64(p.off)] != 0
+}
+
+func (r *replayer) cascade(x *text.Cascade) Value {
+	of := r.eval(x.X)
+	outer := r.receiver
+	for _, section := range x.Sections {
+		r.receiver = of
+		r.eval(section)
+	}
+	r.receiver = outer
+	return of
+}
+
+func (r *replayer) record(x *text.Record) Value {
+	var fields []Value
+	named := false
+	for _, a := range x.Fields {
+		fields = append(fields, r.eval(a.Value))
+		named = named || a.Name != ""
+	}
+	if named || len(fields) != 2 {
+		return tainted("record")
+	}
+	r.pairs = append(r.pairs, [2]Value{fields[0], fields[1]})
+	return Value{Kind: Pair, Bits: uint64(len(r.pairs) - 1), Origin: Computed}
+}
+
+// members of numbers that the printer writes without a call.
+var conversions = map[string]bool{
+	"isNaN": true, "isInfinite": true, "isNegative": true, "toSigned": true, "toUnsigned": true, "toDouble": true,
+	"toInt": true, "abs": true, "remainder": true, "round": true, "floor": true, "ceil": true,
+}
+
+// member is x.name: a static field, a field of an object, or a getter.
+func (r *replayer) member(x *text.Field) Value {
+	if _, ok := r.path(x); ok || isThread(x) {
+		p := r.place(x)
+		if p.why != "" {
+			return tainted(p.why)
+		}
+		return r.field(p.base, p.off, x)
+	}
+	of := r.unboxFor(x.Name, r.eval(x.X))
+	if x.NullAware {
+		if r.decided(r.binary("==", of, r.object(r.img.Null(), Literal))) {
+			return r.object(r.img.Null(), Computed)
+		}
+	}
+	if conversions[x.Name] {
+		v, _ := r.convert(of, x.Name, nil)
+		return v
+	}
+	if of.Kind == Pair && (x.Name == "$1" || x.Name == "$2") {
+		return r.pairs[of.Bits][x.Name[1]-'1']
+	}
+	off, why := r.offsetOf(of, x.Name)
+	if displacement.MatchString(x.Name) {
+		return r.field(of, off, x)
+	}
+	v := tainted(why)
+	if why == "" {
+		v = r.field(of, off, x)
+	}
+	return r.loadOrCall(r.fits(x.Name, of), v, x.Name, []Value{of}, x)
+}
+
+// loadOrCall is v, the result of a load, or that of the call that the same syntax
+// stands for. A tainted load is no evidence of one.
+func (r *replayer) loadOrCall(fits answer, v Value, name string, args []Value, at any) Value {
+	switch {
+	case fits == no, fits == maybe && v.Kind != Tainted:
+		return v
+	case fits == yes && v.Kind == Tainted:
+		return r.invoke(name, args, at)
+	}
+	r.end(machine.Unmodelled, "call-or-load", tainted(name))
+	return Value{}
+}
+
+func isThread(x *text.Field) bool {
+	of, ok := x.X.(*text.Ident)
+	return ok && of.Name == "THR"
+}
+
+// unboxFor keeps a box where its own field is read.
+func (r *replayer) unboxFor(name string, v Value) Value {
+	if displacement.MatchString(name) {
+		return v
+	}
+	return r.unbox(v)
+}
+
+// subscript is x[i]: a load, or a call of an operator method.
+func (r *replayer) subscript(x *text.Index) Value {
+	base := r.eval(x.X)
+	i := r.eval(x.Index)
+	if id, ok := x.X.(*text.Ident); ok && id.Name == "argsDesc" {
+		if n, ok := r.settle(i); ok && base.Kind == Ref {
+			return r.field(base, r.arrayElements().at(n)-1, x)
+		}
+		return tainted("argsDesc")
+	}
+	return r.loadOrCall(r.fits("[]", base), r.index(base, i, x), "[]", []Value{base, i}, x)
+}
+
+func (r *replayer) operator(x *text.Binary) Value {
+	switch x.Op {
+	case "&&", "||":
+		return r.shortCircuit(x)
+	case "??":
+		a := r.eval(x.L)
+		isNull, why := r.truth(r.binary("==", a, r.object(r.img.Null(), Literal)))
+		switch {
+		case why != "":
+			r.unlessPure(x.R, why)
+			return tainted(why)
+		case isNull:
+			return r.eval(x.R)
+		}
+		return a
+	}
+	a := r.eval(x.L)
+	b := r.eval(x.R)
+	name := x.Op
+	if name == "!=" {
+		name = "=="
+	}
+	if a.isConstant() || b.isConstant() {
+		return r.binary(x.Op, a, b)
+	}
+	switch fits := r.fits(name, a); {
+	case fits == no || !r.passes(b):
+	case fits == yes && (a.Kind == Tainted || b.Kind == Tainted):
+		r.end(machine.Unmodelled, "call-or-load", tainted(name))
+	case fits == yes:
+		v := r.invoke(name, []Value{a, b}, x)
+		if x.Op == "!=" {
+			v = r.unary("!", v)
+		}
+		return v
+	case x.Op == ">>" && b.Kind == Int && b.Origin == Literal:
+		// A test of one bit of the word, not of the object.
+	case a.Kind == Ref || b.Kind == Ref || r.upcoming().Target.Stub != "":
+		// A method that nobody can name, on objects that are no plain numbers, or
+		// one that the VM looks up for just these operands.
+		r.end(machine.Unmodelled, "call-or-load", tainted(name))
+	}
+	return r.binary(x.Op, a, b)
+}
+
+func (r *replayer) shortCircuit(x *text.Binary) Value {
+	stop := x.Op == "||"
+	left := r.eval(x.L)
+	a, why := r.truth(left)
+	if why == "" {
+		if a == stop {
+			return r.boolean(stop)
+		}
+		return r.eval(x.R)
+	}
+	// Whether the right side runs is not known.
+	if b, bad := r.truth(r.unlessPure(x.R, why)); bad == "" && b == stop {
+		return r.boolean(stop)
+	}
+	return tainted(why)
+}
+
+func (r *replayer) conditional(x *text.Cond) Value {
+	c, why := r.truth(r.eval(x.If))
+	switch {
+	case why != "":
+		r.unlessPure(x.Then, why)
+		r.unlessPure(x.Else, why)
+		return tainted(why)
+	case c:
+		return r.eval(x.Then)
+	}
+	return r.eval(x.Else)
+}
+
+// unlessPure evaluates an expression that runs only if a tainted condition holds.
+// When it does anything but compute, the replay ends at that condition.
+func (r *replayer) unlessPure(x text.Expr, why string) (v Value) {
+	if !computes(x) {
+		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
+	}
+	assumed, from, out := r.assumed, r.out.RawFrom, r.out
+	defer func() {
+		r.assumed, r.out.RawFrom = assumed, from
+		if e := recover(); e != nil {
+			if _, ok := e.(halt); !ok {
+				panic(e)
+			}
+			r.out = out
+			r.end(machine.Unmodelled, "tainted-branch", tainted(why))
+		}
+	}()
+	calls, effects := r.next, len(r.out.Effects)
+	v = r.eval(x)
+	if r.next != calls || len(r.out.Effects) != effects {
+		r.out = out
+		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
+	}
+	return v
+}
+
+// computes reports whether x can be evaluated without calling, allocating or
+// assigning, as far as its form says.
+func computes(x text.Expr) bool {
+	switch x := x.(type) {
+	case nil, *text.Int, *text.Double, *text.Bool, *text.Null, *text.Ident, *text.Marker:
+		return true
+	case *text.Str:
+		return !slices.ContainsFunc(x.Parts, func(p text.Part) bool { return p.X != nil })
+	case *text.Field:
+		return computes(x.X)
+	case *text.Index:
+		return computes(x.X) && computes(x.Index)
+	case *text.Deref:
+		return computes(x.X)
+	case *text.Unary:
+		return computes(x.X)
+	case *text.Binary:
+		return computes(x.L) && computes(x.R)
+	case *text.Cond:
+		return computes(x.If) && computes(x.Then) && computes(x.Else)
+	case *text.Is:
+		return computes(x.X)
+	case *text.Call:
+		if f, ok := x.Fn.(*text.Field); ok {
+			return conversions[f.Name] && computes(f.X)
+		}
+		id, ok := x.Fn.(*text.Ident)
+		return ok && id.Name == "classId" && len(x.Args) == 1 && computes(x.Args[0].Value)
+	}
+	return false
+}
+
+// Types.
+
+// is evaluates a type test: by the class of the value, or as the call of the
+// InstanceOf stub that the machine makes there.
+func (r *replayer) is(x *text.Is) Value {
+	v := r.unbox(r.eval(x.X))
+	result := func(b Value) Value {
+		if x.Not {
+			return r.unary("!", b)
+		}
+		return b
+	}
+	e := r.upcoming()
+	called := e != nil && e.Target.Stub == "InstanceOf"
+	if called && (len(r.pushed) > 0 || strings.Contains(x.Type, "<")) {
+		return result(r.invoke("InstanceOf", []Value{v, tainted(text.TypeConstant)}, x))
+	}
+	b, why := r.hasType(v, x.Type)
+	if why != "" && called {
+		r.end(machine.Unmodelled, "type-test", tainted(why))
+	}
+	if why != "" {
+		return tainted(why)
+	}
+	return result(r.boolean(b))
+}
+
+// cast is x as T, which gives x itself. The machine calls a type testing stub, or
+// has tested the class before.
+func (r *replayer) cast(x *text.As) Value {
+	v := r.eval(x.X)
+	if e := r.upcoming(); e != nil && r.isTypeTest(e) && e.Target.Stub != "InstanceOf" {
+		tested, named := strings.CutPrefix(e.Target.Stub, "assert type is ")
+		if !named || tested == "?" || tested == libraryKey.ReplaceAllString(x.Type, "") {
+			r.invoke("as "+x.Type, []Value{v}, x)
+			return v
+		}
+	}
+	if b, why := r.hasType(r.unbox(v), x.Type); why != "" || !b {
+		return tainted("cast to " + x.Type)
+	}
+	return v
+}
+
+// hasType reports whether v is a T, or why that is not known.
+func (r *replayer) hasType(v Value, t string) (bool, string) {
+	t = libraryKey.ReplaceAllString(t, "")
+	name, nullable := strings.CutSuffix(t, "?")
+	name, args, generic := strings.Cut(name, "<")
+	isNull := v.Kind == Null
+	switch {
+	case v.Kind == Tainted:
+		return false, v.Why
+	case name == "dynamic" || name == "void" || name == "Object" && nullable || isNull && nullable:
+		return true, ""
+	case name == "Object":
+		return !isNull, ""
+	case isNull:
+		return name == "Null", ""
+	}
+	class, why := r.class(v)
+	if why != "" {
+		return false, why
+	}
+	if _, known := r.img.Class(class); !known {
+		return false, "unknown class"
+	}
+	ids := r.img.ClassesNamed(name)
+	if len(ids) == 0 {
+		return false, "unknown name " + name
+	}
+	is := r.img.IsSubclass(class, ids[0])
+	for _, id := range ids[1:] {
+		if r.img.IsSubclass(class, id) != is {
+			return false, "several classes " + name
+		}
+	}
+	if is && generic {
+		return false, "type arguments <" + args
+	}
+	return is, ""
+}
+
+func (r *replayer) isARM64() bool { return r.img.Arch == binfmt.ArchARM64 }

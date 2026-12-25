@@ -531,6 +531,12 @@ func TestStaticNames(t *testing.T) {
 		if got, _ := open(t, arm313).StaticName(offset / sdk.FieldTableSlotBytes); got != want {
 			t.Errorf("the static at %#x is %q, want %q", offset, got, want)
 		}
+		if got := open(t, arm313).StaticNamed(want); !slices.Equal(got, []int{offset / sdk.FieldTableSlotBytes}) {
+			t.Errorf("%s is static %v", want, got)
+		}
+	}
+	if got := open(t, arm313).StaticNamed("no such field"); got != nil {
+		t.Errorf("a name without a static has slots %v", got)
 	}
 	found := false
 	for _, name := range open(t, arm210).statics {
@@ -1121,7 +1127,10 @@ func TestSynthetic(t *testing.T) {
 		{Ref: 1, Class: -1},
 	}
 	funcs := []Func{{VA: 0x2000, Size: 16, Name: "g"}, {VA: 0x1000, Size: 8, Name: "f"}}
-	classes := []Class{{ID: 500, Name: "A", Super: -1, SizeBytes: 16}, {ID: 501, Name: "B", Super: 500, SizeBytes: 16}}
+	classes := []Class{
+		{ID: 500, Name: "A", Super: -1, SizeBytes: 16}, {ID: 501, Name: "B", Super: 500, SizeBytes: 16},
+		{ID: 502, Name: "A", Super: -1, SizeBytes: 16}, // of another library
+	}
 	for _, version := range []string{"2.10.0", "3.13.0"} {
 		for _, arch := range []binfmt.Arch{binfmt.ArchARM64, binfmt.ArchX86_64} {
 			compressed := version == "3.13.0"
@@ -1135,6 +1144,9 @@ func TestSynthetic(t *testing.T) {
 			}
 			if !img.IsSubclass(501, 500) || img.IsSubclass(500, 501) {
 				t.Error("B extends A is not known")
+			}
+			if ids := img.ClassesNamed("A"); !slices.Equal(ids, []int32{500, 502}) || img.ClassesNamed("C") != nil {
+				t.Errorf("classes A are %v", ids)
 			}
 			if s, ok := img.ObjectAt(img.PoolWord(0)); !ok || !reflect.DeepEqual(s, pool[0]) {
 				t.Errorf("entry 0 is %+v", s)

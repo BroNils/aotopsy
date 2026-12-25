@@ -40,7 +40,10 @@
 // (reason indirect-jump) and an array of an impossible length (allocation-size).
 package machine
 
-import "aotopsy/tools/semoracle/mem"
+import (
+	"aotopsy/internal/binfmt"
+	"aotopsy/tools/semoracle/mem"
+)
 
 const (
 	// StackBase and StackTop bound the Dart stack.
@@ -56,8 +59,18 @@ const (
 	// second result, Event.Result2.
 	SecondResult = 1 << 20
 
-	stackSize = 1 << 16
+	stackSize  = 1 << 16
+	frameBytes = 1 << 13 // of the caller, above the stack pointer at entry
 )
+
+// StackArguments is the address of incoming stack argument 0: where the stack
+// pointer is at entry, behind the return address on x86-64.
+func StackArguments(arch binfmt.Arch) uint64 {
+	if arch == binfmt.ArchX86_64 {
+		return StackTop - frameBytes + 8
+	}
+	return StackTop - frameBytes
+}
 
 // EventKind is the sort of thing the code did.
 type EventKind uint8

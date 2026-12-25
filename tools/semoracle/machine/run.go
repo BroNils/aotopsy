@@ -35,7 +35,6 @@ const (
 	unknownEnd           = unknownThread + 1<<20
 	returnAddress uint64 = 0x3_1000_0000
 
-	frameBytes = 1 << 13 // of the caller, above the stack pointer at entry
 	// Half of what lies behind facts.FreshBase is the allocation area for inline
 	// allocation, the other half serves the stubs.
 	areaBytes = mem.ImageSize / 8
@@ -214,7 +213,7 @@ func (r *runner) setUp() error {
 	r.setUpThread(limit, end, mask)
 
 	sp := StackTop - frameBytes
-	r.args = sp
+	r.args = StackArguments(r.img.Arch)
 	var pinned map[int]uint64
 	if r.isARM64() {
 		// SDK @3.13.0 runtime/vm/constants_arm64.h:140-155, and what
@@ -241,7 +240,6 @@ func (r *runner) setUp() error {
 			sdk.X86THR: r.img.ThrBase(), sdk.X86PP: r.img.PoolBase() + sdk.HeapObjectTag,
 		}
 		r.store(sp, 8, returnAddress)
-		r.args += 8
 	}
 	for n := range r.e.gprs {
 		if v, ok := pinned[n]; ok {

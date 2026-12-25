@@ -1,0 +1,537 @@
+package replay
+
+import (
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"aotopsy/internal/sdk"
+	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/mem"
+	"aotopsy/tools/semoracle/text"
+)
+
+// upcoming is the machine's next call, nil behind the last one.
+func (r *replayer) upcoming() *machine.Event {
+	if r.next < len(r.calls) {
+		return r.calls[r.next]
+	}
+	return nil
+}
+
+func (r *replayer) isTypeTest(e *machine.Event) bool {
+	if e.Target.Stub == "" {
+		return false
+	}
+	s, _ := machine.Model(r.img.Version, r.img.Arch, e.Target.Stub)
+	return s.Effect == machine.TypeTest
+}
+
+// answer says whether the machine's next event is a certain call.
+type answer uint8
+
+const (
+	no answer = iota
+	yes
+	maybe
+)
+
+// fits reports whether the machine's next event is a call of a method or getter of
+// that name with of as an operand (R10). A call through the dispatch table can lead
+// to a function that the snapshot does not name or that facts do not find there.
+func (r *replayer) fits(name string, of Value) answer {
+	e := r.upcoming()
+	if e == nil || !r.passes(of) {
+		return no
+	}
+	switch e.Target.Stub {
+	case "":
+	case "SwitchableCallMiss", "MegamorphicCall": // find the method by themselves
+		return maybe
+	default:
+		return no
+	}
+	targets := []uint64{e.Target.VA}
+	if e.Target.VA == 0 {
+		if e.Target.Closure {
+			return no
+		}
+		targets = r.img.DispatchTargets(int(e.Target.Slot))
+	}
+	unsure := e.Target.VA == 0
+	for _, va := range targets {
+		f, _ := r.img.Func(va)
+		full := strings.TrimPrefix(f.Name, "dyn:")
+		member := strings.TrimPrefix(full[strings.LastIndexByte(full, '.')+1:], "dyn:")
+		if member == name || member == "get:"+name {
+			return yes
+		}
+		unsure = unsure || f.Name == ""
+	}
+	if unsure {
+		return maybe
+	}
+	return no
+}
+
+// passes reports whether v can be an argument of the machine's next call. Where the
+// arguments lie depends on the callee, so all places count.
+func (r *replayer) passes(v Value) bool {
+	e := r.upcoming()
+	if e == nil {
+		return false
+	}
+	places := e.Stack[:]
+	if cc, ok := sdk.DartRegisterCallingConvention(r.img.Version, r.isARM64()); ok {
+		places = slices.Clone(places)
+		for _, n := range cc.GPR {
+			places = append(places, e.Regs[n])
+		}
+	}
+	var words []uint64
+	switch v.Kind {
+	case Ref, Null, Bool:
+		words = []uint64{v.Bits}
+	case Str:
+		words = r.strings(v.Str)
+	case Int:
+		for _, x := range v.all() {
+			words = append(words, x.bits, x.bits<<1)
+		}
+	case Fresh:
+		if o := r.fresh(v); o.event != nil {
+			words = []uint64{o.event.Addr + uint64(v.off)}
+		}
+	}
+	if len(words) == 0 {
+		return true // a double, or something the text does not say
+	}
+	return slices.ContainsFunc(places, func(p uint64) bool {
+		for _, w := range words {
+			if p == w || r.compressed && uint32(p) == uint32(w) {
+				return true
+			}
+		}
+		if v.Kind == Int && isPointer(p) { // in a box
+			held := r.m.Load(p-1+uint64(r.core.MintValueOff), 8, e.Epoch, mem.Machine)
+			return slices.ContainsFunc(v.all(), func(x reading) bool { return x.bits == held })
+		}
+		return false
+	})
+}
+
+// invoke makes the next call, with what push(...) has left in front of args, and
+// returns its result. at is its place in the text.
+func (r *replayer) invoke(callee string, args []Value, at any) Value {
+	args = append(r.pushed, args...)
+	r.pushed = nil
+	for _, a := range args {
+		r.escape(a)
+	}
+	r.effect(Effect{Kind: machine.Call, Callee: callee, Args: args, Class: -1})
+
+	n, e := r.next, r.upcoming()
+	r.next++
+	if e == nil {
+		// The text goes on calling where the machine has stopped.
+		r.epoch++
+		v := r.word(r.m.Value(mem.Loc{Kind: mem.CallResult, N: n}), FromCall, at)
+		v.Call = n
+		return v
+	}
+	r.epoch = e.Epoch
+	if r.isTypeTest(e) {
+		if e.Result == 0 {
+			return tainted("result of a type test")
+		}
+		return r.object(e.Result, FromCall)
+	}
+	r.epoch++
+	v := r.word(e.Result, FromCall, at)
+	v.Call = n
+	return v
+}
+
+func (r *replayer) arguments(args []text.Arg) []Value {
+	var out []Value
+	for _, a := range args {
+		out = append(out, r.eval(a.Value))
+	}
+	return out
+}
+
+// call is x(...).
+func (r *replayer) call(x *text.Call) Value {
+	if name, ok := r.path(x.Fn); ok {
+		return r.named(name, x)
+	}
+	field, ok := x.Fn.(*text.Field)
+	if !ok {
+		of := r.eval(x.Fn)
+		return r.invoke("call", append([]Value{of}, r.arguments(x.Args)...), x)
+	}
+	of := r.eval(field.X)
+	if field.NullAware && r.decided(r.binary("==", of, r.object(r.img.Null(), Literal))) {
+		return r.object(r.img.Null(), Computed)
+	}
+	args := r.arguments(x.Args)
+	if conversions[field.Name] && r.fits(field.Name, of) != yes {
+		v, _ := r.convert(r.unbox(of), field.Name, args)
+		return v
+	}
+	return r.invoke(r.unlessGuessed(field.Name), append([]Value{of}, args...), x)
+}
+
+// unlessGuessed is the printed name of a callee, "" where the text marks it as a
+// guess.
+func (r *replayer) unlessGuessed(name string) string {
+	if strings.Contains(r.comment(), "indirect via: ") {
+		return ""
+	}
+	return name
+}
+
+func (r *replayer) comment() string {
+	switch s := r.current.(type) {
+	case *text.Decl:
+		return s.Comment
+	case *text.Assign:
+		return s.Comment
+	case *text.ExprStmt:
+		return s.Comment
+	case *text.Return:
+		return s.Comment
+	}
+	return ""
+}
+
+// named is a call by a name of the program or of the printer.
+func (r *replayer) named(name string, x *text.Call) Value {
+	if i := slices.IndexFunc(r.fn.Helpers, func(f *text.Func) bool { return f.Name == name }); i >= 0 {
+		return r.helper(r.fn.Helpers[i], r.arguments(x.Args))
+	}
+	if strings.HasPrefix(name, "_block_") {
+		r.end(machine.Unmodelled, "goto-target", tainted(name))
+	}
+	switch name {
+	case "push":
+		r.pushed = append(r.pushed, r.arguments(x.Args)...)
+		return Value{}
+	case "dispatchCall":
+		return r.indirect(x, r.listed(x))
+	case "dynamicCall", "native_transition_call":
+		return r.unknown(x)
+	case "classId":
+		return r.classID(r.arguments(x.Args))
+	case "sqrt", "min", "max", "mulHigh64":
+		return r.math(name, r.arguments(x.Args))
+	case "bitField":
+		return tainted(name)
+	case "assertAssignable":
+		args := r.arguments(x.Args)
+		r.invoke(name, slices.Clone(args), x)
+		if len(args) == 0 {
+			return tainted("argument of " + name)
+		}
+		return args[0]
+	}
+	if v, ok := r.stub(name, x); ok {
+		return v
+	}
+	if len(x.Args) == 0 && r.allocates(name) {
+		return r.allocate(name, r.classIDOf(name), "")
+	}
+	args := r.arguments(x.Args)
+	v := r.invoke(r.unlessGuessed(name), args, x)
+	if strings.Contains(r.comment(), "does not return") {
+		r.throw(name, Value{})
+	}
+	return v
+}
+
+// stub is a call of one of the VM's stubs, by its name. ok is false when name is
+// none.
+func (r *replayer) stub(name string, x *text.Call) (v Value, ok bool) {
+	switch sdk.ClassifyStubRole(r.img.Version, name) {
+	case sdk.StubRoleAsyncInit, sdk.StubRoleAsyncAwait, sdk.StubRoleAsyncReturn,
+		sdk.StubRoleAsyncStarInit, sdk.StubRoleAsyncStarYield, sdk.StubRoleAsyncStarReturn,
+		sdk.StubRoleSyncStarInit, sdk.StubRoleSyncStarSuspend, sdk.StubRoleSyncStarReturn, sdk.StubRoleSuspendResume:
+		r.end(machine.Unmodelled, "suspend", tainted(name))
+	}
+	if strings.HasPrefix(name, "Allocate") && name != "Allocate" || name == "CloneContext" {
+		r.arguments(x.Args)
+		opaque := ""
+		if name == "CloneContext" {
+			opaque = "copied context"
+		}
+		return r.allocate(name, r.stubClass(name), opaque), true
+	}
+	model, ok := machine.Model(r.img.Version, r.img.Arch, name)
+	if !ok {
+		if name == "identical" {
+			if e := r.upcoming(); e != nil && e.Target.Stub == "" && r.fits("identical", Value{}) == yes {
+				return Value{}, false
+			}
+			args := r.arguments(x.Args)
+			if len(args) != 2 {
+				return tainted("argument of identical"), true
+			}
+			return r.binary("==", args[0], args[1]), true
+		}
+		return Value{}, false
+	}
+	switch model.Effect {
+	case machine.Throws:
+		args := r.arguments(x.Args)
+		thrown := tainted("argument of " + name)
+		if len(args) > 0 {
+			thrown = args[0]
+		}
+		r.throw(name, thrown)
+	case machine.Omitted, machine.Compares:
+		// No event: bookkeeping, or an answer in the flags.
+		r.arguments(x.Args)
+		return tainted(name), true
+	}
+	return Value{}, false
+}
+
+// indirect is a call whose callee the text does not name.
+func (r *replayer) indirect(x *text.Call, args []Value) Value {
+	callee := ""
+	if len(x.Args) > 0 && x.Args[0].Name == "selector" {
+		if n, ok := x.Args[0].Value.(*text.Int); ok {
+			callee = "dispatchCall:" + strconv.FormatInt(n.Value, 10)
+		}
+	}
+	return r.invoke(callee, args, x)
+}
+
+// listed are the arguments of dispatchCall and dynamicCall, printed as a list.
+func (r *replayer) listed(x *text.Call) []Value {
+	var out []Value
+	for _, a := range x.Args {
+		if l, ok := a.Value.(*text.List); ok {
+			for _, e := range l.Elems {
+				out = append(out, r.eval(e))
+			}
+		}
+	}
+	return out
+}
+
+// unknown is dynamicCall or native_transition_call. Some of them are stubs that the
+// trace has no event for, so the next event must be an indirect call to which the
+// printed arguments are passed.
+func (r *replayer) unknown(x *text.Call) Value {
+	var args []Value
+	if id, ok := x.Fn.(*text.Ident); ok && id.Name == "dynamicCall" {
+		args = r.listed(x)
+	} else {
+		args = r.arguments(x.Args)
+	}
+	if slices.ContainsFunc(args, func(v Value) bool { return v.Kind == Tainted && v.Why == text.PoolPlaceholder }) {
+		return tainted("subtype test cache") // the lookup is no event
+	}
+	e := r.upcoming()
+	if e == nil || !e.Target.Indirect || slices.ContainsFunc(args, func(v Value) bool { return !r.passes(v) }) {
+		r.end(machine.Unmodelled, "unknown-call", Value{})
+	}
+	return r.invoke("", args, x)
+}
+
+func (r *replayer) classID(args []Value) Value {
+	if len(args) != 1 {
+		return tainted("argument of classId")
+	}
+	v := r.unbox(args[0])
+	if v.Kind == Int {
+		// The code boxes an integer that it has as it is, which gives a Mint where it is
+		// no Smi. A tagged word is a Smi.
+		rs := slices.Clone(v.all())
+		for n, x := range rs {
+			class := r.ct.Mint
+			if x.dart != 0 || r.isSmi(int64(x.bits)) {
+				class--
+			}
+			rs[n].bits = uint64(class)
+		}
+		return r.withReadings(Int, rs)
+	}
+	id, why := r.class(v)
+	if why != "" {
+		return tainted(why)
+	}
+	return number(int64(id))
+}
+
+func (r *replayer) math(name string, args []Value) Value {
+	want := 2
+	if name == "sqrt" {
+		want = 1
+	}
+	if len(args) != want {
+		return tainted("argument of " + name)
+	}
+	if name == "sqrt" {
+		return r.sqrt(r.unbox(args[0]))
+	}
+	return r.binary(name, args[0], args[1])
+}
+
+// helper runs one of the functions printed behind this one for blocks that several
+// places jump to.
+func (r *replayer) helper(f *text.Func, args []Value) Value {
+	if r.depth++; r.depth > maxDepth {
+		r.end(machine.Steps, "", Value{})
+	}
+	outer, statement := r.vars, r.current
+	r.vars = map[string]Value{}
+	for n, p := range f.Params {
+		r.vars[p.Name] = tainted("argument of " + f.Name)
+		if n < len(args) {
+			r.vars[p.Name] = args[n]
+		}
+	}
+	v := r.body(f)
+	r.vars, r.current = outer, statement
+	r.depth--
+	return v
+}
+
+// maxDepth bounds helpers that call each other, as a loop does.
+const maxDepth = 10000
+
+// Allocations.
+
+var (
+	allocateArray = regexp.MustCompile(`^Allocate(\w+)Array$`)
+	addressSuffix = regexp.MustCompile(`_[0-9a-f]{3,}$`)
+)
+
+// typedLists are the lists that have an allocation stub, in the order of typedElements.
+var typedLists = []string{
+	"Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Int64", "Uint64",
+	"Float32", "Float64", "Float32x4", "Int32x4", "Float64x2",
+}
+
+// stubClass is the class of what an allocation stub makes, -1 when its name does
+// not say it.
+func (r *replayer) stubClass(name string) int32 {
+	switch {
+	case name == "AllocateArray":
+		return int32(r.ct.Array)
+	case name == "AllocateGrowableArray":
+		return int32(r.ct.GrowableObjectArray)
+	case name == "AllocateContext", name == "CloneContext":
+		return int32(r.ct.Context)
+	case strings.HasPrefix(name, "AllocateClosure"):
+		return int32(r.ct.Closure)
+	case strings.HasPrefix(name, "AllocateMint"):
+		return int32(r.ct.Mint)
+	case name == "AllocateDouble":
+		return int32(r.ct.Double)
+	}
+	if m := allocateArray.FindStringSubmatch(name); m != nil {
+		if n := slices.Index(typedLists, m[1]); n >= 0 {
+			return int32(r.ct.TypedDataInt8ArrayCid + n*r.ct.TypedDataCidStride)
+		}
+	}
+	return -1
+}
+
+// classIDOf is the class a printed name stands for, -1 when there is none or
+// several. The printer tells functions of one name apart by a piece of the address.
+func (r *replayer) classIDOf(name string) int32 {
+	name = libraryKey.ReplaceAllString(name, "")
+	ids := r.img.ClassesNamed(name)
+	if len(ids) == 0 {
+		ids = r.img.ClassesNamed(addressSuffix.ReplaceAllString(name, ""))
+	}
+	if len(ids) != 1 {
+		return -1
+	}
+	return ids[0]
+}
+
+// allocates reports whether `C()` makes an object of class C: C is a class, and the
+// machine does not call its constructor there.
+func (r *replayer) allocates(name string) bool {
+	name = libraryKey.ReplaceAllString(name, "")
+	short := addressSuffix.ReplaceAllString(name, "")
+	if len(r.img.ClassesNamed(name)) == 0 && len(r.img.ClassesNamed(short)) == 0 {
+		return false
+	}
+	if e := r.upcoming(); e != nil && e.Target.VA != 0 {
+		if f, _ := r.img.Func(e.Target.VA); f.Name == "new "+name || f.Name == "new "+short {
+			return false
+		}
+	}
+	return true
+}
+
+// construct is `new C(...)`.
+func (r *replayer) construct(x *text.New) Value {
+	name := strings.TrimSuffix(x.Class, ".")
+	if len(x.Args) == 0 && r.allocates(name) {
+		return r.allocate("new "+name, r.classIDOf(name), "")
+	}
+	return r.invoke(r.unlessGuessed("new "+name), r.arguments(x.Args), x)
+}
+
+// allocate makes a new object, and takes it for the machine's next one of that
+// class. The order of allocations does not matter (R10).
+func (r *replayer) allocate(name string, class int32, opaque string) Value {
+	o := &object{class: class, opaque: opaque, slots: map[int64]cell{}}
+	o.box = class >= 0 && (int(class) == r.ct.Mint || int(class) == r.ct.Double)
+	r.objects = append(r.objects, o)
+	v := Value{Kind: Fresh, Bits: uint64(len(r.objects)), Origin: Computed}
+	if o.box {
+		return v
+	}
+	for n, e := range r.allocs {
+		if class < 0 || e.AllocClass == class {
+			o.event = e
+			r.allocs = slices.Delete(r.allocs, n, n+1)
+			break
+		}
+	}
+	var length Value
+	if _, ok := r.elementsOf(class); ok || int(class) == r.ct.Context {
+		length = tainted("length")
+	}
+	r.effect(Effect{Kind: machine.Alloc, Base: v, Callee: name, Class: class, Val: length})
+	return v
+}
+
+// str is a string literal. An interpolation is the call of `_interpolate` with a new
+// array of its parts, or of `_interpolateSingle` with the only part (SDK @3.13.0
+// sdk/lib/_internal/vm/lib/string_patch.dart:868-882).
+func (r *replayer) str(x *text.Str) Value {
+	var parts []Value
+	literal := true
+	for _, p := range x.Parts {
+		if p.X != nil {
+			literal = false
+			parts = append(parts, r.eval(p.X))
+			continue
+		}
+		parts = append(parts, Value{Kind: Str, Str: p.Text, Origin: Literal})
+	}
+	switch {
+	case len(parts) == 0:
+		return Value{Kind: Str, Origin: Literal}
+	case literal:
+		return parts[0]
+	case len(parts) == 1:
+		return r.invoke("_StringBase._interpolateSingle", parts, x)
+	}
+	array := r.allocate("AllocateArray", int32(r.ct.Array), "")
+	r.out.Effects[len(r.out.Effects)-1].Val = number(int64(len(parts)))
+	e := r.arrayElements()
+	for n, v := range parts {
+		r.store(array, e.at(uint64(n))-1, v)
+	}
+	return r.invoke("_StringBase._interpolate", []Value{array}, x)
+}

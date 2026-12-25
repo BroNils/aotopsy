@@ -1,0 +1,1102 @@
+package replay
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+
+	"aotopsy/internal/binfmt"
+	"aotopsy/internal/cluster"
+	"aotopsy/internal/sdk"
+	"aotopsy/internal/snapshot"
+	"aotopsy/tools/semoracle/facts"
+	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/mem"
+	"aotopsy/tools/semoracle/text"
+)
+
+// Classes of the synthetic program. The predefined ones have the ids of 3.13.0.
+const (
+	classObject = 400 + iota
+	classInt
+	classString
+	classShape
+	classRect
+	classCircle
+	classFar
+)
+
+// Functions of the synthetic program, by address.
+var functions = map[uint64]string{
+	0x1000: "f", 0x2000: "g", 0x2100: "h", 0x2200: "_StringBase._interpolate", 0x2300: "_StringBase._interpolateSingle",
+	0x2400: "_StringBase.[]", 0x2500: "BwList.get:length", 0x2600: "_OneByteString.==", 0x2700: "new Shape", 0x2800: "BwList.[]=",
+	0x2900: "_IntegerImplementation.<",
+}
+
+func cids(version string) *snapshot.CIDTable { return snapshot.ProfileForVersion(version).CIDs }
+
+// world is a hand-made run of the machine.
+type world struct {
+	t   *testing.T
+	img *facts.Image
+	m   *mem.Memory
+	tr  *machine.Trace
+	in  machine.Input
+}
+
+func newWorld(t *testing.T) *world { return newWorldFor(t, "3.13.0", true) }
+
+func newWorldFor(t *testing.T, version string, compressed bool) *world {
+	t.Helper()
+	ct := cids(version)
+	var funcs []facts.Func
+	for va, name := range functions {
+		funcs = append(funcs, facts.Func{VA: va, Size: 0x40, Name: name, Code: make([]byte, 0x40)})
+	}
+	classes := []facts.Class{
+		{ID: classObject, Name: "Object", Super: -1}, {ID: classInt, Name: "int", Super: classObject},
+		{ID: classString, Name: "String", Super: classObject},
+		{ID: int32(ct.Mint - 1), Name: "_Smi", Super: classInt}, {ID: int32(ct.Mint), Name: "_Mint", Super: classInt},
+		{ID: int32(ct.OneByteString), Name: "_OneByteString", Super: classString},
+		{ID: classShape, Name: "Shape", Super: classObject, SizeBytes: 16, Fields: map[int]string{8: "side", 12: "length"}},
+		{ID: classRect, Name: "Rect", Super: classShape, SizeBytes: 16}, {ID: classCircle, Name: "Circle", Super: classShape, SizeBytes: 16},
+		{ID: classFar, Name: "Far", Super: classObject, SizeBytes: 16},
+	}
+	pool := []facts.PoolSlot{
+		{IsStr: true, Str: "backward", Ref: 900, Class: int32(ct.OneByteString)}, {IsStr: true, Str: "alpha", Ref: 901, Class: int32(ct.OneByteString)},
+		{Ref: 902, Class: classRect}, {IsSmi: true, Smi: 21, Class: -1},
+		{Kind: cluster.PoolTagged, Class: int32(ct.Mint), Imm: 1 << 40, Ref: 903},
+	}
+	w := &world{t: t, img: facts.Synthetic(version, binfmt.ArchARM64, compressed, funcs, classes, pool), tr: &machine.Trace{Instructions: 100}}
+	w.m = mem.New(1, mem.Layout{Compressed: compressed, WordSize: 8, DartVersion: version})
+	w.img.Populate(w.m)
+	w.in = machine.Input{Regs: map[int]uint64{}, FP: map[int]uint64{}}
+	return w
+}
+
+// arg gives integer argument register n a word.
+func (w *world) arg(n int, word uint64) *world {
+	cc, _ := sdk.DartRegisterCallingConvention(w.img.Version, true)
+	w.in.Regs[cc.GPR[n]] = word
+	return w
+}
+
+func (w *world) reads(addr uint64, width int, fp bool) uint64 {
+	w.m.Record(addr, width, fp)
+	return w.m.Load(addr, width, w.m.Epoch(), mem.Machine)
+}
+
+// calls appends a call of the function at va, 0 for a dispatch table call, with the
+// given argument registers.
+func (w *world) calls(va uint64, args ...uint64) uint64 {
+	n := len(slices.DeleteFunc(slices.Clone(w.tr.Events), func(e machine.Event) bool { return e.Kind != machine.Call }))
+	e := machine.Event{Kind: machine.Call, Epoch: w.m.Epoch(), Target: machine.Target{VA: va, Slot: -1, Indirect: va == 0}}
+	if va == 0 {
+		e.Target.Slot = 7
+	}
+	e.Result = w.m.Value(mem.Loc{Kind: mem.CallResult, N: n})
+	e.ResultFP = math.Float64bits(1.5 + float64(n))
+	cc, _ := sdk.DartRegisterCallingConvention(w.img.Version, true)
+	for i, a := range args {
+		if len(cc.GPR) > 0 {
+			e.Regs[cc.GPR[i]] = a
+		} else {
+			e.Stack[len(args)-1-i] = a
+		}
+	}
+	w.tr.Events = append(w.tr.Events, e)
+	w.m.Mutate()
+	return e.Result
+}
+
+func (w *world) typeTest(stub string, result uint64) {
+	w.tr.Events = append(w.tr.Events, machine.Event{
+		Kind: machine.Call, Epoch: w.m.Epoch(), Target: machine.Target{VA: 0x9000, Slot: -1, Stub: stub}, Result: result,
+	})
+}
+
+func (w *world) stores(addr uint64, width int, v uint64) {
+	w.tr.Events = append(w.tr.Events, machine.Event{Kind: machine.Store, Epoch: w.m.Epoch(), Addr: addr, Width: width, Value: v})
+	w.m.Store(addr, width, v, w.m.Epoch(), mem.Machine)
+}
+
+func (w *world) allocates(class int32, length int64) uint64 {
+	at := facts.FreshBase + uint64(len(w.tr.Events))*256 + 1
+	w.tr.Events = append(w.tr.Events, machine.Event{Kind: machine.Alloc, Epoch: w.m.Epoch(), Addr: at, Result: at, AllocClass: class, AllocLen: length})
+	w.m.Protect(at-1, at-1+256)
+	return at
+}
+
+// run replays a function with the given parameters and body.
+func (w *world) run(params, body string) Outcome {
+	w.t.Helper()
+	fn, err := text.Parse("dynamic f(" + params + ") {\n" + body + "\n}\n")
+	if err != nil {
+		w.t.Fatalf("%v\n%s", err, body)
+	}
+	w.tr.Loads = w.m.Accesses()
+	return Run(fn, w.tr, w.m, w.img, w.in, 0)
+}
+
+func (v Value) String() string {
+	switch v.Kind {
+	case Int:
+		s := fmt.Sprint(int64(v.Bits))
+		for _, a := range v.Alts {
+			s += fmt.Sprintf("|%d", int64(a))
+		}
+		return s
+	case Double:
+		return fmt.Sprintf("%v", v.float())
+	case Bool:
+		return fmt.Sprint("bool ", v.Bits&0x10 == 0)
+	case Null:
+		return "null"
+	case Ref:
+		return fmt.Sprintf("ref %#x", v.Bits)
+	case Str:
+		return fmt.Sprintf("%q", v.Str)
+	case Fresh:
+		return fmt.Sprint("new ", v.Bits)
+	case Tainted:
+		return "tainted " + v.Why
+	}
+	return "none"
+}
+
+func (o Outcome) String() string {
+	var b strings.Builder
+	for _, e := range o.Effects {
+		switch e.Kind {
+		case machine.Call:
+			fmt.Fprintf(&b, "%s%v; ", e.Callee, e.Args)
+		case machine.Store:
+			fmt.Fprintf(&b, "(%v)+%d = %v; ", e.Base, e.Offset, e.Val)
+		case machine.Alloc:
+			fmt.Fprintf(&b, "%v = %s; ", e.Base, e.Callee)
+		}
+	}
+	fmt.Fprintf(&b, "%v", o.Exit)
+	if o.Reason != "" {
+		fmt.Fprintf(&b, " %s", o.Reason)
+	}
+	if o.Exit != machine.Steps {
+		fmt.Fprintf(&b, " %v", o.Ret)
+	}
+	if o.Pair {
+		fmt.Fprintf(&b, ", %v", o.Ret2)
+	}
+	return b.String()
+}
+
+func want(t *testing.T, got Outcome, s string) {
+	t.Helper()
+	if got.String() != s {
+		t.Errorf("got  %s\nwant %s", got, s)
+	}
+}
+
+func TestIntegers(t *testing.T) {
+	for x, s := range map[string]string{
+		"-9223372036854775807 - 1 ~/ 1":          "-9223372036854775808",
+		"(-9223372036854775807 - 1) ~/ -1":       "-9223372036854775808",
+		"(-9223372036854775807 - 1) % -1":        "0",
+		"9223372036854775807 + 1":                "-9223372036854775808",
+		"-9223372036854775807 - 2":               "9223372036854775807",
+		"4611686018427387904 * 2":                "-9223372036854775808",
+		"3037000500 * 3037000500":                "-9223372036709301616",
+		"1 << 64":                                "0",
+		"1 << 63":                                "-9223372036854775808",
+		"-1 >> 64":                               "-1",
+		"-8 >> 1":                                "-4",
+		"-1 >>> 1":                               "9223372036854775807",
+		"-1 >>> 64":                              "0",
+		"-7 % 3":                                 "2",
+		"-7 % -3":                                "2",
+		"7 % -3":                                 "1",
+		"-7 ~/ 2":                                "-3",
+		"(-7).remainder(3)":                      "-1",
+		"~5":                                     "-6",
+		"-(-5)":                                  "5",
+		"0xfffffff6.toSigned(32) >> 1":           "-5",
+		"(-1).toUnsigned(16)":                    "65535",
+		"(-5).abs()":                             "5",
+		"mulHigh64(-2, 3)":                       "-1",
+		"mulHigh64(4611686018427387904, 8)":      "2",
+		"min(-1, 1)":                             "-1",
+		"((!true ? 1 : 0) - 1 & 8) + 6 >> 1":     "7",
+		"5 & 12 | 3 ^ 1":                         "6",
+		"3 < 4 ? 10 : 20":                        "10",
+		"-1 < 0":                                 "bool true",
+		"0xffffffffffffffff == -1":               "bool true",
+		"4 == 4.0":                               "bool true",
+		"null == null":                           "bool true",
+		"null ?? 3":                              "3",
+		"true == false":                          "bool false",
+		"\"a\" == \"a\"":                         "bool true",
+		"\"a\" == null":                          "bool false",
+		"(1 < 2 || 1 ~/ 0 == 1) && !(2 < 1)":     "bool true",
+		"1 > 2 && 1 ~/ 0 == 1":                   "bool false",
+		"(-9223372036854775807 - 1).toSigned(1)": "0",
+	} {
+		want(t, newWorld(t).run("", "return "+x+";"), "returned "+s)
+	}
+	want(t, newWorld(t).run("", "return 1 << -1;"), "threw ArgumentErrorUnboxedInt64 none")
+	want(t, newWorld(t).run("", "return 1 ~/ 0;"), "threw IntegerDivisionByZeroException none")
+	want(t, newWorld(t).run("", "return 1 % 0;"), "threw IntegerDivisionByZeroException none")
+}
+
+func TestDoubles(t *testing.T) {
+	for x, s := range map[string]string{
+		"0.1 + 0.2":                        "0.30000000000000004",
+		"1.0 / 0":                          "+Inf",
+		"0.0 / 0.0":                        "NaN",
+		"double.nan == double.nan":         "bool false",
+		"double.nan != double.nan":         "bool true",
+		"double.nan < 1.0":                 "bool false",
+		"double.nan >= 1.0":                "bool false",
+		"!(double.nan >= 1.0)":             "bool true",
+		"-0.0 == 0.0":                      "bool true",
+		"-0.0":                             "-0",
+		"1.0 / -0.0":                       "-Inf",
+		"(-0.0).isNegative":                "bool true",
+		"(-6.0) % 3.0":                     "0",
+		"(-7.0) % 3.0":                     "2",
+		"7.0 % -3.0":                       "1",
+		"7.5 ~/ 2.0":                       "3",
+		"(-7.9).toInt()":                   "-7",
+		"3.toDouble() * 2":                 "6",
+		"sqrt(2.25)":                       "1.5",
+		"min(0.0, -0.0)":                   "-0",
+		"min(double.nan, -1.0)":            "NaN",
+		"max(double.infinity, double.nan)": "NaN",
+		"double.nan.isNaN":                 "bool true",
+		"(-1.5).abs()":                     "1.5",
+		"double.infinity ~/ 1.0":           "tainted double out of the integer range",
+	} {
+		want(t, newWorld(t).run("", "return "+x+";"), "returned "+s)
+	}
+}
+
+// A word that can be tagged is followed in both readings (R1).
+func TestWordsHaveTwoReadings(t *testing.T) {
+	load := func(t *testing.T, word uint64) *world {
+		w := newWorld(t)
+		w.arg(0, w.m.Pointer(5))
+		at := w.m.Pointer(5) + 15
+		w.m.Set(at, 4, word)
+		w.reads(at, 4, false)
+		return w
+	}
+	for body, s := range map[string]string{
+		"return arg0.f15;":                                             "returned 12|6",
+		"return arg0.f15 + 3;":                                         "returned 15|9",
+		"return arg0.f15.toSigned(32) >> 1;":                           "returned 6",
+		"return arg0.f15 >> 1;":                                        "returned 6|3",
+		"return arg0.f15 >> 0 & 1;":                                    "returned 0",
+		"return arg0.f15 < 100;":                                       "returned bool true",
+		"if (arg0.f15 == 12) { return 1; } return 2;":                  "unmodelled tainted-branch tainted smi-notation",
+		"if (arg0.f15 == 6) { return 1; } return 2;":                   "unmodelled tainted-branch tainted smi-notation",
+		"if (arg0.f15 == 7) { return 1; } return 2;":                   "returned 2",
+		"if (arg0.f15 > 5) { return 1; } return 2;":                    "returned 1",
+		"final t1 = arg0.f15; return t1 - t1;":                         "returned 0",
+		"if (arg0.f15 == arg0.f15) { return 1; } return 2;":            "returned 1",
+		"var s; s = 0; for (; s < 40; s = s + arg0.f15) { } return s;": "unmodelled tainted-branch tainted smi-notation",
+	} {
+		want(t, load(t, 12).run("dynamic arg0", body), s)
+	}
+	// Both fields of a sum are tagged, but a parameter next to one can be a plain
+	// integer.
+	want(t, load(t, 12).run("dynamic arg0", "return arg0.f15 * arg0.f15;"), "returned 144|36")
+	w := load(t, 12)
+	w.arg(1, 4)
+	want(t, w.run("dynamic arg0, dynamic arg1", "return arg0.f15 * arg1;"), "returned 48|24|12")
+	// The upper half of a compressed Smi is undefined.
+	want(t, load(t, 0xfffffff6).run("dynamic arg0", "return arg0.f15;"), "returned 4294967286|-10|-5")
+	want(t, load(t, 0xfffffff6).run("dynamic arg0", "return arg0.f15 < 0;"), "returned bool false")
+
+	// A sum over a loop has as many readings as places, not as steps.
+	w = newWorld(t)
+	for n := range 30 {
+		w.m.SetKind(mem.Loc{Kind: mem.CallResult, N: n}, mem.SlotSmi)
+		w.calls(0x2000)
+	}
+	o := w.run("", "var s; s = 0; for (i = 0; i < 30; i = i + 1) { final t1 = g(); s = s + t1; } return s;")
+	if o.Exit != machine.Returned || o.Ret.Kind != Int || len(o.Ret.Alts) > 3 {
+		t.Errorf("a sum of results is %v", o.Ret)
+	}
+}
+
+func TestMintsAreNumbers(t *testing.T) {
+	w := newWorld(t)
+	mint := w.img.PoolWord(4)
+	w.arg(0, mint)
+	w.reads(mint+7, 8, false)
+	o := w.run("dynamic arg0", "return arg0 * 2;")
+	want(t, o, fmt.Sprintf("returned %d", int64(2)<<40))
+	o = w.run("dynamic arg0", "return arg0 + 1;")
+	want(t, o, fmt.Sprintf("returned %d|%d", mint+1, int64(1)<<40+1))
+	// Where the machine does not unbox a parameter, it is a number that looks like a
+	// pointer. A compressed field never is one.
+	w = newWorld(t)
+	w.arg(0, mint)
+	want(t, w.run("dynamic arg0", "return arg0 * 2;"), fmt.Sprintf("returned %d", 2*mint))
+	at := w.m.Pointer(5)
+	w.arg(0, at)
+	w.m.Set(at+15, 4, uint64(uint32(mint)))
+	w.reads(at+15, 4, false)
+	want(t, w.run("dynamic arg0", "return arg0.f15 * 2;"), "returned tainted no number for *")
+	want(t, w.run("dynamic arg0", "return arg0.f15 & 1;"), "returned 1")
+}
+
+// The first field of an object can be a double without the object being a box.
+func TestAddressesOfObjectsWithDoubles(t *testing.T) {
+	w := newWorld(t)
+	p := w.m.Pointer(3)
+	w.arg(0, p)
+	w.reads(p+7, 8, true)
+	want(t, w.run("dynamic arg0", "return arg0 + 23 - arg0;"), "returned 23")
+	w.m.SetClass(p, classShape)
+	w.reads(p-1, 8, false)
+	want(t, w.run("dynamic arg0", "return arg0 * 2.0;"), "returned tainted no double")
+}
+
+// No integer is null, whatever lies where a Mint would have its value.
+func TestNullIsNoInteger(t *testing.T) {
+	w := newWorld(t)
+	p := w.m.Pointer(3)
+	w.arg(0, p)
+	w.m.Set(p+7, 8, w.img.Null())
+	w.reads(p+7, 8, false)
+	o := w.run("dynamic arg0", "if (arg0 == null || arg0 == true) { return 0; } return arg0 * 1;")
+	want(t, o, "returned "+fmt.Sprint(w.img.Null()))
+	if o.RawFrom != -1 {
+		t.Errorf("RawFrom = %d", o.RawFrom)
+	}
+}
+
+func TestParametersAreRawWordsInBranches(t *testing.T) {
+	run := func(word uint64) Outcome {
+		return newWorld(t).arg(0, word).run("int arg0", "h(1);\nif (arg0 <= 10) { return 3; }\nreturn arg0;")
+	}
+	o := run(12) // 6 as a Smi
+	want(t, o, "h[1]; returned 12")
+	if o.RawFrom != 1 {
+		t.Errorf("RawFrom = %d, want 1", o.RawFrom)
+	}
+	if o = run(40); o.RawFrom != -1 || o.String() != "h[1]; returned 40|20" {
+		t.Errorf("RawFrom = %d of %v", o.RawFrom, o)
+	}
+	if o = run(11); o.RawFrom != -1 || o.String() != "h[1]; returned 11" {
+		t.Errorf("RawFrom = %d of %v", o.RawFrom, o)
+	}
+}
+
+func TestParameters(t *testing.T) {
+	w := newWorld(t).arg(0, 7).arg(1, 9)
+	w.in.FP[0], w.in.FP[1], w.in.FP[3] = math.Float64bits(0.5), math.Float64bits(2.5), math.Float64bits(3.5)
+	want(t, w.run("double a, int b, double c, int d", "h(a, b, c, d);"), "h[0.5 7 2.5 9]; returned null")
+	want(t, w.run("dynamic arg0, double farg3", "h(arg0, farg3);"), "h[7 3.5]; returned null")
+
+	// The FP argument registers of x86-64 start at XMM1.
+	x64 := newWorld(t)
+	x64.img = facts.Synthetic("3.13.0", binfmt.ArchX86_64, true, nil, nil, nil)
+	x64.in.FP[1], x64.in.Regs[7] = math.Float64bits(1.25), 3 // RDI
+	want(t, x64.run("dynamic arg0, double farg0", "h(arg0, farg0);"), "h[3 1.25]; returned null")
+
+	// Before 3.4 everything is on the stack, the last argument lowest. What the code
+	// loads into an FP register is a double, whatever the signature says.
+	w = newWorldFor(t, "2.10.0", false)
+	w.in.Stack = []uint64{math.Float64bits(1.5), 21}
+	args := machine.StackArguments(binfmt.ArchARM64)
+	w.m.Record(args, 8, true)
+	w.m.Record(args+8, 8, false)
+	want(t, w.run("dynamic arg0, dynamic arg1", "return h(arg0, arg1) == null ? 0 : arg1 * 2.0;"), "h[21 1.5]; returned 3")
+
+	// Both places can hold a parameter. They must agree if the machine reads the
+	// stack, as a dynamic call forwarder does.
+	w = newWorld(t).arg(0, 5)
+	w.in.Stack = []uint64{5}
+	w.m.Record(args, 8, false)
+	want(t, w.run("int arg0", "return arg0;"), "returned 5")
+	w.in.Stack = []uint64{6}
+	want(t, w.run("int arg0", "return arg0;"), "returned tainted parameter-location")
+}
+
+func TestLoads(t *testing.T) {
+	w := newWorld(t)
+	p := w.m.Pointer(9)
+	w.arg(0, p)
+	w.m.Set(p+7, 8, math.Float64bits(1.5))
+	w.reads(p+7, 8, true)
+	w.m.Set(p+15, 8, 11)
+	w.reads(p+15, 8, false)
+	w.m.Set(p+23, 4, uint64(uint32(w.m.Pointer(3))))
+	w.reads(p+23, 4, false)
+	w.m.Set(p+27, 4, uint64(uint32(w.img.Null())))
+	w.reads(p+27, 4, false)
+	w.m.Set(p+31, 1, 200)
+	w.reads(p+31, 1, false)
+	w.reads(p+40, 4, false)
+	w.reads(p+40, 8, false)
+	w.m.Set(p+48, 4, uint64(math.Float32bits(0.25)))
+	w.reads(p+48, 4, true)
+	w.m.Set(p-9, 8, 8)
+	w.reads(p-9, 8, false)
+	for body, s := range map[string]string{
+		"return arg0.f7 * 2;":       "returned 3",
+		"return arg0.f15 * 2;":      "returned 22", // full width in a compressed heap: not tagged
+		"return arg0.f23;":          fmt.Sprintf("returned ref %#x", w.m.Pointer(3)),
+		"return arg0.f27 == null;":  "returned bool true",
+		"return arg0.f31;":          "returned 200|-56",
+		"return arg0.f40;":          "returned tainted load-width",
+		"return arg0.f48;":          "returned 0.25",
+		"return arg0.m9;":           "returned 8",
+		"return *(arg0 + 15);":      "returned 11",
+		"return arg0.f19;":          "returned tainted unread", // the machine never read it
+		"return arg0.f19 + 1;":      "returned tainted unread",
+		"return arg0.f23.f7;":       "returned tainted unread",
+		"return null.f23;":          "returned tainted unread",
+		"return arg0.nothing;":      "returned tainted field nothing",
+		"return THR.object_null;":   "returned tainted unread",
+		"return THR.no_such_field;": "returned tainted field no_such_field",
+		"return Foo.bar;":           "returned tainted unknown name Foo.bar",
+		"return x7;":                "returned tainted raw-register",
+		"return x7 + 1;":            "returned tainted raw-register",
+		"return t5;":                "returned tainted unknown name t5",
+		"var a; return a;":          "returned tainted unassigned",
+		"return (SP + 8).f8;":       "returned tainted stack-pointer",
+		"return arg0?.f15;":         "returned 11",
+	} {
+		want(t, w.run("dynamic arg0", body), s)
+	}
+}
+
+// A load sees memory as it is at its place in the text (R7).
+func TestLoadsSeeTheirEpoch(t *testing.T) {
+	w := newWorld(t)
+	p := w.m.Pointer(4)
+	w.arg(0, p)
+	w.m.SetKind(mem.Loc{Kind: mem.MemSlot, Addr: p + 15, Width: 4}, mem.SlotSmi)
+	w.reads(p+15, 4, false)
+	for range 12 {
+		w.calls(0x2000)
+	}
+	changed := false
+	for epoch := range 13 {
+		body := strings.Repeat("g();", epoch) + "final a = arg0.f15; return a;" + strings.Repeat("g();", 12-epoch)
+		o := w.run("dynamic arg0", body)
+		if v := w.m.Load(p+15, 4, epoch, mem.Machine); o.Ret.Bits != v {
+			t.Errorf("behind %d calls the load gives %v, want %d", epoch, o.Ret, v)
+		} else {
+			changed = changed || v != w.m.Load(p+15, 4, 0, mem.Machine)
+		}
+	}
+	if !changed {
+		t.Error("no call changed the slot, so this test shows nothing")
+	}
+	// The left operand is loaded before the call on the right.
+	first := w.m.Load(p+15, 4, 0, mem.Machine)
+	o := w.run("dynamic arg0", "h(arg0.f15, g(), arg0.f15);")
+	if a := o.Effects[1].Args; a[0].Bits != first || a[2].Bits != w.m.Load(p+15, 4, 1, mem.Machine) {
+		t.Errorf("arguments %v", a)
+	}
+}
+
+func TestStores(t *testing.T) {
+	w := newWorld(t)
+	p := w.m.Pointer(4)
+	w.arg(0, p)
+	w.m.SetKind(mem.Loc{Kind: mem.MemSlot, Addr: p + 15, Width: 4}, mem.SlotPointer)
+	list := w.reads(p+15, 4, false) | mem.HeapBase
+	w.stores(list+15, 4, 42)
+	w.stores(list+19, 4, 10)
+	base := fmt.Sprintf("(ref %#x)", list)
+	// What comes back is the number the text has stored, or the Smi the code has.
+	want(t, w.run("dynamic arg0", "arg0.f15.f15 = 21;\narg0.f15.f19 = -5;\nreturn arg0.f15.f15;"),
+		base+"+15 = 21; "+base+"+19 = -5; returned 21|42")
+	want(t, w.run("dynamic arg0", "arg0.f15.f15 = 21;\nif (arg0.f15.f15 == 42) { return 1; }"), base+"+15 = 21; unmodelled tainted-branch tainted smi-notation")
+	// The index decides the address: elements of an Array start at 16 and have 4 bytes.
+	want(t, w.run("dynamic arg0", "arg0.f15[1] = 21;"), base+"+19 = 21; returned null")
+	want(t, w.run("dynamic arg0", "arg0.f15[2] = 21;"), base+"+23 = 21; returned null")
+	want(t, w.run("dynamic arg0", "arg0.f15.f15 = x7;\nreturn 1;"), base+"+15 = tainted raw-register; returned 1")
+	want(t, w.run("dynamic arg0", "arg0.f15.f15 = 1;\nx7.f15 = 21;\narg0.f15.f15 = 2;"), base+"+15 = 1; unmodelled tainted-store tainted raw-register")
+	want(t, w.run("dynamic arg0", "arg0.f15[x7] = 21;"), "unmodelled tainted-store tainted raw-register")
+	want(t, w.run("dynamic arg0", "arg0.nothing = 21;"), "unmodelled tainted-store tainted field nothing")
+	want(t, w.run("dynamic arg0", "arg0.f15.f15 = 21;\narg0.f15.f15 += 2;\nreturn arg0.f15.f15;"),
+		base+"+15 = 21; "+base+"+15 = 23|44; returned 23|44|46|88")
+
+	// A call overwrites what the text has stored where it overwrites memory.
+	w.m.SetKind(mem.Loc{Kind: mem.MemSlot, Addr: list + 27, Width: 4}, mem.SlotSmi)
+	w.reads(list+27, 4, false)
+	for range 12 {
+		w.calls(0x2000)
+	}
+	kept, lost := 0, 0
+	for n := range 13 {
+		o := w.run("dynamic arg0", "final a = arg0.f15; a.f27 = 1001;"+strings.Repeat("g();", n)+"return a.f27;")
+		machineSide := w.m
+		machineSide.Store(list+27, 4, 1001, 0, mem.Machine)
+		if v := machineSide.Load(list+27, 4, n, mem.Machine); o.Ret.Bits != v {
+			t.Errorf("behind %d calls: %v, want %d", n, o.Ret, v)
+		} else if v == 1001 {
+			kept++
+		} else {
+			lost++
+		}
+	}
+	if kept == 0 || lost == 0 {
+		t.Errorf("%d kept, %d overwritten", kept, lost)
+	}
+}
+
+func TestElements(t *testing.T) {
+	array := func(w *world, p uint64) { w.reads(p+11, 4, false); w.reads(p+15, 4, false) }
+	bytes := func(w *world, p uint64) { w.reads(p+19, 4, false); w.reads(p+23, 1, false) }
+	doubles := func(w *world, p uint64) { w.reads(p+19, 4, false); w.reads(p+23+16, 8, true) }
+	str := func(w *world, p uint64) { w.reads(p+7, 4, false); w.reads(p+15+3, 1, false) }
+	for name, c := range map[string]struct {
+		reads func(w *world, p uint64)
+		index string
+		off   uint64
+		width int
+		fail  string
+	}{
+		"array":              {array, "0", 15, 4, ""},
+		"index not read":     {array, "1", 0, 0, "unread"},
+		"bytes":              {bytes, "0", 23, 1, ""},
+		"doubles":            {doubles, "2", 39, 8, ""},
+		"string":             {str, "3", 18, 1, ""},
+		"parameter as index": {str, "arg1", 18, 1, ""},
+		"unknown index":      {array, "x7", 0, 0, "raw-register"},
+		"nothing read":       {func(*world, uint64) {}, "0", 0, 0, "element-layout"},
+		"two layouts": {func(w *world, p uint64) {
+			w.reads(p+23, 4, false) // element 2 of an array, or element 0 of a Uint32List
+		}, "0", 0, 0, "element-layout"},
+		"no layout": {func(w *world, p uint64) { w.reads(p+15, 4, false); w.reads(p+18, 8, false) }, "0", 0, 0, "element-layout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			p := w.m.Pointer(6)
+			w.arg(0, p).arg(1, 3)
+			c.reads(w, p)
+			o := w.run("dynamic arg0, int arg1", "return arg0["+c.index+"];")
+			if c.fail != "" {
+				want(t, o, "returned tainted "+c.fail)
+				return
+			}
+			v := w.m.Load(p+c.off, c.width, 0, mem.Machine)
+			if c.width == 4 && v&1 == 1 {
+				v |= mem.HeapBase
+			}
+			if o.Ret.Kind == Tainted || o.Ret.Bits != v {
+				t.Errorf("got %v, want %#x", o.Ret, v)
+			}
+		})
+	}
+	// The class of the object settles what the accesses leave open, and the sign.
+	w := newWorld(t)
+	p := w.m.Pointer(6)
+	w.arg(0, p)
+	ct := cids("3.13.0")
+	w.m.SetClass(p, uint32(ct.TypedDataInt8ArrayCid)) // Int8List
+	w.reads(p-1, 8, false)
+	w.m.Set(p+23, 1, 200)
+	w.reads(p+23, 1, false)
+	want(t, w.run("dynamic arg0", "return arg0[0];"), "returned -56")
+
+	// A constant string has its characters.
+	w = newWorld(t)
+	at := w.img.PoolWord(0)
+	w.arg(0, 4)
+	w.reads(at+15+4, 1, false)
+	want(t, w.run("int arg0", `return "backward"[arg0];`), fmt.Sprintf("returned %d", 'w'))
+	want(t, w.run("int arg0", `return "backward"[arg0 + 1];`), "returned tainted unread")
+	want(t, w.run("int arg0", `return "forward"[arg0];`), "returned tainted string identity")
+}
+
+func TestCallsTakeTheEventAtTheirPosition(t *testing.T) {
+	w := newWorld(t)
+	var results []uint64
+	for range 4 {
+		w.typeTest("DefaultTypeTest", 0) // no result, but a position
+		results = append(results, w.calls(0x2000))
+	}
+	w.tr.Events = append(w.tr.Events, machine.Event{Kind: machine.Alloc}) // no position
+	o := w.run("", `
+    assertAssignable(1, T);
+    final t1 = g(1);
+    assertAssignable(1, T);
+    h(t1, t1, g(2));`)
+	calls := o.Effects
+	if len(calls) != 5 || calls[1].Callee != "g" || calls[3].Callee != "g" || calls[4].Callee != "h" {
+		t.Fatalf("%v", o)
+	}
+	// h is the fifth call of the text, and passes the results of the second and the fourth.
+	for n, want := range []uint64{results[0], results[0], results[1]} {
+		if a := calls[4].Args[n]; a.Bits != want || a.Origin != FromCall || a.Call != []int{1, 1, 3}[n] {
+			t.Errorf("argument %d is %+v, want %#x", n, a, want)
+		}
+	}
+	if calls[1].At != 2 || calls[4].At != 4 {
+		t.Errorf("statements %d and %d", calls[1].At, calls[4].At)
+	}
+
+	// Behind the machine's last call the text goes on with seeded results.
+	o = newWorld(t).run("", "final t1 = g(); final t2 = g(); h(t2);")
+	if v := newWorld(t).m.Value(mem.Loc{Kind: mem.CallResult, N: 1}); o.Effects[2].Args[0].Bits != v {
+		t.Errorf("%v", o)
+	}
+}
+
+func TestCallForms(t *testing.T) {
+	for body, s := range map[string]string{
+		// Arguments run from left to right, before the call.
+		"f(a(), b(c()));":                          "a[]; c[]; b[ref R2]; f[ref R1 ref R3]; returned null",
+		"push(1); push(2); f(3);":                  "f[1 2 3]; returned null",
+		"dispatchCall(selector: 38, [1, 2]);":      "dispatchCall:38[1 2]; returned null",
+		"arg0.compute(1);":                         "compute[7 1]; returned null",
+		"Foo.bar(1);":                              "Foo.bar[1]; returned null",
+		"new Foo.named(1);":                        "new Foo.named[1]; returned null",
+		"new Far(1);":                              "new Far[1]; returned null",
+		"g(1); // indirect via: indirectTarget_x2": "[1]; returned null",
+		"final t1 = RangeErrorSharedWithoutFPURegs(); return 1;": "threw RangeErrorSharedWithoutFPURegs tainted argument of RangeErrorSharedWithoutFPURegs",
+		"Throw(3);": "threw Throw 3",
+		"throw 4;":  "threw 4",
+		"boom(); // runtime entry, does not return": "boom[]; threw boom none",
+		"await arg0;":      "unmodelled suspend none",
+		"InitAsyncStar();": "unmodelled suspend tainted InitAsyncStar",
+		"dynamicCall(dispatchTarget, [arg0, <SubtypeTestCache>]); f();": "f[]; returned null",
+	} {
+		w := newWorld(t).arg(0, 7)
+		names := map[string]string{} // results by the call they come from
+		for n := range 4 {
+			w.m.SetKind(mem.Loc{Kind: mem.CallResult, N: n}, mem.SlotPointer)
+			names[fmt.Sprintf("ref %#x", w.calls(0x2000))] = fmt.Sprintf("ref R%d", n+1)
+		}
+		got := w.run("dynamic arg0", body).String()
+		for from, to := range names {
+			got = strings.ReplaceAll(got, from, to)
+		}
+		if got != s {
+			t.Errorf("%s\ngot  %s\nwant %s", body, got, s)
+		}
+	}
+}
+
+func TestUnknownCallConsumesOneEvent(t *testing.T) {
+	w := newWorld(t).arg(0, 7)
+	w.calls(0, 7)
+	second := w.calls(0x2000)
+	o := w.run("dynamic arg0", "dynamicCall(indirectTarget_x2, [arg0]);\nfinal t1 = g();\nreturn t1;")
+	if len(o.Effects) != 2 || o.Effects[0].Callee != "" || o.Effects[0].Args[0].Bits != 7 || o.Ret.Bits != second {
+		t.Errorf("%v", o)
+	}
+	// Some unknown calls of the text have no event. Then the next event does not fit.
+	w = newWorld(t).arg(0, 7)
+	w.calls(0x2000, 7)
+	want(t, w.run("dynamic arg0", "dynamicCall(dispatchTarget, [arg0]); g();"), "unmodelled unknown-call none")
+	w = newWorld(t).arg(0, 7)
+	w.calls(0, 8)
+	want(t, w.run("dynamic arg0", "dynamicCall(dispatchTarget, [arg0]); g();"), "unmodelled unknown-call none")
+}
+
+// The operands of a[b], a.name and a == b are a call exactly when the machine's next
+// event is that call (R10).
+func TestSyntaxThatCanBeACall(t *testing.T) {
+	p := func(w *world) uint64 { return w.m.Pointer(6) }
+	w := newWorld(t)
+	w.arg(0, p(w)).arg(1, 3)
+	r := w.calls(0x2400, p(w), 6)
+	o := w.run("dynamic arg0, dynamic arg1", "final t1 = arg0[arg1]; return t1;")
+	if len(o.Effects) != 1 || o.Effects[0].Callee != "[]" || o.Effects[0].Args[1].Bits != 3 || o.Ret.Bits != r || o.Ret.Origin != FromCall {
+		t.Errorf("a[b] as a call: %v", o)
+	}
+	// The same call on another object is not this one.
+	w = newWorld(t)
+	w.arg(0, p(w))
+	w.reads(p(w)+11, 4, false)
+	w.reads(p(w)+15, 4, false)
+	w.calls(0x2400, w.m.Pointer(8), 6)
+	if o = w.run("dynamic arg0", "return arg0[0];"); len(o.Effects) != 0 || o.Ret.Origin != Loaded {
+		t.Errorf("a[b] as a load: %v", o)
+	}
+	// Both fit.
+	w = newWorld(t)
+	w.arg(0, p(w))
+	w.reads(p(w)+11, 4, false)
+	w.reads(p(w)+15, 4, false)
+	w.calls(0x2400, p(w), 0)
+	if o = w.run("dynamic arg0", "return arg0[0];"); o.Reason != "call-or-load" {
+		t.Errorf("a[b] as either: %v", o)
+	}
+
+	w = newWorld(t)
+	w.arg(0, p(w))
+	r = w.calls(0x2500, p(w))
+	if o = w.run("dynamic arg0", "return arg0.length;"); len(o.Effects) != 1 || o.Effects[0].Callee != "length" || o.Ret.Bits != r {
+		t.Errorf("a getter: %v", o)
+	}
+	w = newWorld(t)
+	w.arg(0, p(w))
+	w.m.SetClass(p(w), classShape)
+	w.reads(p(w)-1, 8, false)
+	v := w.reads(p(w)+11, 4, false)
+	if o = w.run("dynamic arg0", "return arg0.length;"); len(o.Effects) != 0 || uint32(o.Ret.Bits) != uint32(v) {
+		t.Errorf("a field: %v, want %#x", o, v)
+	}
+	// Nobody knows where this dispatch table call goes.
+	w = newWorld(t)
+	w.arg(0, p(w))
+	w.calls(0, p(w))
+	want(t, w.run("dynamic arg0", "return arg0.length;"), "unmodelled call-or-load tainted length")
+
+	w = newWorld(t)
+	w.arg(0, p(w))
+	w.calls(0x2600, w.img.PoolWord(1), p(w))
+	if o = w.run("dynamic arg0", `return "alpha" == arg0;`); len(o.Effects) != 1 || o.Effects[0].Callee != "==" {
+		t.Errorf("== as a call: %v", o)
+	}
+	w.arg(0, p(w))
+	if o = w.run("dynamic arg0", `return arg0 == null || "alpha" != arg0;`); len(o.Effects) != 1 || o.Effects[0].Callee != "==" {
+		t.Errorf("!= as a call: %v", o)
+	}
+	w = newWorld(t)
+	w.arg(0, 12)
+	r = w.calls(0x2900, 12, 0)
+	if o = w.run("dynamic arg0", "return arg0 < 0;"); len(o.Effects) != 1 || o.Effects[0].Callee != "<" || o.Ret.Bits != r {
+		t.Errorf("< as a call: %v", o)
+	}
+	want(t, w.run("dynamic arg0", "return arg0 < 5;"), "returned bool false")
+	// The VM looks the method up, so its name is not in the trace.
+	w = newWorld(t)
+	w.arg(0, p(w)).arg(1, w.m.Pointer(7))
+	w.calls(0x2000, p(w), w.m.Pointer(7))
+	w.tr.Events[0].Target.Stub = "MegamorphicCall"
+	want(t, w.run("dynamic arg0, dynamic arg1", "return arg0 == arg1;"), "unmodelled call-or-load tainted ==")
+	w = newWorld(t)
+	w.arg(0, w.img.PoolWord(1))
+	want(t, w.run("dynamic arg0", `return arg0 == "alpha";`), "returned bool true")
+	want(t, w.run("dynamic arg0", `return arg0 != "backward";`), "returned bool true")
+
+	w = newWorld(t)
+	w.arg(0, p(w))
+	w.calls(0x2800, p(w), 2, 4)
+	if o = w.run("dynamic arg0", "arg0[1] = 2;"); len(o.Effects) != 1 || o.Effects[0].Callee != "[]=" || len(o.Effects[0].Args) != 3 {
+		t.Errorf("[]= as a call: %v", o)
+	}
+}
+
+func TestInterpolation(t *testing.T) {
+	w := newWorld(t).arg(0, 7)
+	w.allocates(int32(cids("3.13.0").Array), 2)
+	r := w.calls(0x2200)
+	o := w.run("int arg0", `return "x$arg0";`)
+	want(t, o, fmt.Sprintf(`new 1 = AllocateArray; (new 1)+15 = "x"; (new 1)+19 = 7; _StringBase._interpolate[new 1]; returned %v`, o.Ret))
+	if o.Ret.Bits != r || o.Effects[0].Val.Bits != 2 {
+		t.Errorf("result %v, length %v", o.Ret, o.Effects[0].Val)
+	}
+	w = newWorld(t).arg(0, 7)
+	w.calls(0x2300)
+	o = w.run("int arg0", `return "$arg0";`)
+	want(t, o, fmt.Sprintf(`_StringBase._interpolateSingle[7]; returned %v`, o.Ret))
+	want(t, newWorld(t).run("", `return "plain \$";`), `returned "plain $"`)
+	// The calls inside come first, and the parts are read in their order.
+	o = newWorld(t).run("", `final t1 = "a${g()}b${h()}";`)
+	if len(o.Effects) != 8 || o.Effects[0].Callee != "g" || o.Effects[1].Callee != "h" || o.Effects[7].Callee != "_StringBase._interpolate" {
+		t.Errorf("%v", o)
+	}
+}
+
+func TestNewObjects(t *testing.T) {
+	ct := cids("3.13.0")
+	w := newWorld(t).arg(0, 7)
+	w.allocates(int32(ct.Context), 2)
+	want(t, w.run("int arg0", "final t1 = AllocateContext()..captured_0 = arg0..captured_1 = 2;\nreturn t1;"),
+		"new 1 = AllocateContext; (new 1)+15 = 7; (new 1)+19 = 2; returned new 1")
+	w = newWorld(t).arg(0, 7)
+	o := w.run("int arg0", "final t1 = Shape(); t1.f7 = arg0; h(t1.f7, t1.f11, t1.side, t1.length, t1 == null, t1 == t1, t1 == arg0); return AllocateObject();")
+	want(t, o, "new 1 = Shape; (new 1)+7 = 7; h[7|14 null 7|14 null bool false bool true bool false]; new 2 = AllocateObject; returned new 2")
+	if o.Effects[0].Class != classShape || o.Effects[3].Class != -1 {
+		t.Errorf("classes %d and %d", o.Effects[0].Class, o.Effects[3].Class)
+	}
+	// `C()` is the constructor where the machine calls it.
+	w = newWorld(t)
+	w.calls(0x2700)
+	if o = w.run("", "Shape();"); o.Effects[0].Kind != machine.Call {
+		t.Errorf("%v", o)
+	}
+
+	want(t, newWorld(t).run("", "final t1 = AllocateArray(); t1[1] = 5; *(t1 + 23) = 6; return t1[1] + t1[2];"),
+		"new 1 = AllocateArray; (new 1)+19 = 5; (new 1)+23 = 6; returned 11|17|16|22")
+	want(t, newWorld(t).run("", "final t1 = AllocateUint8Array(); t1[3] = 5; return t1[3] + t1[2];"),
+		"new 1 = AllocateUint8Array; (new 1)+26 = 5; returned 5")
+	want(t, newWorld(t).run("", "final t1 = AllocateArray(); return t1[0];"), "new 1 = AllocateArray; returned null")
+	// What the allocation gets as an operand is not printed.
+	want(t, newWorld(t).run("", "final t1 = AllocateArray(); return t1.length;"), "new 1 = AllocateArray; returned tainted operand of an allocation")
+	want(t, newWorld(t).run("", "final t1 = CloneContext(); return t1.captured_0;"), "new 1 = CloneContext; returned tainted copied context")
+	want(t, newWorld(t).run("", "final t1 = AllocateArray(); return t1 + 25;"), "new 1 = AllocateArray; returned tainted interior-pointer")
+	want(t, newWorld(t).run("", "final t1 = AllocateObject(); t1.side = 5;"), "new 1 = AllocateObject; unmodelled tainted-store tainted field side")
+}
+
+// Boxes are numbers wherever they go (R2).
+func TestBoxes(t *testing.T) {
+	want(t, newWorld(t).run("", "return AllocateDouble()..f7 = 1.5 * 2.0;"), "returned 3")
+	want(t, newWorld(t).run("", "final t1 = AllocateDouble();\nt1.f7 = 0.5;\nh(t1, t1.f7, t1 * 2.0);\nreturn (t1, AllocateDouble()..f7 = 2.5);"), "h[0.5 0.5 1]; returned 0.5, 2.5")
+	want(t, newWorld(t).run("", "return AllocateDouble();"), "returned tainted operand of an allocation")
+	// A double is whatever the code reads as one behind a pointer.
+	w := newWorld(t)
+	p := w.m.Pointer(3)
+	w.arg(0, p)
+	w.m.Set(p+7, 8, math.Float64bits(2.5))
+	w.reads(p+7, 8, true)
+	want(t, w.run("dynamic arg0", "return arg0 * 2.0;"), "returned 5")
+	want(t, w.run("dynamic arg0", "return arg0 < 2.75;"), "returned bool true")
+}
+
+// A call changes a new object that it can reach, as it does the machine's.
+func TestCallsChangeNewObjects(t *testing.T) {
+	w := newWorld(t)
+	at := w.allocates(classShape, -1)
+	w.m.SetKind(mem.Loc{Kind: mem.MemSlot, Addr: at + 7, Width: 4}, mem.SlotSmi)
+	w.calls(0x2000)
+	w.m.Unprotect(at-1, at-1+256)
+	for range 12 {
+		w.calls(0x2000)
+	}
+	w.reads(at+7, 4, false)
+	w.m.Store(at+7, 4, 1001, 0, mem.Machine)
+	kept, lost := 0, 0
+	for n := range 14 {
+		o := w.run("", "final t1 = Shape(); t1.f7 = 1001;"+strings.Repeat("g(t1);", n)+"return t1.f7;")
+		v := w.m.Load(at+7, 4, n, mem.Machine)
+		if o.Ret.Bits != v {
+			t.Errorf("behind %d calls: %v, want %d", n, o.Ret, v)
+		} else if v == 1001 {
+			kept++
+		} else {
+			lost++
+		}
+	}
+	if kept < 2 || lost == 0 {
+		t.Errorf("%d kept, %d overwritten", kept, lost)
+	}
+	// Without an object of the machine only the escape is known.
+	want(t, newWorld(t).run("", "final t1 = Shape(); t1.f7 = 5; g(); final a = t1.f7; g(t1); h(a, t1.f7);"),
+		"new 1 = Shape; (new 1)+7 = 5; g[]; g[new 1]; h[5|10 tainted changed new object]; returned null")
+}
+
+func TestTaint(t *testing.T) {
+	want(t, newWorld(t).arg(0, 3).run("int arg0", "return (x7 + 1) * arg0;"), "returned tainted raw-register")
+	for body, s := range map[string]string{
+		"if (x7 == null) { return 1; } return 2;":              "unmodelled tainted-branch tainted raw-register",
+		"g(); while (/* cond */) { }":                          "g[]; unmodelled tainted-branch tainted unknown-condition",
+		"return /* eq */ ? true : false;":                      "returned tainted flag-condition",
+		"return x7 == 1 ? g() : 2;":                            "unmodelled tainted-branch tainted raw-register",
+		"final a = x7 == 1 && 1 > 2; return a;":                "returned bool false",
+		"final a = x7 == 1 || 1 > 2; return a;":                "returned tainted raw-register",
+		"final a = x7 == 1 && g(); return a;":                  "unmodelled tainted-branch tainted raw-register",
+		"final a = 1 > 2 && x7 == 1; return a;":                "returned bool false",
+		"return true ? 1 : g();":                               "returned 1",
+		"return 2 > 1 || g();":                                 "returned bool true",
+		"switch (x7) { case 1: return 1; }":                    "unmodelled tainted-branch tainted raw-register",
+		"if (3) { return 1; }":                                 "unmodelled tainted-branch tainted no bool",
+		"return constInstance(Foo);":                           "returned tainted const-instance",
+		"return bitField(3, 1, 2);":                            "returned tainted bitField",
+		"for (final x in 3) { }":                               "unmodelled for-in none",
+		"// indirect jump via x3 (target computed)\nreturn 1;": "unmodelled indirect-jump tainted // indirect jump via x3 (target computed)",
+	} {
+		want(t, newWorld(t).run("", body), s)
+	}
+}
+
+func TestTypes(t *testing.T) {
+	w := newWorld(t)
+	latent := w.m.Pointer(6)
+	w.m.SetClass(latent, classRect)
+	w.reads(latent-1, 8, false)
+	unread := w.m.Pointer(7)
+	w.m.SetClass(unread, classRect)
+	odd := w.m.Pointer(8)
+	w.m.SetClass(odd, 99999)
+	w.reads(odd-1, 8, false)
+	mint, rect := w.img.PoolWord(4), w.img.PoolWord(2)
+	for _, c := range []struct {
+		word uint64
+		x, s string
+	}{
+		{10, "arg0 is int", "bool true"}, {10, "arg0 is! int", "bool false"}, {10, "arg0 is Shape", "bool false"},
+		{10, "arg0 is String", "bool false"}, {10, "arg0 is Object", "bool true"},
+		{mint, "arg0 is int", "bool true"}, {mint, "arg0 is String", "bool false"},
+		{latent, "arg0 is Shape", "bool true"}, {latent, "arg0 is Rect", "bool true"}, {latent, "arg0 is Circle", "bool false"},
+		{latent, "arg0 is! int", "bool true"}, {latent, "arg0 is Shape?", "bool true"}, {latent, "arg0 is Far@123", "bool false"},
+		{latent, "arg0 is Nothing", "tainted unknown name Nothing"}, {latent, "arg0 is Shape<int>", "tainted type arguments <int>"},
+		{latent, "arg0 is Circle<int>", "bool false"},
+		{unread, "arg0 is Shape", "tainted unread"}, {odd, "arg0 is Shape", "tainted unknown class"},
+		{rect, "arg0 is Shape", "bool true"}, {rect, "arg0 is Circle", "bool false"},
+		{w.img.Null(), "arg0 is Shape", "bool false"}, {w.img.Null(), "arg0 is Shape?", "bool true"}, {w.img.Null(), "arg0 is Object", "bool false"},
+		{w.img.PoolWord(1), "arg0 is String", "bool true"},
+		{10, "(arg0 as int) + 1", "11|6"}, {latent, "arg0 as Shape", fmt.Sprintf("ref %#x", latent)},
+		{latent, "arg0 as Circle", "tainted cast to Circle"}, {unread, "arg0 as Shape", "tainted cast to Shape"},
+		{latent, "classId(arg0)", fmt.Sprint(classRect)}, {rect, "classId(arg0)", fmt.Sprint(classRect)},
+		{10, "classId(arg0)", fmt.Sprint(cids("3.13.0").Mint - 1)}, {unread, "classId(arg0)", "tainted unread"},
+		{11, "classId(arg0)", fmt.Sprint(cids("3.13.0").Mint - 1)}, {1<<40 + 1, "classId(arg0)", fmt.Sprint(cids("3.13.0").Mint)},
+		{1 << 40, "classId(arg0)", fmt.Sprintf("%d|%d", cids("3.13.0").Mint, cids("3.13.0").Mint-1)},
+	} {
+		w.arg(0, c.word)
+		want(t, w.run("dynamic arg0", "return "+c.x+";"), "returned "+c.s)
+	}
+
+	// Where the machine asks the runtime, the answer is that of its event.
+	for _, answer := range []bool{true, false} {
+		w := newWorld(t).arg(0, latent)
+		w.typeTest("InstanceOf", w.img.Bool(answer))
+		o := w.run("dynamic arg0", "push(null); push(null); return arg0 is! List<int>;")
+		want(t, o, fmt.Sprintf("InstanceOf[null null ref %#x tainted type-constant]; returned bool %v", latent, !answer))
+		o = w.run("dynamic arg0", "return InstanceOf(arg0, List<int>);")
+		want(t, o, fmt.Sprintf("InstanceOf[ref %#x tainted unknown name List<int>]; returned bool %v", latent, answer))
+		// A test the class decides is not that event.
+		o = w.run("dynamic arg0", "if (4 is int) { return arg0 is List<int>; }")
+		want(t, o, fmt.Sprintf("InstanceOf[ref %#x tainted type-constant]; returned bool %v", latent, answer))
+		want(t, w.run("dynamic arg0", "return arg0 is Shape;"), "unmodelled type-test tainted unread")
+	}
+	w = newWorld(t).arg(0, latent)
+	w.typeTest("assert type is Shape", 0)
+	want(t, w.run("dynamic arg0", "final a = arg0 as Shape; return a;"), fmt.Sprintf("as Shape[ref %#x]; returned ref %#x", latent, latent))
+	want(t, w.run("dynamic arg0", "final a = assertAssignable(arg0, Shape); return a;"),
+		fmt.Sprintf("assertAssignable[ref %#x tainted unknown name Shape]; returned ref %#x", latent, latent))
+}
+
+func TestControlFlow(t *testing.T) {
+	for body, s := range map[string]string{
+		"return;":        "null",
+		"":               "null",
+		"return (1, 2);": "1, 2",
+		// Loops.
+		"var i; var s; s = 0; for (i = 0; i < 5; i = i + 1) { if (i == 2) { continue; } s = s + i; } return s;":                       "8",
+		"var i; i = 0; while (i < 5) { i = i + 1; if (i == 3) { break; } } return i;":                                                 "3",
+		"var i; i = 0; do { i = i + 1; if (i == 2) { continue; } } while (i < 2); return i;":                                          "2",
+		"var i; i = 9; do { i = i + 1; } while (i < 5); return i;":                                                                    "10",
+		"var i; i = 0; loop_1: while (true) { while (true) { i = i + 1; if (i > 3) { break loop_1; } continue loop_1; } }  return i;": "4",
+		"var i; var n; n = 0; outer: for (i = 0; i < 3; i = i + 1) { while (true) { n = n + 1; continue outer; } } return n;":         "3",
+		// goto into and out of loops, branches and switches.
+		"var i; i = 0; goto L1; while (i < 3) { i = i + 10; L1:; i = i + 1; } return i;":      "12",
+		"var i; i = 0; while (true) { i = i + 1; if (i == 4) { goto L1; } } L1:; return i;":   "4",
+		"var i; i = 0; L1:; i = i + 1; if (i < 3) { goto L1; } return i;":                     "3",
+		"var a; if (1 > 2) { a = 1; L1:; a = 2; } else { goto L1; } return a;":                "2",
+		"var i; i = 7; goto L1; for (i = 0; i < 9; i = i + 1) { L1:; } return i;":             "9",
+		"var i; i = 7; goto L1; do { i = 0; L1:; i = i + 1; } while (i < 3); return i;":       "8",
+		"var a; a = 0; goto L1; switch (a) { case 1: L1:; a = 5; default: a = 6; } return a;": "5",
+		// A case ends the switch, several labels share a body.
+		"switch (2) { case 1: case 2: return 12; case 3: return 3; default: return 0; }":                                                                   "12",
+		"var a; a = 0; switch (1) { case 1: a = a + 1; case 2: a = a + 10; } return a;":                                                                    "1",
+		"var a; a = 0; switch (9) { case 1: a = 1; default: a = 2; break; case 2: a = 3; } return a;":                                                      "2",
+		"switch (9) { case 1: return 1; } return 4;":                                                                                                       "4",
+		"var i; var s; s = 0; for (i = 0; i < 4; i = i + 1) { switch (i) { case 1: continue; case 2: break; default: s = s + 1; } s = s + 10; } return s;": "32",
+		"switch (\"b\") { case \"a\": return 1; case \"b\": return 2; }":                                                                                   "2",
+		// try.
+		"try { return 1; } catch (e) { return 2; }":                                                       "1",
+		"var a; try { a = 1; } on Foo catch (e, st) { return 2; } return a;":                              "1",
+		"var i; i = 0; while (true) { try { i = i + 1; if (i > 2) { break; } } catch (e) { } } return i;": "3",
+	} {
+		want(t, newWorld(t).run("", body), "returned "+s)
+	}
+	for body, s := range map[string]string{
+		"while (true) { }":                               "steps",
+		"L1:; goto L1;":                                  "steps",
+		"while (true) { g(); }":                          "",
+		"try { throw 1; } catch (e) { return 2; }":       "unmodelled handlers none",
+		"try { Throw(1); } catch (e) { return 2; }":      "unmodelled handlers none",
+		"try { return 1 ~/ 0; } catch (e) { return 2; }": "unmodelled handlers none",
+		"goto L1;":           "unmodelled goto-target tainted L1",
+		"goto L1; L1:; L1:;": "unmodelled goto-target tainted L1",
+		"if (true) { goto L1; } return 1; /* goto block_3: block not emitted */ L1:;": "returned null",
+		"yield 3;": "unmodelled suspend none",
+	} {
+		o := newWorld(t).run("", body)
+		if s == "" {
+			if o.Exit != machine.Steps {
+				t.Errorf("%s ends as %v", body, o.Exit)
+			}
+			continue
+		}
+		want(t, o, s)
+	}
+}
+
+// The budget is four times the machine's instructions, at least 1000, or more if the
+// caller says so.
+func TestBudget(t *testing.T) {
+	const body = "var i; for (i = 0; i < 3000; i = i + 1) { } return i;" // 6000 steps and some
+	want(t, newWorld(t).run("", body), "steps")
+	w := newWorld(t)
+	w.tr.Instructions = 3000
+	want(t, w.run("", body), "returned 3000")
+	fn, err := text.Parse("dynamic f() {\n" + body + "\n}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want(t, Run(fn, &machine.Trace{Instructions: 100}, w.m, w.img, w.in, 9000), "returned 3000")
+}
+
+func TestHelpers(t *testing.T) {
+	w := newWorld(t).arg(0, 4)
+	fn, err := text.Parse(`dynamic f(int arg0) {
+  if (arg0 > 3) {
+    return _block_2(arg0, 1);
+  }
+  return 0;
+}
+dynamic _block_2(a, b) {
+  if (a > 100) {
+    return b;
+  }
+  return _block_2(a * 3, b + 1);
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want(t, Run(fn, w.tr, w.m, w.img, w.in, 0), "returned 4")
+	want(t, w.run("int arg0", "return _block_9(arg0);"), "unmodelled goto-target tainted _block_9")
+}
+
+// The blocks behind the marker are printed, but nothing falls into them, and what a
+// goto finds there is not known to be the block it means.
+func TestOrphanSection(t *testing.T) {
+	list := func(s string) []text.Stmt {
+		fn, err := text.Parse("dynamic f() {\n" + s + "\n}\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fn.Body
+	}
+	marker := &text.Marker{Form: orphanSection, Text: "// ---"}
+	run := func(before string) Outcome {
+		body := append(append(list(before), marker), list("block_4:; g(); goto block_6;")...)
+		w := newWorld(t)
+		return Run(&text.Func{Name: "f", Body: body}, w.tr, w.m, w.img, w.in, 0)
+	}
+	want(t, run("goto block_6; block_6:; return 1;"), "returned 1")
+	want(t, run("g();"), "g[]; unmodelled orphan-section tainted // ---")
+	want(t, run("goto block_4;"), "unmodelled orphan-section tainted block_4")
+}
+
+func TestWhatIsNotReplayed(t *testing.T) {
+	w := newWorld(t)
+	want(t, Run(&text.Func{InlinedFrom: 0x1a286c}, w.tr, w.m, w.img, w.in, 0), "unmodelled inlined-continuation none")
+	want(t, Run(&text.Func{}, &machine.Trace{Exit: machine.Unmodelled, Reason: "handlers"}, w.m, w.img, w.in, 0), "unmodelled handlers none")
+}
+
+func TestArgumentsDescriptor(t *testing.T) {
+	w := newWorldFor(t, "2.10.0", false)
+	at := w.m.Pointer(5)
+	w.in.Regs[sdk.ARM64ArgsDesc] = at
+	w.m.Set(at+31, 8, 4) // element 1 of an array with 8-byte elements: 2 arguments
+	w.reads(at+31, 8, false)
+	want(t, w.run("", "return argsDesc[1];"), "returned 4|2")
+	want(t, w.run("", "return argsDesc[1] - 2 < 5;"), "returned bool true")
+	want(t, w.run("", "return argsDesc[2];"), "returned tainted unread")
+}

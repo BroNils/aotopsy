@@ -1,0 +1,671 @@
+// Package replay is the text side of the execution oracle: it evaluates the AST of
+// a function's pseudocode against the recorded run of the machine code and yields
+// the effects the text claims (docs/rsi/ORACLE.md). It judges nothing. Where the
+// text does not say something the answer is a tainted value, or the end of the
+// outcome with exit machine.Unmodelled and a Reason; everything before that end
+// still stands.
+//
+// Calls. The n-th call of the text takes the result of the machine's n-th Call
+// event, whoever is called, and memory is from then on what that call left (R7).
+// Behind the machine's last call, results come from the same seeded locations. So a
+// load sees the epoch of the place where the text has it. Syntax that can stand for
+// a call (R10) is one when the next event calls a function of that name with those
+// operands; a string interpolation always is, preceded by the array it passes.
+//
+// Memory. A load takes the width and register class of the machine's accesses to
+// that address (R6): an address the machine never reads, or reads in two ways, is
+// tainted, unless the text has stored there. A store has the address Base.Bits +
+// Offset, Base being a tagged address, the address of the Thread, of the static
+// field table, or a number the text computes addresses with.
+//
+// New objects are numbered in the order of the text. Their stores are effects with
+// a Fresh base; what an allocation gets as an operand (class, length, type
+// arguments, the function of a closure) is only known as far as the text prints it.
+// Every other slot starts as null, or as zero in a typed list, without an effect.
+// Boxes are no objects: a value in a box is the number (R2).
+//
+// Integers (R1). A machine word that can be tagged stands for itself or for the
+// Dart integer in it, and the text does not say for which. The replay follows both
+// readings, see Value.Alts. If a branch or an address depends on the reading of a
+// parameter, the parameter is taken for the raw word and Outcome.RawFrom says from
+// where on: a difference to the machine behind that place shows a wrong text only if
+// the parameter is raw indeed. For any other word the replay ends, or the value is
+// tainted.
+//
+// Reasons of an end with exit Unmodelled; Ret is then a tainted value that says
+// more:
+//
+//	tainted-branch        a condition is tainted
+//	tainted-store         a store to an address the text does not say
+//	call-or-load          a member or an index can be a call or a load
+//	call-or-store         an assignment can be a call or a store
+//	type-test             a type test that the text does not decide, and that can be
+//	                      the machine's next event
+//	unknown-call          a call of an unknown callee that the machine's next event
+//	                      does not fit
+//	handlers              a throw inside a try (R12)
+//	suspend               a suspend stub, await or yield (R13)
+//	inlined-continuation  the body is that of another function (R14)
+//	goto-target           a goto to no label, or to one of several
+//	for-in                an iteration whose calls the text does not show
+//	a form of text.Marker control flow that is not printed; "orphan-section" also for
+//	                      a goto into it
+//	the machine's reason  the machine did not run, so there is nothing to replay
+//
+// Run stores into the text side of the memory: there is one replay for each
+// machine.Run.
+package replay
+
+import (
+	"cmp"
+	"slices"
+
+	"aotopsy/internal/binfmt"
+	"aotopsy/internal/sdk"
+	"aotopsy/internal/snapshot"
+	"aotopsy/internal/vmtables"
+	"aotopsy/tools/semoracle/facts"
+	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/mem"
+	"aotopsy/tools/semoracle/text"
+)
+
+// Effect is one thing the text does, in order.
+//
+// A Call has Callee, the printed name, and Args: the receiver first when it is a
+// value, and the arguments of push(...) before all others. Callee is "" when the
+// text does not say it, or marks it as a guess. A Store has Base, Offset and Val.
+// An Alloc has the new object in Base, the printed name in Callee, its class in
+// Class and its length in Val if it can have one. A call by selector has the Callee
+// "dispatchCall:" and the printed number.
+type Effect struct {
+	Kind   machine.EventKind
+	Base   Value
+	Offset int64
+	Val    Value
+	Callee string
+	Args   []Value
+	Class  int32 // of an Alloc, -1 when the text does not say it
+	At     int   // the statement: its number in the order of the text, from 1
+}
+
+// Outcome is what the text does in one run.
+type Outcome struct {
+	Effects []Effect
+	Exit    machine.ExitKind // Returned, Threw, Steps or Unmodelled
+	// Ret is the result, or what is thrown; Ret2 is the second value of a Pair. A
+	// return without a value gives null.
+	Ret, Ret2 Value
+	Pair      bool
+	Reason    string // of Unmodelled; of Threw the stub, "" for a throw statement
+	// RawFrom is the number of effects in front of the first branch or address that
+	// depends on parameters being raw words, -1 when there is none.
+	RawFrom int
+}
+
+// halt unwinds a replay that has ended.
+type halt struct{}
+
+type replayer struct {
+	fn  *text.Func
+	tr  *machine.Trace
+	m   *mem.Memory
+	img *facts.Image
+	in  machine.Input
+	out Outcome
+
+	ct         *snapshot.CIDTable
+	core       sdk.CoreVMLayout
+	vmFields   map[int]map[int64]sdk.CoreVMField
+	slot       int  // width of a tagged field
+	compressed bool // fields are half a word wide
+
+	loads      map[uint64][]mem.Access
+	touches    []touch // by address
+	storeWidth map[uint64]int
+	calls      []*machine.Event // Call events
+	allocs     []*machine.Event // Alloc events no object of the text is bound to
+	pool       map[string][]uint64
+
+	next    int // number of the next call
+	epoch   int
+	pushed  []Value
+	objects []*object
+	pairs   [][2]Value
+	cells   map[uint64]cell // the text's stores, by address
+	marks   uint32
+
+	sites   map[any]uint64
+	params  uint64 // sites of parameters
+	assumed uint64 // sites that are read raw from now on
+
+	vars     map[string]Value
+	receiver Value // of a cascade
+	labels   map[text.Stmt]map[string]int
+	numbers  map[text.Stmt]int
+	current  text.Stmt
+	tries    int
+	depth    int // of nested helpers
+	steps    int
+	budget   int
+}
+
+// Run evaluates fn against the run tr of the machine on m with the vector in. It
+// gives up after four times the instructions the machine took, 1000 statements, or
+// maxSteps, whichever is most.
+func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int) Outcome {
+	r := &replayer{
+		fn: fn, tr: tr, m: m, img: img, in: in, out: Outcome{RawFrom: -1},
+		loads: map[uint64][]mem.Access{}, storeWidth: map[uint64]int{}, pool: map[string][]uint64{},
+		cells: map[uint64]cell{}, sites: map[any]uint64{}, vars: map[string]Value{},
+		labels: map[text.Stmt]map[string]int{}, numbers: map[text.Stmt]int{},
+		budget: max(maxSteps, 4*tr.Instructions, 1000),
+	}
+	r.ct = snapshot.ProfileForVersion(img.Version).CIDs
+	r.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
+	r.vmFields = sdk.CoreVMFieldTable(img.Version, img.Compressed, r.ct)
+	r.slot = int(r.core.ArrayLengthOff - r.core.ArrayTypeArgsOff)
+	r.compressed = r.slot == 4
+	for _, a := range tr.Loads {
+		r.loads[a.Addr] = append(r.loads[a.Addr], a)
+		r.touches = append(r.touches, touch{a.Addr, a.Width})
+	}
+	for n := range tr.Events {
+		switch e := &tr.Events[n]; e.Kind {
+		case machine.Call:
+			r.calls = append(r.calls, e)
+		case machine.Alloc:
+			r.allocs = append(r.allocs, e)
+		case machine.Store:
+			r.storeWidth[e.Addr] = e.Width
+			r.touches = append(r.touches, touch{e.Addr, e.Width})
+		}
+	}
+	slices.SortFunc(r.touches, func(a, b touch) int { return cmp.Compare(a.addr, b.addr) })
+	r.replay()
+	return r.out
+}
+
+func (r *replayer) replay() {
+	defer func() {
+		if e := recover(); e != nil {
+			if _, ok := e.(halt); !ok {
+				panic(e)
+			}
+		}
+	}()
+	switch {
+	case r.fn.InlinedFrom != 0:
+		r.end(machine.Unmodelled, "inlined-continuation", Value{})
+	case r.tr.Exit == machine.Unmodelled && r.tr.Instructions == 0:
+		r.end(machine.Unmodelled, r.tr.Reason, Value{})
+	}
+	r.bindParams()
+	r.returned(r.body(r.fn))
+}
+
+// end stops the replay.
+func (r *replayer) end(exit machine.ExitKind, reason string, ret Value) {
+	r.out.Exit, r.out.Reason, r.out.Ret = exit, reason, r.give(ret)
+	panic(halt{})
+}
+
+func (r *replayer) returned(v Value) {
+	r.out.Exit = machine.Returned
+	if v.Kind == Pair {
+		p := r.pairs[v.Bits]
+		r.out.Pair, r.out.Ret, r.out.Ret2 = true, r.give(p[0]), r.give(p[1])
+		return
+	}
+	r.out.Ret = r.give(v)
+}
+
+func (r *replayer) effect(e Effect) {
+	for n := range e.Args {
+		e.Args[n] = r.give(e.Args[n])
+	}
+	e.Base, e.Val = r.give(e.Base), r.give(e.Val)
+	e.At = r.numbers[r.current]
+	r.out.Effects = append(r.out.Effects, e)
+}
+
+func (r *replayer) step() {
+	if r.steps++; r.steps > r.budget {
+		r.end(machine.Steps, "", Value{})
+	}
+}
+
+// Parameters.
+
+// bindParams gives every parameter of the signature the location that R9 names: the
+// next argument register of its class, then stack slots. A function that takes its
+// arguments on the stack has the last one lowest, whatever their class.
+func (r *replayer) bindParams() {
+	cc, inRegisters := sdk.DartRegisterCallingConvention(r.img.Version, r.img.Arch == binfmt.ArchARM64)
+	general, fp := cc.GPR, len(cc.FPUName)
+	for n, p := range r.fn.Params {
+		stack := len(r.fn.Params) - 1 - n
+		var reg Value
+		switch {
+		case !inRegisters:
+		case p.Type == "double" && fp > 0:
+			index := len(cc.FPUName) - fp
+			if m := fpArgument.FindStringSubmatch(p.Name); m != nil {
+				index = int(m[1][0] - '0') // the printer names the register, not the position
+			}
+			fp--
+			if index < len(cc.FPUName) {
+				reg = Value{Kind: Double, Bits: r.fpRegister(index), Origin: Param}
+			}
+		case p.Type != "double" && len(general) > 0:
+			reg = r.word(r.register(general[0]), Param, p.Name)
+			general = general[1:]
+		}
+		r.vars[p.Name] = r.parameter(p.Name, reg, stack)
+		r.params |= r.sites[p.Name]
+	}
+}
+
+// parameter chooses between a register and a stack slot. A vector puts the same
+// value into both, so that the convention does not matter; if it does not, the
+// machine's loads must not contradict the register.
+func (r *replayer) parameter(name string, reg Value, slot int) Value {
+	word, read, isFP := r.stackSlot(slot)
+	onStack := r.word(word, Param, name)
+	if isFP {
+		onStack = Value{Kind: Double, Bits: word, Origin: Param}
+	}
+	switch {
+	case reg.Kind == 0 || reg.Bits == word && (reg.Kind != Double || isFP):
+		return onStack
+	case read:
+		return tainted("parameter-location")
+	}
+	return reg
+}
+
+func (r *replayer) register(n int) uint64 {
+	if v, ok := r.in.Regs[n]; ok {
+		return v
+	}
+	return r.m.Value(mem.Loc{Kind: mem.Reg, N: n})
+}
+
+// fpRegister is FP argument register n: V0 is the first on ARM64, XMM1 on x86-64
+// (SDK @3.13.0 runtime/vm/constants_arm64.h, constants_x64.h, kFpuRegistersForArgs).
+func (r *replayer) fpRegister(n int) uint64 {
+	if r.img.Arch == binfmt.ArchX86_64 {
+		n++
+	}
+	if v, ok := r.in.FP[n]; ok {
+		return v
+	}
+	return r.m.Value(mem.Loc{Kind: mem.FPReg, N: n})
+}
+
+// stackSlot is incoming stack argument n, and how the machine reads it.
+func (r *replayer) stackSlot(n int) (word uint64, read, fp bool) {
+	at := machine.StackArguments(r.img.Arch) + 8*uint64(n)
+	for _, a := range r.loads[at] {
+		read, fp = true, fp || a.FP
+	}
+	if n < len(r.in.Stack) {
+		return r.in.Stack[n], read, fp
+	}
+	return r.m.Value(mem.Loc{Kind: mem.StackSlot, N: n}), read, fp
+}
+
+// threadField is the offset of a named field of the Thread.
+func (r *replayer) threadField(name string) (int64, bool) {
+	profile := *snapshot.ProfileForVersion(r.img.Version)
+	profile.CompressedPointers, profile.BuildMode = r.img.Compressed, snapshot.BuildProduct
+	target, ok := vmtables.TargetProfileFromVersion(&profile, r.img.Arch == binfmt.ArchARM64)
+	if !ok {
+		return 0, false
+	}
+	for off, field := range vmtables.THRFields(target) {
+		if field == name {
+			return int64(off), true
+		}
+	}
+	return 0, false
+}
+
+// strings are the addresses of the pool's strings with these characters.
+func (r *replayer) strings(s string) []uint64 {
+	at, ok := r.pool[s]
+	if ok {
+		return at
+	}
+	for n := 0; ; n++ {
+		p, ok := r.img.Pool(n)
+		if !ok {
+			break
+		}
+		if w := r.img.PoolWord(n); p.IsStr && p.Str == s && !slices.Contains(at, w) {
+			at = append(at, w)
+		}
+	}
+	r.pool[s] = at
+	return at
+}
+
+// Statements.
+
+// flow is how a statement ends.
+type flow uint8
+
+const (
+	onward flow = iota
+	breaking
+	continuing
+	returning
+	jumping
+)
+
+type signal struct {
+	flow  flow
+	label string // of a break, continue or goto
+	ret   Value
+}
+
+// body runs the body of a function in the current variables and returns its result.
+func (r *replayer) body(fn *text.Func) Value {
+	r.survey(fn.Body)
+	switch s := r.block(fn.Body, ""); s.flow {
+	case returning:
+		return s.ret
+	case onward:
+		return r.object(r.img.Null(), Computed)
+	default:
+		r.end(machine.Unmodelled, "goto-target", tainted(s.label))
+	}
+	return Value{}
+}
+
+// survey numbers the statements in the order of the text and notes how often each
+// label occurs in each of them.
+func (r *replayer) survey(list []text.Stmt) map[string]int {
+	all := map[string]int{}
+	for _, s := range list {
+		own, seen := r.labels[s]
+		if !seen {
+			own = map[string]int{}
+			r.numbers[s] = len(r.numbers) + 1
+			if l, ok := s.(*text.Label); ok {
+				own[l.Name]++
+			}
+			if f, ok := s.(*text.For); ok {
+				r.survey(slices.DeleteFunc([]text.Stmt{f.Init, f.Step}, func(s text.Stmt) bool { return s == nil }))
+			}
+			for _, inner := range lists(s) {
+				for name, n := range r.survey(inner) {
+					own[name] += n
+				}
+			}
+			r.labels[s] = own
+		}
+		for name, n := range own {
+			all[name] += n
+		}
+	}
+	return all
+}
+
+// lists are the statement lists inside s, in the order of the text.
+func lists(s text.Stmt) [][]text.Stmt {
+	switch s := s.(type) {
+	case *text.If:
+		return [][]text.Stmt{s.Then, s.Else}
+	case *text.While:
+		return [][]text.Stmt{s.Body}
+	case *text.DoWhile:
+		return [][]text.Stmt{s.Body}
+	case *text.For:
+		return [][]text.Stmt{s.Body}
+	case *text.ForIn:
+		return [][]text.Stmt{s.Body}
+	case *text.Switch:
+		var out [][]text.Stmt
+		for _, c := range s.Cases {
+			out = append(out, c.Body)
+		}
+		return out
+	case *text.Try:
+		out := [][]text.Stmt{s.Body}
+		for _, c := range s.Catches {
+			out = append(out, c.Body)
+		}
+		return out
+	}
+	return nil
+}
+
+// orphanSection is the form of the marker in front of the blocks that the
+// structured walk never reached: they are no part of the function's control flow.
+const orphanSection = "orphan-section"
+
+// find is the statement of list that contains label, -1 when none does.
+func (r *replayer) find(list []text.Stmt, label string) int {
+	found, orphan := -1, false
+	for n, s := range list {
+		if m, ok := s.(*text.Marker); ok && m.Form == orphanSection {
+			orphan = true
+		}
+		times := r.labels[s][label]
+		if times > 0 && orphan {
+			r.end(machine.Unmodelled, orphanSection, tainted(label))
+		}
+		if times > 1 || times == 1 && found >= 0 {
+			r.end(machine.Unmodelled, "goto-target", tainted(label))
+		}
+		if times == 1 {
+			found = n
+		}
+	}
+	return found
+}
+
+// block runs list, from its start or from the label enter inside it.
+func (r *replayer) block(list []text.Stmt, enter string) signal {
+	n := 0
+	if enter != "" {
+		n = r.find(list, enter)
+	}
+	for n < len(list) {
+		s := r.statement(list[n], enter)
+		enter = ""
+		if s.flow != jumping {
+			if s.flow != onward {
+				return s
+			}
+			n++
+			continue
+		}
+		to := r.find(list, s.label)
+		if to < 0 {
+			return s
+		}
+		n, enter = to, s.label
+	}
+	return signal{}
+}
+
+// statement runs one statement, from its start or from the label enter inside it.
+func (r *replayer) statement(s text.Stmt, enter string) signal {
+	r.step()
+	r.current = s
+	switch s := s.(type) {
+	case *text.Decl:
+		if s.Value == nil {
+			r.vars[s.Name] = tainted("unassigned")
+			break
+		}
+		r.vars[s.Name] = r.eval(s.Value)
+	case *text.Assign:
+		r.eval(s)
+	case *text.ExprStmt:
+		r.eval(s.X)
+	case *text.If:
+		if enter != "" {
+			if r.find(s.Then, enter) >= 0 {
+				return r.block(s.Then, enter)
+			}
+			return r.block(s.Else, enter)
+		}
+		if r.condition(s.Cond) {
+			return r.block(s.Then, "")
+		}
+		return r.block(s.Else, "")
+	case *text.While:
+		return r.loop(s, s.Label, s.Cond, nil, s.Body, enter)
+	case *text.DoWhile:
+		return r.loopFrom(s, s.Label, s.Cond, nil, s.Body, enter, false)
+	case *text.For:
+		if enter == "" && s.Init != nil {
+			if out := r.statement(s.Init, ""); out.flow != onward {
+				return out
+			}
+		}
+		return r.loop(s, s.Label, s.Cond, s.Step, s.Body, enter)
+	case *text.Switch:
+		return r.choose(s, enter)
+	case *text.Try:
+		return r.try(s, enter)
+	case *text.Return:
+		v := r.object(r.img.Null(), Literal)
+		if s.Value != nil {
+			v = r.eval(s.Value)
+		}
+		return signal{flow: returning, ret: v}
+	case *text.Break:
+		return signal{flow: breaking, label: s.Label}
+	case *text.Continue:
+		return signal{flow: continuing, label: s.Label}
+	case *text.Goto:
+		return signal{flow: jumping, label: s.Label}
+	case *text.Throw:
+		r.throw("", r.eval(s.Value))
+	case *text.Label:
+	case *text.Yield:
+		r.end(machine.Unmodelled, "suspend", Value{})
+	case *text.ForIn:
+		r.end(machine.Unmodelled, "for-in", Value{})
+	case *text.Marker:
+		r.end(machine.Unmodelled, s.Form, tainted(s.Text))
+	default:
+		r.end(machine.Unmodelled, "statement", Value{})
+	}
+	return signal{}
+}
+
+// loop runs a loop that tests its condition first, unless it is entered at a label.
+func (r *replayer) loop(s text.Stmt, label string, cond text.Expr, step text.Stmt, body []text.Stmt, enter string) signal {
+	return r.loopFrom(s, label, cond, step, body, enter, enter == "")
+}
+
+func (r *replayer) loopFrom(s text.Stmt, label string, cond text.Expr, step text.Stmt, body []text.Stmt, enter string, test bool) signal {
+	for ; ; test = true {
+		if test {
+			r.step()
+			r.current = s
+			if cond != nil && !r.condition(cond) {
+				return signal{}
+			}
+		}
+		out := r.block(body, enter)
+		enter = ""
+		own := out.label == "" || out.label == label
+		switch {
+		case out.flow == breaking && own:
+			return signal{}
+		case out.flow == continuing && own, out.flow == onward:
+		default:
+			return out
+		}
+		if step != nil {
+			if out := r.statement(step, ""); out.flow != onward {
+				return out
+			}
+		}
+	}
+}
+
+// choose runs a switch: the first case with an equal value, or the default. As in
+// Dart 3 a case ends the switch.
+func (r *replayer) choose(s *text.Switch, enter string) signal {
+	var body []text.Stmt
+	if enter != "" {
+		for _, c := range s.Cases {
+			if r.find(c.Body, enter) >= 0 {
+				body = c.Body
+			}
+		}
+	} else {
+		body = r.selected(s)
+	}
+	out := r.block(body, enter)
+	if out.flow == breaking && out.label == "" {
+		return signal{}
+	}
+	return out
+}
+
+func (r *replayer) selected(s *text.Switch) []text.Stmt {
+	x := r.eval(s.X)
+	var other []text.Stmt
+	for _, c := range s.Cases {
+		for _, v := range c.Values {
+			if r.decided(r.binary("==", x, r.eval(v))) {
+				return c.Body
+			}
+		}
+		if c.Default {
+			other = c.Body
+		}
+	}
+	return other
+}
+
+// try runs a try whose handlers are never entered: a throw in it ends the replay.
+func (r *replayer) try(s *text.Try, enter string) signal {
+	if enter != "" {
+		for _, c := range s.Catches {
+			if r.find(c.Body, enter) >= 0 {
+				return r.block(c.Body, enter)
+			}
+		}
+	}
+	r.tries++
+	out := r.block(s.Body, enter)
+	r.tries--
+	return out
+}
+
+// condition evaluates x where control flow depends on it.
+func (r *replayer) condition(x text.Expr) bool { return r.decided(r.eval(x)) }
+
+func (r *replayer) decided(v Value) bool {
+	b, why := r.truth(v)
+	if why != "" {
+		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
+	}
+	return b
+}
+
+// truth is the bool v, or why it is none.
+func (r *replayer) truth(v Value) (bool, string) {
+	if v.Kind == Tainted {
+		return false, v.Why
+	}
+	w, ok := r.settle(v)
+	switch {
+	case !ok:
+		return false, "smi-notation"
+	case v.Kind != Fresh && w == r.img.Bool(true):
+		return true, ""
+	case v.Kind != Fresh && w == r.img.Bool(false):
+		return false, ""
+	}
+	return false, "no bool"
+}

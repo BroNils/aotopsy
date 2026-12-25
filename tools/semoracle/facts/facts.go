@@ -234,6 +234,31 @@ func (i *Image) StaticName(fieldTableIndex int) (string, bool) {
 	return name, ok
 }
 
+// StaticNamed is the inverse of StaticName: every slot with that name, in order.
+func (i *Image) StaticNamed(name string) []int {
+	var out []int
+	for slot, n := range i.statics {
+		if n == name {
+			out = append(out, slot)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ClassesNamed are the ids of the classes with that name, in order. Libraries can
+// have classes of one name.
+func (i *Image) ClassesNamed(name string) []int32 {
+	var out []int32
+	for id, c := range i.classes {
+		if c.Name == name {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // Symtab maps addresses to the function symbols of the file, nil when stripped.
 func (i *Image) Symtab() map[uint64]string { return i.symtab }
 
@@ -844,11 +869,8 @@ func isSmi(v int64, compressed bool) bool {
 }
 
 func (i *Image) classNamed(name string) int32 {
-	found := int32(-1)
-	for id, c := range i.classes {
-		if c.Name == name && (found < 0 || id < found) {
-			found = id // the predefined classes come first
-		}
+	if ids := i.ClassesNamed(name); len(ids) > 0 {
+		return ids[0] // the predefined classes come first
 	}
-	return found
+	return -1
 }
