@@ -127,7 +127,7 @@ type Outcome struct {
 	Pair      bool
 	Operands  []Value // what is printed as the operands of a stub that throws
 	Reason    string  // of Unmodelled; of Threw the stub, "" for a throw statement
-	Checks    int     // of Threw: how many calls of that stub the whole text prints
+	Checks    int     // of Threw: how many places of the whole text end in that stub
 	At        int     // the line of the statement where it ended, like Effect.At
 	// RawFrom is the number of effects in front of the first branch or address that
 	// depends on parameters being raw words, -1 when there is none.

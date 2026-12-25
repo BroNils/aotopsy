@@ -257,6 +257,20 @@ func TestPrintedRangeErrors(t *testing.T) {
 	}
 }
 
+// An operator that throws is the check that it stands for.
+func TestDivisionByZero(t *testing.T) {
+	for _, sample := range []string{"dart-3.13.0-arm64", "dart-3.13.0-x64", "dart-3.7.0-arm64", "dart-3.1.0-x64"} {
+		src := func(before string) string {
+			return "int f(int arg0, int arg1) {\n" + before + "  return arg0 ~/ arg1;\n}\n"
+		}
+		vectors := []func(*mem.Memory) []any{numbers(101, 7), numbers(5, 0), numbers(-9, 4)}
+		if f := judged(t, sample, "bwDivVar", src(""), vectors...); f.Verdict != Equal && f.Reason != "coverage" {
+			t.Errorf("%s: %+v", sample, f)
+		}
+		want(t, sample, judged(t, sample, "bwDivVar", src("  if (arg1 == 0) {\n    bwHelper(3);\n  }\n"), vectors...), "differs call-extra")
+	}
+}
+
 // The function stores into elements 0 and 1 of a list, and checks both indexes. With one
 // element it throws between the stores (R21).
 func TestRangeErrorBetweenStores(t *testing.T) {
