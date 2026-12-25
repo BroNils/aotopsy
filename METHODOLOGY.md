@@ -93,15 +93,17 @@ numbers come only from builds where an independent ground truth exists.
   that judges what the pseudocode says rather than its names, its syntax or its
   coverage.
 - **What it does not prove:** `equal` means no difference on the inputs tried,
-  with every point of the code reached. It is not a proof for all inputs, and
-  callees are not entered. `honest` means that no difference was found but
-  something is left open, `thin` that part of the code was never reached or no
-  run came to its end, `unmodelled` that the oracle has no model for something
-  in the code or in the text, or no input that runs, and `unreadable` that there
-  is no text or the oracle cannot read it. None of these four counts as correct.
-- **Gate:** a function may not leave `equal`, and none may newly differ, against
-  the tracked baseline. The reference binaries are not in the repository, so the
-  gate runs locally.
+  with every point of the code and of the text reached and nothing left to try
+  (`RULES.md` R4). It is not a proof for all inputs, and callees are not
+  entered. `honest` means that no difference was found but something is left
+  open, `thin` that one of those points was never reached, the search had more
+  to try or no run came to the function's end, `unmodelled` that the oracle has
+  no model for something in the code or in the text, or no input that runs, and
+  `unreadable` that there is no text or the oracle cannot read it. None of these
+  four counts as correct.
+- **Gate:** against the tracked baseline, a function may not leave `equal`, none
+  may newly differ, and none that differs may do so for another reason. The
+  reference binaries are not in the repository, so the gate runs locally.
 - **Reproduce:** `scripts/oracle.sh check`.
 
 ## Gates vs measurement harnesses

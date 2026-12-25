@@ -135,10 +135,14 @@ jobs:
           test "$(grep -cE -- '--- PASS: Test(ARM64|X64)PatternsAgree/' "$log")" -eq 14
           if grep -E -- '--- SKIP: Test(ARM64|X64)PatternsAgree/' "$log"; then exit 1; fi
           # The self-test has run its cases that bring their own code, and has
-          # skipped the others for a missing binary and for nothing else.
-          grep -q -- '--- PASS: TestSelfTest/.*/synthetic ' "$log"
-          skipped=$(grep -c -- '--- SKIP: TestSelfTest[ /]' "$log" || true)
-          absent=$(grep -c 'selftest_test.go:[0-9]*: sample [^ ]* is absent' "$log" || true)
+          # skipped the others for a missing binary and for nothing else. It runs
+          # again on its own: other tests say the same about a missing binary, and
+          # their lines cannot be told apart in the log of the whole package.
+          self="$(mktemp)"
+          go test -tags semoracle -v -count=1 -run '^TestSelfTest$' ./tools/semoracle/run | tee "$self"
+          grep -q -- '--- PASS: TestSelfTest/.*/synthetic ' "$self"
+          skipped=$(grep -c -- '--- SKIP: TestSelfTest[ /]' "$self" || true)
+          absent=$(grep -c 'selftest_test.go:[0-9]*: sample [^ ]* is absent' "$self" || true)
           if [ "$skipped" -ne "$absent" ]; then
             echo "TestSelfTest has skipped $skipped times, $absent of them for a missing binary"
             exit 1
