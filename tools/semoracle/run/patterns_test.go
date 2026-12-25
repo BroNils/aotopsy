@@ -350,4 +350,14 @@ func TestRunRejectsBadArguments(t *testing.T) {
 	if run(facts.Func{VA: 0x100000, Size: 4, Entry: 4, Code: ret}) == nil {
 		t.Error("expected an error for an entry offset of len(Code)")
 	}
+	if run(facts.Func{VA: mem.HeapBase, Size: 4, Code: ret}) == nil {
+		t.Error("expected an error for code that overlaps the heap")
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("expected a write outside the heap to be refused")
+		}
+	}()
+	img := patternImage(binfmt.ArchARM64, false, facts.Func{VA: 0x100000, Size: 4, Code: ret})
+	emptyMemory(img).Set(0x1000, 4, 0x04030201)
 }

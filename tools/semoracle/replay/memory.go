@@ -377,6 +377,13 @@ func (r *replayer) offsetOf(base Value, name string) (int64, string) {
 	if base.Kind == Ref {
 		class = r.classAt(base.Bits)
 	}
+	// The text prints a private name with the key of its library, facts has it without. A
+	// superclass from another library can have a field of that name too.
+	bare := libraryKey.ReplaceAllString(name, "")
+	if bare != name && r.fieldsNamed(class, bare) > 1 {
+		return 0, "ambiguous field " + name
+	}
+	name = bare
 	c, _ := r.img.Class(class)
 	var found []int64
 	for off, field := range c.Fields {
@@ -415,6 +422,20 @@ func (r *replayer) offsetOf(base Value, name string) (int64, string) {
 		return 0, "field " + name
 	}
 	return found[0], ""
+}
+
+// fieldsNamed is the number of fields of that name in an object of class, inherited ones
+// included.
+func (r *replayer) fieldsNamed(class int32, name string) int {
+	n := 0
+	for c, ok := r.img.Class(class); ok; c, ok = r.img.Class(c.Super) {
+		for _, field := range c.Fields {
+			if field == name {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // class is the class id of an object, or -1 and why it is not known. An integer is a
