@@ -146,7 +146,9 @@ func TestSignOfAnIntegerAsADouble(t *testing.T) {
 			if got := verdictsBySeed(img, text("arg0.toDouble()"), fn); got[judge.Equal] != 30 {
 				t.Errorf("%s, limit %s, the right text: %v", arch, c.limit, got)
 			}
-			for _, wrong := range []string{"arg0.toDouble().abs()", "(arg0 & 0x7fffffffffffffff).toDouble()"} {
+			for _, wrong := range []string{
+				"arg0.toDouble().abs()", "(arg0 & 0x7fffffffffffffff).toDouble()", "(arg0 & 0xffffffff).toDouble()", "(arg0 * arg0).toDouble()",
+			} {
 				if got := verdictsBySeed(img, text(wrong), fn); got[judge.Differs] != 30 {
 					t.Errorf("%s, limit %s, %s: %v", arch, c.limit, wrong, got)
 				}

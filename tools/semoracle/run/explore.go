@@ -194,8 +194,9 @@ func (in *inputs) signsAsDoubles(u use, d machine.Decision) []signOf {
 		if s.FP || f != anyNumber && f != smi || in.lengths[lengthLoadOf(s)] == isLength {
 			continue
 		}
-		// The first one is no multiple of 1<<32, see fits. The second one is a compressed Smi.
-		for _, w := range []int64{-1<<61 + 4, -1 << 29} {
+		// The first one stays large if its upper half gets lost, or if it is squared. The second
+		// one is a compressed Smi.
+		for _, w := range []int64{-1<<61 + 1<<31, -1 << 29} {
 			largest := math.Abs(float64(w))
 			if f == smi {
 				largest /= 2
