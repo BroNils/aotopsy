@@ -309,18 +309,30 @@ func (r *runner) retire(i *insn) {
 	for writes := i.writes; writes != 0; writes &= writes - 1 {
 		n := bits.TrailingZeros32(writes)
 		o.inner[n] = o.leaves
-		if o.gprs[n], o.pointers[n] = from, o.makes; i.accesses && n == i.base {
-			o.gprs[n] |= o.base
-			o.words |= o.base
-			o.pointers[n] = o.through
+		o.gprs[n], o.asked[n], o.pointers[n] = from, from&^o.words, o.makes
+		if n == i.base && r.writesBack(i) {
+			o.gprs[n], o.asked[n], o.pointers[n] = o.base, 0, o.through
 		}
-		o.asked[n] = o.gprs[n] &^ o.words
 	}
 	_, writes := r.fprsOf(i)
 	for ; writes != 0; writes &= writes - 1 {
 		n := bits.TrailingZeros32(writes)
 		o.fprs[n], o.fpAt[n] = from, nil
 	}
+}
+
+// writesBack reports whether i, which writes its base register, leaves the address there and
+// not something that it has loaded. No instruction does both. On x86-64 only those do so that
+// do not name the register as what they write, like REP MOVSB.
+func (r *runner) writesBack(i *insn) bool {
+	switch {
+	case !i.accesses:
+		return false
+	case !r.isARM64():
+		return x86.CanonReg(regArg(i.x.Args[0])) != i.base
+	}
+	isPair := i.raw>>27&7 == 5
+	return int(i.raw&31) != i.base && !(isPair && int(i.raw>>10&31) == i.base)
 }
 
 // computes reports whether an instruction uses its operands as numbers. A move does not, nor

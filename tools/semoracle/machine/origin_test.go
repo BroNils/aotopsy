@@ -173,6 +173,40 @@ func TestSources(t *testing.T) {
 	})
 }
 
+// A load into its own base register leaves only what it has loaded there. One that writes the
+// address back leaves only that.
+func TestLoadIntoItsBase(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		arch binfmt.Arch
+		code string
+		kind mem.LocKind
+	}{
+		{"w1 = [x1 + 11]", binfmt.ArchARM64, "21b040b83f14007121000054c0035fd6", mem.MemSlot},
+		{"edi = [rdi + 11]", binfmt.ArchX86_64, "8b7f0b83ff057500c3", mem.MemSlot},
+		{"w3, w1 = [x1 + 8]", binfmt.ArchARM64, "230441293f14007121000054c0035fd6", mem.MemSlot},
+		{"w3 = [x1 += 7]", binfmt.ArchARM64, "237c40b83f1400f121000054c0035fd6", mem.Reg},
+	} {
+		code, err := hex.DecodeString(c.code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, f := synthetic(c.arch, code)
+		m := memory(img, 1)
+		tr, err := Run(img, f, m, Input{Regs: map[int]uint64{1: m.Pointer(3), 7: m.Pointer(3)}}, steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tr.Decisions) != 1 {
+			t.Fatalf("%s: %s %q, %+v", c.name, tr.Exit, tr.Reason, tr.Decisions)
+		}
+		// Nobody follows which of two loads is in which register.
+		if got := locations(from(tr, tr.Decisions[0].Left)); len(got) == 0 || slices.ContainsFunc(got, func(at mem.Loc) bool { return at.Kind != c.kind }) {
+			t.Errorf("%s: from %+v", c.name, got)
+		}
+	}
+}
+
 // Code that computes with the outcome of a comparison does not compute with what it has
 // compared, whether the outcome stays in registers or lies on the stack in between.
 func TestComputedWithTheOutcome(t *testing.T) {
