@@ -234,7 +234,7 @@ func (r *runner) setUp() error {
 		if heapBase != "" {
 			pinned[sdk.ARM64HeapBaseLegacy] = mem.HeapBase
 		}
-		r.check(r.e.write(r.e.cstack, StackBase+frameBytes))
+		r.check(r.e.write(r.e.cstack, StackBase+frameBytes, 0))
 	} else {
 		pinned = map[int]uint64{
 			sdk.X86SPReg: sp, sdk.X86FrameReg: sp + frameBytes/2,
@@ -260,7 +260,7 @@ func (r *runner) setUp() error {
 		if !given {
 			v = r.m.Value(mem.Loc{Kind: mem.FPReg, N: n})
 		}
-		r.check(r.e.setFPReg(n, v))
+		r.check(r.e.setFPReg(n, v, 0))
 	}
 	for n := range max(StackSlots, len(r.in.Stack)) {
 		var v uint64
@@ -375,7 +375,7 @@ func (r *runner) poison(regs []int, fp bool, by string) {
 	}
 	if fp {
 		for n := range r.e.fprs {
-			r.check(r.e.setFPReg(n, r.garbage(32+n)))
+			r.check(r.e.setFPReg(n, r.garbage(32+n), r.garbage(64+n)))
 		}
 	}
 	r.clobberer = by
@@ -430,11 +430,7 @@ func (r *runner) onCode(va uint64) {
 	}
 	i := r.insns[va]
 	if i == nil {
-		if r.inside(va) || r.cur == nil {
-			r.end(Unmodelled, "", "code")
-			return
-		}
-		r.leave(transfer{outside: va})
+		r.left(va)
 		return
 	}
 	if r.tr.Instructions == r.maxSteps {
@@ -491,6 +487,17 @@ func (r *runner) onCode(va uint64) {
 		// Behind a call that does not return.
 		r.end(Threw, "", "")
 	}
+}
+
+// left handles execution that has got to va, where the function has no code. Only a
+// conditional branch does that on purpose, as every other transfer stops at cur.
+// Otherwise the code has run into undecodable bytes or out of the function's end.
+func (r *runner) left(va uint64) {
+	if r.cur == nil || r.cur.flow != branch || r.cur.target != va || r.inside(va) {
+		r.end(Unmodelled, "", "code")
+		return
+	}
+	r.leave(transfer{outside: va})
 }
 
 func (r *runner) leave(t transfer) {
@@ -560,7 +567,7 @@ func (r *runner) onUnmapped(fetch bool, addr uint64, size int) bool {
 		return false
 	}
 	if fetch {
-		r.leave(transfer{outside: addr})
+		r.left(addr)
 		return false
 	}
 	if r.bad(addr) { // the end of the address space gets here without onMemory
@@ -983,7 +990,7 @@ func (r *runner) dartCall(t Target, name string) {
 	r.poison(clobbers, true, name)
 	r.hold(0, first, e.Result)
 	r.hold(r.second(), second, e.Result2)
-	r.check(r.e.setFPReg(0, e.ResultFP))
+	r.check(r.e.setFPReg(0, e.ResultFP, r.garbage(64)))
 
 	r.m.Mutate()
 	for _, unit := range r.m.Changed() {

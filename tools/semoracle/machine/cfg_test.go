@@ -184,6 +184,25 @@ func TestBlocksOfAnUnknownJump(t *testing.T) {
 	}
 }
 
+// Nobody knows what lies behind bytes that x86asm cannot decode. It gives no error
+// for the first two.
+func TestBlocksOfUndecodableCode(t *testing.T) {
+	for name, unknown := range map[string][]byte{
+		"andn eax, eax, eax":       {0xc4, 0xe2, 0x78, 0xf2, 0xc0},
+		"vaddps xmm0, xmm0, xmm1":  {0xc5, 0xf8, 0x58, 0xc1},
+		"vaddps zmm0, zmm0, zmm1":  {0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1},
+		"half of mov rax, [rcx+7]": {0x48, 0x8b, 0x41},
+	} {
+		// test rdi, rdi; je .+1; ret; unknown
+		code := slices.Concat([]byte{0x48, 0x85, 0xff, 0x74, 0x01, 0xc3}, unknown)
+		fn := facts.Func{VA: 0x1000, Size: len(code), Name: "f", Code: code}
+		img := facts.Synthetic("3.13.0", binfmt.ArchX86_64, true, []facts.Func{fn}, nil, nil)
+		if got, _, err := Blocks(img, fn); !errors.Is(err, ErrUndecodable) {
+			t.Errorf("%s: blocks %#x, %v", name, got, err)
+		}
+	}
+}
+
 // A pool offset past 32 KiB takes an ADD, and targets outside the function are no
 // jump table.
 func TestJumpTable(t *testing.T) {

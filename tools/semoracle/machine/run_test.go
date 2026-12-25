@@ -694,6 +694,59 @@ func TestDartCallPoisonsRegisters(t *testing.T) {
 	}
 }
 
+// f puts 1 into the upper half of V5 or XMM5, calls g and returns that half.
+func TestDartCallPoisonsUpperHalves(t *testing.T) {
+	arm := words(pushFrame, movFrame,
+		0x4e181c25, // INS V5.D[1], X1
+		armCall(3),
+		0x4e183ca0, // UMOV X0, V5.D[1]
+		leaveFrame, popFrame, retLR)
+	x64 := []byte{
+		0x66, 0x48, 0x0f, 0x6e, 0xef, // movq xmm5, rdi
+		0x0f, 0x16, 0xed, // movlhps xmm5, xmm5
+		0xe8, 0, 0, 0, 0, // call g
+		0x0f, 0x12, 0xed, // movhlps xmm5, xmm5
+		0x66, 0x48, 0x0f, 0x7e, 0xe8, // movq rax, xmm5
+		0xc3,
+	}
+	binary.LittleEndian.PutUint32(x64[9:], gVA-(fVA+13))
+	for arch, code := range map[binfmt.Arch][]byte{binfmt.ArchARM64: arm, binfmt.ArchX86_64: x64} {
+		tr, _ := runSynthetic(t, arch, code, 1, Input{Regs: map[int]uint64{1: 1, 7: 1}})
+		if tr.Exit != Returned || tr.X0>>48 != 0xdead {
+			t.Errorf("%s: %s %q, the upper half is %#x", arch, tr.Exit, tr.Reason, tr.X0)
+		}
+	}
+}
+
+// Execution that runs out of the end of f is no call of what lies there.
+func TestRunsOutOfTheFunction(t *testing.T) {
+	const nop, elsewhere = 0xd503201f, 0x9000
+	for _, x := range []struct {
+		name  string
+		code  func(va uint64) []byte
+		calls int
+	}{
+		{"call", func(va uint64) []byte { return words(nop, 0x94000000|uint32(elsewhere-va-4)/4) }, 1},
+		{"call of what lies behind", func(uint64) []byte { return words(nop, 0x94000001) }, 1},
+		{"no jump", func(uint64) []byte { return words(nop, nop) }, 0},
+		{"branch not taken", func(va uint64) []byte { return words(nop, 0xb4000001|uint32(elsewhere-va-4)/4<<5) }, 0}, // CBZ X1
+	} {
+		for _, va := range []uint64{fVA, 0x1ff8} { // the end of a page too
+			f := facts.Func{VA: va, Size: 8, Name: "f", Code: x.code(va)}
+			img := facts.Synthetic("3.13.0", binfmt.ArchARM64, true, []facts.Func{
+				f, {VA: va + 8, Size: 4, Name: "g", Code: words(retLR)}, {VA: elsewhere, Size: 4, Name: "h", Code: words(retLR)},
+			}, nil, nil)
+			tr, err := Run(img, f, memory(img, 1), Input{Regs: map[int]uint64{1: 5}}, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tr.Exit != Unmodelled || tr.Reason != "code" || len(tr.Events) != x.calls {
+				t.Errorf("%s at %#x: %s %q, %d events", x.name, va, tr.Exit, tr.Reason, len(tr.Events))
+			}
+		}
+	}
+}
+
 func TestCallsThatAreNoBL(t *testing.T) {
 	// B g
 	tail, _ := runSynthetic(t, binfmt.ArchARM64, words(armCall(0)&^0x80000000), 1, Input{})

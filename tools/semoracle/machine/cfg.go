@@ -23,6 +23,10 @@ import (
 // known, so neither are the blocks behind it.
 var ErrIndirectJump = errors.New("indirect jump without a jump table")
 
+// ErrUndecodable says that a path leads to bytes that are no known instruction, so
+// what lies behind them is not known.
+var ErrUndecodable = errors.New("undecodable instruction")
+
 // Blocks lists the basic blocks of a function by start address, in order. A block
 // is reachable when a path leads to it from the function's normal entry, so the
 // code of exception handlers is not. A call does not end a block, unless it is to a
@@ -39,6 +43,9 @@ func Blocks(img *facts.Image, fn facts.Func) (reachable, slowPathOnly []uint64, 
 	}
 	if c.unresolved != 0 {
 		return nil, nil, fmt.Errorf("%w at %#x", ErrIndirectJump, c.unresolved)
+	}
+	if c.undecodable != 0 {
+		return nil, nil, fmt.Errorf("%w at %#x", ErrUndecodable, c.undecodable)
 	}
 	reachable = slices.Sorted(maps.Keys(c.leaders))
 	for _, va := range reachable {
@@ -90,13 +97,14 @@ type code struct {
 	leaders map[uint64]bool
 	// jumps are the possible targets of each indirect jump, stubCalls the name of
 	// the stub or runtime entry that a call leads to, where the code shows it.
-	jumps      map[uint64][]uint64
-	stubCalls  map[uint64]string
-	unresolved uint64 // an indirect jump without a table
+	jumps       map[uint64][]uint64
+	stubCalls   map[uint64]string
+	unresolved  uint64 // an indirect jump without a table
+	undecodable uint64 // bytes that are no known instruction
 }
 
-// decode follows the code from the entry. A path ends where the bytes are no
-// instruction.
+// decode follows the code from the entry. A path ends at an unresolved jump and at
+// undecodable bytes.
 func decode(img *facts.Image, fn facts.Func) (*code, error) {
 	c := &code{
 		img: img, fn: fn, entry: fn.VA + fn.Entry,
@@ -150,6 +158,7 @@ func (c *code) run(va uint64) []uint64 {
 	for c.inside(va) && c.insns[va] == nil {
 		i, ok := c.decodeAt(va)
 		if !ok {
+			c.undecodable = va
 			return nil
 		}
 		c.insns[va] = i
@@ -604,7 +613,9 @@ func readsARM64(raw uint32) uint32 {
 
 func decodeX64(b []byte, va uint64) (*insn, bool) {
 	x, err := x86asm.Decode(b, 64)
-	if err != nil || x.Len <= 0 {
+	// x86asm knows few VEX instructions. It takes the prefix of the others for an
+	// instruction without Op, or reads their opcode as that of another one.
+	if err != nil || x.Op == 0 || slices.ContainsFunc(x.Prefix[:], x86asm.Prefix.IsVEX) {
 		return nil, false
 	}
 	i := &insn{va: va, size: x.Len, x: x, base: -1, reads: readsX64(x)}

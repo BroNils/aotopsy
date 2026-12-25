@@ -123,7 +123,7 @@ func newEngine(arch binfmt.Arch, o observer) (*engine, error) {
 		}
 		e.gprs = append(e.gprs, C.UC_ARM64_REG_X29, C.UC_ARM64_REG_X30)
 		for n := range C.int(32) {
-			e.fprs = append(e.fprs, C.UC_ARM64_REG_D0+n)
+			e.fprs = append(e.fprs, C.UC_ARM64_REG_Q0+n)
 		}
 		e.flags, e.equal, e.cstack = C.UC_ARM64_REG_NZCV, 1<<30, C.UC_ARM64_REG_SP
 	}
@@ -151,10 +151,12 @@ func (e *engine) start(va uint64) error {
 
 func (e *engine) stop() { C.uc_emu_stop(e.uc) }
 
-func (e *engine) reg(n int) uint64               { return e.read(e.gprs[n]) }
-func (e *engine) setReg(n int, v uint64) error   { return e.write(e.gprs[n], v) }
-func (e *engine) fpReg(n int) uint64             { return e.read(e.fprs[n]) }
-func (e *engine) setFPReg(n int, v uint64) error { return e.write(e.fprs[n], v) }
+func (e *engine) reg(n int) uint64             { return e.read(e.gprs[n]) }
+func (e *engine) setReg(n int, v uint64) error { return e.write(e.gprs[n], v, 0) }
+
+// fpReg is the low half of an FP register, setFPReg writes both.
+func (e *engine) fpReg(n int) uint64                     { return e.read(e.fprs[n]) }
+func (e *engine) setFPReg(n int, low, high uint64) error { return e.write(e.fprs[n], low, high) }
 
 // setFlags leaves the flags as a comparison does that says equal or not equal.
 func (e *engine) setFlags(equal bool) error {
@@ -162,20 +164,22 @@ func (e *engine) setFlags(equal bool) error {
 	if equal {
 		v |= e.equal
 	}
-	return e.write(e.flags, v)
+	return e.write(e.flags, v, 0)
 }
 
-// read is the low 64 bits of a register. Unicorn fills 16 bytes for an XMM
-// register. It fails only for a register that does not exist.
+// read is the low 64 bits of a register. Unicorn fills 16 bytes for an FP register.
+// It fails only for a register that does not exist.
 func (e *engine) read(id C.int) uint64 {
 	var b [16]byte
 	C.uc_reg_read(e.uc, id, unsafe.Pointer(&b[0]))
 	return binary.LittleEndian.Uint64(b[:])
 }
 
-func (e *engine) write(id C.int, v uint64) error {
+// write takes the upper half of a register from high if it has one.
+func (e *engine) write(id C.int, low, high uint64) error {
 	var b [16]byte
-	binary.LittleEndian.PutUint64(b[:], v)
+	binary.LittleEndian.PutUint64(b[:], low)
+	binary.LittleEndian.PutUint64(b[8:], high)
 	return ucError("write register", C.uc_reg_write(e.uc, id, unsafe.Pointer(&b[0])))
 }
 

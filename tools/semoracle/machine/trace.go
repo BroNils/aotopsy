@@ -26,11 +26,14 @@
 //	inline-allocation   an inline allocation that writes no header
 //	clobbered-register  the code read a register that the call before it may have
 //	                    changed, so what the oracle knows about that call is wrong;
-//	                    ExitStub names the call
+//	                    ExitStub names the call. Only a general-purpose register is
+//	                    noticed: an FP register just holds poison
 //	return-state        a return with another stack pointer or return address than
 //	                    the one at entry
-//	code                an instruction that is not on any path from the entry, or
-//	                    that Unicorn does not execute; ExitStub has its message
+//	code                an instruction that is not on any path from the entry, that
+//	                    nobody can decode, or that Unicorn does not execute, whose
+//	                    message ExitStub has then; or the end of the function,
+//	                    reached without a return or a jump
 //
 // A Fault means that no program would have made these inputs. Besides an access
 // through something that is no pointer it is a jump behind the end of a jump table
@@ -97,9 +100,10 @@ type Target struct {
 //
 // A Store has the byte address Addr, Width, Value and FPValue. Stores that no
 // source statement stands for are left out: to the stack, the allocation area's
-// bounds in the Thread, into a box, and into an object that the code allocates
-// itself, the header and the first null, length and type arguments, which a stub
-// would have written.
+// bounds in the Thread, into a box, and what a stub would have written into an
+// object that the code allocates itself: the header, the first store to a field if
+// it is null, and the first type arguments and length of an array and size of a
+// context. The type arguments of any other object are a Store.
 //
 // An Alloc has the tagged address of the new object in Addr and Result, its class
 // in AllocClass, and in AllocLen the number of elements of an array, a typed list
