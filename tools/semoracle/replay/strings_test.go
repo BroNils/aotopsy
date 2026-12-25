@@ -240,7 +240,7 @@ func TestUnequalFrom(t *testing.T) {
 	for body, from := range map[string]int{
 		"g(1); return arg0 == arg1;":                  1,
 		"g(1); if (arg0 == arg1) { h(2); } return 0;": 1,
-		"g(1); return arg0 == arg0;":                  -1,
+		"g(1); return arg0 == arg0;":                  1, // the class can say no
 		"g(1); return identical(arg0, arg1);":         -1,
 		"g(1); return arg0 == null;":                  -1,
 		"g(1); return nobody && arg0 == arg1;":        1,  // false, whatever nobody is
