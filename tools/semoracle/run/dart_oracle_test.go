@@ -11,6 +11,33 @@ import (
 	"aotopsy/tools/semoracle/judge"
 )
 
+// Two fields are compared, and if they are the same the code computes with one of the words. So
+// both are integers, whatever objects they lie in, and `==` is right.
+func TestSameIntegerInTwoFields(t *testing.T) {
+	const number = "arg0.f7.toSigned(32) >> 1"
+	for _, c := range []struct {
+		name  string
+		arch  binfmt.Arch
+		code  string
+		value string // if they are the same
+	}{
+		{"arm64", binfmt.ArchARM64, "237040b8447040b87f00046b61000054607c4193c0035fd6200580d2c0035fd6", number},
+		{"x64", binfmt.ArchX86_64, "8b4f078b560739d175074863c148d1f8c3b829000000c3", number},
+		// The search learns late that they are integers: only for an arg2 of 777.
+		{"arm64, late", binfmt.ArchARM64, "247040b8457040b89f00056ba10000547f240cf1a1000054807c4193c0035fd6200580d2c0035fd6e00080d2c0035fd6", "arg2 == 777 ? " + number + " : 7"},
+		{"x64, late", binfmt.ArchX86_64, "8b4f078b460739c175104881fa09030000750d4863c148d1f8c3b829000000c3b807000000c3", "arg2 == 777 ? " + number + " : 7"},
+	} {
+		img, fn := assembled(t, c.arch, c.code)
+		got := verdictsBySeed(img, "dynamic f(dynamic arg0, dynamic arg1, int arg2) {\n  return (arg0.f7 == arg1.f7) ? ("+c.value+") : 41;\n}\n", fn)
+		// It is honest for a few seeds, as the upper half of a compressed negative number is
+		// undefined, or thin, as not every seed comes to all points. With objects in the fields it
+		// is honest for 20 and more.
+		if got[judge.Equal] < 20 || got[judge.Differs] > 0 {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+}
+
 // A text means what it means in Dart, not what the code does with the same operands.
 func TestTextsMeanWhatTheyMeanInDart(t *testing.T) {
 	ct := snapshot.ProfileForVersion("3.13.0").CIDs
