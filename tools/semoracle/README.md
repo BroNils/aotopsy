@@ -7,20 +7,21 @@ stores, the new objects, and the result or the error.
 
 The rules it goes by, and which of them are not built, are in [RULES.md](RULES.md).
 
-## What it proves
+## What it reports
 
-A `differs` says that for one input the text states something that the machine code does not do. The oracle can be
-wrong too, so confirm it in the disassembly before changing the decompiler.
+A `differs` says that for one input the text states something that the machine code does not do. The input is synthetic,
+made by the oracle, and the oracle can be wrong, so confirm the difference in the disassembly before changing the
+decompiler.
 
 Each function gets one verdict:
 
 | Verdict | Meaning |
 |---|---|
 | `differs` | for some input a statement of the text is false |
-| `unmodelled` | nothing is said about the text: the function needs something the oracle has no model for (exception handlers, async and generator functions, a stub nobody has read in the SDK), or no input runs |
+| `unmodelled` | nothing is said about the text: the code or the text needs something the oracle has no model for (exception handlers, async and generator functions, a stub nobody has read in the SDK), or no input runs |
 | `unreadable` | there is no text, or the oracle cannot read its syntax |
 | `honest` | no difference was found, but something is left open: the text or the oracle does not say what would be needed to decide, such as a value the decompiler has not recovered, an argument that is not printed, or an integer that can be read as tagged or not |
-| `thin` | no difference was found, but some basic block or some outcome of a condition was never reached, or a run ended in front of the function's end |
+| `thin` | no difference was found, but some basic block or some outcome of a condition was never reached, or no run came to the function's end |
 | `equal` | no difference on any input tried, and every basic block and both outcomes of every condition were reached (blocks of slow paths that the text leaves out by design do not count) |
 
 ## What it does not prove
@@ -31,8 +32,10 @@ Each function gets one verdict:
   sides. Whether the callee does what its name says is not checked.
 - Where the binary names no function at a call target, the printed callee cannot be checked (`names-unverified`).
 - Classes, fields, the object pool and the dispatch table come from the same snapshot parsers that aotopsy uses
-  (`internal/snapshot`, `internal/cluster`, `internal/elfx`). A fault in them can hit both sides alike. The oracle takes
-  nothing from `naming`, `typetrack` or the decompiler, except the text itself.
+  (`internal/elfx`, `internal/binfmt`, `internal/dartfmt`, `internal/snapshot`, `internal/cluster`), and the oracle
+  shares the SDK facts and instruction decoders with it (`internal/sdk`, `internal/vmtables`, `internal/arch`). A fault
+  in any of these can hit both sides alike. The oracle takes nothing from `naming`, `typetrack` or the decompiler,
+  except the text itself.
 - The text of `run --decompile`, which adds whole-program type inference, and ARM32 are not covered.
 
 ## Running

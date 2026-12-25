@@ -7,15 +7,24 @@ repository.
 
 ## Verdicts
 
-A vector and a function each get one verdict. Of the verdicts of its vectors, the one that stands first here decides.
+A vector and a function each get one verdict. A function gets the one of its vectors' verdicts that stands first here,
+with these exceptions:
+
+- An `honest` vector whose agreement rests only on claims about which integers are tagged counts as `equal`, or as
+  `thin` if its run ended early, where other vectors prove those claims (R1).
+- Beside an `equal` vector, `thin` vectors do not count against the function.
+- A function that would be `equal` is `thin`, reason `coverage`, if the vectors that count have not reached every point
+  of its code.
+- A vector without a verdict, of a run that no program would have made, counts for nothing. A function without any
+  other vector is `unmodelled`, reason `no-input`.
 
 | Verdict | Meaning |
 |---|---|
 | `differs` | the text makes a statement that the machine code shows to be false |
-| `unmodelled` | the oracle has no model for something that the function needs, or no input that runs; the reason says which |
+| `unmodelled` | the oracle has no model for something that the code or the text needs, or no input that runs; the reason says which |
 | `unreadable` | there is no text, or the text has syntax that the oracle cannot read |
 | `honest` | no difference was found, but the text or the oracle leaves something open |
-| `thin` | no difference was found, but not every point of the code was reached |
+| `thin` | no difference was found, but not every point of the code was reached, or no run came to the function's end |
 | `equal` | no difference on any vector, and every point of the code was reached |
 
 An unsure oracle says so: a situation without a rule is never `equal` and never `differs`.
@@ -77,9 +86,11 @@ never taken: 31 of 106 `bw` functions and 925 of 1500 in the wide listing have t
 ## R5. Building runnable inputs
 
 **Rule.** build inputs from the machine's accesses: when a load through an unmapped input faults, bind that input
-location to a fresh object, with fields filled from the seed at the width the code uses, and rerun. Add well-formed
-arguments descriptors for the counts and names the pool shows. A vector that still faults is dropped. If the machine runs
-out of steps, the common prefix is compared. No vector left: `unmodelled`, reason `no-input`.
+location to a fresh object, with fields filled from the seed at the width the code uses, and rerun. Where the code looks
+into the arguments descriptor, take the descriptors that its direct callers pass; where no direct caller shows one, at
+most two of the pool, those with the fewest arguments that cover the printed parameters, without names and without type
+arguments. A vector that still faults is dropped. If the machine runs out of steps, the common prefix is compared. No
+vector left: `unmodelled`, reason `no-input`.
 
 Why: Sets of boundary values do not produce runnable inputs. `bwCastLen`, `bwDot`, `bwNPointSum`, `bwMultiCatch` and
 `bwAwaitLoop` dereference parameters without any type check, so "objects of classes that the function's type checks
@@ -99,9 +110,10 @@ the decompiler's IR is not independent of it.
 
 ## R7. Calls change memory
 
-**Rule.** each scripted call also overwrites a seeded choice of fields in objects reachable from its arguments, from
-static fields and from escaped objects, keeping Smi/pointer kind, with the same bytes on both sides at the same call
-position. Add "load moved past a call" to the self-test.
+**Rule.** each scripted call also overwrites a seeded half of all slots of memory, whether or not the call could reach
+them, keeping Smi/pointer kind, with the same bytes on both sides at the same call position. It does not overwrite
+object headers, what belongs to the image, the frame, new objects that have not escaped, or words that the vector has
+set. Add "load moved past a call" to the self-test.
 
 Why: Scripted calls change no memory, so a load moved across a call is invisible. The emitter inlines loads into later
 expressions (`return arg0.f7 ...` after a call). In `bwAwaitLoop` the code caches the list length before the `await` and
@@ -111,9 +123,12 @@ compares it after; output that re-read `arg0.f11` on both sides would agree, and
 ## R8. Call arguments
 
 **Rule.** a call effect includes its arguments. Printed argument i is compared with argument location i of the callee's
-convention (registers, or stack slots in reverse order), by Dart value through boxes. The expected count is the argument
-locations the callee reads before writing, found by the oracle's own scan. A printed argument that is wrong or surplus is
-`differs`; a missing one is tainted, reason `args`. `push(x)` binds to the next call.
+convention (registers, or stack slots in reverse order), by Dart value through boxes. The expected count is what the code
+says where it says it, else the argument locations the callee reads before writing, found by the oracle's own scan. A
+printed argument that is wrong is `differs`. A surplus one is `differs` only where something shows it: the code gives a
+smaller count, or the argument would lie in a register that has been lost in a call and not set since, or in a stack
+word that the code does not pass. A surplus one that nothing rules out, a pushed value that the callee does not take,
+and a missing argument leave the verdict `honest`, reason `args`. `push(x)` binds to the next call.
 
 Why: Arguments are not part of the call effect, and no mapping is given. The text prints calls with arguments missing:
 `int.parse()`, `BwVec.plus()`, `_getValueOrData()` (3.13), `push("alpha"); _OneByteString.==()` (2.10),
@@ -124,8 +139,9 @@ code boxes `arg1` and stores it at `[X15]`).
 
 **Rule.** walk the printed signature left to right: `double` takes the next FP argument register (`fargN` takes FP
 register N), everything else the next integer argument register, the rest stack slots. Seed parameter i into its
-register and into its stack slot, so the convention need not be known. A dropped leading parameter then shows as
-`differs`, cause `signature`, which it is: callers pass two arguments.
+register and into its stack slot, so the convention need not be known. A dropped leading parameter then binds the others
+to the wrong locations, and shows as `differs` where that changes what the text claims, with the reason of the component
+that differs. The text is wrong there: callers pass two arguments.
 
 Why: The text does not say which location `argN` is. `Utf8Codec.decode(dynamic arg0)`, `debugPrintStack(dynamic arg0)`
 and `RestorationManager.sendToEngine(dynamic arg0)` (3.13) use X2 for `arg0`; `bwCastLen(dynamic arg0)` uses X1. The
@@ -146,8 +162,9 @@ them.
 
 ## R11. Registers after a call
 
-**Rule.** a Dart call poisons everything except SP, FP, THR, PP, NULL, HEAP_BITS and the dispatch-table register. A stub
-poisons exactly what its `*ABI` struct for that version lists; that is part of its cited model.
+**Rule.** a Dart call poisons everything except SP, FP, THR, PP and, on ARM64, NULL, HEAP_BITS, the dispatch-table
+register, LR, R18 and, on Dart 2.13, R23, its heap base. A stub poisons exactly what its `*ABI` struct for that version
+lists; that is part of its cited model.
 
 Why: The register set is wrong in both directions. Dart-to-Dart calls clobber every allocatable register
 (`linearscan.cc:1645-1656` @3.12.2 blocks `kAllCpuRegistersList` and all FPU registers); `kDartVolatileCpuRegs` leaves
@@ -204,8 +221,10 @@ argument finds `new String.fromCharCode(x1)` with an empty signature (`bwFromCod
 
 **Rule.** the second reader covers classes (id, super, instance size, field offsets), Field objects, the dispatch table,
 handlers and pool constants. `naming`, `analysis` enrichment, `typetrack` and `decompiler` are not imported. A name
-absent from these is tainted. Callee names are checked against the symtab where there is one; elsewhere the verdict file
-marks them `names-unverified`.
+absent from these is tainted. A printed callee agrees if it fits the name that the snapshot gives the function or its
+symbol in the symtab, where there is one. That the two contradict each other is not reported by a run; the test
+`TestFuncNamesMatchSymtab` looks for it and needs the binaries. Where neither names the target, the result says
+`names-unverified`.
 
 **The second reader.** Writing a second snapshot deserializer for 24 versions is not worth its cost. The oracle reads
 classes, fields, pool, dispatch table and handlers from `internal/snapshot`, `internal/elfx` and `internal/cluster`,
