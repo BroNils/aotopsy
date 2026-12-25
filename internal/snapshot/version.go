@@ -250,6 +250,20 @@ type VersionProfile struct {
 	CodeStateBitsAfterRef int  // Code interleaved state_bits_ position: N=read after first N refs. v2.13=1 (1 ref → state_bits → 6 refs); 0 means use the non-interleaved path.
 	CodeStateBitsAtEnd    bool // Code state_bits_ Read<int32_t> after ALL refs (no discarded check). v2.10 and v2.12.
 
+	// CodeDiscardedBit is Code::DiscardedBit's position in state_bits_, set only
+	// for the releases whose serializer writes discarded Code objects: 2.13.0
+	// through 2.15.0. 0 means a Code object in the snapshot is never discarded.
+	//
+	// 2.10/2.12 have no DiscardedBit. From 2.16.0 CodeSerializationCluster::
+	// WriteAlloc writes only the non-discarded objects and ReadAllocOneCode
+	// asserts the bit is clear, so the VM reads the state_bits word without
+	// branching on it (SDK @2.16.0 runtime/vm/app_snapshot.cc:2265-2272,
+	// @3.14.0 :2764-2788, :2987-2993). Reading a fixed bit 3 there was wrong as
+	// soon as the bits moved: 3.14.0 inserts CanBeDeoptimizedBit below AliveBit
+	// (runtime/vm/object.h:7521-7534), so every live Code has bit 3 set.
+	// TestClusterShapesMatchSDK derives the value.
+	CodeDiscardedBit int
+
 	// ClassAllocFixedSize marks the Dart 3.13.0+ Class alloc, which is a plain
 	// ReadAllocFixedSize: ONE ReadUnsigned(count) and nothing else. Up to
 	// 3.12.2 it was predefined_count + per-class ReadCid() + new_count, so a
@@ -553,10 +567,12 @@ var knownHashes = map[string]string{
 	// measured value rather than a transcribed one.
 	"0451907c2eaa8467e848c0067bfe8ed4": "3.13.0", // Flutter 3.47.0 (Dart 3.13.0..3.13.7)
 
-	// Dart 3.14.0..3.14.4 -- unified-snapshot format. Hash computed directly from
-	// exact SDK tag 3.14.0 VM_SNAPSHOT_FILES (tools/make_version.py); verified
-	// 3.14.0..3.14.4 have zero diff in VM_SNAPSHOT_FILES.
-	"6b959e9909a17b8e29b0663a6d99e646": "3.14.0", // Dart 3.14.0..3.14.4
+	// Dart 3.14.0..3.14.5 -- unified-snapshot format. The hash is computed from
+	// VM_SNAPSHOT_FILES (tools/make_version.py) and is the same at all six tags
+	// (tools/tagwatch). A real 3.14.0 build (Flutter 3.50.1) carries it; for
+	// 3.14.1..3.14.5 runtime/ differs from 3.14.0 only in compiler/backend/il.cc
+	// and bin/process_macos.cc.
+	"6b959e9909a17b8e29b0663a6d99e646": "3.14.0", // Dart 3.14.0..3.14.5
 
 	// Dart 2.14-2.19 (supported with CID tables)
 	"9cf77f4405212c45daf608e1cd646852": "2.14.0", // Flutter 2.5.0
@@ -1133,11 +1149,11 @@ var versionProfiles = map[string]*VersionProfile{
 	// runtime/vm/clustered_snapshot.cc CodeDeserializationCluster::ReadFill at the
 	// 2.12.0 tag (no Code::IsDiscarded concept either — that's 2.13+/PRECOMPILED_RUNTIME).
 	"2.12.0": {DartVersion: "2.12.0", Supported: true, HeaderFields: 5, Tags: TagStyleCidInt32, CIDs: &cidsV212, FillRefUnsigned: true, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, OldStringFormat: true, SplitCanonical: true, NoCanonicalSetData: true, StringRODataPerSubclass: true, ClassNumRefs: 15, ClassHasTokenPos: true, FuncNumRefs: 5, TypeNumRefs: 4, TypeClassIdIsRef: true, FuncTypeOldScalars: true, TypeParamNumRefs: 5, TypeParamWideScalars: true, CodeNumRefs: 7, CodeTextOffsetDelta: true, CodeStateBitsAtEnd: true, ClosureDataNumRefs: 4, ScriptHasLineCol: true, FuncTypeParamTypesIdx: 3, ObjectStoreAOTFieldCount: 191}, // SDK-verified: from()=object_class -> slow_tts_stub = 191 fields (object_store.h @2.12.0)
-	"2.13.0": {DartVersion: "2.13.0", Supported: true, HeaderFields: 5, Tags: TagStyleCidInt32, CIDs: &cidsV213, FillRefUnsigned: true, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, OldStringFormat: true, SplitCanonical: true, ClassNumRefs: 15, ClassHasTokenPos: true, FuncNumRefs: 5, TypeNumRefs: 4, TypeClassIdIsRef: true, FuncTypeOldScalars: true, TypeParamNumRefs: 5, TypeParamWideScalars: true, CodeNumRefs: 7, CodeTextOffsetDelta: true, CodeStateBitsAfterRef: 1, ClosureDataNumRefs: 3, ScriptHasLineCol: true, FuncTypeParamTypesIdx: 3, ObjectStoreAOTFieldCount: 191},                                                          // SDK-verified: from()=object_class -> slow_tts_stub = 191 fields (object_store.h @2.13.0)
-	"2.14.0": {DartVersion: "2.14.0", Supported: true, HeaderFields: 5, Tags: TagStyleCidShift1, CIDs: &cidsV214, FillRefUnsigned: true, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, OldStringFormat: true, TypeClassIdIsRef: true, TypeNumRefs: 4, CodeNumRefs: 7, CodeTextOffsetDelta: true, FuncTypeNumRefs: 6, TypeParamNumRefs: 3, TypeRefNumRefs: 2, FuncTypeParamTypesIdx: 3, ObjectStoreAOTFieldCount: 202},                                                                                                                                                                                                                                 // SDK-verified: from()=list_class (LAZY_CORE) -> slow_tts_stub = 202 fields (object_store.h @2.14.0)
+	"2.13.0": {DartVersion: "2.13.0", Supported: true, HeaderFields: 5, Tags: TagStyleCidInt32, CIDs: &cidsV213, FillRefUnsigned: true, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, OldStringFormat: true, SplitCanonical: true, ClassNumRefs: 15, ClassHasTokenPos: true, FuncNumRefs: 5, TypeNumRefs: 4, TypeClassIdIsRef: true, FuncTypeOldScalars: true, TypeParamNumRefs: 5, TypeParamWideScalars: true, CodeNumRefs: 7, CodeTextOffsetDelta: true, CodeStateBitsAfterRef: 1, CodeDiscardedBit: 3, ClosureDataNumRefs: 3, ScriptHasLineCol: true, FuncTypeParamTypesIdx: 3, ObjectStoreAOTFieldCount: 191},                                     // SDK-verified: from()=object_class -> slow_tts_stub = 191 fields (object_store.h @2.13.0)
+	"2.14.0": {DartVersion: "2.14.0", Supported: true, HeaderFields: 5, Tags: TagStyleCidShift1, CIDs: &cidsV214, FillRefUnsigned: true, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, OldStringFormat: true, TypeClassIdIsRef: true, TypeNumRefs: 4, CodeNumRefs: 7, CodeTextOffsetDelta: true, CodeDiscardedBit: 3, FuncTypeNumRefs: 6, TypeParamNumRefs: 3, TypeRefNumRefs: 2, FuncTypeParamTypesIdx: 3, ObjectStoreAOTFieldCount: 202},                                                                                                                                                                                                            // SDK-verified: from()=list_class (LAZY_CORE) -> slow_tts_stub = 202 fields (object_store.h @2.14.0)
 	// 2.15.0 shares 2.16.0's Type layout exactly -- no TypeClassIdIsRef, no
 	// TypeNumRefs override. See the TypeClassIdIsRef doc comment.
-	"2.15.0": {DartVersion: "2.15.0", Supported: true, HeaderFields: 5, Tags: TagStyleCidShift1, CIDs: &cidsV215, FillRefUnsigned: true, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, CodeNumRefs: 7, CodeTextOffsetDelta: true, FuncTypeNumRefs: 6, TypeParamNumRefs: 3, TypeRefNumRefs: 2, FuncTypeParamTypesIdx: 3, ObjectStoreAOTFieldCount: 182}, // SDK-verified: from()=list_class (LAZY_CORE) -> slow_tts_stub = 182 fields (object_store.h @2.15.0)
+	"2.15.0": {DartVersion: "2.15.0", Supported: true, HeaderFields: 5, Tags: TagStyleCidShift1, CIDs: &cidsV215, FillRefUnsigned: true, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, CodeNumRefs: 7, CodeTextOffsetDelta: true, CodeDiscardedBit: 3, FuncTypeNumRefs: 6, TypeParamNumRefs: 3, TypeRefNumRefs: 2, FuncTypeParamTypesIdx: 3, ObjectStoreAOTFieldCount: 182}, // SDK-verified: from()=list_class (LAZY_CORE) -> slow_tts_stub = 182 fields (object_store.h @2.15.0)
 	"2.16.0": {DartVersion: "2.16.0", Supported: true, HeaderFields: 6, Tags: TagStyleCidShift1, CIDs: &cidsV216, FillRefUnsigned: true, CodeIndexOneBased: true, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, FuncTypeParamTypesIdx: 3, ObjectStoreAOTFieldCount: 184},
 	"2.17.6": {DartVersion: "2.17.6", Supported: true, HeaderFields: 6, Tags: TagStyleCidShift1, CIDs: &cidsV217, FillRefUnsigned: true, CodeIndexOneBased: true, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, FuncTypeParamTypesIdx: 3, ObjectStoreAOTFieldCount: 194},
 	"2.18.0": {DartVersion: "2.18.0", Supported: true, HeaderFields: 5, Tags: TagStyleCidShift1, CIDs: &cidsV218, PreV32Format: true, HasTypeParamClassId: true, TypeParamByteScalars: true, OldTypeScalars: true, TopLevelCid16: true, OldPoolFormat: true, FuncTypeParamTypesIdx: 3, CodeIndexOneBased: true, ObjectStoreAOTFieldCount: 212},
@@ -1173,7 +1189,7 @@ var versionProfiles = map[string]*VersionProfile{
 	// offsets, and function kind layout all verified via gh api to
 	// dart-lang/sdk at tag 3.13.0.
 	"3.13.0": {DartVersion: "3.13.0", Supported: true, HeaderFields: 5, Tags: TagStyleObjectHeader, CIDs: &cidsV3130, FuncTypeParamTypesIdx: 4, ObjectStoreAOTFieldCount: 171, RootsPrefixRefCount: 1518, RootsStubHandleStart: 1178, CodeIndexOneBased: true, ClassAllocFixedSize: true, CodeFillHasIndexRefs: true, ClosureAllocHasLength: true},
-	// 3.14.0 (covers 3.14.0..3.14.4; identical VM_SNAPSHOT_FILES): class_id.h
+	// 3.14.0 (covers 3.14.0..3.14.5; identical VM_SNAPSHOT_FILES): class_id.h
 	// adds LocalVarDescriptor after LocalVarDescriptors (shifting all subsequent
 	// CIDs +1); roots.h +1 handle root (64), symbol_list.h +4 symbols (561),
 	// stub_code_list.h +3 stubs (176: BoxInt32x4, InterpretedFfiCallbackTrampoline,

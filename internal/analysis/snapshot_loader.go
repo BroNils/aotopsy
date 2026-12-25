@@ -122,32 +122,12 @@ func LoadSnapshotWith(libPath string, in OpenInputOptions, opts dartfmt.Options)
 	}
 
 	// Isolate snapshot: cluster scan + fill.
+	result, err := ReadIsolateClusters(info, opts)
+	if err != nil {
+		_ = ef.Close()
+		return nil, err
+	}
 	data := info.IsolateData.Data
-	if len(data) < 64 {
-		_ = ef.Close()
-		return nil, fmt.Errorf("isolate data too short (%d bytes)", len(data))
-	}
-
-	clusterStart, err := snapshot.FindClusterDataStart(data)
-	if err != nil {
-		_ = ef.Close()
-		return nil, fmt.Errorf("cluster start: %w", err)
-	}
-
-	result, err := cluster.ScanClusters(data, clusterStart, info.Version, false, opts)
-	if err != nil {
-		_ = ef.Close()
-		return nil, fmt.Errorf("scan: %w", err)
-	}
-
-	var isoSize int64
-	if info.IsolateHeader != nil {
-		isoSize = info.IsolateHeader.TotalSize
-	}
-	if err := cluster.ReadFill(data, result, info.Version, false, isoSize, opts); err != nil {
-		_ = ef.Close()
-		return nil, fmt.Errorf("fill: %w", err)
-	}
 	// Pool/type-testing-stub naming consumes ObjectStoreRefs (notably the
 	// record-field-names root for named RecordType shapes). Populate the roots
 	// before BuildPoolLookups below; doing it lazily in BuildSymbolNames is too
@@ -338,28 +318,35 @@ func LoadSnapshotIsolateWith(libPath string, in OpenInputOptions, opts dartfmt.O
 		return nil, nil, nil, fmt.Errorf("HALT_UNSUPPORTED_VERSION: Dart %s (hash %s)",
 			info.Version.DartVersion, info.SnapshotHash())
 	}
+	result, err := ReadIsolateClusters(info, opts)
+	if err != nil {
+		_ = ef.Close()
+		return nil, nil, nil, err
+	}
+	return ef, info, result, nil
+}
+
+// ReadIsolateClusters reads the alloc and fill sections of the isolate snapshot
+// of a supported Dart version.
+func ReadIsolateClusters(info *snapshot.Info, opts dartfmt.Options) (*cluster.Result, error) {
 	data := info.IsolateData.Data
 	if len(data) < 64 {
-		_ = ef.Close()
-		return nil, nil, nil, fmt.Errorf("isolate data too short (%d bytes)", len(data))
+		return nil, fmt.Errorf("isolate data too short (%d bytes)", len(data))
 	}
 	clusterStart, err := snapshot.FindClusterDataStart(data)
 	if err != nil {
-		_ = ef.Close()
-		return nil, nil, nil, fmt.Errorf("cluster start: %w", err)
+		return nil, fmt.Errorf("cluster start: %w", err)
 	}
 	result, err := cluster.ScanClusters(data, clusterStart, info.Version, false, opts)
 	if err != nil {
-		_ = ef.Close()
-		return nil, nil, nil, fmt.Errorf("scan: %w", err)
+		return nil, fmt.Errorf("scan: %w", err)
 	}
 	var isoSize int64
 	if info.IsolateHeader != nil {
 		isoSize = info.IsolateHeader.TotalSize
 	}
 	if err := cluster.ReadFill(data, result, info.Version, false, isoSize, opts); err != nil {
-		_ = ef.Close()
-		return nil, nil, nil, fmt.Errorf("fill: %w", err)
+		return nil, fmt.Errorf("fill: %w", err)
 	}
-	return ef, info, result, nil
+	return result, nil
 }

@@ -8,12 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Dart `3.14.0`–`3.14.4` SDK-verified support & release watcher (`tools/tagwatch`)**:
-  Modeled Dart 3.14 snapshot profiles, CID tables, and THR offsets with SDK drift gates, plus a standalone hash/tag watcher utility.
+- **Dart 3.14 support & release watcher (`tools/tagwatch`)**:
+  Snapshot profile, CID table and THR offsets of Dart 3.14, plus a standalone hash/tag watcher utility. Checked on six real `3.14.0` builds (two apps on arm64, x64 and ARM32; names agree with their `.symtab` at 95.9–96.1%); `3.14.1`–`3.14.5` are covered from the SDK sources, which carry the same snapshot hash.
 - **Mach-O 64-bit, unified container opener (`internal/binfmt`, `internal/machox`), and `flutter_assets`**:
   Added hardened 64-bit Mach-O / fat-slice loading for iOS/macOS `App.framework/App` and unified `OpenInput` (in `internal/analysis`) across `.apk`, `.aab`, `.ipa`, `.xapk`, directories, and bare ELF/Mach-O inputs with bounded zip extraction and `flutter_assets` metadata decoding.
 - **Android ARM32 (`armeabi-v7a`) Tier 0–2 support**:
-  Added ELF32 parsing, 32-bit snapshot/cluster/ROData deserialization, `internal/sdk/arm32.go`, generated ARM32 Thread field tables, and pure-Go A32 disassembly/CFG/call-edges/strxref/funcdiff. There is no ARM32 type inference or THR classifier, and decompilation returns an honest unsupported error (`ErrARM32DecompileUnsupported`). Verified on synthetic instruction words only, not against a real-app corpus.
+  Added ELF32 parsing, 32-bit snapshot/cluster/ROData deserialization, `internal/sdk/arm32.go`, generated ARM32 Thread field tables, and pure-Go A32 disassembly/CFG/call-edges/strxref/funcdiff. There is no ARM32 type inference or THR classifier, and decompilation returns an honest unsupported error (`ErrARM32DecompileUnsupported`). Verified on synthetic instruction words and on two real Dart 3.14.0 builds, not against a corpus.
 - **Agent-First query CLI, pure-syscall `AF_UNIX` daemon, `--dart` mode, and `SKILL.md`**:
   Added `classes`, `functions`, `strings`, `constants`, `xrefs`, `diff`, `symbols`, `behavior`, `serve` (warm-cache Unix-socket daemon with zero `net`/`cgo` imports), strict `--dart` formatting on `inspect`, deterministic JSON (`-j`) + one exit-code contract for every command (`0` ok, `1` error, `2` usage, `3` filtered query with no rows, `130`/`143` SIGINT/SIGTERM), and `skills/aotopsy/SKILL.md`.
 - **Runtime self-verification (`aotopsy verify`, `internal/verify`) & rendered-AST `VerifySourceAST`**:
@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Docs**: README, ARCHITECTURE, FRIDA, WORKFLOW and `SKILL.md` follow the code above: working query examples (`xrefs <in> string|function ...`, `serve --socket`, `signatures match --sigs`, `_debug raw-strings`), `OpenInput` and `DispatchSelectorTable` locations, the verify gate table, and the ARM32 limits. The unmeasured "<10ms per command" figure is removed.
 
 ### Fixed
+- **Dart 3.14 snapshots**: every real 3.14.0 build failed with `fill: cluster 16 (CID 7) ...` or a neighbouring cluster, because a moved bit of `Code::state_bits_` made each live Code object read as discarded. Two new SDK drift gates check the cluster shapes and the packed-word bit positions of each version profile against the serializer, and hand-built streams run the Code, Class and Closure readers on both sides of their last format change.
+- **`doctor`**: `Support: OK` is printed only after the object clusters were read; otherwise `Support: FAIL (...)` and exit 1. A `--max-steps` too low for the file gives `Support: NOT CHECKED (...)` and exit 1. The `Hash`, `Features` and `Diagnostics` lines follow in every case, and `Hash` also appears for Dart 3.13+. ARM32 pointers are reported as 4 bytes.
+- **ARM32**: the default run no longer ends with `signal CFG: unsupported or unknown provenance architecture "arm32"` and no output on an app with a signal function.
+- **Dart 2.12.0**: `param_count` of a function whose arity comes from its signature no longer counts the receiver, and named optional parameters are recognised (the implicit-receiver and named-parameter bits were swapped). Pseudocode changes with it and now has the form of 2.13.0: about 200 method headers of the arm64 test build show `dynamic arg0` where they showed the receiver's class, and more receiver fields have names (`arg0.controller` instead of `arg0.f15`).
 - **SDK-verified soundness fixes (`P1A`) & hot-path decompiler speedup**:
   Fixed SDK-verified lifting/layout/provenance edge cases (`B1..B9`) and reduced decompiler hot-path allocations.
 - **Frida `inspect --gen-frida` entry targeting**:

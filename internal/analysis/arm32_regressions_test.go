@@ -14,6 +14,7 @@ import (
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/jsonutil"
 	"aotopsy/internal/naming"
+	"aotopsy/internal/signal"
 	"aotopsy/internal/snapshot"
 )
 
@@ -188,5 +189,29 @@ func TestBuildStackMapsUsesTargetWordSize(t *testing.T) {
 		if len(recs) != 1 || len(recs[0].Entries) != 1 || !slices.Equal(recs[0].Entries[0].ObjectSpillSlots, tc.want) {
 			t.Fatalf("word size %d: records = %+v, want spill offsets %v", tc.wordSize, recs, tc.want)
 		}
+	}
+}
+
+// The connected signal CFG refused ARM32, so `aotopsy <arm32 libapp.so>` ended
+// with exit 1 and no output directory on any app with one signal function.
+func TestBuildSignalContentARM32(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "asm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code := arm32Words(0xe320f000, 0xeb000000, 0xe12fff1e) // nop; bl; bx lr
+	if err := os.WriteFile(filepath.Join(dir, "asm", "F.bin"), code, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := &signal.SignalGraph{Funcs: []signal.SignalFunc{{Name: "F", Role: "signal"}}}
+	content, err := BuildSignalContent(g, dir,
+		[]disasm.FuncRecord{{PC: "0x1000", Size: len(code), Name: "F"}},
+		[]disasm.CallEdgeRecord{{FromFunc: "F", FromPC: "0x1004", Kind: "bl", Target: "HttpClient.open"}},
+		map[string]string{"F": "asm/F.txt"}, "arm32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := content["F"]; got == nil || !slices.Equal(got.Calls, []string{"HttpClient.open"}) {
+		t.Errorf("signal content of F = %+v, want the call to HttpClient.open", got)
 	}
 }

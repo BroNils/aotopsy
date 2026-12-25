@@ -916,7 +916,7 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 			}
 
 		case FillCode:
-			codes, err := readFillCode(s, cm, fillRefUnsigned, instrIdx, profile.CodeNumRefs, profile.CodeTextOffsetDelta, profile.CodeStateBitsAfterRef, profile.CodeStateBitsAtEnd, profile.CodeFillHasIndexRefs)
+			codes, err := readFillCode(s, cm, profile, instrIdx)
 			if err != nil {
 				return fmt.Errorf("fill: cluster %d (Code): %w", i, err)
 			}
@@ -1426,7 +1426,7 @@ func fillOneCluster(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefU
 	case FillDouble:
 		return skipFillDouble(s, cm, profile.PreCanonicalSplit)
 	case FillCode:
-		_, err := readFillCode(s, cm, fillRefUnsigned, *instrIdx, profile.CodeNumRefs, profile.CodeTextOffsetDelta, profile.CodeStateBitsAfterRef, profile.CodeStateBitsAtEnd, profile.CodeFillHasIndexRefs)
+		_, err := readFillCode(s, cm, profile, *instrIdx)
 		*instrIdx += int(cm.MainCount)
 		return err
 	case FillObjectPool:
