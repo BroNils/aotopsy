@@ -12,7 +12,8 @@ import (
 // goal is something that a run can do at a condition: have an outcome, or compare operands
 // that are equal, one apart or, of doubles, unordered; or it is a block that a jump through
 // a table can lead to. Outcomes and blocks are points of coverage. The others tell `<` from
-// `<=`.
+// `<=`. With integers two below as well, an index that has to be less than something is an
+// odd number in one of two vectors, which shows that it is no Smi.
 type goal struct {
 	pc             uint64
 	outcome, block bool
@@ -27,13 +28,8 @@ func orderOf(d machine.Decision) (int, bool) {
 	switch d.Kind {
 	case machine.Integers:
 		l, r := signed(d.Left.Bits, d.Width), signed(d.Right.Bits, d.Width)
-		switch {
-		case l == r:
-			return 0, true
-		case l < r && l+1 == r:
-			return -1, true
-		case r < l && r+1 == l:
-			return 1, true
+		if apart := uint64(l) - uint64(r); apart+2 <= 3 {
+			return int(int64(apart)), true
 		}
 	case machine.Doubles:
 		l, r := math.Float64frombits(d.Left.Bits), math.Float64frombits(d.Right.Bits)
@@ -93,7 +89,7 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace) []proposal {
 			inLeft, inRight := d.Left.From>>n&1 == 1, d.Right.From>>n&1 == 1
 			switch {
 			case !inLeft && !inRight:
-			case isHeader(s.At):
+			case in.holdsClass(s.At):
 				object := latentObject(s.At.Addr)
 				for _, distance := range []int64{0, 1, -1} {
 					if class, ok := in.classAt(in.classOf(v, object), d, distance); ok {
@@ -117,6 +113,11 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace) []proposal {
 				add(flip, in.flipped(u, v, n, d)...)
 			case d.Kind == machine.Doubles && s.FP:
 				in.proposeDoubles(d, s, inLeft, add)
+			case d.Kind == machine.Integers && inLeft && inRight:
+				// The code asks whether the word has 32 bits, or fits a Smi.
+				if in.formOf(u, n) == anyNumber {
+					add(flip, 5, 1<<40+5, 1<<63+5)
+				}
 			case d.Kind == machine.Integers:
 				in.proposeIntegers(u, v, n, d, flip, inLeft, add)
 			}
@@ -139,6 +140,8 @@ func (in *inputs) flipped(u use, v *vector, n int, d machine.Decision) []uint64 
 		return []uint64{in.otherBool(s.Word)}
 	case s.Address:
 		return nil
+	case isHeader(s.At): // the bits of the garbage collector
+		return []uint64{s.Word &^ mask, s.Word | mask, s.Word ^ 0xff}
 	}
 	var out []uint64
 	f := in.formOf(u, n)
@@ -208,7 +211,7 @@ func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, f
 	if !same && !untagged && !tagged {
 		same, untagged = true, true
 	}
-	for _, apart := range []int64{0, 1, -1} {
+	for _, apart := range []int64{0, 1, -1, -2} {
 		g := goal{pc: d.PC, order: int(apart)}
 		delta := distance + apart
 		if !inLeft {

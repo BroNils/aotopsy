@@ -33,7 +33,7 @@ func (in *inputs) repairTested(v *vector, tr *machine.Trace) bool {
 		}
 	}
 	for n, s := range tr.Sources {
-		if !isHeader(s.At) {
+		if !in.holdsClass(s.At) {
 			continue
 		}
 		object := latentObject(s.At.Addr)
@@ -61,6 +61,14 @@ func (in *inputs) repairTested(v *vector, tr *machine.Trace) bool {
 		changed = true
 	}
 	return changed
+}
+
+// holdsClass reports whether a location is a part of a header that has a part of the class
+// id. A write barrier looks at other bits.
+func (in *inputs) holdsClass(at mem.Loc) bool {
+	pos, size, _ := snapshot.ClassIdTagLayout(in.img.Version)
+	first := int(at.Addr%mem.PageSize) * 8
+	return isHeader(at) && first < pos+size && first+8*at.Width > pos
 }
 
 // classOf is the class id in the header of an object.

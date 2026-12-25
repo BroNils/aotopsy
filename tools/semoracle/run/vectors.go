@@ -428,8 +428,8 @@ func (in *inputs) fits(f form, w uint64, width int) bool {
 		return !inWindow && !in.isSmi(int64(w))
 	case anyNumber:
 		// The replay cannot tell 1<<31 and above from a compressed Smi, of which the upper half
-		// is undefined.
-		return !inWindow && !(in.img.Compressed && w>>31 == 1)
+		// is undefined, nor one that is a multiple of 1<<32 from the Smi 0.
+		return !inWindow && !(in.img.Compressed && (w>>31 == 1 || w != 0 && uint32(w) == 0))
 	}
 	return true
 }
@@ -500,7 +500,7 @@ var extremes = func() []uint64 {
 var limits = []int64{
 	0, 1, -1, 2, 3, -2, 7, -7, 10, 31, 32, 33, 63, 64, 100, 127, 128, 255, 256, 1000, 65535, 65536,
 	1<<30 - 1, 1 << 30, -1 << 30, -1<<30 - 1, 1<<31 - 1, 1 << 31, -1 << 31, 1<<32 - 1,
-	1<<62 - 1, 1 << 62, -1 << 62, -1<<62 - 1, math.MaxInt64, math.MinInt64, 0x123456789abcdef, -0x123456789abcdef,
+	1<<62 - 1, 1 << 62, -1 << 62, -1<<62 - 1, math.MaxInt64, math.MinInt64, math.MinInt64 + 1, 0x123456789abcdef, -0x123456789abcdef,
 }
 
 // boundary is a word at a limit that a source of form f can hold.

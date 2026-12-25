@@ -478,17 +478,13 @@ func (r *runner) decide(i *insn, held bool, c evaluated, unsigned bool) {
 	}
 }
 
-// compareNear is a - b if that is -1, 0 or 1, else -2 or 2.
+// compareNear is a - b if that is between -2 and 2, else -3 or 3.
 func compareNear(a, b int64) int {
-	switch {
-	case a == b:
-		return 0
-	case a < b && a+1 == b:
-		return -1
-	case a > b && b+1 == a:
-		return 1
-	case a < b:
-		return -2
+	if d := uint64(a) - uint64(b); d+2 <= 4 {
+		return int(int64(d))
 	}
-	return 2
+	if a < b {
+		return -3
+	}
+	return 3
 }

@@ -21,7 +21,7 @@ import (
 
 const (
 	bases      = 4   // vectors in which nothing is chosen, for each descriptor
-	enough     = 16  // vectors, if they cover everything and agree
+	enough     = 16  // vectors, if the text is equal by then
 	maxRepairs = 8   // of pointers, and as many of everything else
 	runsFor    = 6   // runs of the machine for each vector that may be judged
 	hardTries  = 6   // for an outcome
@@ -79,8 +79,8 @@ type search struct {
 
 	had, covered map[goal]bool // by any vector, by one that covers
 	tries        map[goal]int
-	queue        []proposal
-	seen         []judged // to vary
+	hard, soft   []proposal // for points of coverage, and for the other goals
+	seen         []judged   // to vary
 	findings     []judge.Finding
 	runs, long   int
 	hopeless     bool // the verdict can no longer be equal
@@ -217,7 +217,7 @@ func (s *search) run() {
 			s.try(s.apply(p))
 			continue
 		}
-		if len(s.seen) == 0 || len(s.findings) >= enough && s.reached() == s.reachable() {
+		if len(s.seen) == 0 || len(s.findings) >= enough && judge.Combine(s.findings, s.reached(), s.reachable()).Verdict == judge.Equal {
 			return
 		}
 		from := s.seen[n%min(len(s.seen), bases*max(1, len(s.descriptors)))]
@@ -234,18 +234,18 @@ func (s *search) over() bool {
 
 // next is the next proposal for a goal that is still open.
 func (s *search) next() (proposal, bool) {
-	for len(s.queue) > 0 {
-		p := s.queue[0]
-		s.queue = s.queue[1:]
-		limit := softTries
-		if p.outcome {
-			limit = hardTries
+	for _, q := range []struct {
+		queue *[]proposal
+		tries int
+	}{{&s.hard, hardTries}, {&s.soft, softTries}} {
+		for len(*q.queue) > 0 {
+			p := (*q.queue)[0]
+			*q.queue = (*q.queue)[1:]
+			if !s.met(p.goal) && s.tries[p.goal] < q.tries {
+				s.tries[p.goal]++
+				return p, true
+			}
 		}
-		if s.met(p.goal) || s.tries[p.goal] >= limit {
-			continue
-		}
-		s.tries[p.goal]++
-		return p, true
 	}
 	return proposal{}, false
 }
@@ -315,8 +315,12 @@ func (s *search) try(v *vector) {
 
 func (s *search) propose(v *vector, tr *machine.Trace) {
 	for _, p := range s.proposals(v, tr) {
-		if !s.met(p.goal) {
-			s.queue = append(s.queue, p)
+		switch {
+		case s.met(p.goal):
+		case p.outcome || p.block:
+			s.hard = append(s.hard, p)
+		default:
+			s.soft = append(s.soft, p)
 		}
 	}
 }
