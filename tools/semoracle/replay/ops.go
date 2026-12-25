@@ -8,11 +8,8 @@ import (
 	"aotopsy/tools/semoracle/machine"
 )
 
-// The errors of integer operations: the runtime entries that throw them.
-const (
-	divisionByZero = "IntegerDivisionByZeroException"
-	negativeShift  = "ArgumentErrorUnboxedInt64"
-)
+// negativeShift is the runtime entry that throws for a shift by a negative number.
+const negativeShift = "ArgumentErrorUnboxedInt64"
 
 // intOps are the integer operators as the Dart VM computes them, wrapping at 64
 // bits (SDK @3.13.0 runtime/vm/object.cc:23786-23926). The second result names the
@@ -26,13 +23,13 @@ var intOps = map[string]func(x, y int64) (int64, string){
 	"^": func(x, y int64) (int64, string) { return x ^ y, "" },
 	"~/": func(x, y int64) (int64, string) {
 		if y == 0 {
-			return 0, divisionByZero
+			return 0, machine.DivisionByZero
 		}
 		return x / y, "" // Go wraps MinInt64 / -1 too
 	},
 	"%": func(x, y int64) (int64, string) {
 		if y == 0 {
-			return 0, divisionByZero
+			return 0, machine.DivisionByZero
 		}
 		m := x % y
 		switch {
@@ -45,7 +42,7 @@ var intOps = map[string]func(x, y int64) (int64, string){
 	},
 	"remainder": func(x, y int64) (int64, string) {
 		if y == 0 {
-			return 0, divisionByZero
+			return 0, machine.DivisionByZero
 		}
 		return x % y, ""
 	},

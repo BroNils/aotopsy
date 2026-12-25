@@ -74,7 +74,7 @@ func (s syntax) names(f facts.Func) bool {
 // operators that throw this error.
 func (s syntax) checks(stub string) int {
 	n := 0
-	if stub == divisionByZero {
+	if stub == machine.DivisionByZero {
 		n = len(s.divisions)
 	}
 	for name, calls := range s.called {

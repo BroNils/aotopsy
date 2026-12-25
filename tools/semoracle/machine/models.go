@@ -205,7 +205,7 @@ func Model(version string, arch binfmt.Arch, stub string) (m StubModel, ok bool)
 			Effect: Compares, Clobbers: all, ClobbersFP: true, Result: sdk.AbsentRegister,
 			Cite: "SDK @3.13.0 runtime/vm/compiler/stub_code_compiler_arm64.cc:3486-3576, _x64.cc:3452-3531, backend/flow_graph_compiler_arm64.cc:636-693, backend/il_arm64.cc:6175-6186; @2.10.0 stub_code_compiler_arm64.cc:3647",
 		}, true
-	case "IntegerDivisionByZeroException":
+	case DivisionByZero:
 		return throws(true, nil, "SDK @3.13.0 runtime/vm/runtime_entry.cc:483-486")
 	case "ArgumentErrorUnboxedInt64":
 		// A negative shift count, which the Dart operators reject too.
@@ -234,6 +234,9 @@ func Model(version string, arch binfmt.Arch, stub string) (m StubModel, ok bool)
 	}
 	return StubModel{}, false
 }
+
+// DivisionByZero is the runtime entry behind the check of a divisor.
+const DivisionByZero = "IntegerDivisionByZeroException"
 
 const sharedWith = "SharedWith"
 
