@@ -174,6 +174,9 @@ func TestOptionalArguments(t *testing.T) {
 func TestSameResultInAnyOrder(t *testing.T) {
 	names := []string{"bwFib", "bwDot", "bwPickConst", "bwSwitchSparse", "bwListGet", "bwIsNaN", "bwDivVar", "bwClassify", "bwNEqNullable", "bwWithOpt"}
 	const src = "int f(int arg0, int arg1) {\n  return arg0;\n}\n"
+	// Without the sample the test is skipped here: a skip inside a worker would only end that
+	// worker, and nobody would take the rest of the work.
+	function(t, arm313, names[0])
 	results := func(order []string, workers int) map[string]Result {
 		out := map[string]Result{}
 		var mu sync.Mutex
