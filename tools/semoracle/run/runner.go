@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -157,9 +156,11 @@ func (s *sample) judge(r *Runner, n int) {
 	})
 }
 
+const engineReason = "engine" // of a verdict that is none, see engineFailure
+
 // engineFailure is the failure of Unicorn that a result stands for.
 func engineFailure(r Result) error {
-	if r.Finding.Verdict == judge.Unmodelled && r.Finding.Reason == "engine" {
+	if r.Finding.Verdict == judge.Unmodelled && r.Finding.Reason == engineReason {
 		return errors.New("engine: " + r.Finding.Detail)
 	}
 	return nil
@@ -302,8 +303,6 @@ func inBW(name string) bool {
 	return strings.HasPrefix(name, "bw") || strings.HasPrefix(name, "Bw")
 }
 
-var nameSuffix = regexp.MustCompile(`_[0-9a-f]+(_[0-9a-f]{32})?$`) // the offset, and a hash
-
 // header is the line of an emitted text that has the function's signature.
 func header(text string) string {
 	for line := range strings.Lines(text) {
@@ -329,7 +328,8 @@ func headerName(text string) string {
 		case angles > 0:
 		case c == '(':
 			if parens == 0 && word != "" && word != "Function" {
-				return nameSuffix.ReplaceAllString(word, "")
+				name, _, _ := facts.SplitName(word)
+				return name
 			}
 			parens++
 		case c == ')':

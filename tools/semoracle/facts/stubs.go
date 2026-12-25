@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"slices"
+	"strings"
 
 	"aotopsy/internal/arch/arm64"
 	"aotopsy/internal/arch/x86"
@@ -200,9 +201,19 @@ func (l *loader) typeTestName(t cluster.TypeInfo) string {
 	}
 	switch t.Nullability {
 	case cluster.TypeNullabilityNonNullable:
-		return "assert type is " + class.Name
+		return typeTest + class.Name
 	case cluster.TypeNullabilityNullable:
-		return "assert type is " + class.Name + "?"
+		return typeTest + class.Name + "?"
 	}
 	return ""
 }
+
+const (
+	typeTest = "assert type is "
+	// AnyTypeTest is the name that a stub gets which tests a type that nobody can spell.
+	AnyTypeTest = typeTest + "?"
+)
+
+// TypeTested is the type that the stub of that name tests: a class, with a "?" behind it if
+// null passes, or only "?" for AnyTypeTest. ok is false for any other stub.
+func TypeTested(stub string) (name string, ok bool) { return strings.CutPrefix(stub, typeTest) }

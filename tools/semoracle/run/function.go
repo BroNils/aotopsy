@@ -6,7 +6,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strings"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
@@ -62,7 +61,7 @@ func Function(img *facts.Image, src string, fn facts.Func, cfg Config) Result {
 	r.Finding = judge.Combine(s.findings, r.Covered, r.Reachable)
 	switch v := r.Finding.Verdict; {
 	case s.err != nil:
-		r.Finding = judge.Finding{Verdict: judge.Unmodelled, Reason: "engine", Detail: s.err.Error()}
+		r.Finding = judge.Finding{Verdict: judge.Unmodelled, Reason: engineReason, Detail: s.err.Error()}
 	case s.isSpent() && (v == judge.Thin || v == judge.Equal):
 		r.Finding = judge.Finding{Verdict: judge.Thin, Reason: "budget", NamesUnverified: r.Finding.NamesUnverified}
 	case v == judge.Equal && !s.hasTriedAll():
@@ -168,29 +167,17 @@ func newSearch(img *facts.Image, src string, fn facts.Func, cfg Config) (*search
 
 const divisionByZero = "IntegerDivisionByZeroException"
 
-// checkName is the name of a shared error stub without what it does with FP registers.
-func checkName(stub string) string {
-	name, _, _ := strings.Cut(stub, "SharedWith")
-	return name
-}
-
 // printedChecks are the implicit checks that the text makes: calls of their stubs, and
 // operators that throw when they divide by zero.
 func printedChecks(ast *text.Func) map[string]bool {
 	out := map[string]bool{}
 	for _, x := range text.Exprs(ast) {
-		switch x := x.(type) {
-		case *text.Call:
+		if text.Divisor(x) != nil {
+			out[divisionByZero] = true
+		}
+		if x, ok := x.(*text.Call); ok {
 			if id, ok := x.Fn.(*text.Ident); ok {
-				out[checkName(id.Name)] = true
-			}
-		case *text.Binary:
-			if x.Op == "~/" || x.Op == "%" {
-				out[divisionByZero] = true
-			}
-		case *text.Assign:
-			if x.Op == "~/=" || x.Op == "%=" {
-				out[divisionByZero] = true
+				out[machine.CheckName(id.Name)] = true
 			}
 		}
 	}
@@ -205,7 +192,7 @@ func checkIn(img *facts.Image, code *machine.Decoded, va uint64) string {
 			return ""
 		}
 		if m, _ := machine.Model(img.Version, img.Arch, i.Stub); m.Effect == machine.Throws && m.Implicit {
-			return checkName(i.Stub)
+			return machine.CheckName(i.Stub)
 		}
 		if len(i.Next) != 1 || i.Next[0] != i.End {
 			return ""
@@ -409,7 +396,7 @@ func (s *search) try(v *vector) {
 			s.err = err
 			return
 		}
-		if s.learn(tr) {
+		if s.learn(v, tr) {
 			s.recount()
 		}
 		if tr.Exit == machine.Fault {
@@ -654,12 +641,13 @@ func (s *search) record(j judged) {
 // takesDescriptor reports whether the code looks into the arguments descriptor. It does so
 // before anything else, so a run whose descriptor is some other word shows it.
 func (s *search) takesDescriptor() bool {
-	tr, err := s.machine(s.memory(s.base(0)), s.input(s.base(0)))
+	v := s.base(0)
+	tr, err := s.machine(s.memory(v), s.input(v))
 	if err != nil {
 		s.err = err
 		return false
 	}
-	s.learn(tr)
+	s.learn(v, tr)
 	return s.tagged[s.descriptorAt()]
 }
 

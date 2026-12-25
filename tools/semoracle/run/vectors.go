@@ -13,6 +13,7 @@ import (
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
+	"aotopsy/tools/semoracle/replay"
 	"aotopsy/tools/semoracle/text"
 )
 
@@ -82,6 +83,7 @@ type inputs struct {
 	// source, and leaves the other word as the only one.
 	computed map[tagTest]bool
 	together map[uint64]bool
+	lengths  map[operandAt]bool // that hold the length of a list
 	// params are the parameters, by their first place, printed how many the text has, and
 	// receiver the class of the first argument, 0 if that is not known or one of numbers,
 	// null or bools.
@@ -96,6 +98,7 @@ type inputs struct {
 }
 
 type parameter struct {
+	n  int // position in the signature
 	at mem.Loc
 	fp bool
 }
@@ -103,7 +106,7 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[operandAt]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
@@ -115,31 +118,19 @@ func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text
 		}
 	}
 
-	// The places are those in which package replay looks for a parameter.
-	cc, _ := sdk.DartRegisterCallingConvention(img.Version, img.Arch == binfmt.ArchARM64)
-	general, fp := cc.GPR, 0
-	if img.Arch == binfmt.ArchX86_64 {
-		fp = 1 // XMM1 is the first
-	}
-	for n, p := range ast.Params {
+	for n, p := range replay.Places(img, ast) {
 		var at []mem.Loc
-		isFP := p.Type == "double"
-		switch {
-		case isFP && len(cc.FPUName) > 0:
-			at = append(at, mem.Loc{Kind: mem.FPReg, N: fp})
-			fp++
-		case !isFP && len(general) > 0:
-			at = append(at, mem.Loc{Kind: mem.Reg, N: general[0]})
-			general = general[1:]
+		if p.InRegister {
+			at = append(at, p.Reg)
 		}
-		if slot := len(ast.Params) - 1 - n; slot < machine.StackSlots {
-			at = append(at, mem.Loc{Kind: mem.StackSlot, N: slot})
+		if p.Slot < machine.StackSlots {
+			at = append(at, mem.Loc{Kind: mem.StackSlot, N: p.Slot})
 		}
 		for _, place := range at {
 			in.places[place] = at
 		}
 		if len(at) > 0 {
-			in.params = append(in.params, parameter{at[0], isFP})
+			in.params = append(in.params, parameter{n, at[0], ast.Params[n].Type == "double"})
 		}
 	}
 	return in
@@ -171,16 +162,19 @@ func hashOf(seed uint64, at mem.Loc) uint64 {
 	return hash(seed, uint64(at.Kind), uint64(at.N), at.Addr, uint64(at.Width))
 }
 
-// base is vector n of those that nothing has been chosen in. Between them they have all
-// states of the stack limit and of the allocation area, and all descriptors.
+// base is vector n of those that nothing has been chosen in. The first ones, `bases` for each
+// descriptor, have all combinations of the state of the stack limit, that of the allocation
+// area and the descriptor.
 func (in *inputs) base(n int) *vector {
-	v := &vector{seed: hash(in.seed, uint64(n)), limitHit: n&1 == 1, inline: n&2 == 0, classes: map[uint64]int32{}}
+	count := max(1, len(in.descriptors))
+	state := n / count
+	v := &vector{seed: hash(in.seed, uint64(n)), limitHit: state&1 == 1, inline: state&2 == 0, classes: map[uint64]int32{}}
 	m := in.memory(v)
 	for _, p := range in.params {
 		in.assign(v, assignment{at: p.at, word: m.Value(p.at)})
 	}
 	if len(in.descriptors) > 0 {
-		in.assign(v, assignment{at: in.descriptorAt(), trust: chosen, word: in.descriptors[n%len(in.descriptors)]})
+		in.assign(v, assignment{at: in.descriptorAt(), trust: chosen, word: in.descriptors[n%count]})
 	}
 	return v
 }
@@ -241,7 +235,7 @@ func (in *inputs) repairFault(v *vector, b *machine.BadBase) bool {
 			at.Addr == list-1+uint64(in.core.PointerBaseDataOff) && (b.Addr-b.Base)&1 == 0 {
 			// The untagged pointer of a typed list to its elements: nothing is an odd distance
 			// away from it, as from a tagged one. They lie in the list itself.
-			in.assign(v, assignment{at: at, trust: pointer, word: list - 1 + typedDataPayload})
+			in.assign(v, assignment{at: at, trust: pointer, word: list - 1 + uint64(in.img.TypedDataPayload())})
 			continue
 		}
 		in.assign(v, in.pointerAt(v, at, pointer))
@@ -292,7 +286,7 @@ func (in *inputs) uses(v *vector, tr *machine.Trace) use {
 				u.bools |= from
 			}
 		}
-		if d.Unsigned {
+		if d.Unsigned && d.Kind == machine.Integers { // x86-64 compares doubles so too
 			u.limits |= d.Right.From | d.Left.From
 		}
 		if d.Kind == machine.Integers && d.Width == 8 && !d.Equality {
@@ -356,10 +350,11 @@ func (in *inputs) isTagged(at mem.Loc) bool {
 	return in.tagged[at]
 }
 
-// learn notes the places outside memory that a run has gone through, or has failed to. It
-// returns whether they were not known before.
-func (in *inputs) learn(tr *machine.Trace) bool {
+// learn notes the places outside memory that a run has gone through, or has failed to, and
+// what else holds for all vectors. It returns whether that was not known before.
+func (in *inputs) learn(v *vector, tr *machine.Trace) bool {
 	changed := in.learnComputed(tr)
+	changed = in.learnLengths(v, tr) || changed
 	var found []mem.Loc
 	for _, s := range tr.Sources {
 		if s.Address {
@@ -380,6 +375,88 @@ func (in *inputs) learn(tr *machine.Trace) bool {
 		}
 	}
 	return changed
+}
+
+// operandAt is an operand of the comparison at a pc.
+type operandAt struct {
+	pc     uint64
+	isLeft bool
+}
+
+// learnLengths notes which operands of comparisons are lengths of lists. That a word is one
+// shows only in a run that goes to an element of the list. The same comparison has the length
+// in the others too.
+func (in *inputs) learnLengths(v *vector, tr *machine.Trace) bool {
+	changed := false
+	lengths := in.lengthsIn(v, tr)
+	for _, d := range tr.Decisions {
+		for _, isLeft := range []bool{true, false} {
+			if at := (operandAt{d.PC, isLeft}); in.lengthOperand(d, isLeft)&lengths != 0 && !in.lengths[at] {
+				in.lengths[at] = true
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// lengthOperand is the source that is one side of the comparison d, as a mask, 0 if it is
+// made of several or if d compares no integers.
+func (in *inputs) lengthOperand(d machine.Decision, isLeft bool) uint64 {
+	from := d.Right.From
+	if isLeft {
+		from = d.Left.From
+	}
+	if d.Kind != machine.Integers || from&(from-1) != 0 {
+		return 0
+	}
+	return from
+}
+
+// lengthsIn are the sources that are the length of a list of the vector, as a mask: the only
+// Smi in front of the elements that the code has gone to with an index. A growable list has
+// its elements in another object. One of the program can look like that, but not if its class
+// says that it is something else.
+func (in *inputs) lengthsIn(v *vector, tr *machine.Trace) uint64 {
+	var out uint64
+	lists := map[uint64]bool{} // growable ones
+	for _, s := range tr.Sources {
+		object := latentObject(s.At.Addr)
+		class, known := v.classes[object]
+		if object != 0 && s.At.Addr == object-1+uint64(in.core.GrowableDataOff) && len(tr.Elements[latentObject(in.full(s))]) > 0 &&
+			(!known || class == int32(in.ct.GrowableObjectArray)) {
+			lists[object] = true
+		}
+	}
+	for n, s := range tr.Sources {
+		object := latentObject(s.At.Addr)
+		if object == 0 || !in.isTagged(s.At) || s.Word&1 == 1 {
+			continue
+		}
+		off := int64(s.At.Addr - (object - 1))
+		if elements := tr.Elements[object]; len(elements) > 0 && off < elements[0].Start || lists[object] && off == in.core.GrowableLengthOff {
+			out |= 1 << n
+		}
+	}
+	return out
+}
+
+// hasNegativeLength reports whether a list of the vector has fewer than no elements.
+func (in *inputs) hasNegativeLength(v *vector, tr *machine.Trace) bool {
+	lengths := in.lengthsIn(v, tr)
+	for _, d := range tr.Decisions {
+		for _, isLeft := range []bool{true, false} {
+			if in.lengths[operandAt{d.PC, isLeft}] {
+				lengths |= in.lengthOperand(d, isLeft)
+			}
+		}
+	}
+	for n, s := range tr.Sources {
+		if lengths>>n&1 == 1 && s.At.Kind == mem.MemSlot && signed(s.Word, s.At.Width) < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // tagTest is a source of a test of tags at a pc.
@@ -438,13 +515,16 @@ func (in *inputs) learnComputed(tr *machine.Trace) bool {
 
 // isPlausible reports whether a program can have made the run tr of v: every place that is
 // known to hold a tagged word has had one, a number that the compiler has known to be a Smi
-// is one, and the objects that have passed a type test are of a class that passes. A stub
+// is one, no list has a negative length, and the objects that have passed a type test are of a class that passes. A stub
 // that asserts a type always does, in package machine.
 func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 	for _, s := range tr.Sources {
 		if at := s.At; at.Kind != mem.MemSlot && in.tagged[at] && !in.fits(smi, s.Word, 8) && !in.isObject(s.Word) {
 			return false
 		}
+	}
+	if in.hasNegativeLength(v, tr) {
+		return false
 	}
 	// An object ends with its page. What the code finds behind that is another one.
 	pages := map[uint64]bool{0: true}
@@ -499,7 +579,7 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 		}
 	}
 	for _, e := range tr.Events {
-		name, asserts := strings.CutPrefix(e.Target.Stub, "assert type is ")
+		name, asserts := facts.TypeTested(e.Target.Stub)
 		// The instance is in R0 or RAX (SDK @3.13.0 runtime/vm/constants_arm64.h:237-238,
 		// constants_x64.h, TypeTestABI::kInstanceReg).
 		class, known := v.classes[e.Regs[0]]

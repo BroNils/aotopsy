@@ -11,6 +11,7 @@ import (
 
 	"aotopsy/internal/arch/arm64"
 	"aotopsy/internal/sdk"
+	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/replay"
 )
@@ -110,9 +111,8 @@ func (c *comparer) callee(e *machine.Event, printed string) opinion {
 }
 
 var (
-	addressSuffix = regexp.MustCompile(`_([0-9a-f]{2,8})$`)
-	libraryKey    = regexp.MustCompile(`@\d+`)
-	accessor      = regexp.MustCompile(`^(dyn:)?(get:|set:)?`)
+	libraryKey = regexp.MustCompile(`@\d+`)
+	accessor   = regexp.MustCompile(`^(dyn:)?(get:|set:)?`)
 )
 
 // spell brings a printed name and one of facts into one form. The printer writes the parts
@@ -138,11 +138,10 @@ func compareNames(printed, name string, offset uint64, same func(printed, name s
 	if same(printed, name) {
 		return sameFunction
 	}
-	suffix := addressSuffix.FindStringSubmatchIndex(printed)
-	if suffix == nil || !same(printed[:suffix[0]], name) {
+	switch plain, at, ok := facts.SplitName(printed); {
+	case !ok || !same(plain, name):
 		return otherName
-	}
-	if at, err := strconv.ParseUint(printed[suffix[2]:suffix[3]], 16, 64); err != nil || at != offset {
+	case at != offset:
 		return twin
 	}
 	return sameFunction
@@ -170,7 +169,7 @@ func sameMember(printed, name string) bool {
 // typeTest compares a type test. What it tests is printed as a type, which facts can only
 // spell for a class without type parameters.
 func (c *comparer) typeTest(e *machine.Event, t replay.Effect, s spot) {
-	tested, isTypeStub := strings.CutPrefix(e.Target.Stub, "assert type is ")
+	tested, isTypeStub := facts.TypeTested(e.Target.Stub)
 	printed, isCast := strings.CutPrefix(t.Callee, "as ")
 	switch {
 	case t.Callee == "":
@@ -442,13 +441,13 @@ func (c *comparer) mayPassMore(e *machine.Event, sig signature, general, fp int)
 	}
 	passed := registers{sig.in.passed, sig.in.passedFP}.or(sig.passing.given).without(sig.passing.lost)
 	if general < len(c.cc.GPR) {
-		if r := c.cc.GPR[general]; passed.gprs>>r&1 == 1 && !isGarbage(e.Regs[r]) {
+		if r := c.cc.GPR[general]; passed.gprs>>r&1 == 1 && !machine.IsPoison(e.Regs[r]) {
 			return true
 		}
 	}
 	if fp < len(c.cc.FPUName) {
-		r := c.firstFP() + fp
-		return passed.fprs>>r&1 == 1 && !isGarbage(e.FP[r])
+		r := c.cc.FirstFPU + fp
+		return passed.fprs>>r&1 == 1 && !machine.IsPoison(e.FP[r])
 	}
 	return false
 }
@@ -469,18 +468,10 @@ func (c *comparer) takes(sig signature) int {
 			break
 		}
 	}
-	if fprs := bits.Len32(sig.in.fprs >> c.firstFP()); fprs > 0 {
+	if fprs := bits.Len32(sig.in.fprs >> c.cc.FirstFPU); fprs > 0 {
 		n += fprs
 	}
 	return n
-}
-
-// firstFP is the number of the first FP argument register: V0, but XMM1.
-func (c *comparer) firstFP() int {
-	if c.arm {
-		return 0
-	}
-	return 1
 }
 
 // inLostRegister is the opinion on an argument whose register the caller has lost in a
@@ -496,12 +487,12 @@ func (c *comparer) argument(e *machine.Event, sig signature, v replay.Value, at 
 	switch at.kind {
 	case inFP:
 		w.bits, w.fp = e.FP[at.n], true
-		if isGarbage(w.bits) {
+		if machine.IsPoison(w.bits) {
 			return inLostRegister
 		}
 		return c.value(v, w)
 	case inRegister:
-		if w.bits = e.Regs[at.n]; isGarbage(w.bits) {
+		if w.bits = e.Regs[at.n]; machine.IsPoison(w.bits) {
 			return inLostRegister
 		}
 	case onStack:
@@ -573,7 +564,7 @@ func (c *comparer) ways(args []replay.Value, sig signature, missing int) (out []
 			}
 			switch {
 			case len(way) < limit && float && fp < len(c.cc.FPUName):
-				place(append(way, placed{arg, location{inFP, c.firstFP() + fp}}), next, holes, general, fp+1, stacked, limit)
+				place(append(way, placed{arg, location{inFP, c.cc.FirstFPU + fp}}), next, holes, general, fp+1, stacked, limit)
 			case len(way) < limit && !float && general < len(c.cc.GPR):
 				place(append(way, placed{arg, location{inRegister, c.cc.GPR[general]}}), next, holes, general+1, fp, stacked, limit)
 			default:

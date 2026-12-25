@@ -5,9 +5,9 @@ package run
 import (
 	"maps"
 	"slices"
-	"strings"
 
 	"aotopsy/internal/snapshot"
+	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
 	"aotopsy/tools/semoracle/replay"
@@ -58,7 +58,12 @@ func (in *inputs) repairTested(v *vector, tr *machine.Trace) bool {
 		if declared := in.declared(v, tr, object); declared > 0 {
 			wanted = slices.DeleteFunc(wanted, func(class int32) bool { return !in.img.IsSubclass(class, declared) })
 		}
-		wanted = append(wanted, in.ordinary(v, tr, object))
+		if class := in.ordinary(v, tr, object); class > 0 {
+			wanted = append(wanted, class)
+		}
+		if len(wanted) == 0 {
+			continue
+		}
 		v.classes[object] = wanted[hashOf(v.seed, s.At)%uint64(len(wanted))]
 		changed = true
 	}
@@ -138,7 +143,7 @@ func (in *inputs) repairUnknown(v *vector, tr *machine.Trace, out replay.Outcome
 		class := int32(0)
 		if in.declared(v, tr, object) > 0 {
 			class = in.ordinary(v, tr, object)
-		} else if slices.Contains(reasons, "class of a box") {
+		} else if slices.Contains(reasons, replay.UnknownBox) {
 			class = in.boxFor(object, accesses[object])
 		}
 		if class > 0 {
@@ -157,7 +162,7 @@ func (in *inputs) declared(v *vector, tr *machine.Trace, object uint64) int32 {
 		return in.receiver
 	}
 	for _, e := range tr.Events {
-		name, asserts := strings.CutPrefix(e.Target.Stub, "assert type is ")
+		name, asserts := facts.TypeTested(e.Target.Stub)
 		if ids := in.img.ClassesNamed(name); asserts && e.Regs[0] == object && len(ids) == 1 && in.hasFields(ids[0]) {
 			return ids[0]
 		}
@@ -165,9 +170,10 @@ func (in *inputs) declared(v *vector, tr *machine.Trace, object uint64) int32 {
 	return 0
 }
 
-// ordinary is a class for an object of which nothing else is wanted: the declared one, or the
-// first of its subclasses if that is abstract. The ids of subclasses follow that of their
-// class.
+// ordinary is a class for an object of which nothing else is wanted: the declared one, or one
+// of its subclasses if that is abstract. The ids of classes that extend another follow its own,
+// those of classes that implement it can lie anywhere. It is 0 if no object can have the
+// declared class.
 func (in *inputs) ordinary(v *vector, tr *machine.Trace, object uint64) int32 {
 	declared := in.declared(v, tr, object)
 	if declared == 0 {
@@ -175,12 +181,13 @@ func (in *inputs) ordinary(v *vector, tr *machine.Trace, object uint64) int32 {
 	}
 	class, known := in.concrete[declared]
 	if !known {
-		class = declared
-		for id := declared; id < declared+1<<12; id++ {
-			if c, ok := in.img.Class(id); ok && !c.Abstract && in.img.IsSubclass(id, declared) {
-				class = id
-				break
-			}
+		concrete := slices.DeleteFunc(in.img.Subclasses(declared), func(id int32) bool {
+			c, _ := in.img.Class(id)
+			return c.Abstract
+		})
+		if len(concrete) > 0 {
+			n, _ := slices.BinarySearch(concrete, declared)
+			class = concrete[n%len(concrete)]
 		}
 		in.concrete[declared] = class
 	}
@@ -261,6 +268,3 @@ func (in *inputs) boxFor(object uint64, accesses []mem.Access) int32 {
 	}
 	return int32(in.ct.Mint)
 }
-
-// typedDataPayload is where the elements of a typed list start (see package replay).
-const typedDataPayload = 24

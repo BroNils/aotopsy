@@ -461,7 +461,8 @@ func TestRealLeafGettersAgree(t *testing.T) {
 				}
 				// A field name in the text says something only about an object of a class that
 				// has the field.
-				field, _, _ := strings.Cut(nameSuffix.ReplaceAllString(member, ""), "@")
+				field, _, _ := facts.SplitName(member)
+				field, _, _ = strings.Cut(field, "@")
 				for id := int32(1); id < 1<<16; id++ {
 					if c, ok := img.Class(id); ok && c.Fields[int(off)] == field {
 						m.SetClass(receiver, uint32(id))

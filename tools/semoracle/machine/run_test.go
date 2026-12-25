@@ -382,13 +382,15 @@ func TestFaultNamesLocations(t *testing.T) {
 			t.Errorf("bad base %+v", tr.BadBase)
 		}
 	})
-	// A list as long as a pointer.
+	// A list as long as a pointer, and ones for which the code asks for -1 and for -2 elements.
 	each(t, both, func(t *testing.T, img *facts.Image) {
-		m := memory(img, 1)
-		m.Set(m.Pointer(1)+19, 4, 1<<30)
-		tr := runTo(t, Fault, img, "bwCopyBytes", m, ints(img, int64(m.Pointer(1))))
-		if tr.Reason != "allocation-size" || tr.BadBase == nil || len(tr.BadBase.From) != 0 {
-			t.Errorf("%q %+v", tr.Reason, tr.BadBase)
+		for _, length := range []int32{1 << 29, -5, -6} {
+			m := memory(img, 1)
+			m.Set(m.Pointer(1)+19, 4, uint64(uint32(length<<1)))
+			tr := runTo(t, Fault, img, "bwCopyBytes", m, ints(img, int64(m.Pointer(1))))
+			if tr.Reason != "allocation-size" || tr.BadBase == nil || len(tr.BadBase.From) != 0 {
+				t.Errorf("%d: %q %+v", length, tr.Reason, tr.BadBase)
+			}
 		}
 	})
 }
@@ -906,6 +908,52 @@ func TestMemoryIsSeededAndMutates(t *testing.T) {
 		tr, m := runSynthetic(t, binfmt.ArchARM64, code, seed, Input{Regs: map[int]uint64{1: obj}})
 		if want := m.Load(obj+15, 8, 1, mem.Machine); tr.X0 != want {
 			t.Errorf("seed %d: %#x after the call, want %#x", seed, tr.X0, want)
+		}
+	}
+}
+
+// The oracle remembers the history of each byte of a new object, so few instructions of a
+// hostile file could take all memory. If the vector has asked for the size, it is no input.
+func TestAllocationsAreBounded(t *testing.T) {
+	allocate := func(add ...uint32) []byte {
+		code := []uint32{0xf9403340} // X0 = THR.top
+		return words(append(append(code, add...), 0xf9003341, retLR)...)
+	}
+	for _, x := range []struct {
+		name string
+		code []byte
+		size uint64 // in X4
+		exit ExitKind
+	}{
+		{"1 MiB", allocate(0x91440001), 0, Returned}, // ADD X1, X0, #256, LSL #12
+		{"8 MiB", allocate(0x91600001), 0, Unmodelled},
+		{"what the vector says", allocate(0x8b040001), 8 << 20, Fault}, // ADD X1, X0, X4
+		{"a little that the vector says", allocate(0x8b040001), 64, Returned},
+	} {
+		tr, _ := runSynthetic(t, binfmt.ArchARM64, x.code, 1, Input{InlineAlloc: true, Regs: map[int]uint64{4: x.size}})
+		if tr.Exit != x.exit || x.exit != Returned && tr.Reason != "allocation-size" {
+			t.Errorf("%s: %s %q", x.name, tr.Exit, tr.Reason)
+		}
+	}
+	// A loop that takes 1 MiB in each turn.
+	loop := words(0xf9403340, 0x91440001, 0xf9003341, 0x17fffffd)
+	if tr, _ := runSynthetic(t, binfmt.ArchARM64, loop, 1, Input{InlineAlloc: true}); tr.Reason != "allocation-size" || tr.Instructions > 12 {
+		t.Errorf("a loop: %s %q after %d instructions", tr.Exit, tr.Reason, tr.Instructions)
+	}
+}
+
+// A new array says how long it is. There has to be room for that.
+func TestLengthOfAnInlineArray(t *testing.T) {
+	header := uint32(snapshot.ProfileForVersion("3.13.0").CIDs.Array) << 12
+	for length, fits := range map[int32]bool{4: true, 5: false, 1 << 29: false, -1: false} {
+		code := words(
+			0xf9403340, 0x91008001, 0xf9003341, // X0 = THR.top, THR.top += 32
+			0xd2800002|header&0xffff<<5, 0xf2a00002|header>>16<<5, 0xf9000002, // the header
+			0xb9000c04, // STR W4, [X0, #12]
+			retLR)
+		tr, _ := runSynthetic(t, binfmt.ArchARM64, code, 1, Input{InlineAlloc: true, Regs: map[int]uint64{4: uint64(uint32(length << 1))}})
+		if (tr.Exit == Returned) != fits || !fits && tr.Reason != "inline-allocation" {
+			t.Errorf("length %d: %s %q, %+v", length, tr.Exit, tr.Reason, ofKind(tr, Alloc))
 		}
 	}
 }

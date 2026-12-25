@@ -269,33 +269,20 @@ func (l *layout) argsDescriptor(d *ArgsDescriptor) uint64 {
 	return at
 }
 
-// typedDataSizes are the element sizes in the order of CLASS_LIST_TYPED_DATA (SDK
-// @2.10.0 runtime/vm/class_id.h:107-121, @3.13.0 runtime/vm/class_id.h:138-152).
-var typedDataSizes = [...]int{1, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8, 16, 16, 16}
-
-const typedDataInt32 = 5 // position of Int32Array in that list
-
 func (l *layout) typedData(s PoolSlot) uint64 {
-	ct := l.profile.CIDs
-	kind := (int(s.Class) - ct.TypedDataInt8ArrayCid) / ct.TypedDataCidStride
-	class := s.Class
-	if class <= 0 {
-		kind = typedDataInt32
-		class = int32(ct.TypedDataInt8ArrayCid + kind*ct.TypedDataCidStride)
+	of, ok := l.img.TypedDataOf(s.Class)
+	if s.Class <= 0 {
+		of, ok = TypedDataAllocatedBy("AllocateInt32Array")
 	}
-	if kind < 0 || kind >= len(typedDataSizes) {
-		l.err = fmt.Errorf("class id %d is not typed data", class)
+	if !ok {
+		l.err = fmt.Errorf("class id %d is not typed data", s.Class)
 		return mem.HeapBase
 	}
-	// data_, a raw pointer to the payload, is the first field and the payload
-	// starts at 24 in every version (SDK @2.10.0
-	// runtime/vm/compiler/runtime_offsets_extracted.h:5384, 5606; @3.13.0
-	// runtime/vm/raw_object.h:3353, 3408).
-	const dataField, payload = 8, 24
-	at := l.reserve(payload + len(s.Data))
-	l.header(at, class)
-	l.put(at+dataField, 8, at+payload)
-	l.smi(at+uint64(l.core.TypedDataBaseLengthOff), len(s.Data)/typedDataSizes[kind])
+	payload := uint64(l.img.TypedDataPayload())
+	at := l.reserve(int(payload) + len(s.Data))
+	l.header(at, l.img.TypedDataClass(of))
+	l.put(at+TypedDataPointerOff, 8, at+payload)
+	l.smi(at+uint64(l.core.TypedDataBaseLengthOff), len(s.Data)/of.Size)
 	copy(l.img.known[at+payload-mem.HeapBase:], s.Data)
 	return at
 }

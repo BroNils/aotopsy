@@ -119,6 +119,10 @@ type Effect struct {
 	Unsure bool
 }
 
+// InlinedContinuation is a Reason that makes the verdict unmodelled, as machine.Handlers and
+// machine.Suspend do.
+const InlinedContinuation = "inlined-continuation"
+
 // Outcome is what the text does in one run.
 type Outcome struct {
 	Effects []Effect
@@ -137,9 +141,10 @@ type Outcome struct {
 	// depends on parameters being raw words, -1 when there is none.
 	RawFrom int
 	// RawParams are the parameters that RawFrom is about, by position in the signature,
-	// and Params what each parameter is bound to.
+	// Params what each parameter is bound to, and Places where the function can have it.
 	RawParams []int
 	Params    []Value
+	Places    []Place
 	// BoxFrom is the number of effects in front of the first number that the text reads
 	// in a box which is one only because the vector says so, -1 when there is none. All
 	// that follows counts as resting on it.
@@ -266,7 +271,7 @@ func (r *replayer) replay() {
 	}()
 	switch {
 	case r.fn.InlinedFrom != 0:
-		r.end(machine.Unmodelled, "inlined-continuation", Value{})
+		r.end(machine.Unmodelled, InlinedContinuation, Value{})
 	case r.tr.Exit == machine.Unmodelled && r.tr.Instructions == 0:
 		r.end(machine.Unmodelled, r.tr.Reason, Value{})
 	}
@@ -355,31 +360,53 @@ func (r *replayer) step() {
 
 // Parameters.
 
-// bindParams gives every parameter of the signature the location that R9 names: the
-// next argument register of its class, then stack slots. A function that takes its
-// arguments on the stack has the last one lowest, whatever their class.
-func (r *replayer) bindParams() {
-	cc, inRegisters := sdk.DartRegisterCallingConvention(r.img.Version, r.img.Arch == binfmt.ArchARM64)
-	general, fp := cc.GPR, len(cc.FPUName)
-	for n, p := range r.fn.Params {
-		stack := len(r.fn.Params) - 1 - n
-		var reg Value
+// Place is where a function can have a parameter (R9). Which of the two it is depends on the
+// function, and the snapshot does not say it.
+type Place struct {
+	InRegister bool    // the version passes arguments so, and there is one left for this one
+	Reg        mem.Loc // the next argument register of its class
+	Slot       int     // the stack slot: the last argument lies lowest, whatever its class
+}
+
+// Places are those of the parameters of fn.
+func Places(img *facts.Image, fn *text.Func) []Place {
+	cc, _ := sdk.DartRegisterCallingConvention(img.Version, img.Arch == binfmt.ArchARM64)
+	general, fp := cc.GPR, 0
+	var out []Place
+	for n, p := range fn.Params {
+		at := Place{Slot: len(fn.Params) - 1 - n}
 		switch {
-		case !inRegisters:
-		case p.Type == "double" && fp > 0:
-			index := len(cc.FPUName) - fp
+		case p.Type == "double":
+			index := fp
 			if m := fpArgument.FindStringSubmatch(p.Name); m != nil {
 				index = int(m[1][0] - '0') // the printer names the register, not the position
 			}
-			fp--
-			if index < len(cc.FPUName) {
-				reg = Value{Kind: Double, Bits: r.fpRegister(index), Origin: Param}
+			if at.InRegister = max(fp, index) < len(cc.FPUName); at.InRegister {
+				at.Reg = mem.Loc{Kind: mem.FPReg, N: cc.FirstFPU + index}
 			}
-		case p.Type != "double" && len(general) > 0:
-			reg = r.word(r.register(general[0]), Param, p.Name)
+			fp++
+		case len(general) > 0:
+			at.InRegister, at.Reg = true, mem.Loc{Kind: mem.Reg, N: general[0]}
 			general = general[1:]
 		}
-		v := r.parameter(p.Name, reg, stack)
+		out = append(out, at)
+	}
+	return out
+}
+
+func (r *replayer) bindParams() {
+	r.out.Places = Places(r.img, r.fn)
+	for n, p := range r.fn.Params {
+		at := r.out.Places[n]
+		var reg Value
+		switch {
+		case !at.InRegister:
+		case at.Reg.Kind == mem.FPReg:
+			reg = Value{Kind: Double, Bits: r.register(at.Reg), Origin: Param}
+		default:
+			reg = r.word(r.register(at.Reg), Param, p.Name)
+		}
+		v := r.parameter(p.Name, reg, at.Slot)
 		r.vars[p.Name] = v
 		r.params |= r.sites[p.Name]
 		r.out.Params = append(r.out.Params, r.give(v))
@@ -415,23 +442,16 @@ func (r *replayer) parameter(name string, reg Value, slot int) Value {
 	return reg
 }
 
-func (r *replayer) register(n int) uint64 {
-	if v, ok := r.in.Regs[n]; ok {
+// register is what a register holds at entry.
+func (r *replayer) register(at mem.Loc) uint64 {
+	given := r.in.Regs
+	if at.Kind == mem.FPReg {
+		given = r.in.FP
+	}
+	if v, ok := given[at.N]; ok {
 		return v
 	}
-	return r.m.Value(mem.Loc{Kind: mem.Reg, N: n})
-}
-
-// fpRegister is FP argument register n: V0 is the first on ARM64, XMM1 on x86-64
-// (SDK @3.13.0 runtime/vm/constants_arm64.h, constants_x64.h, kFpuRegistersForArgs).
-func (r *replayer) fpRegister(n int) uint64 {
-	if r.img.Arch == binfmt.ArchX86_64 {
-		n++
-	}
-	if v, ok := r.in.FP[n]; ok {
-		return v
-	}
-	return r.m.Value(mem.Loc{Kind: mem.FPReg, N: n})
+	return r.m.Value(at)
 }
 
 // stackSlot is incoming stack argument n, and how the machine reads it.
@@ -660,7 +680,7 @@ func (r *replayer) statement(s text.Stmt, enter string) signal {
 		if s.Value == nil && r.syntax.yields {
 			// Before 2.18 the code of a sync* function returns false here, for moveNext (SDK
 			// @2.10.0 sdk/lib/_internal/vm/lib/core_patch.dart:165-173).
-			r.end(machine.Unmodelled, "suspend", Value{})
+			r.end(machine.Unmodelled, machine.Suspend, Value{})
 		}
 		v := r.object(r.img.Null(), Literal)
 		if s.Value != nil {
@@ -677,7 +697,7 @@ func (r *replayer) statement(s text.Stmt, enter string) signal {
 		r.throw("", r.eval(s.Value))
 	case *text.Label:
 	case *text.Yield:
-		r.end(machine.Unmodelled, "suspend", Value{})
+		r.end(machine.Unmodelled, machine.Suspend, Value{})
 	case *text.ForIn:
 		r.end(machine.Unmodelled, "for-in", Value{})
 	case *text.Marker:

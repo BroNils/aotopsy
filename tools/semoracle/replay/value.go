@@ -342,7 +342,7 @@ func (r *replayer) hand(v Value, to counterpart) Value {
 	case len(ints)+len(doubles) == 0, pointer && !number:
 		v.readings = nil
 	case class < 0:
-		return tainted(unknownBox)
+		return tainted(UnknownBox)
 	case len(doubles) > 1:
 		return tainted("box with two values")
 	default:

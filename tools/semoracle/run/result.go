@@ -9,8 +9,8 @@
 // A vector is a seed, which decides every word that nothing else does, and words, kinds of
 // words and classes for some places. A parameter has the same word in every place where a
 // calling convention can have it (R9). The first vectors have only a seed. Between them they
-// have both states of the stack limit and of the allocation area, and, if the code looks
-// into the arguments descriptor, each descriptor that a direct caller passes.
+// have every combination of the states of the stack limit and of the allocation area and, if
+// the code looks into the arguments descriptor, the descriptors that direct callers pass.
 //
 // What a place holds follows from how the code uses it, which machine.Trace says. A word
 // that the code goes through is a pointer; one that it compares with a bool is a bool; one
@@ -29,26 +29,26 @@
 //
 // A vector is repaired until this holds, and is judged only then. A repair changes a word
 // only to one of a more certain sort (seeded, number, pointer, chosen) or gives an object its
-// first class, so that no repair undoes another, and there are at most eight of pointers and
-// eight of all others. A vector that still faults says nothing, nor does one that no program
+// first class, so that no repair undoes another, and there are at most maxRepairs of pointers
+// and as many of all others. A vector that still faults says nothing, nor does one that no program
 // can make (inputs.isPlausible). If a later run shows that some place holds a tagged word,
 // the vectors that had something else there are dropped.
 //
 // From there, each comparison that a run or the text has made is taken as a lead. The words
-// that had a part in it are changed so that the comparison goes the other way, or so that its operands
-// become equal or one apart, or a double is NaN. That uses the constants of code and text
-// without looking for them. Outcomes that no run has had come first. The others are tried in up to
-// six different ways through the function, the rarest first, because equal operands show a
-// wrong comparison only where the result depends on it. In turn with these, numbers are set
-// to boundary values (limits, doubles and extremes).
+// that had a part in it are changed so that the comparison goes the other way, or so that its
+// operands become equal or one apart, or a double is NaN. That uses the constants of code and
+// text without looking for them. Outcomes that no run has had come first. The others are tried
+// in up to waysTried different ways through the function, the rarest first, because equal
+// operands show a wrong comparison only where the result depends on it. In turn with these,
+// numbers are set to boundary values (limits, doubles and extremes).
 //
 // The search ends with a difference; when the text is equal and nothing is left to try, after
-// sixteen vectors at least; or when it has used up the vectors of the Config, or its budget:
-// as many steps (machine.Trace.Steps) as twenty runs of the longest sort take. A function
-// that can still be equal gets half of the Config's vectors again for each of its points,
-// unless it is only thin and nothing new has been reached for long. Of the runs with more than
-// 300 events, or without an end, two are judged, and later runs are stopped after a tenth of
-// the steps. All of this is counted, not timed.
+// at least enough vectors; or when it has used up the vectors of the Config, or its budget: as
+// many steps (machine.Trace.Steps) as so many runs of the longest sort take. A function that
+// can still be equal gets half of the Config's vectors again for each of its points, unless it
+// is only thin and nothing new has been reached for long. Of the runs with more events than
+// longRun, or without an end, only longRuns are judged, and later runs are stopped early
+// (shortRun). All of this is counted, not timed.
 //
 // # Coverage
 //

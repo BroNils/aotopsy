@@ -228,7 +228,9 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answe
 						out = append(out, proposal{goal: g, from: v, object: object, class: class}, proposal{goal: flip, from: v, object: object, class: class})
 					}
 				}
-				out = append(out, proposal{goal: flip, from: v, object: object, class: in.ordinary(v, tr, object)})
+				if class := in.ordinary(v, tr, object); class > 0 {
+					out = append(out, proposal{goal: flip, from: v, object: object, class: class})
+				}
 			case d.Kind == machine.Table:
 				// The first entry is that of index 0, and behind the code's own checks the index
 				// is the number that the code has.
@@ -519,7 +521,8 @@ func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, a
 			if s.At.Kind != mem.MemSlot && in.img.Compressed && f == smi {
 				w = uint64(signed(w, 4))
 			}
-			if in.fits(f, w, s.At.Width) && !(u.limits>>n&1 == 1 && f == smi && signed(w, max(s.At.Width, 4)) < 0) {
+			isLength := u.limits>>n&1 == 1 || in.lengths[operandAt{d.PC, inLeft}]
+			if in.fits(f, w, s.At.Width) && !(isLength && f == smi && signed(w, max(s.At.Width, 4)) < 0) {
 				add(g, w)
 				add(flip, w)
 			}

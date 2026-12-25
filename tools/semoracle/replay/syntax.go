@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"aotopsy/tools/semoracle/facts"
+	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/text"
 )
 
@@ -17,32 +18,20 @@ type syntax struct {
 	yields    bool
 }
 
-// divide notes x, unless its divisor is a number that is not zero. The printer repeats
-// expressions, and the same one again is the same operation of the code.
-func (s *syntax) divide(x, divisor text.Expr) {
-	if n, ok := divisor.(*text.Int); ok && n.Value != 0 {
-		return
-	}
-	if !slices.ContainsFunc(s.divisions, func(y text.Expr) bool { return reflect.DeepEqual(x, y) }) {
-		s.divisions = append(s.divisions, x)
-	}
-}
-
 func syntaxOf(fn *text.Func) syntax {
 	s := syntax{called: map[string]int{}, yields: text.Yields(fn)}
 	for _, x := range text.Exprs(fn) {
+		// The printer repeats expressions, and the same one again is the same operation of the
+		// code.
+		if text.Divisor(x) != nil && !slices.ContainsFunc(s.divisions, func(y text.Expr) bool { return reflect.DeepEqual(x, y) }) {
+			s.divisions = append(s.divisions, x)
+		}
 		switch x := x.(type) {
 		case *text.Binary:
 			s.binaries = append(s.binaries, x)
-			if x.Op == "~/" || x.Op == "%" {
-				s.divide(x, x.R)
-			}
 		case *text.Call:
 			if name := printedPath(x.Fn); name != "" {
 				s.called[name]++
-			}
-			if f, ok := x.Fn.(*text.Field); ok && f.Name == "remainder" && len(x.Args) == 1 {
-				s.divide(x, x.Args[0].Value)
 			}
 		}
 	}
@@ -68,21 +57,28 @@ func plainName(name string) string {
 }
 
 // names reports whether the text prints calls of f by its name.
-func (s syntax) names(f facts.Func) bool { return f.Name != "" && s.called[plainName(f.Name)] > 0 }
+func (s syntax) names(f facts.Func) bool {
+	name := plainName(f.Name)
+	if name == "" || s.called[name] > 0 {
+		return name != ""
+	}
+	for printed := range s.called {
+		if plain, offset, ok := facts.SplitName(printed); ok && plain == name && offset == f.Offset {
+			return true
+		}
+	}
+	return false
+}
 
 // checks is the number of places in the text that end in a stub: its calls, and the
-// operators that throw this error. The shared stubs come with and without FP registers.
+// operators that throw this error.
 func (s syntax) checks(stub string) int {
-	kind := func(name string) string {
-		name, _, _ = strings.Cut(name, "SharedWith")
-		return name
-	}
 	n := 0
 	if stub == divisionByZero {
 		n = len(s.divisions)
 	}
 	for name, calls := range s.called {
-		if kind(name) == kind(stub) {
+		if machine.CheckName(name) == machine.CheckName(stub) {
 			n += calls
 		}
 	}

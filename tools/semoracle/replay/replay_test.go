@@ -33,7 +33,7 @@ const (
 var functions = map[uint64]string{
 	0x1000: "f", 0x2000: "g", 0x2100: "h", 0x2200: "_StringBase._interpolate", 0x2300: "_StringBase._interpolateSingle",
 	0x2400: "_StringBase.[]", 0x2500: "BwList.get:length", 0x2600: "_OneByteString.==", 0x2700: "new Shape", 0x2800: "BwList.[]=",
-	0x2900: "_IntegerImplementation.<", 0x2a00: "_Double.get:isNaN", 0x2b00: "_Double.toInt",
+	0x2900: "_IntegerImplementation.<", 0x2940: "_IntegerImplementation.-", 0x2a00: "_Double.get:isNaN", 0x2b00: "_Double.toInt",
 }
 
 func cids(version string) *snapshot.CIDTable { return snapshot.ProfileForVersion(version).CIDs }
@@ -54,7 +54,7 @@ func newWorldFor(t *testing.T, version string, compressed bool) *world {
 	ct := cids(version)
 	var funcs []facts.Func
 	for va, name := range functions {
-		funcs = append(funcs, facts.Func{VA: va, Size: 0x40, Name: name, Code: make([]byte, 0x40)})
+		funcs = append(funcs, facts.Func{VA: va, Offset: va - 0x2880, Size: 0x40, Name: name, Code: make([]byte, 0x40)})
 	}
 	classes := []facts.Class{
 		{ID: classObject, Name: "Object", Super: -1}, {ID: classInt, Name: "int", Super: classObject},
@@ -1040,6 +1040,15 @@ func TestWhichOperatorIsTheCall(t *testing.T) {
 	if len(o.Effects) != 1 || o.Effects[0].Callee != "_IntegerImplementation.<" || o.Effects[0].Unsure {
 		t.Errorf("printed by name: %v", o)
 	}
+	// The printer puts the offset behind a name that several functions have.
+	for callee, isIt := range map[string]bool{"_IntegerImplementation.-_c0": true, "_IntegerImplementation.-_d0": false} {
+		w := newWorld(t).arg(0, 12).arg(1, 12)
+		w.calls(0x2940, 12, 12)
+		o := w.run("dynamic arg0, dynamic arg1", "if (arg0 - arg1 != 0) { return 1; } final t1 = "+callee+"(arg0, arg1); return t1;")
+		if byName := len(o.Effects) == 1 && o.Effects[0].Callee == callee; byName != isIt {
+			t.Errorf("%s: %v", callee, o)
+		}
+	}
 	for body, unsure := range map[string]bool{
 		"return arg0 < arg1;": false,
 		"final t1 = arg0 < arg1; if (arg0 > arg1) { return 1; } return t1;":               false,
@@ -1092,6 +1101,7 @@ func TestOperandsOfStubsThatThrowOrBox(t *testing.T) {
 		"return arg0 ~/ arg1 + arg0 ~/ arg1;":                                      1,
 		"return arg0 ~/ arg1 + arg0 % 3 + arg0 ~/ 7;":                              1,
 		"return arg0 % arg1 + arg1 ~/ arg0 + arg0.remainder(arg1);":                3,
+		"final t1 = arg0; t1 ~/= arg1; t1 %= arg1; t1 ~/= 3; return t1;":           2,
 		"if (arg1 == 0) { IntegerDivisionByZeroException(); } return arg0 ~/ 3;":   1,
 		"if (arg1 == 0) { IntegerDivisionByZeroException(); } return arg1 % arg0;": 2,
 	} {
@@ -1596,7 +1606,7 @@ func TestMaskOfAStoredObject(t *testing.T) {
 // The machine allocates an object and then calls its constructor on it: `C()` is the
 // allocation, whether or not the text writes `new`.
 func TestAllocationBeforeItsConstructor(t *testing.T) {
-	for _, form := range []string{"Shape()", "new Shape()"} {
+	for _, form := range []string{"Shape()", "new Shape()", "Shape_b4()", "new Shape_1b4()"} {
 		w := newWorld(t)
 		w.allocates(classShape, -1)
 		w.calls(0x2700)
