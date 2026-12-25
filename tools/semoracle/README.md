@@ -29,6 +29,14 @@ sudo apt-get install -y libunicorn-dev
 go test -tags semoracle -v ./tools/semoracle/...
 ```
 
+## What the gate does not see
+
+`scripts/oracle.sh check` compares the verdict and the reason of every function with
+the baseline. A function that already is `differs` fails when it gets another reason.
+Another fault with the same reason goes unnoticed: a text that returned one wrong
+result and now returns another is `differs result` both times, because the baseline
+holds no line, address or value of the difference.
+
 ## What it checks
 
 1. **ARM64 & x86_64 Dart AOT patterns:** Smi arithmetic, unboxed 64-bit

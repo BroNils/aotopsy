@@ -90,9 +90,18 @@ func TestRatchet(t *testing.T) {
 		"differs to unreadable": {
 			change: set(1, judge.Unreadable, "syntax"), note: []string{"left differs", "bwDiffers", "unreadable", "syntax"},
 		},
-		"honest to unmodelled": {change: set(2, judge.Unmodelled, "handlers"), note: []string{"worse", "bwHonest", "unmodelled", "handlers"}},
-		"vanished":             {change: func(rs []Result) []Result { return rs[1:] }, failure: []string{"no result", "dart-1-arm64", "bwEqual", "0x1000"}},
-		"vanished, not equal":  {change: func(rs []Result) []Result { return slices.Delete(rs, 2, 3) }, failure: []string{"no result", "bwHonest", "0x3000"}},
+		"differs for another reason": {
+			change:  set(1, judge.Differs, "callee"),
+			failure: []string{"other reason", "dart-1-arm64", "bwDiffers", "0x2000", "0x1010", "differs callee", "was result", "explain /bin/dart-1-arm64.so 0x2000"},
+		},
+		"honest for another reason": {
+			change: set(2, judge.Honest, "result-open"),
+			note:   []string{"other reason", "dart-1-arm64", "bwHonest", "0x3000", "0x1010", "honest result-open", "was args", "explain /bin/dart-1-arm64.so 0x3000"},
+		},
+		"thin for another reason": {change: set(4, judge.Thin, "budget"), note: []string{"other reason", "dart-1-x64", "thin budget", "was coverage"}},
+		"honest to unmodelled":    {change: set(2, judge.Unmodelled, "handlers"), note: []string{"worse", "bwHonest", "unmodelled", "handlers"}},
+		"vanished":                {change: func(rs []Result) []Result { return rs[1:] }, failure: []string{"no result", "dart-1-arm64", "bwEqual", "0x1000"}},
+		"vanished, not equal":     {change: func(rs []Result) []Result { return slices.Delete(rs, 2, 3) }, failure: []string{"no result", "bwHonest", "0x3000"}},
 		"not recorded": {
 			change:  func(rs []Result) []Result { return append(rs, result("dart-1-x64", "bwNew", 0x5000, judge.Equal, "")) },
 			failure: []string{"not in the baseline", "dart-1-x64", "bwNew", "0x5000"},
