@@ -209,6 +209,64 @@ func TestLearnedKindCoversAFullWord(t *testing.T) {
 	}
 }
 
+// A location learned as a bool holds one of the two words that mem was given, each
+// of them for some seed, and no location that has not been learned does.
+func TestBools(t *testing.T) {
+	const yes, no = Null + 32, Null + 48
+	for _, l := range []Layout{compressed, full} {
+		width := slotWidth(l)
+		cut := func(w uint64, width int) uint64 { return w << (64 - 8*width) >> (64 - 8*width) }
+		seen := map[uint64]int{}
+		check := func(what string, got uint64, width int) {
+			t.Helper()
+			if got != cut(yes, width) && got != cut(no, width) {
+				t.Errorf("%+v: %s holds %#x", l, what, got)
+			}
+			seen[got]++
+		}
+		changed := false
+		for seed := range uint64(32) {
+			m := New(seed, l)
+			m.SetBools(yes, no)
+			for _, kind := range []LocKind{Reg, StackSlot, CallResult} {
+				at := Loc{Kind: kind, N: 3}
+				if w := m.Value(at); w == yes || w == no {
+					t.Errorf("%+v is a bool before it is learned", at)
+				}
+				m.SetKind(at, SlotBool)
+				check("location", m.Value(at), 8)
+			}
+			slot := Loc{Kind: MemSlot, Addr: object(m, 3) + 16, Width: width}
+			word := Loc{Kind: MemSlot, Addr: object(m, 4) + 24, Width: 8}
+			m.SetKind(slot, SlotBool)
+			m.SetKind(word, SlotBool)
+			for epoch := range 4 { // a call can change it to the other one
+				check("slot", m.Load(slot.Addr, width, epoch, Machine), width)
+				check("full word", m.Load(word.Addr, 8, epoch, Text), 8)
+				changed = changed || m.Load(slot.Addr, width, epoch, Text) != m.Load(slot.Addr, width, 0, Text)
+			}
+			was := m.Load(slot.Addr, width, 0, Machine)
+			if m.Reset(); m.Load(slot.Addr, width, 0, Machine) != was {
+				t.Errorf("Reset changes a learned bool")
+			}
+		}
+		want := 2 // both bools
+		if l.Compressed {
+			want = 4 // and both cut to a field
+		}
+		if len(seen) != want {
+			t.Errorf("%+v: different words %v, want %d", l, seen, want)
+		}
+		if !changed {
+			t.Errorf("%+v: no call changes a bool", l)
+		}
+	}
+	m := New(1, compressed)
+	if got := panicText(func() { m.SetKind(Loc{Kind: Reg, N: 1}, SlotBool) }); !strings.Contains(got, "SetBools") {
+		t.Errorf("a bool without its two words: panic %q", got)
+	}
+}
+
 func TestHeaderCarriesClass(t *testing.T) {
 	for _, version := range []string{"2.18.0", "3.13.0"} {
 		pos, size, ok := snapshot.ClassIdTagLayout(version)

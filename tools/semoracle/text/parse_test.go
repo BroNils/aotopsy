@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -557,7 +558,7 @@ func TestCommentsThatCarryFacts(t *testing.T) {
   // indirect jump via x3 (target computed at runtime)`)
 	comments := []string{"runtime entry, does not return", "runtime entry", "indirect via: indirectTarget_x2", ""}
 	for i, want := range comments {
-		if c := got[i].base().Comment; c != want {
+		if c := got[i].Base().Comment; c != want {
 			t.Errorf("statement %d: comment %q, want %q", i, c, want)
 		}
 	}
@@ -924,6 +925,131 @@ func TestStatements(t *testing.T) {
 		{"x = dispatchCall(selector: 9 /* current */, [a, b]) /* dynamic */;", "x = dispatchCall(selector: 9, [a, b]);"},
 		{"x = a.foo/* typeArgs: <int> */(b);", "x = a.foo(b);"},
 	})
+}
+
+// Every statement has the line of the source it begins on, whatever is around it.
+func TestLines(t *testing.T) {
+	f, err := Parse(`// closure declared in: main
+dynamic f(dynamic arg0) {
+  // pre-2.18 async body inlined from g (0x10)
+  var a;
+
+  a = 1; b = 2;
+  c = d(1,
+      2);
+  if (a ==
+      b) {
+    return a;
+  } else if (c) {
+    // unresolved jump target
+    goto block_3;
+  } else {
+    /* goto block_4: block not emitted */
+  }
+  block_3:;
+  loop_1: while (true) {
+    break loop_1;
+  }
+  do {
+    e();
+  } while (a);
+  for (i = 0;
+      i < 3;
+      i = i + 1) {
+    continue;
+  }
+  for (final x in y) {
+    yield x;
+  }
+  switch (a) {
+    case 1:
+    case 2:
+      z = "${g(1)}";
+      break;
+    default:
+      // unreachable
+  }
+  try {
+    throw a;
+  } on A catch (e) {
+    h(); // runtime entry
+  } catch (e, st) {
+    // handler at 0x10 (block not recovered)
+  }
+  // --- code omitted by the structured walk, shown verbatim ---
+  return;
+}
+dynamic _block_7(x) {
+  return x;
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	var list func(body []Stmt)
+	list = func(body []Stmt) {
+		for _, s := range body {
+			got = append(got, strconv.Itoa(s.Base().Line)+" "+strings.TrimPrefix(reflect.TypeOf(s).String(), "*text."))
+			switch s := s.(type) {
+			case *If:
+				list(s.Then)
+				list(s.Else)
+			case *While:
+				list(s.Body)
+			case *DoWhile:
+				list(s.Body)
+			case *For:
+				list([]Stmt{s.Init, s.Step})
+				list(s.Body)
+			case *ForIn:
+				list(s.Body)
+			case *Switch:
+				for _, c := range s.Cases {
+					list(c.Body)
+				}
+			case *Try:
+				list(s.Body)
+				for _, c := range s.Catches {
+					list(c.Body)
+				}
+			}
+		}
+	}
+	list(f.Body)
+	list(f.Helpers[0].Body)
+	want := []string{
+		"4 Decl", "6 Assign", "6 Assign", "7 Assign",
+		"9 If", "11 Return", "12 If", "13 Marker", "14 Goto", "16 Marker",
+		"18 Label", "19 While", "20 Break", "22 DoWhile", "23 ExprStmt",
+		"25 For", "25 Assign", "27 Assign", "28 Continue", "30 ForIn", "31 Yield",
+		"33 Switch", "36 Assign", "37 Break", "39 Marker",
+		"41 Try", "42 Throw", "44 ExprStmt", "46 Marker", "48 Marker", "49 Return",
+		"52 Return",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
+// No statement of the real output is without a line, and the lines do not go back.
+func TestLinesOfEverythingBwPrints(t *testing.T) {
+	for _, s := range sections(t) {
+		f, err := Parse(s.src)
+		if err != nil {
+			continue // TestParseEverythingBwPrints reports it
+		}
+		last := 1
+		for _, fn := range append([]*Func{f}, f.Helpers...) {
+			for _, stmt := range fn.Body {
+				line := stmt.Base().Line
+				if line < last || line > strings.Count(s.src, "\n")+1 {
+					t.Errorf("%s %s: %q at line %d behind line %d", s.file, s.va, showStmt(stmt), line, last)
+				}
+				last = line
+			}
+		}
+	}
 }
 
 // FuzzParse: the parser reports what it cannot read; it never panics.

@@ -640,14 +640,80 @@ func TestCallsTakeTheEventAtTheirPosition(t *testing.T) {
 			t.Errorf("argument %d is %+v, want %#x", n, a, want)
 		}
 	}
-	if calls[1].At != 2 || calls[4].At != 4 {
-		t.Errorf("statements %d and %d", calls[1].At, calls[4].At)
+	if calls[1].At != 4 || calls[4].At != 6 {
+		t.Errorf("lines %d and %d", calls[1].At, calls[4].At)
 	}
 
 	// Behind the machine's last call the text goes on with seeded results.
 	o = newWorld(t).run("", "final t1 = g(); final t2 = g(); h(t2);")
 	if v := newWorld(t).m.Value(mem.Loc{Kind: mem.CallResult, N: 1}); o.Effects[2].Args[0].Bits != v {
 		t.Errorf("%v", o)
+	}
+}
+
+// An effect names the line of its statement, in a condition that of the loop.
+func TestEffectsNameTheirLine(t *testing.T) {
+	const src = `// closure declared in: main
+dynamic f() {
+  var i;
+  a();
+  for (i = 0; i < 2; i = i + 1) {
+    // a comment
+    if (b() == null) {
+    }
+    c(d(),
+        e());
+  }
+  while (g() == 1) {
+  }
+  switch (1) {
+    case 1:
+      h();
+  }
+  return _block_3(1);
+}
+dynamic _block_3(x) {
+  k();
+  return l();
+}
+`
+	fn, err := text.Parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newWorld(t)
+	for n := range 20 {
+		w.m.SetKind(mem.Loc{Kind: mem.CallResult, N: n}, mem.SlotPointer)
+	}
+	o := Run(fn, w.tr, w.m, w.img, w.in, 0)
+	var got []string
+	for _, e := range o.Effects {
+		got = append(got, fmt.Sprint(e.Callee, e.At))
+	}
+	if want := []string{"a4", "b7", "d9", "e9", "c9", "b7", "d9", "e9", "c9", "g12", "h16", "k21", "l22"}; !slices.Equal(got, want) {
+		t.Errorf("got  %v\nwant %v", got, want)
+	}
+}
+
+// A call result that is learned as a bool decides a branch, one way or the other.
+func TestScriptedBoolsDecideBranches(t *testing.T) {
+	taken := map[string]int{}
+	for seed := range uint64(16) {
+		w := newWorld(t)
+		w.m = mem.New(seed, mem.Layout{Compressed: true, WordSize: 8, DartVersion: "3.13.0"})
+		w.img.Populate(w.m)
+		w.m.SetKind(mem.Loc{Kind: mem.CallResult, N: 0}, mem.SlotBool)
+		r := w.calls(0x2000)
+		o := w.run("", "if (g()) {\n return 1;\n}\nreturn 2;")
+		s := "g[]; returned 2"
+		if r == w.img.Bool(true) {
+			s = "g[]; returned 1"
+		}
+		want(t, o, s)
+		taken[s]++
+	}
+	if len(taken) != 2 {
+		t.Errorf("only one way is taken: %v", taken)
 	}
 }
 
@@ -1066,21 +1132,12 @@ dynamic _block_2(a, b) {
 // The blocks behind the marker are printed, but nothing falls into them, and what a
 // goto finds there is not known to be the block it means.
 func TestOrphanSection(t *testing.T) {
-	list := func(s string) []text.Stmt {
-		fn, err := text.Parse("dynamic f() {\n" + s + "\n}\n")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return fn.Body
-	}
-	marker := &text.Marker{Form: orphanSection, Text: "// ---"}
+	const marker = "// --- code omitted by the structured walk, shown verbatim ---"
 	run := func(before string) Outcome {
-		body := append(append(list(before), marker), list("block_4:; g(); goto block_6;")...)
-		w := newWorld(t)
-		return Run(&text.Func{Name: "f", Body: body}, w.tr, w.m, w.img, w.in, 0)
+		return newWorld(t).run("", before+"\n"+marker+"\n// orphan block 4 @ 0x1234\nblock_4:;\ng();\ngoto block_6;")
 	}
 	want(t, run("goto block_6; block_6:; return 1;"), "returned 1")
-	want(t, run("g();"), "g[]; unmodelled orphan-section tainted // ---")
+	want(t, run("g();"), "g[]; unmodelled orphan-section tainted "+marker)
 	want(t, run("goto block_4;"), "unmodelled orphan-section tainted block_4")
 }
 

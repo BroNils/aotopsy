@@ -31,10 +31,14 @@ type Param struct {
 // Stmt is a statement: *Decl, *Assign, *ExprStmt, *If, *While, *DoWhile, *For,
 // *ForIn, *Switch, *Try, *Return, *Break, *Continue, *Label, *Goto, *Throw,
 // *Yield or *Marker.
-type Stmt interface{ base() *StmtBase }
+type Stmt interface{ Base() *StmtBase }
 
 // StmtBase is what every statement has.
 type StmtBase struct {
+	// Line is the line the statement begins on, from 1, in the source given to
+	// Parse; for a labelled loop that of the label. An Assign or a Marker inside an
+	// expression has none.
+	Line int
 	// Comment is the statement's trailing comment, without the `//`, when it
 	// says what the call in it is: "runtime entry ..." (a runtime entry, not a
 	// Dart function) or "... indirect via: R" (the printed callee name is a
@@ -42,7 +46,8 @@ type StmtBase struct {
 	Comment string
 }
 
-func (b *StmtBase) base() *StmtBase { return b }
+// Base gives access to what every statement has.
+func (b *StmtBase) Base() *StmtBase { return b }
 
 // Expr is an expression: *Int, *Double, *Str, *Bool, *Null, *Ident, *Field,
 // *Index, *Call, *New, *Unary, *Binary, *Cond, *Is, *As, *List, *Record,

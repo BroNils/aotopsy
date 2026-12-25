@@ -186,24 +186,10 @@ func (r *replayer) call(x *text.Call) Value {
 // unlessGuessed is the printed name of a callee, "" where the text marks it as a
 // guess.
 func (r *replayer) unlessGuessed(name string) string {
-	if strings.Contains(r.comment(), "indirect via: ") {
+	if strings.Contains(r.current.Base().Comment, "indirect via: ") {
 		return ""
 	}
 	return name
-}
-
-func (r *replayer) comment() string {
-	switch s := r.current.(type) {
-	case *text.Decl:
-		return s.Comment
-	case *text.Assign:
-		return s.Comment
-	case *text.ExprStmt:
-		return s.Comment
-	case *text.Return:
-		return s.Comment
-	}
-	return ""
 }
 
 // named is a call by a name of the program or of the printer.
@@ -244,7 +230,7 @@ func (r *replayer) named(name string, x *text.Call) Value {
 	}
 	args := r.arguments(x.Args)
 	v := r.invoke(r.unlessGuessed(name), args, x)
-	if strings.Contains(r.comment(), "does not return") {
+	if strings.Contains(r.current.Base().Comment, "does not return") {
 		r.throw(name, Value{})
 	}
 	return v

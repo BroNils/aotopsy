@@ -86,7 +86,7 @@ type Effect struct {
 	Callee string
 	Args   []Value
 	Class  int32 // of an Alloc, -1 when the text does not say it
-	At     int   // the statement: its number in the order of the text, from 1
+	At     int   // the line its statement begins on, see text.StmtBase
 }
 
 // Outcome is what the text does in one run.
@@ -142,7 +142,6 @@ type replayer struct {
 	vars     map[string]Value
 	receiver Value // of a cascade
 	labels   map[text.Stmt]map[string]int
-	numbers  map[text.Stmt]int
 	current  text.Stmt
 	tries    int
 	depth    int // of nested helpers
@@ -158,7 +157,7 @@ func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in m
 		fn: fn, tr: tr, m: m, img: img, in: in, out: Outcome{RawFrom: -1},
 		loads: map[uint64][]mem.Access{}, storeWidth: map[uint64]int{}, pool: map[string][]uint64{},
 		cells: map[uint64]cell{}, sites: map[any]uint64{}, vars: map[string]Value{},
-		labels: map[text.Stmt]map[string]int{}, numbers: map[text.Stmt]int{},
+		labels: map[text.Stmt]map[string]int{},
 		budget: max(maxSteps, 4*tr.Instructions, 1000),
 	}
 	r.ct = snapshot.ProfileForVersion(img.Version).CIDs
@@ -225,7 +224,7 @@ func (r *replayer) effect(e Effect) {
 		e.Args[n] = r.give(e.Args[n])
 	}
 	e.Base, e.Val = r.give(e.Base), r.give(e.Val)
-	e.At = r.numbers[r.current]
+	e.At = r.current.Base().Line
 	r.out.Effects = append(r.out.Effects, e)
 }
 
@@ -383,20 +382,16 @@ func (r *replayer) body(fn *text.Func) Value {
 	return Value{}
 }
 
-// survey numbers the statements in the order of the text and notes how often each
-// label occurs in each of them.
+// survey notes how often each label occurs in each statement, and returns how often
+// in all of list.
 func (r *replayer) survey(list []text.Stmt) map[string]int {
 	all := map[string]int{}
 	for _, s := range list {
 		own, seen := r.labels[s]
 		if !seen {
 			own = map[string]int{}
-			r.numbers[s] = len(r.numbers) + 1
 			if l, ok := s.(*text.Label); ok {
 				own[l.Name]++
-			}
-			if f, ok := s.(*text.For); ok {
-				r.survey(slices.DeleteFunc([]text.Stmt{f.Init, f.Step}, func(s text.Stmt) bool { return s == nil }))
 			}
 			for _, inner := range lists(s) {
 				for name, n := range r.survey(inner) {
@@ -441,20 +436,17 @@ func lists(s text.Stmt) [][]text.Stmt {
 	return nil
 }
 
-// orphanSection is the form of the marker in front of the blocks that the
-// structured walk never reached: they are no part of the function's control flow.
-const orphanSection = "orphan-section"
-
-// find is the statement of list that contains label, -1 when none does.
+// find is the statement of list that contains label, -1 when none does. The blocks
+// behind the marker of the orphan section are no part of the function's control flow.
 func (r *replayer) find(list []text.Stmt, label string) int {
 	found, orphan := -1, false
 	for n, s := range list {
-		if m, ok := s.(*text.Marker); ok && m.Form == orphanSection {
+		if m, ok := s.(*text.Marker); ok && m.Form == text.OrphanSection {
 			orphan = true
 		}
 		times := r.labels[s][label]
 		if times > 0 && orphan {
-			r.end(machine.Unmodelled, orphanSection, tainted(label))
+			r.end(machine.Unmodelled, text.OrphanSection, tainted(label))
 		}
 		if times > 1 || times == 1 && found >= 0 {
 			r.end(machine.Unmodelled, "goto-target", tainted(label))

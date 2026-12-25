@@ -75,8 +75,10 @@ func (i *Image) ObjectAt(word uint64) (PoolSlot, bool) {
 // seeded content: the stack limit, the allocation area and the barrier mask belong
 // to the vector, and the Code objects of stubs (*_stub), the runtime entries and
 // the dispatch table are not modelled. The static fields are seeded and stay
-// unprotected (R7).
+// unprotected (R7). A location that is learned as mem.SlotBool holds one of the
+// image's two bools.
 func (i *Image) Populate(m *mem.Memory) {
+	m.SetBools(i.Bool(true), i.Bool(false))
 	m.MapImage(mem.HeapBase, i.known)
 	m.MapImage(poolBase, i.poolImg)
 	for _, o := range i.opaque {

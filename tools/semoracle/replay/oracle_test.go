@@ -161,6 +161,32 @@ func TestResultsOfRealFunctions(t *testing.T) {
 	}
 }
 
+// bwSwitchStr compares its argument with three strings, one call each, and stops at
+// the first that is equal. The scripted results take both sides and all vectors every
+// way out.
+func TestScriptedBoolsOnBothSides(t *testing.T) {
+	for _, sample := range samples {
+		t.Run(sample, func(t *testing.T) {
+			f := open(t, sample, "bwSwitchStr")
+			ways := map[uint64]int{}
+			for seed := uint64(1); seed <= 40; seed++ {
+				m := f.memory(seed)
+				for n := range 3 {
+					m.SetKind(mem.Loc{Kind: mem.CallResult, N: n}, mem.SlotBool)
+				}
+				tr, o := f.run(t, m, f.vector(m.Pointer(1)))
+				if o.Exit != machine.Returned || o.Ret.Bits != tr.X0 || len(o.Effects) != len(tr.Events) {
+					t.Errorf("seed %d: %v, the machine makes %d calls and returns %d", seed, o, len(tr.Events), tr.X0)
+				}
+				ways[tr.X0]++
+			}
+			if len(ways) != 4 {
+				t.Errorf("the results are %v, want four different ones", ways)
+			}
+		})
+	}
+}
+
 // bwDot takes two objects: from the stack in 2.10, from registers in 3.13. Their
 // fields are doubles because the code reads them as such.
 func TestDotProductOfRealObjects(t *testing.T) {

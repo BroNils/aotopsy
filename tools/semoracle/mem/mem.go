@@ -17,7 +17,8 @@
 // Slots. Contents are cut into slots the size of a tagged field: 4 bytes with
 // compressed pointers or on a 32-bit target, else 8. A slot holds one SlotKind,
 // chosen by the seed (3/8 Smi, 3/8 pointer, 1/8 null, 1/8 raw) unless SetKind
-// learned it. A seeded Smi is 0..7. Compressed builds still have full-width
+// learned it. A seeded Smi is 0..7. A bool is only ever learned, and is one of the two
+// objects that SetBools names. Compressed builds still have full-width
 // pointers (the static field table, SDK @3.13.0 runtime/vm/field_table.h:110),
 // so SetKind takes the width of the load the value came from: an 8-byte load
 // covers 8 bytes, anything narrower one slot. Load, Store and Set take 1 to 8
@@ -43,8 +44,8 @@
 // vector shares them, only Set overrides them.
 //
 // Reset starts another run of the same vector: epoch 0, no stores, no access
-// log, no handed-out pages, no Protect. Set, SetClass, SetKind, ProtectImage and
-// MapImage stay.
+// log, no handed-out pages, no Protect. Set, SetClass, SetKind, SetBools,
+// ProtectImage and MapImage stay.
 //
 // With Unicorn. Page is the Machine side's image at the current epoch. After
 // Mutate, Changed lists the 4-byte units of the pages handed out that must be
@@ -87,6 +88,7 @@ const (
 	SlotPointer
 	SlotNull
 	SlotRaw
+	SlotBool // never seeded, see SetBools
 )
 
 // LocKind is the sort of place a value came from.
@@ -185,6 +187,7 @@ type Memory struct {
 	kinds map[Loc]SlotKind       // learned registers, stack slots, call results
 	image []span                 // ProtectImage
 	bytes []mapped               // MapImage
+	bools [2]uint64              // SetBools
 
 	// Of the current run.
 	started  bool // Mutate, Page or Load has been called
@@ -224,9 +227,17 @@ func (m *Memory) Pointer(id uint32) uint64 {
 	return HeapBase + ImageSize + uint64(id)*PageSize + uint64(sdk.HeapObjectTag)
 }
 
-// SetKind fixes the kind a location holds, learned from a faulting run. The last
-// call wins where two of them cover the same memory.
+// SetBools names the tagged addresses of true and false, which a location of kind
+// SlotBool holds one of.
+func (m *Memory) SetBools(yes, no uint64) { m.bools = [2]uint64{yes, no} }
+
+// SetKind fixes the kind a location holds, learned from a faulting run or, for a
+// bool, from how the code uses it. The last call wins where two of them cover the
+// same memory. It panics for a bool before SetBools.
 func (m *Memory) SetKind(at Loc, k SlotKind) {
+	if k == SlotBool && m.bools == [2]uint64{} {
+		panic("mem: SlotBool before SetBools")
+	}
 	if at.Kind != MemSlot {
 		m.kinds[Loc{Kind: at.Kind, N: at.N}] = k
 		return
@@ -501,6 +512,8 @@ func (m *Memory) value(k SlotKind, h uint64) uint64 {
 		return m.Pointer(uint32(h % objects))
 	case SlotNull:
 		return Null
+	case SlotBool:
+		return m.bools[h%2]
 	}
 	return h
 }

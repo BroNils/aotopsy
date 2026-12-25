@@ -301,7 +301,9 @@ func (p *parser) statements(inCase bool) []Stmt {
 			p.advance()
 			continue
 		}
+		line := p.tok.line
 		s := p.statement()
+		s.Base().Line = line
 		p.claimNote(s)
 		out = append(out, s)
 	}
@@ -334,7 +336,7 @@ func commentText(c string) string { return strings.TrimSpace(strings.TrimPrefix(
 func (p *parser) placeNotes(out []Stmt) []Stmt {
 	for _, n := range p.notes {
 		if gotoNotEmitted.MatchString(n.text) {
-			out = append(out, &Marker{Form: GotoNotEmitted, Text: n.text})
+			out = append(out, &Marker{StmtBase: StmtBase{Line: n.line}, Form: GotoNotEmitted, Text: n.text})
 			continue
 		}
 		text := commentText(n.text)
@@ -347,7 +349,7 @@ func (p *parser) placeNotes(out []Stmt) []Stmt {
 		}
 		for _, o := range omissions {
 			if strings.HasPrefix(text, o.prefix) {
-				out = append(out, &Marker{Form: o.form, Text: n.text})
+				out = append(out, &Marker{StmtBase: StmtBase{Line: n.line}, Form: o.form, Text: n.text})
 				break
 			}
 		}
@@ -363,7 +365,7 @@ func (p *parser) claimNote(s Stmt) {
 	}
 	text := commentText(p.notes[0].text)
 	if strings.HasPrefix(text, "runtime entry") || strings.Contains(text, "indirect via: ") {
-		s.base().Comment = text
+		s.Base().Comment = text
 		p.notes = p.notes[1:]
 	}
 }
@@ -440,11 +442,13 @@ func (p *parser) ended(s Stmt) Stmt {
 
 // simple is an assignment or an expression, without its `;`.
 func (p *parser) simple() Stmt {
+	at := StmtBase{Line: p.tok.line}
 	x := p.expression()
 	if a, ok := x.(*Assign); ok {
+		a.StmtBase = at
 		return a
 	}
-	return &ExprStmt{X: x}
+	return &ExprStmt{StmtBase: at, X: x}
 }
 
 // labelled reads `name:;` or a labelled loop.
@@ -532,8 +536,9 @@ func (p *parser) declaration() Stmt {
 func (p *parser) ifStatement() Stmt {
 	p.enter()
 	defer p.leave()
+	at := StmtBase{Line: p.tok.line}
 	p.expect("if")
-	s := &If{Cond: p.condition()}
+	s := &If{StmtBase: at, Cond: p.condition()}
 	s.Then = p.braced()
 	if !p.tok.is("else") {
 		return s
