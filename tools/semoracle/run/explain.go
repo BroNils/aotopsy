@@ -53,8 +53,10 @@ func Explain(w io.Writer, path, name string) error {
 	if f.Detail != "" {
 		fmt.Fprintf(&out, "detail    %s\n", f.Detail)
 	}
-	fmt.Fprintf(&out, "vectors   %d, which have reached %d of %d points of code and text\n", r.Vectors, r.Covered, r.Reachable)
-	text, err := b.texts.Emit(fn.VA)
+	if f.Verdict != judge.Differs { // the search ends there, whatever it has reached
+		fmt.Fprintf(&out, "vectors   %d, which have reached %d of %d points of code and text\n", r.Vectors, r.Covered, r.Reachable)
+	}
+	text, err := b.emit(fn.VA)
 	if err != nil {
 		_, err = io.WriteString(w, out.String())
 		return err
@@ -80,8 +82,8 @@ func Explain(w io.Writer, path, name string) error {
 	return err
 }
 
-// find looks a function up by its address, by its name in the population, or by its name in
-// the snapshot.
+// find looks a function up by its address, or by its name in the population, the snapshot or
+// the symbol table. One that nothing names can be found by its address.
 func (b *binary) find(name string) (facts.Func, error) {
 	if strings.HasPrefix(name, "0x") {
 		va, err := strconv.ParseUint(name, 0, 64)
@@ -92,12 +94,12 @@ func (b *binary) find(name string) (facts.Func, error) {
 		if !ok {
 			return facts.Func{}, fmt.Errorf("%s: no function at %s", b.Path, name)
 		}
-		fn.Name = b.nameOf(fn)
+		fn.Name, _ = b.nameOf(fn)
 		return fn, nil
 	}
 	var found []facts.Func
 	for _, fn := range b.img.Funcs() {
-		if known := b.nameOf(fn); known == name || fn.Name == name {
+		if known, _ := b.nameOf(fn); known == name || fn.Name == name || b.img.Symtab()[fn.VA] == name {
 			fn.Name = known
 			found = append(found, fn)
 		}

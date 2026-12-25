@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"aotopsy/tools/semoracle/run"
 )
 
 const smallBaseline = `{"population":"bw","counts":{"equal":1},"samples":{"dart-1-x64":{"sha256":"%s","counts":{"equal":1},"functions":{"0x1000 bwFib":"equal"}}}}`
@@ -43,7 +46,7 @@ func TestCommandLine(t *testing.T) {
 	empty := t.TempDir()
 	for _, args := range []string{
 		"", "judge", "run", "run wide", "run bw bw", "record", "check wide", "check --colour red", "check --baseline", "self-test bw",
-		"explain", "explain a.so", "run bw --binaries x",
+		"explain", "explain a.so", "run bw --binaries x", "explain " + dir + "/bin/dart-1-x64.so 0xzz",
 	} {
 		if err := command(strings.Fields(args)); !errors.Is(err, errUsage) {
 			t.Errorf("%q: %v", args, err)
@@ -95,6 +98,78 @@ func TestCheckFailsOnBinaries(t *testing.T) {
 				t.Errorf("results of another run are still there: %v", err)
 			}
 		})
+	}
+}
+
+// Nor do results stay that have nothing to do with a baseline that cannot be used.
+func TestCheckWithABadBaselineLeavesNoResults(t *testing.T) {
+	for _, content := range []string{"", "{}", `{"population":"wide"}`} {
+		dir := root(t)
+		baseline := filepath.Join(dir, "bad.json")
+		if err := os.WriteFile(baseline, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := command([]string{"check", "--baseline", baseline}); !errors.Is(err, errNeeds) {
+			t.Errorf("%q: %v", content, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".tmp/oracle/bw.jsonl")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%q: results of another run are still there: %v", content, err)
+		}
+	}
+}
+
+// The script takes away the results of an earlier run before it builds: if the build fails,
+// this program does not get to do it.
+func TestScriptLeavesNoResultsWhenTheBuildFails(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "scripts", "oracle.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for command, stays := range map[string]bool{"run bw": false, "check": false, "record bw": false, "explain a.so f": true, "self-test": true} {
+		dir := root(t)
+		for name, content := range map[string]string{"scripts/oracle.sh": string(script), "bin/go": "#!/bin/sh\nexit 1\n"} {
+			path := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command(filepath.Join(dir, "scripts/oracle.sh"), strings.Fields(command)...)
+		cmd.Env = append(os.Environ(), "PATH="+filepath.Join(dir, "bin")+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "the build failed") {
+			t.Errorf("%s: %v\n%s", command, err, out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".tmp/oracle/bw.jsonl")); errors.Is(err, os.ErrNotExist) == stays {
+			t.Errorf("%s: the results: %v", command, err)
+		}
+	}
+}
+
+// What is printed says that nothing has changed only if that is so.
+func TestPrint(t *testing.T) {
+	const nothing = "no verdict and no reason has changed"
+	for name, c := range map[string]struct {
+		report run.Report
+		want   []string
+		silent bool
+	}{
+		"nothing": {run.Report{}, []string{nothing}, true},
+		"a note":  {run.Report{Notes: []string{"other reason: f"}}, []string{"note other reason: f"}, false},
+		"a fault": {run.Report{Failures: []string{"left equal: f"}}, []string{"FAIL left equal: f"}, false},
+	} {
+		var out strings.Builder
+		print(&out, c.report)
+		for _, want := range c.want {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("%s: no %q in %q", name, want, out.String())
+			}
+		}
+		if strings.Contains(out.String(), nothing) != c.silent {
+			t.Errorf("%s: %q", name, out.String())
+		}
 	}
 }
 

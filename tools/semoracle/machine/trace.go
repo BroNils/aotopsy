@@ -1,6 +1,6 @@
 // Package machine is the reference side of the execution oracle: it runs the
 // machine code of one Dart AOT function in Unicorn on the synthetic memory of
-// package mem and records what the code does (docs/rsi/ORACLE.md). Only Run needs
+// package mem and records what the code does (tools/semoracle/RULES.md). Only Run needs
 // the build tag semoracle; the static half, Blocks and Model, does not.
 //
 // Calls are not entered. A call to a Dart function or a closure is an event with a

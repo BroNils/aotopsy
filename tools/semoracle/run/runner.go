@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/judge"
@@ -67,20 +68,13 @@ func (r *Runner) Run(bins []Binary) ([]Result, error) {
 		}
 	}()
 
-	jobs := make(chan func())
-	var workers, open sync.WaitGroup
-	for range max(1, r.Workers) {
-		workers.Go(func() {
-			for job := range jobs {
-				job()
-			}
-		})
-	}
+	workers := newPool(r.Workers)
+	var open sync.WaitGroup
 	for s := range opened {
 		var functions sync.WaitGroup
 		for _, n := range s.largestFirst() {
 			functions.Add(1)
-			jobs <- func() {
+			workers.do(func() {
 				defer functions.Done()
 				if hung.Load() {
 					return
@@ -88,7 +82,7 @@ func (r *Runner) Run(bins []Binary) ([]Result, error) {
 				if s.judge(r, n); errors.Is(s.failed[n], errLimit) {
 					hung.Store(true)
 				}
-			}
+			})
 		}
 		open.Go(func() {
 			functions.Wait()
@@ -99,8 +93,7 @@ func (r *Runner) Run(bins []Binary) ([]Result, error) {
 			s.binary, s.funcs = nil, nil // which hold the code
 		})
 	}
-	close(jobs)
-	workers.Wait()
+	workers.finish()
 	open.Wait()
 
 	var all []Result
@@ -132,9 +125,12 @@ func (s *sample) open(r *Runner, bin Binary) {
 		return
 	}
 	s.funcs, s.err = guarded(r.Limit, bin.Path, func() ([]facts.Func, error) {
-		funcs := s.binary.population()
-		if len(funcs) == 0 {
-			return nil, errors.New("no function of the population")
+		funcs, err := s.binary.population()
+		if err == nil && len(funcs) == 0 {
+			err = errors.New("no function of the population")
+		}
+		if err != nil {
+			return nil, err
 		}
 		return funcs, nil
 	})
@@ -203,22 +199,31 @@ func guarded[T any](limit time.Duration, what string, f func() (T, error)) (T, e
 	return o.value, o.err
 }
 
-// inParallel calls f with 0 to n-1.
-func inParallel(n, workers int, f func(int)) {
-	var group sync.WaitGroup
-	next := make(chan int)
+// pool does jobs, as many at the same time as it has workers.
+type pool struct {
+	jobs    chan func()
+	workers sync.WaitGroup
+}
+
+func newPool(workers int) *pool {
+	p := &pool{jobs: make(chan func())}
 	for range max(1, workers) {
-		group.Go(func() {
-			for i := range next {
-				f(i)
+		p.workers.Go(func() {
+			for job := range p.jobs {
+				job()
 			}
 		})
 	}
-	for i := range n {
-		next <- i
-	}
-	close(next)
-	group.Wait()
+	return p
+}
+
+// do gives a job to the next worker that is free.
+func (p *pool) do(job func()) { p.jobs <- job }
+
+// finish waits until all jobs are done.
+func (p *pool) finish() {
+	close(p.jobs)
+	p.workers.Wait()
 }
 
 // binary is an opened Binary.
@@ -226,6 +231,7 @@ type binary struct {
 	Binary
 	img   *facts.Image
 	texts *source.Texts
+	emit  func(va uint64) (string, error) // the text of a function
 }
 
 func openBinary(b Binary) (*binary, error) {
@@ -238,6 +244,7 @@ func openBinary(b Binary) (*binary, error) {
 		out.close()
 		return nil, err
 	}
+	out.emit = out.texts.Emit
 	return out, nil
 }
 
@@ -251,48 +258,88 @@ func (b *binary) close() {
 // population is the functions of bw, by address, with the names that put them there: the
 // name in the symbol table; without one, the name in the snapshot; and where that has none,
 // because functions share the code or it is a stub that allocates, the name in the header
-// of the emitted text.
-func (b *binary) population() []facts.Func {
+// of the emitted text. A function that nothing names is an error, since it can be one of them.
+func (b *binary) population() ([]facts.Func, error) {
 	funcs := slices.Clone(b.img.Funcs())
+	var failed []error
 	for n := range funcs {
-		funcs[n].Name = b.nameOf(funcs[n])
+		var err error
+		if funcs[n].Name, err = b.nameOf(funcs[n]); err != nil {
+			failed = append(failed, err)
+		}
 	}
-	return slices.DeleteFunc(funcs, func(f facts.Func) bool { return !inBW(f.Name) })
+	return slices.DeleteFunc(funcs, func(f facts.Func) bool { return !inBW(f.Name) }), errors.Join(failed...)
 }
 
-func (b *binary) nameOf(fn facts.Func) string {
+// nameOf is the name of a function in the population. The initialiser of a global or of a
+// member always has the snapshot's, init:x or C.init:x, because a symbol table calls it x or
+// C.x like what it initialises.
+func (b *binary) nameOf(fn facts.Func) (string, error) {
+	if strings.HasPrefix(fn.Name, "init:") || strings.Contains(fn.Name, ".init:") {
+		return fn.Name, nil
+	}
 	if name := cmp.Or(b.img.Symtab()[fn.VA], fn.Name); name != "" {
-		return name
+		return name, nil
 	}
-	text, err := b.texts.Emit(fn.VA)
-	if err != nil {
-		return "" // a stub in front of the snapshot's code, for which there is no text
+	text, err := b.emit(fn.VA)
+	if err == nil {
+		if name := headerName(text); name != "" {
+			return name, nil
+		}
+		err = fmt.Errorf("the header %q cannot be read", header(text))
 	}
-	return headerName(text)
+	if stub, ok := b.img.StubAt(fn.VA); ok {
+		// Those of the VM lie in front of the code that has text. If it allocates an object of
+		// ours, the name says so.
+		return stub.Name, nil
+	}
+	return "", fmt.Errorf("nothing says what the function at %#x is called: %w", fn.VA, err)
 }
 
 // inBW reports whether a function of that name is in the population bw.
 func inBW(name string) bool {
-	name = strings.TrimPrefix(name, "new ")
+	name = strings.TrimPrefix(strings.TrimPrefix(name, "new "), "init:")
 	return strings.HasPrefix(name, "bw") || strings.HasPrefix(name, "Bw")
 }
 
-var (
-	printedName = regexp.MustCompile(`(?:^| )([\w$]+)\(`)
-	nameSuffix  = regexp.MustCompile(`_[0-9a-f]+(_[0-9a-f]{32})?$`) // the offset, and a hash
-)
+var nameSuffix = regexp.MustCompile(`_[0-9a-f]+(_[0-9a-f]{32})?$`) // the offset, and a hash
+
+// header is the line of an emitted text that has the function's signature.
+func header(text string) string {
+	for line := range strings.Lines(text) {
+		if !strings.HasPrefix(line, "//") {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
 
 // headerName is the function's name in the header of an emitted text, without the suffix
-// that makes it unique, "" if there is none.
+// that makes it unique, "" if the header cannot be read. The name is the word in front of the
+// parameters, with type parameters in between or without. The parentheses of a record or a
+// function type, which can stand in front of it, are no parameters.
 func headerName(text string) string {
-	for line := range strings.Lines(text) {
-		if strings.HasPrefix(line, "//") {
-			continue
+	word, angles, parens := "", 0, 0
+	for _, c := range header(text) {
+		switch {
+		case c == '<':
+			angles++
+		case c == '>':
+			angles--
+		case angles > 0:
+		case c == '(':
+			if parens == 0 && word != "" && word != "Function" {
+				return nameSuffix.ReplaceAllString(word, "")
+			}
+			parens++
+		case c == ')':
+			parens--
+		case parens > 0:
+		case c == '_' || c == '$' || unicode.IsLetter(c) || unicode.IsDigit(c):
+			word += string(c)
+		default:
+			word = ""
 		}
-		if m := printedName.FindStringSubmatch(line); m != nil {
-			return nameSuffix.ReplaceAllString(m[1], "")
-		}
-		break
 	}
 	return ""
 }
@@ -303,7 +350,7 @@ func (b *binary) judge(fn facts.Func) Result {
 	name := fn.Name
 	fn, _ = b.img.Func(fn.VA) // the oracle goes by the name in the snapshot
 	var r Result
-	if text, err := b.texts.Emit(fn.VA); err != nil {
+	if text, err := b.emit(fn.VA); err != nil {
 		r = Result{VA: fn.VA, Finding: judge.Finding{Verdict: judge.Unreadable, Reason: "no-text", Detail: err.Error()}}
 	} else {
 		r = Function(b.img, text, fn, Config{})
@@ -336,11 +383,15 @@ func (r *Runner) SelfTest(w io.Writer, cases []Case, bins []Binary) (failed int,
 		images[c.Sample] = img
 	}
 	results, failures := make([]Result, len(cases)), make([]error, len(cases))
-	inParallel(len(cases), r.Workers, func(n int) {
-		results[n], failures[n] = guarded(r.Limit, cases[n].Name, func() (Result, error) {
-			return cases[n].Run(func(sample string) (*facts.Image, error) { return images[sample], nil }, Config{})
+	workers := newPool(r.Workers)
+	for n, c := range cases {
+		workers.do(func() {
+			results[n], failures[n] = guarded(r.Limit, c.Name, func() (Result, error) {
+				return c.Run(func(sample string) (*facts.Image, error) { return images[sample], nil }, Config{})
+			})
 		})
-	})
+	}
+	workers.finish()
 	verdict := func(v judge.Verdict, reason string, line int) string {
 		out := strings.TrimSpace(string(v) + " " + reason)
 		if line != 0 {

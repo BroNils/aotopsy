@@ -3,7 +3,10 @@
 package run
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -84,6 +87,9 @@ func TestDamagedTextsAreNotEqual(t *testing.T) {
 		if !slices.Contains(undamaged, c.Name) || c.Sample == arm210 || c.Sample == x64210 {
 			continue
 		}
+		if _, err := os.Stat(samplePath(c.Sample)); errors.Is(err, fs.ErrNotExist) && !c.IsSynthetic() {
+			t.Skipf("sample %s is absent", c.Sample)
+		}
 		all := damages(c.Text)
 		slices.SortStableFunc(all, func(a, b damage) int {
 			if hash(seed, hashText(a.text)) < hash(seed, hashText(b.text)) {
@@ -97,7 +103,7 @@ func TestDamagedTextsAreNotEqual(t *testing.T) {
 			damaged.Text = d.text
 			r, err := damaged.Run(openSample, Config{})
 			if err != nil {
-				t.Skip(err)
+				t.Fatal(err)
 			}
 			if r.Finding.Verdict == judge.Equal || r.Finding.Verdict == judge.Unreadable {
 				t.Errorf("%s %s, line %d, %s: %s\n%s", c.Name, c.Sample, d.line, d.what, r.Finding.Verdict, d.text)

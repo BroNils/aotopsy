@@ -1,6 +1,6 @@
 // Package judge compares what the machine code of a function did in one run
 // (machine.Trace) with what its pseudocode claims (replay.Outcome) and gives a verdict
-// (docs/rsi/SPEC.md 1a, ORACLE.md R1 to R3, R7, R8, R10, R16, R21). `differs` accuses the
+// (tools/semoracle/RULES.md R1 to R3, R7, R8, R10, R16, R21). `differs` accuses the
 // text of a false statement, `equal` ends the search. What is not proved is neither.
 //
 // # What is compared
@@ -148,7 +148,8 @@ const (
 	Equal      Verdict = "equal"
 )
 
-// order is that of the table in SPEC.md 1a: an earlier verdict of one vector decides.
+// order is that of the table in tools/semoracle/RULES.md: an earlier verdict of one vector
+// decides.
 var order = []Verdict{Differs, Unmodelled, Unreadable, Honest, Thin, Equal}
 
 // Finding is a verdict with its reason. Vector is the caller's number of the vector,
@@ -202,7 +203,7 @@ const (
 )
 
 // Combine gives the verdict of a function from the findings of its vectors, in the order
-// of SPEC.md 1a. covered of reachable are the blocks that the vectors which Covers reports
+// of order. covered of reachable are the blocks that the vectors which Covers reports
 // have executed: in a run that ended in an implicit check or out of steps nobody has
 // compared what the last blocks computed. Findings without a verdict count for nothing.
 func Combine(perVector []Finding, covered, reachable int) Finding {

@@ -3,6 +3,8 @@
 package run
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"reflect"
 	"runtime"
@@ -123,9 +125,12 @@ func TestVectorsReachEverything(t *testing.T) {
 			"bwSignOf", "bwPickConst", "bwSwitchSparse", "bwSwitchDense", "bwSwitchStr", "bwListGet", "bwListSet", "bwSumBytes", "bwDivVar",
 			"bwPick", "bwAndOr", "bwSame", "bwDoubleLess", "bwNMaybe", "bwNNullSum", "bwNReadLate", "bwRArea", "bwRUshr", "bwRListPattern", "bwRMinMax",
 		} {
+			if _, err := os.Stat(samplePath(sample)); errors.Is(err, fs.ErrNotExist) {
+				t.Skipf("sample %s is absent", sample)
+			}
 			img, err := openSample(sample)
 			if err != nil {
-				t.Skip(err)
+				t.Fatal(err)
 			}
 			if strings.HasPrefix(name, "bwN") || strings.HasPrefix(name, "bwR") {
 				if img.WordSize == 8 && !img.Compressed {
@@ -222,6 +227,11 @@ func TestImagesAreNotKept(t *testing.T) {
 func TestSameResultInAnyOrder(t *testing.T) {
 	names := []string{"bwFib", "bwDot", "bwPickConst", "bwSwitchSparse", "bwListGet", "bwIsNaN", "bwDivVar", "bwClassify", "bwNEqNullable", "bwWithOpt"}
 	const src = "int f(int arg0, int arg1) {\n  return arg0;\n}\n"
+	// All are looked up here: a skip or a failure inside a worker would only end that worker,
+	// and nobody would take the rest of the work.
+	for _, name := range names {
+		function(t, arm313, name)
+	}
 	results := func(order []string, workers int) map[string]Result {
 		out := map[string]Result{}
 		var mu sync.Mutex

@@ -1,7 +1,7 @@
 // Package mem is the execution oracle's synthetic memory: a latent address space
 // whose contents are a pure function of the vector seed, the address and the
 // epoch, so that the machine side (Unicorn) and the text side (the replay of the
-// pseudocode) read the same bytes whoever reads first (docs/rsi/ORACLE.md R2,
+// pseudocode) read the same bytes whoever reads first (tools/semoracle/RULES.md R2,
 // R5, R6, R7). Nothing is allocated up front.
 //
 // Addresses. The heap window is 4 GiB. Its first ImageSize bytes belong to the

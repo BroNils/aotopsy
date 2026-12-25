@@ -12,7 +12,7 @@ const oracle = "aotopsy/tools/semoracle/"
 
 // allowed are the product packages an oracle package may reach, directly or not:
 // the format layer and the SDK facts. Everything else in internal/ is, or can lead
-// to, the code under test (docs/rsi/ORACLE.md R16).
+// to, the code under test (tools/semoracle/RULES.md R16).
 var allowed = []string{
 	"aotopsy/internal/elfx", "aotopsy/internal/binfmt", "aotopsy/internal/snapshot", "aotopsy/internal/cluster",
 	"aotopsy/internal/sdk", "aotopsy/internal/vmtables", "aotopsy/internal/dartfmt",

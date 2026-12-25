@@ -1,6 +1,6 @@
 // Package replay is the text side of the execution oracle: it evaluates the AST of
 // a function's pseudocode against the recorded run of the machine code and yields
-// the effects the text claims (docs/rsi/ORACLE.md). It judges nothing. Where the
+// the effects the text claims (tools/semoracle/RULES.md). It judges nothing. Where the
 // text does not say something the answer is a tainted value, or the end of the
 // outcome with exit machine.Unmodelled and a Reason; everything before that end
 // still stands.

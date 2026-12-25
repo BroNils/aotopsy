@@ -1,7 +1,7 @@
 // Package source fetches the pseudocode of a function exactly as users get it:
 // the path behind `aotopsy inspect --decompile`, which is FuncIRFor after
 // BuildCallSiteEvidence without whole-program type inference
-// (docs/rsi/ORACLE.md R19). It is the one oracle package that may import
+// (tools/semoracle/RULES.md R19). It is the one oracle package that may import
 // internal/analysis and internal/decompiler, and only for the text.
 package source
 

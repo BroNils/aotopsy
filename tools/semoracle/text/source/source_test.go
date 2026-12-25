@@ -13,7 +13,7 @@ import (
 
 // The text the oracle judges is the one a user reads: Emit gives what
 // `aotopsy inspect --decompile` prints for the same function, without the header
-// lines and the newline Println appends (docs/rsi/ORACLE.md R19).
+// lines and the newline Println appends (tools/semoracle/RULES.md R19).
 func TestSourceIsWhatUsersGet(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {

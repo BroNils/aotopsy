@@ -1,3 +1,10 @@
+// # Ratchet
+//
+// A Baseline holds verdict and reason of every function of a population, and Compare fails
+// when one gets worse. What it cannot see is another fault with the same reason: a text that
+// returns a wrong result and now returns another wrong one, or has it on another line, is
+// differs, result, before and after. The baseline has no line, address or detail, because
+// these move with every change of the text, and a detail can hold strings of the binary.
 package run
 
 import (
@@ -159,8 +166,9 @@ type Report struct{ Failures, Notes []string }
 
 // Compare compares the results of a run over bins with the baseline. It fails when the
 // binaries or the functions are not the recorded ones, when a function is no longer equal,
-// and when one differs that did not. The last is stricter than comparing the numbers of
-// differs, where a text that has been put right would hide one that has gone wrong.
+// and when one differs that did not, or not for that reason. This is stricter than comparing
+// the numbers of differs, where a text that has been put right would hide one that has gone
+// wrong. Everything else that has changed, a reason too, is a note.
 func (b *Baseline) Compare(bins []Binary, results []Result) Report {
 	var rep Report
 	fail := func(format string, args ...any) { rep.Failures = append(rep.Failures, fmt.Sprintf(format, args...)) }
@@ -213,7 +221,11 @@ func (b *Baseline) Compare(bins []Binary, results []Result) Report {
 		switch {
 		case !known:
 			fail("not in the baseline: %s", describe(r))
+		case was.verdict == now && was.reason == r.Finding.Reason:
+		case was.verdict == now && now == judge.Differs:
+			fail("other reason: %s, was %s%s", describe(r), was.reason, explain)
 		case was.verdict == now:
+			note("other reason: %s, was %s%s", describe(r), was.reason, explain)
 		case was.verdict == judge.Equal:
 			fail("left equal: %s%s", describe(r), explain)
 		case now == judge.Differs:

@@ -1,7 +1,7 @@
 //go:build semoracle
 
-// Command oracle runs the execution oracle (docs/rsi/SPEC.md 1a). scripts/oracle.sh builds
-// and starts it.
+// Command oracle runs the execution oracle (tools/semoracle/README.md). scripts/oracle.sh
+// builds and starts it.
 //
 // Exit codes: 0 is ok, 1 a gate that has failed or a run that has not come to its end, 2 a
 // wrong command line or something that is missing.
@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -97,6 +98,10 @@ func command(args []string) error {
 		if len(args) != 1 || args[0] != population {
 			return fmt.Errorf("%w: %s takes the population bw", errUsage, name)
 		}
+		// Whatever goes wrong from here on, nobody finds the results of an earlier run.
+		if err := os.Remove(o.results()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	case "self-test":
 		if len(args) > 0 {
 			return errUsage
@@ -104,6 +109,11 @@ func command(args []string) error {
 	case "explain":
 		if len(args) != 2 {
 			return errUsage
+		}
+		if strings.HasPrefix(args[1], "0x") {
+			if _, err := strconv.ParseUint(args[1], 0, 64); err != nil {
+				return fmt.Errorf("%w: %v", errUsage, err)
+			}
 		}
 	}
 
@@ -147,6 +157,10 @@ type oracle struct {
 
 func (o oracle) baseline() string { return filepath.Join(o.data, "baseline", population+".json") }
 
+func (o oracle) results() string {
+	return filepath.Join(o.root, ".tmp", "oracle", population+".jsonl")
+}
+
 // binaries are the pinned ones in dir, or where they lie on this machine if dir is "".
 func (o oracle) binaries(dir string) (bins []run.Binary, problems []string, err error) {
 	dirs := []string{dir}
@@ -171,14 +185,10 @@ func (o oracle) binaries(dir string) (bins []run.Binary, problems []string, err 
 	return bins, problems, nil
 }
 
-// run judges the population, writes the results file and prints the summary. A results file
-// of an earlier run is gone when this one fails.
+// run judges the population, writes the results file and prints the summary.
 func (o oracle) run(dir string) ([]run.Binary, []run.Result, error) {
-	path := filepath.Join(o.root, ".tmp", "oracle", population+".jsonl")
+	path := o.results()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, nil, err
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, err
 	}
 	bins, problems, err := o.binaries(dir)
@@ -223,7 +233,7 @@ func (o oracle) check(baseline, dir string) error {
 		return err
 	}
 	report := base.Compare(bins, results)
-	print(report)
+	print(os.Stdout, report)
 	if len(report.Failures) > 0 {
 		return fmt.Errorf("%w: %d failures against %s", errGate, len(report.Failures), baseline)
 	}
@@ -254,7 +264,7 @@ func (o oracle) record() error {
 			break
 		}
 		fmt.Println("\nagainst the baseline that this one replaces")
-		print(before.Compare(bins, results))
+		print(os.Stdout, before.Compare(bins, results))
 	}
 	var out bytes.Buffer
 	if err := base.Write(&out); err != nil {
@@ -270,16 +280,16 @@ func (o oracle) record() error {
 	return nil
 }
 
-func print(report run.Report) {
-	fmt.Println()
+func print(w io.Writer, report run.Report) {
+	_, _ = fmt.Fprintln(w)
 	for _, line := range report.Failures {
-		fmt.Println("FAIL " + line)
+		_, _ = fmt.Fprintln(w, "FAIL "+line)
 	}
 	for _, line := range report.Notes {
-		fmt.Println("note " + line)
+		_, _ = fmt.Fprintln(w, "note "+line)
 	}
 	if len(report.Failures)+len(report.Notes) == 0 {
-		fmt.Println("no function has changed")
+		_, _ = fmt.Fprintln(w, "no verdict and no reason has changed")
 	}
 }
 
