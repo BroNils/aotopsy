@@ -42,9 +42,11 @@
 // wrong comparison only where the result depends on it. In turn with these, numbers are set
 // to boundary values (limits, doubles and extremes).
 //
-// The search ends with a difference; when the text is equal, after sixteen vectors at least;
-// or when it has used up the vectors of the Config, or its budget: as many steps
-// (machine.Trace.Steps) as fifteen runs of the longest sort take. Of the runs with more than
+// The search ends with a difference; when the text is equal and nothing is left to try, after
+// sixteen vectors at least; or when it has used up the vectors of the Config, or its budget:
+// as many steps (machine.Trace.Steps) as twenty runs of the longest sort take. A function
+// that can still be equal gets half of the Config's vectors again for each of its points,
+// unless it is only thin and nothing new has been reached for long. Of the runs with more than
 // 300 events, or without an end, two are judged, and later runs are stopped after a tenth of
 // the steps. All of this is counted, not timed.
 //
@@ -58,7 +60,9 @@
 //     conditional branches, selects, sets and comparisons, and the minimum and maximum of
 //     doubles, whose outcome is the operand that they take;
 //   - the same outcomes for each way into the block, if there are several (machine.Ways):
-//     what is compared can come from another place on each of them; and
+//     what is compared can come from another place on each of them;
+//   - for every comparison without sign, a number that is negative as one with sign, on the
+//     side that is no length: the text may have lost that there is no sign; and
 //   - both answers to every question of the text (text.Conditions), so that nothing is
 //     printed that no vector has replayed.
 //
@@ -81,7 +85,8 @@
 // can have
 //
 //	unreadable  syntax         package text refuses the text
-//	thin        budget         the steps were used up before the text was equal
+//	thin        budget         the steps were used up
+//	            vectors        the vectors were, and something was left to try
 //	unmodelled  indirect-jump  a jump whose targets nobody knows
 //	            code           code that nobody can decode
 //	            engine         Unicorn has failed
@@ -91,7 +96,7 @@ import "aotopsy/tools/semoracle/judge"
 
 // Config bounds the work on one function. A zero field has its default.
 type Config struct {
-	Vectors  int    // that are judged, 48
+	Vectors  int    // that are judged, 48, see the package comment for when there are more
 	MaxSteps int    // of one run, 20000, see machine.Trace.Steps
 	Seed     uint64 // 1
 }

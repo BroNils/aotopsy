@@ -329,6 +329,34 @@ func TestDecisionsFitTheFlow(t *testing.T) {
 	})
 }
 
+// A run lists a comparison once for each relation of its operands. One without sign says the
+// same about 100 and about -1, but a text that has lost that says something else.
+func TestNegativeOperandWithoutSign(t *testing.T) {
+	img, fn := synthetic(binfmt.ArchARM64, words(
+		0xF100203F, // CMP X1, #8
+		0x54000042, // B.CS .+8
+		retLR,
+		0xD1019421, // SUB X1, X1, #101
+		0xF1000442, // SUBS X2, X2, #1
+		0x54FFFF61, // B.NE to the start
+		retLR,
+	))
+	tr, err := Run(img, fn, memory(img, 1), Input{Regs: map[int]uint64{1: 302, 2: 4}}, steps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, d := range tr.Decisions {
+		if d.Unsigned && d.Held {
+			got = append(got, int64(d.Left.Bits))
+		}
+	}
+	// 302 comes from the entry, and 201 is as far above 8 as 100 is.
+	if !slices.Equal(got, []int64{302, 201, -1}) {
+		t.Errorf("%v in %+v", got, tr.Decisions)
+	}
+}
+
 func TestMinimumIsADecision(t *testing.T) {
 	img, fn := synthetic(binfmt.ArchARM64, words(0x1E612800, 0x1E625820, retLR)) // FADD D0, D0, D1; FMIN D0, D1, D2
 	for in, want := range map[[2]float64][]bool{{1, 2}: {true}, {2, 1}: {false}, {1, 1}: nil, {math.NaN(), 1}: nil} {

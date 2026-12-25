@@ -15,7 +15,8 @@ with these exceptions:
   as `differs` then.
 - Beside an `equal` vector, `thin` vectors do not count against the function.
 - A function that would be `equal` is `thin`, reason `coverage`, if the vectors that count have not reached every point
-  of its code and its text (R4). If the search ran out of its budget before that, the reason is `budget` (R5).
+  of its code and its text (R4). If the search has ended because its budget was used up, the reason is `budget`, also
+  if every point was reached; and if it has used up its vectors with something left to try, it is `vectors` (R5).
 - A vector without a verdict, of a run that no program would have made, counts for nothing. A function without any
   other vector is `unmodelled`, reason `no-input`.
 
@@ -25,8 +26,8 @@ with these exceptions:
 | `unmodelled` | the oracle has no model for something that the code or the text needs, or no input that runs; the reason says which |
 | `unreadable` | there is no text, or the text has syntax that the oracle cannot read |
 | `honest` | no difference was found, but the text or the oracle leaves something open |
-| `thin` | no difference was found, but not every point of code and text was reached, or no run came to the function's end |
-| `equal` | no difference on any vector, and every point of code and text was reached |
+| `thin` | no difference was found, but not every point of code and text was reached, the search has not tried all that it wanted to, or no run came to the function's end |
+| `equal` | no difference on any vector, every point of code and text was reached, and nothing was left to try |
 
 An unsure oracle says so: a situation without a rule is never `equal` and never `differs`. It can still be wrong. A
 `differs` can come from a wrong rule, a wrong model of a stub, or a vector that no program can make, and all three have
@@ -91,6 +92,9 @@ A function is `equal` only if vectors whose comparison was complete and agreed h
 - the same outcomes for each way into the condition's block, if there are several. A slow path is no way of its own. A
   way on which the code compares only constants does not count, nor does an outcome behind which the code goes through
   its own null;
+- a negative number in each comparison without sign, on the side that is checked: the index, and not the length, which
+  is never negative. For a range of class ids that is a class in front of the range, if an object can have one. It
+  counts only if the outcome that it leads to counts;
 - both answers to each question that the text asks: the operands of its conditions, `?:`, `??`, `?.` and the values of a
   `switch`.
 
@@ -100,6 +104,10 @@ so far is NaN exactly if the largest one is. Such a function stays `thin`.
 Why the ways and the text: `if (arg0 != null)` for `if (phi_b4_x1 != null)` in `bwNNullAwareCall` was `equal`, since the
 second condition had only been false where the first one was. And text that no run came to said nothing: `if (arg0 ==
 12345) return 7;` in `bwHelper` was `equal` too.
+
+Why the negative numbers: the code checks an index with one comparison without sign, and throws for a negative one.
+`bwCodeAt` with `if (arg0 >= 8) RangeError...` was `equal`, and so was `(arg0 & 0xffffffffffffffff) >= 8`, which is how
+the decompiler prints it and which means the same in Dart.
 
 Why the slow paths: `equal` cannot be reached by functions with a runtime slow path. With a zero THR page the
 `stack_limit` branch is never taken: 31 of 106 `bw` functions and 925 of 1500 in the wide listing have that check. With
@@ -124,6 +132,17 @@ shown what a place holds:
 - A word whose lower half is that of null or a bool, and which the code compares with it by that half, is that object.
 - An object ends with its page. A run that gets from one into another is dropped.
 - The first argument of a member is of its class.
+- No object is of an abstract class.
+
+**What is tried.** For each comparison that a run or the text has made: operands that are equal and one apart, and for
+doubles NaN, in up to six different ways through the function; and an odd number in each argument, which shows that it
+is no Smi. A function gets 48 vectors. One that can still be `equal` then gets up to 24 more for each of its points. If
+something is left to try even so, it is `thin`, reason `vectors`. What cannot be modelled on one way through the
+function does not end the search, since a difference on another way counts more, unless none of the first four vectors
+can be modelled.
+
+Why: `ListBase.get:isNotEmpty` (3.13.0) was `equal` with `length >> 2` for `length >> 1`. Only a list of one element
+shows that, and the vectors had run out before one was tried.
 
 **Classes.** A class counts as known if the code has compared the class id with it and found it, if a type test for it
 has passed, if the object is the first argument of a member of that class, or if the object is a constant or was
@@ -138,8 +157,9 @@ elements start, and the instruction how wide they are and whether they have a si
 reason `element-layout`.
 
 **Budget.** The work on one function is bounded by steps, not by time, so that a result is the same on every machine. A
-step is an instruction, and a call counts as 50 more. When the steps of all runs together reach fifteen times what one
-run may take, the search ends, and a function that would be `equal` is `thin`, reason `budget`.
+step is an instruction, and a call counts as 50 more. When the steps of all runs together reach twenty times what one
+run may take, the search ends. A function that hits the budget is never `equal`: it is `thin`, reason `budget`, however
+many vectors it has had, or `unmodelled`, reason `no-input`, if it has had none.
 
 Why: Sets of boundary values do not produce runnable inputs. `bwCastLen`, `bwDot`, `bwNPointSum`, `bwMultiCatch` and
 `bwAwaitLoop` dereference parameters without any type check, so "objects of classes that the function's type checks

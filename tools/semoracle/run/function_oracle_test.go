@@ -201,6 +201,14 @@ func TestBudget(t *testing.T) {
 	if again := Function(img, fib, fn, Config{MaxSteps: 12, Vectors: 48}); !reflect.DeepEqual(r, again) {
 		t.Errorf("%+v\n%+v", r, again)
 	}
+
+	// Nor is a function equal behind the budget that has had everything but what it wanted to
+	// try still.
+	img, fn = function(t, x64313, "bwModVar")
+	r = Function(img, "int f(int arg0, int arg1) {\n  return arg0 % arg1;\n}\n", fn, Config{MaxSteps: 70})
+	if r.Finding.Verdict != judge.Thin || r.Finding.Reason != "budget" || r.Covered != r.Reachable {
+		t.Errorf("with every point reached: %+v", r)
+	}
 }
 
 // A text is equal only when the search has tried everything that could still show a
@@ -213,6 +221,42 @@ func TestVectorsRunOut(t *testing.T) {
 	}
 	if r := Function(img, src, fn, Config{Vectors: 6}); r.Finding.Verdict != judge.Thin || r.Finding.Reason != "vectors" || r.Covered != r.Reachable || r.Vectors != 6+3*r.Reachable {
 		t.Errorf("with fewer vectors: %+v", r)
+	}
+}
+
+// For a list of 1024 bytes the code calls memmove, which has no model. That does not hide
+// what the text says about another one.
+func TestDifferenceBesideAWayWithoutAModel(t *testing.T) {
+	const src = "dynamic f(dynamic arg0) {\n  if (arg0.f19.toSigned(32) >> 1 == 100) {\n    return 5;\n  }\n  return nobody;\n}\n"
+	img, fn := function(t, arm313, "bwCopyBytes")
+	for seed := uint64(1); seed <= 8; seed++ {
+		if r := Function(img, src, fn, Config{Seed: seed}); r.Finding.Verdict != judge.Differs {
+			t.Errorf("seed %d: %+v", seed, r)
+		}
+	}
+}
+
+// Whether a class is one of a range the code asks with one comparison without sign too. A
+// class in front of the range is the negative number there.
+func TestClassInFrontOfARange(t *testing.T) {
+	for _, sample := range []string{arm313, x64313} {
+		s := searched(t, sample, "bwClassify", "int f(dynamic arg0) {\n  return nobody;\n}\n")
+		reached := map[uint64]bool{}
+		for _, j := range s.seen {
+			for _, d := range j.tr.Decisions {
+				if d.Unsigned && d.Kind == machine.Integers {
+					reached[d.PC] = reached[d.PC] || int32(d.Left.Bits) < 0
+				}
+			}
+		}
+		if len(reached) == 0 {
+			t.Errorf("%s: no comparison without sign", sample)
+		}
+		for pc, yes := range reached {
+			if !yes {
+				t.Errorf("%s: nothing negative at %#x", sample, pc)
+			}
+		}
 	}
 }
 

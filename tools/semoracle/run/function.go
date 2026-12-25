@@ -575,8 +575,7 @@ func (s *search) excuse(b *machine.BadBase) bool {
 }
 
 // recount judges by the vectors that are still plausible, after something has been learned
-// about the places that they fill. Changes of the others are no inputs either, and what has
-// been tried with them says nothing.
+// about the places that they fill.
 func (s *search) recount() {
 	all := s.seen
 	s.seen, s.findings, s.lastNew, s.hopeless = nil, nil, 0, false
@@ -587,13 +586,9 @@ func (s *search) recount() {
 	for g := range s.points {
 		s.points[g] = false
 	}
-	kept := slices.DeleteFunc(slices.Clone(all), func(j judged) bool { return !s.isPlausible(j.v, j.tr) })
-	if len(kept) < len(all) {
-		s.startOver()
-	}
-	for _, j := range kept {
-		if s.record(j); len(kept) < len(all) {
-			s.propose(j.v, j.tr, j.answers)
+	for _, j := range all {
+		if s.isPlausible(j.v, j.tr) {
+			s.record(j)
 		}
 	}
 }

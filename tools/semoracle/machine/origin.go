@@ -72,9 +72,8 @@ type evaluated struct {
 // relation tells apart the ways to an outcome that Trace.Decisions lists.
 type relation struct {
 	Outcome
-	via      uint64
-	order    int
-	negative bool
+	via   uint64
+	order int
 }
 
 func newOrigins() origins {
@@ -493,8 +492,7 @@ func (r *runner) isAbove(cond condition) bool {
 	return cond.code>>1 == 3
 }
 
-// decide notes an outcome, unless there is one with operands in the same relation. Without
-// sign, a negative number is another one than a small one.
+// decide notes an outcome, unless there is one with operands in the same relation.
 func (r *runner) decide(i *insn, held bool, c evaluated) {
 	cond := r.conditionOf(i)
 	d := Decision{
@@ -503,14 +501,14 @@ func (r *runner) decide(i *insn, held bool, c evaluated) {
 	}
 	d.Above = d.Unsigned && r.isAbove(cond)
 	r.org.last = d.Outcome
-	key := relation{Outcome: d.Outcome, via: d.Via}
+	key := relation{d.Outcome, d.Via, 0}
 	switch c.kind {
 	case Table:
 		key.order = int(c.l.Bits)
 	case Integers:
 		unused := 64 - 8*c.width
-		a, b := int64(c.l.Bits<<unused)>>unused, int64(c.r.Bits<<unused)>>unused
-		key.order, key.negative = compareNear(a, b), d.Unsigned && (a < 0 || b < 0)
+		// The order is one with sign, so that a negative operand has another one without sign.
+		key.order = compareNear(int64(c.l.Bits<<unused)>>unused, int64(c.r.Bits<<unused)>>unused)
 	case Doubles:
 		a, b := math.Float64frombits(c.l.Bits), math.Float64frombits(c.r.Bits)
 		switch {
