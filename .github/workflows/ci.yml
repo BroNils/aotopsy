@@ -121,9 +121,19 @@ jobs:
           set -euo pipefail
           log="$(mktemp)"
           go test -tags semoracle -v -count=1 ./tools/semoracle/... | tee "$log"
-          grep -q -- '--- PASS: TestARM64PatternsAgree ' "$log"
-          grep -q -- '--- PASS: TestX64PatternsAgree ' "$log"
-          grep -q -- '--- PASS: TestRunRejectsBadArguments ' "$log"
+          # The ported cases have run, each under its name: one that skips, is gone
+          # or is renamed turns the job red.
+          for name in \
+            ARM64PatternsAgree/{add_and_sub_int64,if_else_max,while_loop_sum,tagged_heap_field_load} \
+            ARM64PatternsAgree/{sdiv_truncating_division,compressed_pointer_heap_base} \
+            ARM64PatternsAgree/{register_shifts_below_64,register_shifts_mask_count} \
+            X64PatternsAgree/{add_and_sub_int64,if_else_max,while_loop_sum,tagged_heap_field_load} \
+            X64PatternsAgree/{register_shifts_mask_count,idiv_truncating_division} \
+            RunRejectsBadArguments DartPrecedenceAndShortCircuit IntOperatorsFollowDart; do
+            grep -q -- "--- PASS: Test$name " "$log" || { echo "Test$name has not passed"; exit 1; }
+          done
+          test "$(grep -cE -- '--- PASS: Test(ARM64|X64)PatternsAgree/' "$log")" -eq 14
+          if grep -E -- '--- SKIP: Test(ARM64|X64)PatternsAgree/' "$log"; then exit 1; fi
           # The self-test has run its cases that bring their own code, and has
           # skipped the others for a missing binary and for nothing else.
           grep -q -- '--- PASS: TestSelfTest/.*/synthetic ' "$log"
