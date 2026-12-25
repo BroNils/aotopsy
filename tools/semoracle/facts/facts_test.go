@@ -2,6 +2,7 @@ package facts
 
 import (
 	"bytes"
+	"debug/elf"
 	"encoding/binary"
 	"fmt"
 	"maps"
@@ -144,6 +145,59 @@ func TestEntriesMatchSymtab(t *testing.T) {
 			t.Error("there is a function in front of the first one")
 		}
 	})
+}
+
+// The instructions of a snapshot start at a symbol, on a page in some versions only.
+func TestOffsetsCountFromTheInstructionsSymbol(t *testing.T) {
+	dir := filepath.Dir(samplePath(t, arm313))
+	paths, err := filepath.Glob(filepath.Join(dir, "*.so"))
+	if err != nil || len(paths) < 46 {
+		t.Fatalf("%d samples, %v", len(paths), err)
+	}
+	aligned := 0
+	for _, path := range paths {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			file, err := elf.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			symbols, err := file.DynamicSymbols()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var starts []uint64
+			for _, s := range symbols {
+				if slices.Contains([]string{"_kDartVmSnapshotInstructions", "_kDartIsolateSnapshotInstructions", "_kDartSnapshotText"}, s.Name) {
+					starts = append(starts, s.Value)
+				}
+			}
+			slices.Sort(starts)
+			if len(starts) == 0 {
+				t.Fatal("no symbol")
+			}
+			if starts[len(starts)-1]%0x1000 == 0 {
+				aligned++
+			}
+			img, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer img.Close()
+			for _, f := range img.Funcs() {
+				n, exact := slices.BinarySearch(starts, f.VA)
+				if !exact {
+					n--
+				}
+				if n < 0 || f.Offset != f.VA-starts[n] {
+					t.Fatalf("%s at %#x has the offset %#x from %#x", f.Name, f.VA, f.Offset, starts)
+				}
+			}
+		})
+	}
+	if aligned == 0 || aligned == len(paths) {
+		t.Errorf("%d of %d start on a page", aligned, len(paths))
+	}
 }
 
 func symbolSizes(t *testing.T, img *Image) map[uint64]uint64 {

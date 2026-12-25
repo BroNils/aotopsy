@@ -3,7 +3,11 @@
 package judge
 
 import (
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"regexp"
 	"testing"
 
 	"aotopsy/internal/binfmt"
@@ -14,6 +18,7 @@ import (
 	"aotopsy/tools/semoracle/mem"
 	"aotopsy/tools/semoracle/replay"
 	"aotopsy/tools/semoracle/text"
+	"aotopsy/tools/semoracle/text/source"
 )
 
 var samples = []string{"dart-2.10.0-arm64", "dart-3.13.0-arm64", "dart-3.13.0-x64"}
@@ -90,6 +95,59 @@ func judged(t *testing.T, sample, name, src string, vectors ...func(m *mem.Memor
 
 func numbers(args ...any) func(*mem.Memory) []any {
 	return func(*mem.Memory) []any { return args }
+}
+
+// The printer keeps the distance from the start of the code in the names of the functions
+// near it. The start lies on a page in 2.13.0 and 3.13.0 only.
+func TestSuffixesOfPrintedNames(t *testing.T) {
+	suffixed := regexp.MustCompile(`((?:[\w$<>…]+(?: ?& ?|\.))*[\w$<>]+)_([0-9a-f]{2,3})\(`)
+	for _, sample := range []string{
+		"dart-2.13.0-arm64", "dart-2.16.0-arm64", "dart-2.16.0-x64", "dart-3.1.0-arm64", "dart-3.1.0-x64",
+		"dart-3.7.0-arm64", "dart-3.7.0-x64", "dart-3.13.0-arm64", "dart-3.13.0-x64",
+	} {
+		t.Run(sample, func(t *testing.T) {
+			img := load(t, sample)
+			home, _ := os.UserHomeDir()
+			texts, err := source.Open(filepath.Join(home, "dev", "backward_gt", "out", sample+".so"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer texts.Close()
+			near := map[string]facts.Func{}
+			callers := map[uint64]bool{}
+			r := newReader(img)
+			for _, f := range img.Funcs() {
+				if _, isStub := img.StubAt(f.VA); isStub || f.Name == "" || f.Offset >= 0x1000 {
+					continue
+				}
+				near[fmt.Sprintf("%x", f.Offset)] = f
+				for _, c := range r.callers(f) {
+					callers[c.fn.VA] = true
+				}
+			}
+			found := 0
+			for va := range callers {
+				src, err := texts.Emit(va)
+				if err != nil {
+					continue
+				}
+				for _, m := range suffixed.FindAllStringSubmatch(src, -1) {
+					f, ok := near[m[2]]
+					if !ok || !sameMember(m[1], f.Name) {
+						continue
+					}
+					found++
+					if compareNames(m[1]+"_"+m[2], f.Name, f.Offset, sameName) != sameFunction {
+						t.Errorf("%#x prints %s_%s for %s at %#x", va, m[1], m[2], f.Name, f.VA)
+					}
+				}
+			}
+			t.Logf("%d printed", found)
+			if found == 0 {
+				t.Errorf("no suffix in %d callers of %d functions", len(callers), len(near))
+			}
+		})
+	}
 }
 
 // What the source says is equal, and each damage to it is found.

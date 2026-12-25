@@ -58,7 +58,10 @@ func words(w ...uint32) []byte {
 // bl is a call at address at.
 func bl(at, to uint64) uint32 { return 0x94000000 | uint32(to-at)/4&0x3ffffff }
 
-const underTest = 0x1000
+const (
+	codeStart = 0xf40 // in most versions it is not on a page
+	underTest = 0x1000
+)
 
 // functions of the synthetic program.
 var functions = map[uint64]struct {
@@ -92,9 +95,9 @@ type world struct {
 
 func image(name string, code []byte) *facts.Image {
 	ct := snapshot.ProfileForVersion("3.13.0").CIDs
-	funcs := []facts.Func{{VA: underTest, Size: len(code), Name: name, Code: code}}
+	funcs := []facts.Func{{VA: underTest, Offset: underTest - codeStart, Size: len(code), Name: name, Code: code}}
 	for va, f := range functions {
-		funcs = append(funcs, facts.Func{VA: va, Size: len(f.code), Name: f.name, Code: f.code})
+		funcs = append(funcs, facts.Func{VA: va, Offset: va - codeStart, Size: len(f.code), Name: f.name, Code: f.code})
 	}
 	classes := []facts.Class{
 		{ID: classObject, Name: "Object", Super: -1}, {ID: classNum, Name: "num", Super: classObject}, {ID: classInt, Name: "int", Super: classNum},
@@ -471,10 +474,13 @@ func TestCallees(t *testing.T) {
 	five := []uint64{5}
 	want(t, "another function", call(0x2100, five, "raw(5);"), "differs callee")
 	// The printer tells functions of one name apart by their distance from the start of
-	// the code, which lies on a page.
-	want(t, "with the printer's suffix", call(0x2100, five, "one_100(5);"), "equal")
-	want(t, "with a longer suffix", call(0x2100, five, "one_1100(5);"), "equal")
-	want(t, "a twin", call(0x2100, five, "one_104(5);"), "differs callee")
+	// the code.
+	want(t, "with the printer's suffix", call(0x2100, five, "one_11c0(5);"), "equal")
+	want(t, "with the printer's suffix, in a class", call(0x2800, five, "Shape.area_18c0(5);"), "equal")
+	want(t, "with the printer's suffix, the member only", call(0x2800, five, "area_18c0(5);"), "equal")
+	want(t, "a twin", call(0x2100, five, "one_11c4(5);"), "differs callee")
+	want(t, "a twin on another page", call(0x2100, five, "one_1c0(5);"), "differs callee")
+	want(t, "the address itself", call(0x2100, five, "one_2100(5);"), "differs callee")
 	want(t, "a twin in a class", call(0x2800, five, "Shape.area_900(5);"), "differs callee")
 	want(t, "a twin by its member only", call(0x2800, five, "area_900(5);"), "differs callee")
 	want(t, "member of a known class", call(0x2800, five, "Shape.area(5);"), "equal")
