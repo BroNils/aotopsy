@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -38,6 +39,7 @@ func Parse(src string) (fn *Func, err error) {
 	for helpers := fn; p.tok.kind != tEOF; {
 		helpers.Helpers = append(helpers.Helpers, p.function())
 	}
+	p.unclaimed()
 	return fn, nil
 }
 
@@ -54,9 +56,16 @@ type parser struct {
 	notes []token // `//` comments and `/* goto ... */` not yet placed
 	gap   []token // other block comments between last and tok
 	depth int
+	// loose are the missing conditions not yet found where a condition stands.
+	loose []missingCondition
 
 	fn     *Func
 	params map[string]bool // of fn; a parameter is never a register
+}
+
+type missingCondition struct {
+	marker  *Marker
+	comment token
 }
 
 func (p *parser) advance() {
@@ -97,9 +106,22 @@ func (p *parser) expect(s string) {
 	p.advance()
 }
 
+// reserved are Dart's reserved words, and the two that are reserved in an async
+// body: none names a value, a variable or a parameter.
+var reserved = words("assert break case catch class const continue default do else enum extends false final " +
+	"finally for if in is new null rethrow return super switch this throw true try var void while with await yield")
+
+func words(s string) map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(s) {
+		m[w] = true
+	}
+	return m
+}
+
 // name reads an identifier.
 func (p *parser) name() string {
-	if p.tok.kind != tIdent {
+	if p.tok.kind != tIdent || reserved[p.tok.text] {
 		p.fail(p.tok)
 	}
 	s := p.tok.text
@@ -225,8 +247,9 @@ func splitList(s string) []string {
 	return out
 }
 
+// isIdentifier reports whether s can name a function, variable or parameter.
 func isIdentifier(s string) bool {
-	if s == "" || !isIdentStart(s[0]) {
+	if s == "" || !isIdentStart(s[0]) || reserved[s] {
 		return false
 	}
 	for i := 1; i < len(s); i++ {
@@ -235,6 +258,28 @@ func isIdentifier(s string) bool {
 		}
 	}
 	return true
+}
+
+// isTypeName reports whether s is a type as the printer names one.
+func isTypeName(s string) bool {
+	if s == "" || !isIdentStart(s[0]) && s[0] != '(' || reserved[s] && s != "void" {
+		return false
+	}
+	l := lexer{src: s}
+	name, ok := l.typeName()
+	return ok && name == s
+}
+
+var cidRange = regexp.MustCompile(`^cid_\d+\.\.\d+$`)
+
+// isCatchType reports whether s can follow `on`: a type, or the range of classes
+// the printer writes as `cid_5..9` or `First..Last`.
+func isCatchType(s string) bool {
+	if isTypeName(s) || cidRange.MatchString(s) {
+		return true
+	}
+	first, last, ok := strings.Cut(s, "..")
+	return ok && isTypeName(first) && isTypeName(last)
 }
 
 func (p *parser) braced() []Stmt {
@@ -269,6 +314,7 @@ var (
 
 // omissions are the comments that say control flow is not printed.
 var omissions = []struct{ form, prefix string }{
+	{OrphanSection, "--- code omitted by the structured walk"},
 	{IndirectJump, "indirect jump via "},
 	{UnresolvedJump, "unresolved jump target"},
 	{UnresolvedBranch, "unresolved branch target"},
@@ -351,7 +397,7 @@ func (p *parser) statement() Stmt {
 	case "return":
 		p.advance()
 		s := &Return{}
-		if !p.tok.is(";") {
+		if !p.tok.is(";") || p.missing() != nil {
 			s.Value = p.expression()
 		}
 		return p.ended(s)
@@ -416,11 +462,42 @@ func (p *parser) labelled() Stmt {
 	return nil
 }
 
-func (p *parser) condition() Expr {
+// grouped reads `(x)` after a keyword.
+func (p *parser) grouped() Expr {
 	p.expect("(")
 	x := p.expression()
 	p.expect(")")
 	return x
+}
+
+func (p *parser) condition() Expr {
+	x := p.grouped()
+	p.claim(x)
+	return x
+}
+
+// claim accepts the missing conditions that stand where x, a condition, does.
+func (p *parser) claim(x Expr) {
+	switch n := x.(type) {
+	case *Marker:
+		p.loose = slices.DeleteFunc(p.loose, func(m missingCondition) bool { return m.marker == n })
+	case *Unary:
+		if n.Op == "!" {
+			p.claim(n.X)
+		}
+	case *Binary:
+		if n.Op == "&&" || n.Op == "||" {
+			p.claim(n.L)
+			p.claim(n.R)
+		}
+	}
+}
+
+// unclaimed fails at a missing condition that stands where no condition does.
+func (p *parser) unclaimed() {
+	if len(p.loose) > 0 {
+		p.fail(p.loose[0].comment)
+	}
 }
 
 // declaration reads `var x;`, `final T x = e;` and their like.
@@ -437,10 +514,17 @@ func (p *parser) declaration() Stmt {
 	if !isIdentifier(d.Name) {
 		p.failAfter()
 	}
+	if d.Type != "" && (d.Kind == "var" || !isTypeName(d.Type)) {
+		p.fail(token{kind: tIllegal, text: d.Type, line: p.tok.line})
+	}
 	p.consume(p.lex.pos + end)
-	if p.tok.is("=") {
+	switch {
+	case p.tok.is("="):
+		p.spaced()
 		p.advance()
 		d.Value = p.expression()
+	case d.Kind != "var":
+		p.fail(p.tok)
 	}
 	return p.ended(d)
 }
@@ -503,8 +587,9 @@ func (p *parser) loop(label string) Stmt {
 		s.Init = p.simple()
 	}
 	p.expect(";")
-	if !p.tok.is(";") {
+	if !p.tok.is(";") || p.missing() != nil {
 		s.Cond = p.expression()
+		p.claim(s.Cond)
 	}
 	p.expect(";")
 	if !p.tok.is(")") {
@@ -517,7 +602,7 @@ func (p *parser) loop(label string) Stmt {
 
 func (p *parser) switchStatement() Stmt {
 	p.advance()
-	s := &Switch{X: p.condition()}
+	s := &Switch{X: p.grouped()}
 	p.expect("{")
 	for !p.tok.is("}") {
 		var c Case
@@ -554,7 +639,9 @@ func (p *parser) tryStatement() Stmt {
 			if i < 0 {
 				p.failAfter()
 			}
-			c.On = strings.TrimSpace(rest[:i])
+			if c.On = strings.TrimSpace(rest[:i]); !isCatchType(c.On) {
+				p.fail(token{kind: tIllegal, text: c.On, line: p.tok.line})
+			}
 			p.consume(p.lex.pos + i)
 		}
 		p.expect("catch")
@@ -605,6 +692,7 @@ func (p *parser) assignment(target Expr, value func() Expr) Expr {
 	default:
 		p.fail(p.tok)
 	}
+	p.spaced()
 	a := &Assign{Target: target, Op: p.tok.text}
 	p.advance()
 	a.Value = value()
@@ -640,11 +728,37 @@ func (p *parser) conditional() Expr {
 	if !p.tok.is("?") {
 		return x
 	}
+	p.spaced()
 	p.advance()
+	p.claim(x)
 	c := &Cond{If: x, Then: p.plain()}
+	if p.tok.is(":") {
+		p.spaced()
+	}
 	p.expect(":")
 	c.Else = p.plain()
 	return c
+}
+
+// spaced refuses an operator that touches an operand: the printer puts a space on
+// both sides of every binary operator and assignment, so one that touches is a
+// piece of a name that was not recognised.
+func (p *parser) spaced() {
+	if !isSpace(p.lex.at(p.tok.pos-1)) || !isSpace(p.lex.at(p.tok.end())) {
+		p.fail(p.tok)
+	}
+}
+
+// vmNames are the capitalised names the printer writes as values.
+var vmNames = words("THR PP HEAP_BITS HEAP_BASE BARRIER_MASK")
+
+// isClass reports whether x is a bare class, or `new C` without arguments, which
+// the printer never writes as an operand of `&` or `|`: it is a piece of a name
+// such as `A & B.m` or `Ext | member` that could not be read as one.
+func (p *parser) isClass(x Expr) bool {
+	n, ok := x.(*Ident)
+	return ok && (strings.HasPrefix(n.Name, "new ") ||
+		startsUpper(n.Name) && !vmNames[n.Name] && !p.params[n.Name])
 }
 
 // Dart's precedence; equality and relational operators do not chain.
@@ -680,8 +794,19 @@ func (p *parser) binary(min int) Expr {
 			x = p.typeTest(x, op)
 			continue
 		}
+		p.spaced()
+		at := p.tok
 		p.advance()
-		x = &Binary{Op: op, L: x, R: p.binary(prec + 1)}
+		b := &Binary{Op: op, L: x, R: p.binary(prec + 1)}
+		switch op {
+		case "&", "|":
+			if p.isClass(b.L) || p.isClass(b.R) {
+				p.fail(at)
+			}
+		case "&&", "||":
+			p.claim(b)
+		}
+		x = b
 	}
 }
 
@@ -708,7 +833,17 @@ func (p *parser) unary() Expr {
 	case p.tok.is("-"), p.tok.is("!"), p.tok.is("~"):
 		op := p.tok.text
 		p.advance()
-		return &Unary{Op: op, X: p.unary()}
+		// -9223372036854775808 is the one literal above MaxInt64 that Dart takes,
+		// and only right under the minus, with nothing selected from it.
+		if op == "-" && p.tok.text == "9223372036854775808" && strings.IndexByte(".[(?", p.lex.at(p.tok.end())) < 0 {
+			p.advance()
+			return &Unary{Op: op, X: &Int{Value: math.MinInt64}}
+		}
+		x := p.unary()
+		if op == "!" {
+			p.claim(x)
+		}
+		return &Unary{Op: op, X: x}
 	case p.tok.is("*"):
 		p.advance()
 		return &Deref{X: p.unary()}
@@ -751,13 +886,26 @@ func (p *parser) postfix(x Expr) Expr {
 			} else {
 				x = p.suffixed(x, args)
 			}
-		case p.tok.is("?") && touching && strings.IndexByte("),];", p.lex.at(p.tok.end())) >= 0:
+		case p.tok.is("?") && touching && strings.IndexByte("),]", p.lex.at(p.tok.end())) >= 0 && isTypeValue(x):
 			p.advance()
 			x = p.suffixed(x, "?")
 		default:
 			return x
 		}
 	}
+}
+
+var coreTypes = words("bool double dynamic int num")
+
+// isTypeValue reports whether x names a type, which can then end in `?`.
+func isTypeValue(x Expr) bool {
+	switch n := x.(type) {
+	case *Ident:
+		return startsUpper(n.Name) || coreTypes[n.Name]
+	case *Field:
+		return startsUpper(n.Name)
+	}
+	return false
 }
 
 // field is x.name; `double.nan` and its like are literals.
@@ -823,30 +971,37 @@ func (p *parser) primary() Expr {
 		return &Marker{Form: PCRelative, Text: p.lex.src[t.pos:end]}
 	case t.is(":") && isIdentStart(p.lex.at(t.end())):
 		// A closure of the pre-2.18 async machinery, `:async_op`.
-		end := p.lex.nameEnd(t.end())
+		end := p.lex.nameEnd(t.end(), true)
 		p.consume(end)
 		return &Ident{Name: p.lex.src[t.pos:end]}
 	}
 	if m := p.missing(); m != nil {
+		p.loose = append(p.loose, missingCondition{marker: m, comment: p.gap[len(p.gap)-1]})
 		return m
 	}
 	p.fail(t)
 	return nil
 }
 
-var conditionComment = regexp.MustCompile(`^/\* [a-z]+ \*/$`)
+// conditionCodes are what the printer can name a condition on flags whose
+// comparison it does not know: ARM64's condition operand, or the suffix of an x86
+// SETcc or CMOVcc.
+var conditionCodes = words("eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al nv " +
+	"a ae b be c e g l na nae nb nbe nc ng nge nl nle no np ns nz o p pe po s z")
 
-// missing is the Marker of a comment that stands where an expression belongs:
+// missing is the Marker of a comment that stands where a condition belongs:
 // `/* cond */`, or the flags it was to be read from, `/* eq */`.
-func (p *parser) missing() Expr {
+func (p *parser) missing() *Marker {
 	if len(p.gap) == 0 {
 		return nil
 	}
 	c := p.gap[len(p.gap)-1].text
+	code, ok := strings.CutPrefix(c, "/* ")
+	code, closed := strings.CutSuffix(code, " */")
 	switch {
 	case c == "/* cond */":
 		return &Marker{Form: UnknownCondition, Text: c}
-	case conditionComment.MatchString(c):
+	case ok && closed && conditionCodes[code]:
 		return &Marker{Form: FlagCondition, Text: c}
 	}
 	return nil
@@ -906,6 +1061,9 @@ func (p *parser) word() Expr {
 			return p.typeValue()
 		}
 	}
+	if reserved[t.text] {
+		p.fail(t)
+	}
 	p.advance()
 	if form := unknownName(t.text); form != "" && !p.params[t.text] && !called {
 		return &Marker{Form: form, Text: t.text}
@@ -933,7 +1091,7 @@ func (p *parser) typeValue() Expr {
 // className is the end of the name after `new` or `const`: everything up to the
 // argument list.
 func (p *parser) className(from int) int {
-	end := p.lex.nameEnd(from)
+	end := p.lex.nameEnd(from, true)
 	for {
 		switch c, d := p.lex.at(end), p.lex.at(end+1); {
 		case c == '<':
@@ -943,7 +1101,7 @@ func (p *parser) className(from int) int {
 			}
 			end += n
 		case c == '.' && (isIdentStart(d) || d == '#'):
-			end = p.lex.nameEnd(end + 2)
+			end = p.lex.nameEnd(end+2, false)
 		case c == '.' && d == '(':
 			return end + 1
 		default:
@@ -991,7 +1149,6 @@ func (p *parser) constant() Expr {
 // list reads `a, b: c,` up to end, after the opening bracket. trailing reports a
 // comma before end.
 func (p *parser) list(end string) (items []Arg, trailing bool) {
-	p.advance()
 	for !p.tok.is(end) || p.missing() != nil {
 		var a Arg
 		if p.tok.kind == tIdent && strings.HasPrefix(p.lex.src[p.tok.end():], ": ") && p.tok.text != "Type" && p.tok.text != "TypeArgs" {
@@ -1010,14 +1167,24 @@ func (p *parser) list(end string) (items []Arg, trailing bool) {
 	return items, trailing
 }
 
-func (p *parser) arguments() []Arg {
-	args, _ := p.list(")")
-	return args
+// values reads the arguments of a call, or the elements of a list. A comment in
+// their place says they are not known, not that there are none.
+func (p *parser) values(end string) []Arg {
+	p.advance()
+	if p.tok.is(end) && len(p.gap) > 0 {
+		from, to := p.gap[0].pos, p.gap[len(p.gap)-1].end()
+		p.advance()
+		return []Arg{{Value: &Marker{Form: UnknownArguments, Text: p.lex.src[from:to]}}}
+	}
+	items, _ := p.list(end)
+	return items
 }
+
+func (p *parser) arguments() []Arg { return p.values(")") }
 
 func (p *parser) elements(end string) []Expr {
 	at := p.tok
-	items, _ := p.list(end)
+	items := p.values(end)
 	var out []Expr
 	for _, a := range items {
 		if a.Name != "" {
@@ -1030,6 +1197,7 @@ func (p *parser) elements(end string) []Expr {
 
 // parenthesised reads `(x)`, or the record `(a, b)`, `(a,)`, `(n: a)`.
 func (p *parser) parenthesised() Expr {
+	p.advance()
 	fields, trailing := p.list(")")
 	if len(fields) == 0 {
 		p.fail(p.last)
@@ -1041,21 +1209,27 @@ func (p *parser) parenthesised() Expr {
 }
 
 func (p *parser) number(t token) Expr {
-	s, base := t.text, 10
-	if hex, ok := strings.CutPrefix(s, "0x"); ok {
-		s, base = hex, 16
-	} else if strings.ContainsAny(s, ".eE") {
-		v, err := strconv.ParseFloat(s, 64)
+	var v int64
+	var err error
+	// As in Dart, a hexadecimal literal holds any 64 bits and a decimal one
+	// stops at MaxInt64.
+	if hex, ok := strings.CutPrefix(t.text, "0x"); ok {
+		var u uint64
+		u, err = strconv.ParseUint(hex, 16, 64)
+		v = int64(u)
+	} else if strings.ContainsAny(t.text, ".eE") {
+		f, err := strconv.ParseFloat(t.text, 64)
 		if err != nil {
 			p.fail(t)
 		}
-		return &Double{Value: v}
+		return &Double{Value: f}
+	} else {
+		v, err = strconv.ParseInt(t.text, 10, 64)
 	}
-	v, err := strconv.ParseUint(s, base, 64)
 	if err != nil {
 		p.fail(t)
 	}
-	return &Int{Value: int64(v)}
+	return &Int{Value: v}
 }
 
 // str splits a string literal into its characters and interpolations.
@@ -1117,6 +1291,7 @@ func (p *parser) interpolated(src string, line int) Expr {
 	if sub.tok.kind != tEOF {
 		sub.fail(sub.tok)
 	}
+	sub.unclaimed()
 	return x
 }
 
