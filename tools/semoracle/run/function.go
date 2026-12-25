@@ -341,6 +341,12 @@ func (s *search) try(v *vector) {
 		if !s.isPlausible(v, tr) {
 			return
 		}
+		if len(s.seen) == 0 {
+			// What led out of a fault leads into it again. Now there is a better start.
+			s.hard, s.soft = nil, nil
+			clear(s.tries)
+			clear(s.ways)
+		}
 		s.record(judged{v, tr, judge.Compare(s.img, s.fn, m, tr, out, s.loc), out.Exit != machine.Unmodelled})
 		s.propose(v, tr)
 		return

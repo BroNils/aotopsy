@@ -119,7 +119,7 @@ func TestVectorsReachEverything(t *testing.T) {
 	for _, sample := range []string{arm313, x64313, arm210, x64210} {
 		for _, name := range []string{
 			"bwSignOf", "bwPickConst", "bwSwitchSparse", "bwSwitchDense", "bwSwitchStr", "bwListGet", "bwListSet", "bwSumBytes", "bwDivVar",
-			"bwPick", "bwAndOr", "bwSame", "bwDoubleLess", "bwNMaybe", "bwNNullSum", "bwNReadLate", "bwRArea", "bwRUshr", "bwRListPattern",
+			"bwPick", "bwAndOr", "bwSame", "bwDoubleLess", "bwNMaybe", "bwNNullSum", "bwNReadLate", "bwRArea", "bwRUshr", "bwRListPattern", "bwRMinMax",
 		} {
 			img, err := openSample(sample)
 			if err != nil {
