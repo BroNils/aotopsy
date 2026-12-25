@@ -2,9 +2,9 @@
  "population": "bw",
  "counts": {
   "differs": 267,
-  "equal": 1697,
+  "equal": 1701,
   "honest": 1821,
-  "thin": 76,
+  "thin": 72,
   "unmodelled": 971
  },
  "samples": {
@@ -640,9 +640,9 @@
    "sha256": "db7316505db582593af65935a6d231bc9045e8b141ffa9f3eb2f5ffca09e58eb",
    "counts": {
     "differs": 8,
-    "equal": 25,
+    "equal": 27,
     "honest": 39,
-    "thin": 5,
+    "thin": 3,
     "unmodelled": 19
    },
    "functions": {
@@ -674,7 +674,7 @@
     "0x2fbdb0 bwAwaitTry": "unmodelled inlined-continuation",
     "0x2fbf00 bwAwaitTry.:async_op": "unmodelled handlers",
     "0x2fc0d4 bwFirstOf": "equal",
-    "0x2fc10c bwDivConst": "thin coverage",
+    "0x2fc10c bwDivConst": "equal",
     "0x2fc14c bwDoubleBranch": "thin coverage",
     "0x2fc1ac bwMultiCatch": "unmodelled handlers",
     "0x2fc424 bwApply": "honest smi-notation",
@@ -739,7 +739,7 @@
     "0x313d44 bwNReadLate": "honest smi-notation",
     "0x313d80 BwNLazy": "unmodelled indirect-jump",
     "0x313d90 bwNNullAwareCall": "equal",
-    "0x313df0 bwNMaybe": "thin coverage",
+    "0x313df0 bwNMaybe": "equal",
     "0x313e60 bwNNullSum": "honest smi-notation",
     "0x313e8c bwNEqNullable": "honest smi-notation"
    }
@@ -856,9 +856,9 @@
    "sha256": "b5cf7107bb79abd84c4f8b7bc67b097a939ebd83bac524a914ce160667d0105e",
    "counts": {
     "differs": 4,
-    "equal": 29,
+    "equal": 31,
     "honest": 39,
-    "thin": 5,
+    "thin": 3,
     "unmodelled": 19
    },
    "functions": {
@@ -890,7 +890,7 @@
     "0x2b5bc0 bwAwaitTry": "unmodelled inlined-continuation",
     "0x2b5d18 bwAwaitTry.:async_op": "unmodelled handlers",
     "0x2b5f28 bwFirstOf": "equal",
-    "0x2b5f6c bwDivConst": "thin coverage",
+    "0x2b5f6c bwDivConst": "equal",
     "0x2b5fac bwDoubleBranch": "thin coverage",
     "0x2b600c bwMultiCatch": "unmodelled handlers",
     "0x2b6270 bwApply": "honest smi-notation",
@@ -955,7 +955,7 @@
     "0x2cc09c bwNReadLate": "honest smi-notation",
     "0x2cc0dc BwNLazy": "unmodelled indirect-jump",
     "0x2cc0ec bwNNullAwareCall": "equal",
-    "0x2cc14c bwNMaybe": "thin coverage",
+    "0x2cc14c bwNMaybe": "equal",
     "0x2cc1c0 bwNNullSum": "honest smi-notation",
     "0x2cc1ec bwNEqNullable": "honest smi-notation"
    }
