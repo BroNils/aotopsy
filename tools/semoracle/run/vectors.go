@@ -90,8 +90,9 @@ type inputs struct {
 	receiver int32
 	// descriptors are the arguments descriptors that callers pass, as tagged addresses.
 	descriptors []uint64
-	plain       int32   // a class whose objects are no boxes
-	fixed       []int32 // the classes of null and the bools
+	plain       int32           // a class whose objects are no boxes
+	fixed       []int32         // the classes of null and the bools
+	concrete    map[int32]int32 // see ordinary
 }
 
 type parameter struct {
@@ -102,7 +103,7 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, plain: plainClass(img),
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
@@ -147,7 +148,7 @@ func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text
 // plainClass is an ordinary class with fields, the first of the program's own.
 func plainClass(img *facts.Image) int32 {
 	for id := int32(snapshot.ProfileForVersion(img.Version).CIDs.NumPredefinedCids); id < 1<<16; id++ {
-		if c, ok := img.Class(id); ok && c.SizeBytes > 8 && len(c.Unboxed) == 0 {
+		if c, ok := img.Class(id); ok && !c.Abstract && c.SizeBytes > 8 && len(c.Unboxed) == 0 {
 			return id
 		}
 	}

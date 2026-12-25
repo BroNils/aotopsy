@@ -55,12 +55,10 @@ func (in *inputs) repairTested(v *vector, tr *machine.Trace) bool {
 		if !decides {
 			continue
 		}
-		other := in.plain
 		if declared := in.declared(v, tr, object); declared > 0 {
 			wanted = slices.DeleteFunc(wanted, func(class int32) bool { return !in.img.IsSubclass(class, declared) })
-			other = declared
 		}
-		wanted = append(wanted, other)
+		wanted = append(wanted, in.ordinary(v, tr, object))
 		v.classes[object] = wanted[hashOf(v.seed, s.At)%uint64(len(wanted))]
 		changed = true
 	}
@@ -101,8 +99,8 @@ func (in *inputs) classAt(now int32, d machine.Decision, distance int64) (int32,
 	if id <= 0 || id > 1<<20 || id == int64(in.ct.Mint-1) || slices.Contains(in.fixed, int32(id)) {
 		return 0, false
 	}
-	_, ok := in.img.Class(int32(id))
-	return int32(id), ok
+	c, ok := in.img.Class(int32(id))
+	return int32(id), ok && !c.Abstract
 }
 
 // signed extends the low bytes of a word.
@@ -137,8 +135,10 @@ func (in *inputs) repairUnknown(v *vector, tr *machine.Trace, out replay.Outcome
 		if _, known := v.classes[object]; known {
 			continue
 		}
-		class := in.declared(v, tr, object)
-		if class == 0 && slices.Contains(reasons, "class of a box") {
+		class := int32(0)
+		if in.declared(v, tr, object) > 0 {
+			class = in.ordinary(v, tr, object)
+		} else if slices.Contains(reasons, "class of a box") {
 			class = in.boxFor(object, accesses[object])
 		}
 		if class > 0 {
@@ -163,6 +163,28 @@ func (in *inputs) declared(v *vector, tr *machine.Trace, object uint64) int32 {
 		}
 	}
 	return 0
+}
+
+// ordinary is a class for an object of which nothing else is wanted: the declared one, or the
+// first of its subclasses if that is abstract. The ids of subclasses follow that of their
+// class.
+func (in *inputs) ordinary(v *vector, tr *machine.Trace, object uint64) int32 {
+	declared := in.declared(v, tr, object)
+	if declared == 0 {
+		return in.plain
+	}
+	class, known := in.concrete[declared]
+	if !known {
+		class = declared
+		for id := declared; id < declared+1<<12; id++ {
+			if c, ok := in.img.Class(id); ok && !c.Abstract && in.img.IsSubclass(id, declared) {
+				class = id
+				break
+			}
+		}
+		in.concrete[declared] = class
+	}
+	return class
 }
 
 // receiverOf is the function's first argument in a vector, 0 if it is none that a vector
@@ -193,7 +215,8 @@ func (in *inputs) hasFields(class int32) bool {
 // header with and found.
 func (in *inputs) prove(v *vector, tr *machine.Trace, m *mem.Memory) {
 	for object, class := range v.classes {
-		proved := in.declared(v, tr, object) == class
+		declared := in.declared(v, tr, object)
+		proved := declared > 0 && in.img.IsSubclass(class, declared)
 		for _, d := range tr.Decisions {
 			if !d.Equality || d.Left.Bits != d.Right.Bits {
 				continue

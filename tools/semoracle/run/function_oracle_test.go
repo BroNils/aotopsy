@@ -203,6 +203,19 @@ func TestBudget(t *testing.T) {
 	}
 }
 
+// A text is equal only when the search has tried everything that could still show a
+// difference. The number of vectors for that grows with the number of points.
+func TestVectorsRunOut(t *testing.T) {
+	const src = "int f(int arg0, int arg1) {\n  return arg0 % arg1;\n}\n"
+	img, fn := function(t, x64313, "bwModVar")
+	if r := Function(img, src, fn, Config{}); r.Finding.Verdict != judge.Equal || r.Vectors <= 48 {
+		t.Errorf("%+v", r)
+	}
+	if r := Function(img, src, fn, Config{Vectors: 6}); r.Finding.Verdict != judge.Thin || r.Finding.Reason != "vectors" || r.Covered != r.Reachable || r.Vectors != 6+3*r.Reachable {
+		t.Errorf("with fewer vectors: %+v", r)
+	}
+}
+
 // What is known about the callers in an image goes when the image does.
 func TestImagesAreNotKept(t *testing.T) {
 	gone := make(chan bool, 1)
@@ -293,6 +306,28 @@ func TestNumbersThatHaveToBeSmis(t *testing.T) {
 	// It is not equal, because no caller shows whether the result is a Smi.
 	if r := Function(img, src, fn, Config{}); r.Finding.Verdict == judge.Differs || r.Covered != r.Reachable {
 		t.Errorf("%+v", r)
+	}
+}
+
+// The getter belongs to an abstract class, and bwClassify asks for the integers, in front of
+// whose classes there is another one.
+func TestNoObjectOfAnAbstractClass(t *testing.T) {
+	for _, sample := range []string{arm313, x64313} {
+		for name, params := range map[string]string{"ListBase.get:isNotEmpty": "dynamic arg0", "bwClassify": "dynamic arg0, dynamic arg1"} {
+			s := searched(t, sample, name, "int f("+params+") {\n  return nobody;\n}\n")
+			classes := map[int32]bool{}
+			for _, j := range s.seen {
+				for _, class := range j.v.classes {
+					if c, _ := s.img.Class(class); c.Abstract {
+						t.Errorf("%s %s: an object of the abstract class %s", sample, name, c.Name)
+					}
+					classes[class] = true
+				}
+			}
+			if len(classes) < 3 {
+				t.Errorf("%s %s: only the classes %v", sample, name, classes)
+			}
+		}
 	}
 }
 

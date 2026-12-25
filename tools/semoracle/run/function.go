@@ -30,7 +30,7 @@ const (
 	longRun    = 300 // events
 	longRuns   = 2   // that are judged
 	shortRun   = 10  // part of the steps that a run gets when no more long ones are judged
-	budget     = 15  // steps of all runs together, in runs of the longest sort
+	budget     = 20  // steps of all runs together, in runs of the longest sort
 )
 
 func (c Config) withDefaults() Config {
@@ -63,8 +63,10 @@ func Function(img *facts.Image, src string, fn facts.Func, cfg Config) Result {
 	switch v := r.Finding.Verdict; {
 	case s.err != nil:
 		r.Finding = judge.Finding{Verdict: judge.Unmodelled, Reason: "engine", Detail: s.err.Error()}
-	case s.isSpent() && (v == judge.Thin || v == judge.Equal && len(s.findings) < enough || len(s.findings) == 0):
+	case s.isSpent() && (v == judge.Thin || v == judge.Equal):
 		r.Finding = judge.Finding{Verdict: judge.Thin, Reason: "budget", NamesUnverified: r.Finding.NamesUnverified}
+	case v == judge.Equal && !s.hasTriedAll():
+		r.Finding = judge.Finding{Verdict: judge.Thin, Reason: "vectors", NamesUnverified: r.Finding.NamesUnverified}
 	}
 	r.NamesUnverified = r.Finding.NamesUnverified
 	return r
@@ -94,6 +96,7 @@ type search struct {
 	seen               []judged          // to vary
 	findings           []judge.Finding
 	runs, steps, long  int
+	lastNew            int  // number of the last vector that has reached a new point
 	hopeless           bool // the verdict can no longer be equal
 	err                error
 }
@@ -266,7 +269,7 @@ func (s *search) run() {
 		case len(s.seen) < bases && n < first:
 			// The first ones have faulted, or have turned out to be no inputs.
 			s.try(s.base(first + n))
-		case len(s.soft) == 0 && len(s.findings) >= enough && judge.Combine(s.findings, s.reached(), s.reachable()).Verdict == judge.Equal:
+		case len(s.findings) >= enough && s.verdict() == judge.Equal && s.hasTriedAll():
 			return
 		default:
 			from := s.seen[n%min(len(s.seen), first)]
@@ -280,10 +283,54 @@ func (s *search) run() {
 }
 
 // over reports whether the search has come to its end: at a difference, which decides the
-// verdict, or when it has used up its vectors, runs or steps.
+// verdict, or when it has used up its vectors, runs or steps. What cannot be modelled can lie
+// behind one of several ways through the function, and a difference on another one counts
+// more. But if none of the first vectors can be modelled, that is unlikely.
 func (s *search) over() bool {
-	return s.err != nil || len(s.findings) >= s.cfg.Vectors || s.runs >= runsFor*s.cfg.Vectors || s.isSpent() ||
-		slices.ContainsFunc(s.findings, func(f judge.Finding) bool { return f.Verdict == judge.Differs || f.Verdict == judge.Unmodelled })
+	unmodelled := 0
+	for _, f := range s.findings {
+		switch f.Verdict {
+		case judge.Differs:
+			return true
+		case judge.Unmodelled:
+			unmodelled++
+		}
+	}
+	if s.err != nil || s.isSpent() || unmodelled == len(s.findings) && unmodelled >= bases {
+		return true
+	}
+	if len(s.findings) < s.cfg.Vectors && s.runs < runsFor*s.cfg.Vectors {
+		return false
+	}
+	// A function that can still be equal gets half as many again for each of its points. Any
+	// other verdict would only change with a difference, which the first ones have looked for.
+	most := s.cfg.Vectors + s.cfg.Vectors*s.reachable()/2
+	if len(s.findings) >= most || s.runs >= runsFor*most {
+		return true
+	}
+	switch s.verdict() {
+	case judge.Equal:
+		return false
+	case judge.Thin:
+		return len(s.findings)-s.lastNew >= 2*s.cfg.Vectors // what is open is probably impossible
+	}
+	return true
+}
+
+// verdict is what the vectors say so far.
+func (s *search) verdict() judge.Verdict {
+	return judge.Combine(s.findings, s.reached(), s.reachable()).Verdict
+}
+
+// hasTriedAll reports whether nothing is left that a vector could still show.
+func (s *search) hasTriedAll() bool {
+	s.soft = s.open(s.soft, softTries)
+	return len(s.soft) == 0
+}
+
+// open are the proposals for a goal that is still open and has not been tried so often.
+func (s *search) open(queue []proposal, tries int) []proposal {
+	return slices.DeleteFunc(queue, func(p proposal) bool { return s.tries[p.goal] >= tries || s.met(p.goal) })
 }
 
 // isSpent reports whether the runs have taken all the steps that a function gets.
@@ -307,16 +354,13 @@ func (s *search) machine(m *mem.Memory, in machine.Input) (*machine.Trace, error
 // next is the next proposal for a goal that is still open. What no run has done comes first,
 // and what is no point of coverage takes turns with other numbers.
 func (s *search) next(turn int) (proposal, bool) {
-	open := func(queue []proposal, tries int) []proposal {
-		return slices.DeleteFunc(queue, func(p proposal) bool { return s.tries[p.goal] >= tries || s.met(p.goal) })
-	}
 	take := func(queue *[]proposal, n int) (proposal, bool) {
 		p := (*queue)[n]
 		*queue = slices.Delete(*queue, n, n+1)
 		s.tries[p.goal]++
 		return p, true
 	}
-	if s.hard = open(s.hard, hardTries); len(s.hard) > 0 {
+	if s.hard = s.open(s.hard, hardTries); len(s.hard) > 0 {
 		for _, isNew := range []func(g goal) bool{
 			func(g goal) bool { return g.via == 0 && !s.done[g] || g.via != 0 && !s.done[g.anyWay()] },
 			func(g goal) bool { return !s.done[g] },
@@ -327,11 +371,10 @@ func (s *search) next(turn int) (proposal, bool) {
 		}
 		return take(&s.hard, 0)
 	}
-	// Other numbers are also the last resort for what nothing else has reached.
-	if turn%2 == 1 && (turn%4 == 1 || s.reached() < s.reachable()) {
-		return proposal{}, false
-	}
-	if s.soft = open(s.soft, softTries); len(s.soft) == 0 {
+	// Other numbers are also the last resort for what nothing else has reached. Behind the
+	// vectors that every function gets they are no more than that.
+	isLate, isOpen := len(s.findings) >= s.cfg.Vectors, s.reached() < s.reachable()
+	if turn%2 == 1 && (isOpen || turn%4 == 1 && !isLate) || s.hasTriedAll() {
 		return proposal{}, false
 	}
 	// A way that few vectors have gone is one that much depends on.
@@ -349,7 +392,7 @@ func (s *search) met(g goal) bool {
 		covered, counts := s.blocks[g.pc]
 		return covered || !counts
 	}
-	if _, counts := s.points[g]; g.outcome && !counts {
+	if _, counts := s.points[g.ordered(0)]; (g.outcome || g.negative) && !counts {
 		return true // it leads to a slow path only
 	}
 	return s.covered[g] || s.hopeless && s.had[g] || s.isFixed(g)
@@ -411,9 +454,7 @@ func (s *search) try(v *vector) {
 		}
 		if len(s.seen) == 0 {
 			// What led out of a fault leads into it again. Now there is a better start.
-			s.hard, s.soft = nil, nil
-			clear(s.tries)
-			clear(s.ways)
+			s.startOver()
 		}
 		s.record(judged{v: v, tr: tr, answers: out.Answers, f: judge.Compare(s.img, s.fn, m, tr, out, s.loc), whole: out.Exit != machine.Unmodelled})
 		s.propose(v, tr, out.Answers)
@@ -424,7 +465,7 @@ func (s *search) try(v *vector) {
 func (s *search) propose(v *vector, tr *machine.Trace, answers []replay.Answer) {
 	way := s.wayOf(tr)
 	for _, p := range s.proposals(v, tr, answers) {
-		if p.outcome || p.block || p.odd != (mem.Loc{}) {
+		if p.outcome || p.block || p.negative || p.odd != (mem.Loc{}) {
 			if _, counts := s.points[p.goal]; !counts {
 				p.via = 0
 			}
@@ -534,10 +575,11 @@ func (s *search) excuse(b *machine.BadBase) bool {
 }
 
 // recount judges by the vectors that are still plausible, after something has been learned
-// about the places that they fill.
+// about the places that they fill. Changes of the others are no inputs either, and what has
+// been tried with them says nothing.
 func (s *search) recount() {
 	all := s.seen
-	s.seen, s.findings, s.hopeless = nil, nil, false
+	s.seen, s.findings, s.lastNew, s.hopeless = nil, nil, 0, false
 	s.done, s.had, s.covered, s.free = map[goal]bool{}, map[goal]bool{}, map[goal]bool{}, map[goal]bool{}
 	for va := range s.blocks {
 		s.blocks[va] = false
@@ -545,16 +587,32 @@ func (s *search) recount() {
 	for g := range s.points {
 		s.points[g] = false
 	}
-	for _, j := range all {
-		if s.isPlausible(j.v, j.tr) {
-			s.record(j)
+	kept := slices.DeleteFunc(slices.Clone(all), func(j judged) bool { return !s.isPlausible(j.v, j.tr) })
+	if len(kept) < len(all) {
+		s.startOver()
+	}
+	for _, j := range kept {
+		if s.record(j); len(kept) < len(all) {
+			s.propose(j.v, j.tr, j.answers)
 		}
 	}
 }
 
+// startOver forgets what has been proposed.
+func (s *search) startOver() {
+	s.hard, s.soft = nil, nil
+	clear(s.tries)
+	clear(s.ways)
+}
+
 // record takes a finding, and what its vector has reached.
 func (s *search) record(j judged) {
-	covers := j.f.Covers()
+	covers, before := j.f.Covers(), s.reached()
+	defer func() {
+		if s.reached() > before {
+			s.lastNew = len(s.seen)
+		}
+	}()
 	s.seen = append(s.seen, j)
 	j.f.Vector = len(s.seen)
 	s.findings = append(s.findings, j.f)
@@ -571,6 +629,17 @@ func (s *search) record(j judged) {
 		}
 	}
 	outcomes, orders := j.reaches()
+	u := s.uses(j.v, j.tr)
+	for _, d := range j.tr.Decisions {
+		point, reached, ok := s.negatives(u, d)
+		if _, counts := s.points[goal{pc: d.PC, outcome: true, held: point.held}]; !ok || !counts {
+			continue
+		}
+		if _, known := s.points[point]; !known {
+			s.points[point] = false
+		}
+		outcomes = append(outcomes, reached...)
+	}
 	for _, x := range j.tr.Sources {
 		if s.isGiven(x.At) && x.Word&1 == 1 && !s.isObject(x.Word) {
 			outcomes = append(outcomes, goal{odd: x.At})

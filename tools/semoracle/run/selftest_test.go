@@ -59,6 +59,42 @@ func TestSelfTest(t *testing.T) {
 	}
 }
 
+// What these texts lack shows for few numbers only. Whether the search finds them must not
+// depend on its seed.
+func TestAnySeed(t *testing.T) {
+	names := []string{"code-at-checked", "code-at-check-", "list-set-checked", "list-set-check-", "is-not-empty"}
+	ran := map[string]bool{}
+	for _, c := range cases(t) {
+		n := slices.IndexFunc(names, func(name string) bool { return strings.HasPrefix(c.Name, name) })
+		if n < 0 {
+			continue
+		}
+		ran[names[n]] = true
+		t.Run(c.Name+"/"+c.Sample, func(t *testing.T) {
+			t.Parallel()
+			if _, err := os.Stat(samplePath(c.Sample)); err != nil {
+				t.Skipf("sample %s is absent", c.Sample)
+			}
+			for seed := uint64(1); seed <= 8; seed++ {
+				r, err := c.Run(openSample, Config{Seed: seed})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Of several reasons for honest the first vector's counts, and which one that is may
+				// depend on the seed.
+				if f := r.Finding; f.Verdict != c.Verdict || c.Verdict == judge.Differs && f.Reason != c.Reason {
+					t.Errorf("seed %d: %s %s: %s, %d vectors, %d of %d covered", seed, f.Verdict, f.Reason, f.Detail, r.Vectors, r.Covered, r.Reachable)
+				}
+			}
+		})
+	}
+	for _, name := range names {
+		if !ran[name] {
+			t.Errorf("no case %s", name)
+		}
+	}
+}
+
 // Every damaged text says what is wrong and where, and the text that it was made from is a
 // case too, for the same sample, which is not expected to be wrong.
 func TestDamagedTextsHaveAnUndamagedOne(t *testing.T) {
