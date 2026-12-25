@@ -383,6 +383,16 @@ func (c *comparer) passedBy(s spot) {
 	if s.line = c.out.At; c.out.Exit == machine.Threw {
 		c.judge(different("thrown", "%s, the text throws %s", c.tr.ExitStub, cmp.Or(c.out.Reason, "a value")), s, "", "")
 	}
+	c.throwMissing(s)
+}
+
+// throwMissing judges a text that goes on where the machine throws. If it has an operation
+// that throws the same, and whose operands are open, nobody knows whether it has thrown.
+func (c *comparer) throwMissing(s spot) {
+	if slices.Contains(c.out.MayThrow, c.tr.ExitStub) {
+		c.leave("implicit-check", "an operation of the text may throw "+c.tr.ExitStub, s)
+		return
+	}
 	c.judge(different("throw-missing", "%s", c.tr.ExitStub), s, "", "")
 }
 
@@ -429,7 +439,7 @@ func (c *comparer) exit(s spot) {
 			c.operandsOfError(s)
 		}
 	case c.tr.Exit == machine.Threw:
-		c.judge(different("throw-missing", "%s", c.tr.ExitStub), s, "", "")
+		c.throwMissing(s)
 	case c.out.Exit == machine.Threw:
 		c.judge(different("throw-extra", "%s", c.out.Reason), s, "", "")
 	default:

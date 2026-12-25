@@ -1,0 +1,18 @@
+# The same on x86-64, where the text cuts the count down to 8 bits: that shift never throws.
+sample: dart-3.13.0-x64
+function: bwRUshr
+verdict: differs
+reason: throw-missing
+line: 9
+---
+dynamic bwRUshr(dynamic arg0, dynamic arg1) {
+  if ((arg1 & 0xffffffffffffffff) > 63) {
+    if (arg1 < 0) {
+      THR.unboxed_runtime_arg = arg1;
+      ArgumentErrorUnboxedInt64(); // runtime entry, does not return
+    }
+    return 0;
+  } else {
+    return arg0 >>> (arg1 & 0xff);
+  }
+}

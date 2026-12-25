@@ -144,6 +144,9 @@ type Outcome struct {
 	// in a box which is one only because the vector says so, -1 when there is none. All
 	// that follows counts as resting on it.
 	BoxFrom int
+	// MayThrow are the stubs that an operation of the text can throw through whose result is
+	// open. The replay has gone on as if it did not.
+	MayThrow []string
 	// Answers are what has come out of the conditions that the text has asked, see
 	// text.Conditions. The operands are a hint for a search for inputs.
 	Answers []Answer

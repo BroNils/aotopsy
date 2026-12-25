@@ -894,6 +894,17 @@ func TestImplicitChecks(t *testing.T) {
 	want(t, "one of two places, and not reached in front of a call", run(elsewhere+"none(); ", false, twice...), "honest implicit-check")
 	want(t, "both places, and none reached", run(elsewhere+elsewhere, false, twice...), "differs throw-missing")
 	want(t, "under an unknown condition", run("if (x9) { IntegerDivisionByZeroException(); } ", false), "honest tainted-branch")
+	// It ends there too if the shift throws, which the text does not decide.
+	shift := func(body string) Finding {
+		w := newWorld(t)
+		w.arg(0, 42)
+		w.tr.Exit, w.tr.ExitStub = machine.Threw, "ArgumentErrorUnboxedInt64"
+		return w.text(0, "dynamic arg0", "if (arg0 == 1) { ArgumentErrorUnboxedInt64(); } "+body)
+	}
+	want(t, "a shift by -10 or by 11", shift("return 9 >> 32 - arg0;"), "honest implicit-check")
+	want(t, "a shift by an unknown number", shift("return 9 >> x9;"), "honest implicit-check")
+	want(t, "a shift by 22 or 43", shift("return 9 >> 64 - arg0;"), "differs throw-missing")
+	want(t, "a division", shift("return 9 ~/ x9;"), "differs throw-missing")
 	want(t, "another check instead", run(elsewhere+"RangeErrorSharedWithoutFPURegs(); ", false), "differs thrown")
 
 	// Not printed.

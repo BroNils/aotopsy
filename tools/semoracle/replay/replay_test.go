@@ -1473,6 +1473,29 @@ func TestAssumedBoxIsNotForgotten(t *testing.T) {
 	}
 }
 
+// Whether an operation throws can be open like its result. 42 can be the Smi 21, and nobody
+// knows what is an object shifted by anything.
+func TestOperationsThatMayThrow(t *testing.T) {
+	for body, want := range map[string][]string{
+		"return 9 >> 32 - arg0;":              {negativeShift},
+		"return 9 << 32 - arg0;":              {negativeShift},
+		"return nobody >>> -1;":               {negativeShift},
+		"return 9 >> nobody;":                 {negativeShift},
+		"return 9 ~/ nobody + 1 % nobody;":    {divisionByZero},
+		"return 9 ~/ nobody + (1 >> nobody);": {negativeShift, divisionByZero},
+		"return nobody >> 3;":                 nil,
+		"return nobody ~/ 3;":                 nil,
+		"return nobody + 1;":                  nil,
+		"return 9 >> 64 - arg0;":              nil, // 22 or 43
+		"return 9 >> 3;":                      nil,
+	} {
+		o := newWorld(t).arg(0, 42).run("dynamic arg0", body)
+		if got := slices.Sorted(slices.Values(o.MayThrow)); !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q, in %v", body, got, want, o)
+		}
+	}
+}
+
 // The right side of a condition whose left side is unknown counts only if it decides
 // the result, but then with all that it assumes. A test that perhaps never runs proves
 // nothing.

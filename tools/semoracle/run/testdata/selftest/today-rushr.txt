@@ -1,0 +1,19 @@
+# What the decompiler prints for a >>> b. It asks with sign whether the count is above 63, so
+# a negative one gets to the shift, which throws the same error in Dart. What stays open is a
+# store into the Thread in front of that.
+sample: dart-3.13.0-arm64
+function: bwRUshr
+verdict: honest
+reason: store-open
+---
+dynamic bwRUshr(dynamic arg0, dynamic arg1) {
+  if ((arg1 & 0xffffffffffffffff) > 63) {
+    if (arg1 < 0) {
+      THR.unboxed_runtime_arg = arg1;
+      ArgumentErrorUnboxedInt64(); // runtime entry, does not return
+    }
+    return 0;
+  } else {
+    return arg0 >>> arg1;
+  }
+}
