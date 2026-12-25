@@ -29,7 +29,11 @@ const (
 
 	objectAlignment = 16 // SDK @3.13.0 runtime/vm/pointer_tagging.h:33
 	opaqueBase      = mem.HeapBase + mem.ImageSize/2
-	opaqueEnd       = mem.HeapBase + mem.ImageSize
+
+	// FreshBase starts the part of the heap window, up to HeapBase + ImageSize,
+	// that belongs to the objects a run allocates. Nothing of the snapshot lies
+	// there, and no seeded pointer leads there.
+	FreshBase = mem.HeapBase + 3*mem.ImageSize/4
 )
 
 // Null is the tagged address of null.
@@ -305,8 +309,8 @@ func (l *layout) opaque(s PoolSlot) uint64 {
 	}
 	o := opaqueObject{addr: l.next, size: size, words: []opaqueWord{{0, l.tags(s.Class)}}}
 	l.next += size
-	if l.next > opaqueEnd {
-		l.err = fmt.Errorf("the pool's objects do not fit %d bytes", opaqueEnd-opaqueBase)
+	if l.next > FreshBase {
+		l.err = fmt.Errorf("the pool's objects do not fit %d bytes", FreshBase-opaqueBase)
 	}
 	if s.StubVA != 0 {
 		// entry_point_, monomorphic_entry_point_, unchecked_entry_point_,

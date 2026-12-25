@@ -55,6 +55,7 @@
 package mem
 
 import (
+	"encoding/binary"
 	"fmt"
 	"slices"
 
@@ -137,6 +138,16 @@ type stored struct {
 	b     byte
 }
 
+// unitBytes is the granularity of contents: no slot is smaller, and every slot
+// starts at a multiple of it.
+const unitBytes = 4
+
+// unitContent is what is known about some of the bytes of a unit.
+type unitContent struct {
+	b     [unitBytes]byte
+	known [unitBytes]bool
+}
+
 // learnedSlot is what SetKind knows about the memory starting at an address.
 type learnedSlot struct {
 	width uint64
@@ -169,7 +180,7 @@ type Memory struct {
 	cidPos, cidSize int
 
 	// Stay across Reset.
-	fixed map[uint64]byte
+	fixed map[uint64]unitContent // Set, by unit
 	slots map[uint64]learnedSlot // learned memory
 	kinds map[Loc]SlotKind       // learned registers, stack slots, call results
 	image []span                 // ProtectImage
@@ -197,7 +208,7 @@ func New(seed uint64, l Layout) *Memory {
 	}
 	m := &Memory{
 		seed: seed, layout: l, slot: slot, cidPos: pos, cidSize: size,
-		fixed: map[uint64]byte{}, slots: map[uint64]learnedSlot{}, kinds: map[Loc]SlotKind{},
+		fixed: map[uint64]unitContent{}, slots: map[uint64]learnedSlot{}, kinds: map[Loc]SlotKind{},
 		pages: map[uint64]bool{},
 	}
 	m.Reset()
@@ -232,8 +243,14 @@ func (m *Memory) SetKind(at Loc, k SlotKind) {
 // Set fixes width bytes of content at addr, for both sides and every epoch.
 func (m *Memory) Set(addr uint64, width int, v uint64) {
 	checkWidth(width)
-	for i := range width {
-		m.fixed[addr+uint64(i)] = byte(v >> (8 * i))
+	for unit, end := addr&^(unitBytes-1), addr+uint64(width); unit < end; unit += unitBytes {
+		c := m.fixed[unit]
+		for n := range uint64(unitBytes) {
+			if at := unit + n; at >= addr && at < end {
+				c.b[n], c.known[n] = byte(v>>(8*(at-addr))), true
+			}
+		}
+		m.fixed[unit] = c
 	}
 }
 
@@ -243,11 +260,8 @@ func (m *Memory) Set(addr uint64, width int, v uint64) {
 // lies in the low 4 bytes of the tags word on every version.
 func (m *Memory) SetClass(objAddr uint64, cid uint32) {
 	tags := objAddr - uint64(sdk.HeapObjectTag)
-	var word uint64
-	for i := range 4 {
-		b, _ := m.shared(tags+uint64(i), 0)
-		word |= uint64(b) << (8 * i)
-	}
+	b, _ := m.shared(tags, 0) // objects are aligned to more than a unit
+	word := uint64(binary.LittleEndian.Uint32(b[:]))
 	mask := uint64(1)<<m.cidSize - 1
 	m.Set(tags, 4, word&^(mask<<m.cidPos)|(uint64(cid)&mask)<<m.cidPos)
 }
@@ -266,8 +280,15 @@ func (m *Memory) Load(addr uint64, width int, at int, side Side) uint64 {
 	checkWidth(width)
 	m.started = true
 	var v uint64
-	for i := range width {
-		v |= uint64(m.byteAt(addr+uint64(i), at, side)) << (8 * i)
+	var b [unitBytes]byte
+	var written [unitBytes]int
+	for i := range uint64(width) {
+		a := addr + i
+		n := a % unitBytes
+		if i == 0 || n == 0 {
+			b, written = m.shared(a-n, at)
+		}
+		v |= uint64(m.newest(a, b[n], written[n], at, side)) << (8 * i)
 	}
 	return v
 }
@@ -342,9 +363,13 @@ func (m *Memory) Page(addr uint64) []byte {
 	base := addr &^ (PageSize - 1)
 	m.started = true
 	m.pages[base] = true
-	img := make([]byte, PageSize)
-	for i := range img {
-		img[i] = m.byteAt(base+uint64(i), m.epoch, Machine)
+	img := make([]byte, 0, PageSize)
+	for unit := base; unit < base+PageSize; unit += unitBytes {
+		b, written := m.shared(unit, m.epoch)
+		for n := range b {
+			b[n] = m.newest(unit+uint64(n), b[n], written[n], m.epoch, Machine)
+		}
+		img = append(img, b[:]...)
 	}
 	return img
 }
@@ -357,12 +382,9 @@ func (m *Memory) Changed() []uint64 {
 	}
 	var out []uint64
 	for page := range m.pages {
-		for unit := page; unit < page+PageSize; unit += 4 {
-			for i := range uint64(4) {
-				if _, written := m.shared(unit+i, m.epoch); written == m.epoch {
-					out = append(out, unit)
-					break
-				}
+		for unit := page; unit < page+PageSize; unit += unitBytes {
+			if _, written := m.shared(unit, m.epoch); slices.Contains(written[:], m.epoch) {
+				out = append(out, unit)
 			}
 		}
 	}
@@ -380,9 +402,9 @@ func (m *Memory) Reset() {
 	clear(m.pages)
 }
 
-// byteAt is the newest of the shared content and side's stores as of epoch at.
-func (m *Memory) byteAt(addr uint64, at int, side Side) byte {
-	b, written := m.shared(addr, at)
+// newest is b, written in the given epoch, unless side stored something there
+// later, up to epoch at.
+func (m *Memory) newest(addr uint64, b byte, written, at int, side Side) byte {
 	for _, s := range m.stores[side][addr] {
 		if s.epoch >= written && s.epoch <= at {
 			b, written = s.b, s.epoch
@@ -391,31 +413,39 @@ func (m *Memory) byteAt(addr uint64, at int, side Side) byte {
 	return b
 }
 
-// shared is the byte both sides find at epoch at before their own stores, and
-// the epoch in which it was last written.
-func (m *Memory) shared(addr uint64, at int) (byte, int) {
-	if b, ok := m.fixed[addr]; ok {
-		return b, 0
-	}
+// shared is the unit both sides find at epoch at before their own stores, and
+// the epochs in which its bytes were last written.
+func (m *Memory) shared(unit uint64, at int) (b [unitBytes]byte, written [unitBytes]int) {
+	c := m.fixed[unit]
 	for _, r := range m.bytes {
-		if off := addr - r.from; off < uint64(len(r.content)) {
-			return r.content[off], 0
+		for n := range c.b {
+			if off := unit + uint64(n) - r.from; !c.known[n] && off < uint64(len(r.content)) {
+				c.b[n], c.known[n] = r.content[off], true
+			}
 		}
 	}
-	base, width, kind, learned := m.slotAt(addr)
-	header := addr-HeapBase < heapSize && addr%PageSize < uint64(m.layout.WordSize)
+	if !slices.Contains(c.known[:], false) {
+		return c.b, written
+	}
+	base, width, kind, learned := m.slotAt(unit)
+	header := unit-HeapBase < heapSize && unit%PageSize < uint64(m.layout.WordSize)
 	switch {
 	case header:
 		kind = SlotRaw
 	case !learned:
 		kind = seededKind(mix(m.seed, saltKind, base))
 	}
-	written := 0
+	epoch := 0
 	if !header {
-		written = m.lastMutation(base, width, at)
+		epoch = m.lastMutation(base, width, at)
 	}
-	word := m.value(kind, mix(m.seed, saltValue, base, uint64(written)))
-	return byte(word >> (8 * (addr - base))), written
+	word := m.value(kind, mix(m.seed, saltValue, base, uint64(epoch))) >> (8 * (unit - base))
+	for n := range c.b {
+		if !c.known[n] {
+			c.b[n], written[n] = byte(word>>(8*n)), epoch
+		}
+	}
+	return c.b, written
 }
 
 // slotAt is the slot holding addr, and its kind if one was learned.

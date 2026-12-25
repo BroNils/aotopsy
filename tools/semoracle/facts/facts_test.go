@@ -382,6 +382,27 @@ func TestVMStubByCode(t *testing.T) {
 	}
 }
 
+// The entries that switchable calls load hold a code address, whichever way the
+// loader gets it there; bwDynCall is such a call.
+func TestSwitchableCallEntries(t *testing.T) {
+	names := []string{arm210, "dart-2.10.0-x64.so", "dart-2.12.0-arm64.so", "dart-2.14.0-x64.so", "dart-2.15.0-arm64.so", arm313}
+	eachBinary(t, names, func(t *testing.T, img *Image) {
+		entries := 0
+		for idx, s := range img.pool {
+			if stub, _ := img.StubAt(s.StubVA); stub.Name != "SwitchableCallMiss" && stub.Name != "MegamorphicCall" {
+				continue
+			}
+			entries++
+			if s.Kind == cluster.PoolTagged || img.PoolWord(idx) != s.StubVA {
+				t.Errorf("pool entry %d is %+v and holds %#x", idx, s, img.PoolWord(idx))
+			}
+		}
+		if entries == 0 {
+			t.Error("no entry for a switchable call")
+		}
+	})
+}
+
 func TestStubClass(t *testing.T) {
 	img := open(t, arm313)
 	const newBwVec = 0x2cf570 // the target of the BL at 0x2cf530 in BwVec.plus
@@ -441,6 +462,11 @@ func TestBwVecLayout(t *testing.T) {
 		}
 		if want := map[int]bool{8: true, 16: true}; !reflect.DeepEqual(c.Unboxed, want) {
 			t.Errorf("BwVec has raw slots %v, want %v", c.Unboxed, want)
+		}
+		// _GrowableList is GrowableObjectArray, whose type arguments come first
+		// (sdk.CoreVMLayout.GrowableTypeArgsOff).
+		if list := classNamed(t, img, "_GrowableList"); c.TypeArgs != 0 || list.TypeArgs != 8 {
+			t.Errorf("type arguments of BwVec at %d, of _GrowableList at %d", c.TypeArgs, list.TypeArgs)
 		}
 		if super, ok := img.Class(c.Super); !ok || super.Name != "Object" || super.Super != -1 {
 			t.Errorf("BwVec extends %+v", super)
@@ -757,6 +783,9 @@ func TestPagesStartWithObjects(t *testing.T) {
 				t.Fatalf("%s: an object of %d bytes at %#x, the one before ends at %#x", img.Version, o.size, o.addr, next)
 			}
 			next = o.addr + o.size
+		}
+		if next > FreshBase {
+			t.Errorf("%s: objects of the image reach %#x, into the run's", img.Version, next)
 		}
 	}
 }

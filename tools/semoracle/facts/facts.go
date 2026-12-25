@@ -12,6 +12,7 @@
 //	              arrays, typed data, doubles, Mints
 //	+ 128 MiB     its other objects: a header, and the code addresses that
 //	              generated code reads from Code objects and types
+//	FreshBase     64 MiB for the objects a run allocates
 //	ThrBase()     the Thread, StaticBase() the static field table, PoolBase()
 //	              the ObjectPool: full-width addresses above the heap window
 //
@@ -91,6 +92,7 @@ type Class struct {
 	Name      string
 	Super     int32          // -1 when it has none
 	SizeBytes int            // 0 for a class whose instances vary in size
+	TypeArgs  int            // offset of the type argument vector, 0 for a class without one
 	Fields    map[int]string // only Field objects that survived the precompiler
 	Unboxed   map[int]bool   // start of every 8-byte raw slot
 }
@@ -477,10 +479,11 @@ func (l *loader) addClasses() {
 			if id, ok := superOf[c.SuperTypeRefID]; ok {
 				super = id
 			}
+			typeArgs, _ := c.TypeArgsByteOffset(int32(slot))
 			l.img.classes[c.ClassID] = Class{
 				ID: c.ClassID, Name: l.className(c.RefID), Super: super,
-				SizeBytes: int(c.InstanceSize) * slot,
-				Fields:    map[int]string{}, Unboxed: unboxedSlots(c.UnboxedFieldBitmap, slot),
+				SizeBytes: int(c.InstanceSize) * slot, TypeArgs: int(typeArgs),
+				Fields: map[int]string{}, Unboxed: unboxedSlots(c.UnboxedFieldBitmap, slot),
 			}
 		}
 	}
@@ -723,11 +726,21 @@ func (l *loader) addPool() error {
 		lay.array(at, s.Class, place(a.TypeArgsRefID), elems)
 		return placed[ref]
 	}
+	// Before 2.15 the loader replaces the two stubs of switchable calls by their
+	// entries (SDK @2.10.0 runtime/vm/clustered_snapshot.cc:7313-7347, @2.14.0
+	// :8331-8367); from then on such an entry says so itself. Neither stub has a
+	// monomorphic entry of its own.
+	var patched []uint64
+	if !snapshot.VersionAtLeast(l.profile.DartVersion, "2.15.0") {
+		patched = []uint64{l.img.stubVA("SwitchableCallMiss"), l.img.stubVA("MegamorphicCall")}
+	}
 	for _, e := range l.iso.Pool {
 		s := PoolSlot{Kind: e.Kind, Imm: e.Imm, Class: -1}
 		switch {
 		case e.Kind == cluster.PoolTagged:
-			s = l.slot(e.RefID)
+			if s = l.slot(e.RefID); s.StubVA != 0 && slices.Contains(patched, s.StubVA) {
+				s = PoolSlot{Kind: cluster.PoolNative, Class: -1, StubVA: s.StubVA}
+			}
 		case e.SnapshotBehavior == cluster.PoolResetToSwitchableCallMiss:
 			s.StubVA = l.img.stubVA("SwitchableCallMiss")
 		case e.SnapshotBehavior == cluster.PoolResetToBootstrapNative:
