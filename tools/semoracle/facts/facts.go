@@ -37,6 +37,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
@@ -129,6 +130,15 @@ type Image struct {
 	opaque  []opaqueObject
 	poolImg []byte
 	thr     map[int]uint64
+
+	derived sync.Map // see Derived; a sync.OnceValue by key
+}
+
+// Derived is what another package has worked out of the image, by a key of its own. The
+// first call makes it. It is kept as long as the image is.
+func (i *Image) Derived(key any, make func() any) any {
+	once, _ := i.derived.LoadOrStore(key, sync.OnceValue(make))
+	return once.(func() any)()
 }
 
 // Open reads the snapshot in the ELF file at path.

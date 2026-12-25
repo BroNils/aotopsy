@@ -3,9 +3,11 @@ package judge
 import (
 	"encoding/binary"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
@@ -447,6 +449,27 @@ func TestWhatCallersPass(t *testing.T) {
 	}
 	want(t, "behind a call that returns one value", record([]uint32{oneInX0}), "differs argument-extra")
 	want(t, "behind a call that returns a record", record([]uint32{oneInX0, oneInX1}), "honest args")
+}
+
+// What is known about the callers of an image goes when the image does.
+func TestImagesAreNotKept(t *testing.T) {
+	gone := make(chan bool, 1)
+	func() {
+		img := image("f", words(ret))
+		if passingOf(img) == nil {
+			t.Error("no table")
+		}
+		runtime.SetFinalizer(img, func(*facts.Image) { gone <- true })
+	}()
+	for range 50 {
+		runtime.GC()
+		select {
+		case <-gone:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Error("the image is still there")
 }
 
 // A callee hands registers that it has not touched to somebody unknown, so they may hold

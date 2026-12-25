@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf16"
 
@@ -1121,6 +1123,25 @@ func TestPopulate(t *testing.T) {
 
 // The pool, its objects and the Thread stay in every epoch, for both sides;
 // static fields do not.
+// Derived makes a value once, however many ask for it, and one per key.
+func TestDerived(t *testing.T) {
+	img := Synthetic("3.13.0", binfmt.ArchARM64, true, nil, nil, nil)
+	type key string
+	var made atomic.Int32
+	var askers sync.WaitGroup
+	for range 8 {
+		askers.Go(func() {
+			if v := img.Derived(key("a"), func() any { return made.Add(1) }); v != int32(1) {
+				t.Errorf("got %v", v)
+			}
+		})
+	}
+	askers.Wait()
+	if v := img.Derived(key("b"), func() any { return "b" }); v != "b" || made.Load() != 1 {
+		t.Errorf("another key gives %v, made %d times", v, made.Load())
+	}
+}
+
 func TestImageDoesNotMutate(t *testing.T) {
 	img := open(t, arm313)
 	m := populated(img, 11)
