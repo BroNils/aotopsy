@@ -1,6 +1,8 @@
 package machine
 
 import (
+	"slices"
+
 	"golang.org/x/arch/x86/x86asm"
 
 	"aotopsy/internal/arch/arm64"
@@ -136,6 +138,37 @@ func (d *Decoded) Selector(i Instruction) (offset int64, dispatches, known bool)
 		return m.Disp/8 + int64(origin), true, true
 	}
 	return 0, true, false
+}
+
+// Descriptor is the entry of the object pool from which the arguments descriptor of the
+// call i comes, false if the code in front of it loads none. A static call loads it right
+// in front of the call, of a callee that needs it (SDK @3.13.0
+// runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc:594-616, @2.10.0 :1177-1199).
+func (d *Decoded) Descriptor(i Instruction) (pool int, ok bool) {
+	reg := sdk.X86ArgsDesc
+	if d.c.isARM64() {
+		reg = sdk.ARM64ArgsDesc
+	}
+	var line []*insn // backwards
+	for at := d.c.insns[i.VA]; at != nil && len(line) < 8; {
+		var before *insn
+		for back := uint64(1); back < 16 && before == nil; back++ {
+			if p := d.c.insns[at.va-back]; p != nil && p.end() == at.va && p.flow == next {
+				before = p
+			}
+		}
+		if at = before; at != nil {
+			line = append(line, at)
+		}
+	}
+	for n, p := range line {
+		if p.writes>>reg&1 == 1 {
+			line = line[n:]
+			slices.Reverse(line)
+			return d.c.poolLoad(line)
+		}
+	}
+	return 0, false
 }
 
 // ThreadField names the field of the Thread at an offset.

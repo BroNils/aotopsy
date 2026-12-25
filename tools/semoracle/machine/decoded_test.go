@@ -123,6 +123,39 @@ func TestDecodeBehindASuspension(t *testing.T) {
 	})
 }
 
+// A function with optional parameters is called with a descriptor of the arguments that
+// the caller has given.
+func TestDescriptorOfACall(t *testing.T) {
+	each(t, []string{arm313, x64313, arm210, x64210}, func(t *testing.T, img *facts.Image) {
+		shapes := map[string][]facts.ArgsDescriptor{"bwWithOpt": nil, "bwWithNamed": nil}
+		for _, fn := range img.Funcs() {
+			d, err := Decode(img, fn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, va := range d.All() {
+				i, _ := d.At(va)
+				callee, _ := img.Func(i.Target)
+				idx, ok := d.Descriptor(i)
+				if _, wanted := shapes[callee.Name]; !i.Call || i.Target == 0 || !wanted {
+					continue
+				}
+				if s, _ := img.Pool(idx); ok && s.ArgsDesc != nil {
+					shapes[callee.Name] = append(shapes[callee.Name], *s.ArgsDesc)
+				} else {
+					t.Errorf("the call of %s at %#x has no descriptor", callee.Name, va)
+				}
+			}
+		}
+		for name, got := range shapes {
+			slices.SortFunc(got, func(a, b facts.ArgsDescriptor) int { return a.Count - b.Count })
+			if len(got) != 2 || got[0].Count != 1 || got[1].Count != 2 || (name == "bwWithNamed") != (len(got[1].Names) == 1) {
+				t.Errorf("%s is called with %+v", name, got)
+			}
+		}
+	})
+}
+
 // The stub that allocates an object of a class takes type arguments only if the class has
 // some; any other call has no known operands.
 func TestOperandsOfAllocations(t *testing.T) {

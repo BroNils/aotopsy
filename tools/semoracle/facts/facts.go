@@ -79,7 +79,8 @@ type PoolSlot struct {
 }
 
 // ArgsDescriptor describes the arguments of a call. Count, Size and Positional
-// include the receiver and leave out the type argument vector.
+// include the receiver and leave out the type argument vector. Size is the number of words
+// on the stack, less than Count when some arguments are in registers.
 type ArgsDescriptor struct {
 	TypeArgs, Count, Size, Positional int
 	Names                             []string
@@ -844,7 +845,13 @@ func (l *loader) argsDescriptor(ref int, d cluster.ArgsDescriptor) *ArgsDescript
 			return nil
 		}
 	}
-	if d.TypeArgsLen < 0 || d.Positional < 0 || d.Size < d.Count || d.Count != d.Positional+len(d.Named) {
+	if d.TypeArgsLen < 0 || d.Positional < 0 || d.Size < 0 || d.Count != d.Positional+len(d.Named) {
+		return nil
+	}
+	// The size is that of the arguments on the stack, all of them unless there is a register
+	// calling convention (SDK @3.13.0 runtime/vm/compiler/backend/flow_graph.cc:92-103,
+	// il.h:4703-4707).
+	if cc, _ := sdk.DartRegisterCallingConvention(l.img.Version, l.img.Arch == binfmt.ArchARM64); len(cc.GPR) == 0 && d.Size < d.Count {
 		return nil
 	}
 	out := &ArgsDescriptor{TypeArgs: d.TypeArgsLen, Count: d.Count, Size: d.Size, Positional: d.Positional}

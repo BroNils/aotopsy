@@ -58,6 +58,7 @@ package mem
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"slices"
 
 	"aotopsy/internal/sdk"
@@ -88,7 +89,10 @@ const (
 	SlotPointer
 	SlotNull
 	SlotRaw
-	SlotBool // never seeded, see SetBools
+	// The others are never seeded, only learned.
+	SlotBool   // see SetBools
+	SlotInt    // 0 to 127, no Smi
+	SlotDouble // a multiple of 1/16 between -128 and 128
 )
 
 // LocKind is the sort of place a value came from.
@@ -540,6 +544,10 @@ func (m *Memory) value(k SlotKind, h uint64) uint64 {
 		return Null
 	case SlotBool:
 		return m.bools[h%2]
+	case SlotInt:
+		return h % 128
+	case SlotDouble:
+		return math.Float64bits(float64(int64(h%4096)-2048) / 16)
 	}
 	return h
 }

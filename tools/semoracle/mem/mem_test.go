@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -151,6 +152,36 @@ func TestSlotKinds(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Two kinds are for slots that are learned to hold a number. A call changes it to another
+// one, and an integer can be odd, which no Smi is.
+func TestNumbers(t *testing.T) {
+	m := New(12, compressed)
+	odd, doubles, changed := 0, map[float64]bool{}, 0
+	for n := range uint64(64) {
+		addr := object(m, 3) + 16 + 16*n
+		m.SetKind(Loc{Kind: MemSlot, Addr: addr, Width: 8}, SlotInt)
+		m.SetKind(Loc{Kind: MemSlot, Addr: addr + 8, Width: 8}, SlotDouble)
+		for epoch := range 2 {
+			if v := int64(m.Load(addr, 8, epoch, Machine)); v < 0 || v >= 128 {
+				t.Errorf("integer %d", v)
+			} else {
+				odd += int(v & 1)
+			}
+			f := math.Float64frombits(m.Load(addr+8, 8, epoch, Machine))
+			if f*16 != math.Trunc(f*16) || math.Abs(f) > 128 {
+				t.Errorf("double %v", f)
+			}
+			doubles[f] = true
+		}
+		if m.Load(addr+8, 8, 0, Text) != m.Load(addr+8, 8, 1, Text) {
+			changed++
+		}
+	}
+	if odd < 40 || odd > 88 || len(doubles) < 80 || changed < 16 {
+		t.Errorf("%d odd integers, %d doubles, %d changed", odd, len(doubles), changed)
 	}
 }
 
