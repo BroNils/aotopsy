@@ -1,0 +1,19 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: bwFib
+verdict: equal
+---
+int bwFib(int arg0) {
+  var phi_b1_x0;
+  var phi_b1_x2;
+  var phi_b1_x3;
+  phi_b1_x0 = 0;
+  phi_b1_x2 = 0;
+  phi_b1_x3 = 1;
+  while (phi_b1_x2 < arg0) {
+    phi_b1_x2 = phi_b1_x2 + 1;
+    final _t1 = phi_b1_x0;
+    phi_b1_x0 = phi_b1_x3;
+    phi_b1_x3 = _t1 + phi_b1_x3;
+  }
+  return phi_b1_x0;
+}

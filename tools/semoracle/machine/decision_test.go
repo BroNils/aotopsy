@@ -1,7 +1,6 @@
 package machine
 
 import (
-	"errors"
 	"math"
 	"slices"
 	"testing"
@@ -12,11 +11,17 @@ import (
 	"aotopsy/tools/semoracle/facts"
 )
 
-func outcomes(t *testing.T, img *facts.Image, name string) []Outcome {
+// outcomes are those of everything but the slow paths.
+func outcomes(t *testing.T, img *facts.Image, fn facts.Func) []Outcome {
 	t.Helper()
-	all, err := Outcomes(img, funcNamed(t, img, name))
+	reachable, slow, err := Blocks(img, fn)
 	if err != nil {
-		t.Fatalf("%s: %v", name, err)
+		t.Fatalf("%s: %v", fn.Name, err)
+	}
+	blocks := slices.DeleteFunc(reachable, func(va uint64) bool { return slices.Contains(slow, va) })
+	all, err := Outcomes(img, fn, blocks)
+	if err != nil {
+		t.Fatalf("%s: %v", fn.Name, err)
 	}
 	return all
 }
@@ -117,7 +122,8 @@ func TestOutcomes(t *testing.T) {
 		{arm313, "bwPick", []Outcome{{0x2cf6c4, false}, {0x2cf6c4, true}}},
 	} {
 		t.Run(c.sample+" "+c.name, func(t *testing.T) {
-			got := outcomes(t, open(t, c.sample), c.name)
+			img := open(t, c.sample)
+			got := outcomes(t, img, funcNamed(t, img, c.name))
 			if c.want != nil && !slices.Equal(got, c.want) {
 				t.Errorf("%v, want %v", got, c.want)
 			}
@@ -132,25 +138,25 @@ func TestOutcomes(t *testing.T) {
 		return facts.Synthetic("3.13.0", binfmt.ArchARM64, true, []facts.Func{fn}, nil, nil), fn
 	}
 	const ret, cmpX1X2 = 0xD65F03C0, 0xEB02003F
-	both := []Outcome{{0x1004, false}, {0x1004, true}}
+	twoWays := []Outcome{{0x1004, false}, {0x1004, true}}
 	for name, c := range map[string]struct {
 		select_ uint32
 		want    []Outcome
 	}{
-		"csel x0, x1, x2, lt":        {0x9A82B020, both},
-		"cset x0, lt":                {0x9A9FA7E0, both},
+		"csel x0, x1, x2, lt":        {0x9A82B020, twoWays},
+		"cset x0, lt":                {0x9A9FA7E0, twoWays},
 		"csel x0, x1, x1, lt":        {0x9A81B020, nil}, // the same either way
-		"fcsel d0, d1, d2, lt":       {0x1E62BC20, both},
-		"fmin d0, d1, d2":            {0x1E625820, both},
-		"fmin v0.2d, v1.2d, v2.2d":   {0x4EE2F420, both},
-		"ccmp x1, x2, #0, lt":        {0xFA42B020, both},
+		"fcsel d0, d1, d2, lt":       {0x1E62BC20, twoWays},
+		"fmin d0, d1, d2":            {0x1E625820, twoWays},
+		"fmin v0.2d, v1.2d, v2.2d":   {0x4EE2F420, twoWays},
+		"ccmp x1, x2, #0, lt":        {0xFA42B020, twoWays},
 		"add x0, x1, x2":             {0x8B020020, nil},
 		"fadd v0.2d, v1.2d, v2.2d":   {0x4E62D420, nil},
 		"mov x0, x1, which no flags": {0xAA0103E0, nil},
 	} {
 		img, fn := arm(cmpX1X2, c.select_, ret)
-		if got, err := Outcomes(img, fn); err != nil || !slices.Equal(got, c.want) {
-			t.Errorf("%s: %v, %v, want %v", name, got, err, c.want)
+		if got := outcomes(t, img, fn); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
 		}
 	}
 
@@ -164,13 +170,22 @@ func TestOutcomes(t *testing.T) {
 		"minsd xmm0, xmm1": {0xF2, 0x0F, 0x5D, 0xC1},
 	} {
 		img, fn := x64(append(append([]byte{0x48, 0x39, 0xC8, 0x90}, code...), 0xC3)...)
-		if got, err := Outcomes(img, fn); err != nil || !slices.Equal(got, both) {
-			t.Errorf("%s: %v, %v", name, got, err)
+		if got := outcomes(t, img, fn); !slices.Equal(got, twoWays) {
+			t.Errorf("%s: %v", name, got)
 		}
 	}
 
-	img, fn := arm(0xD61F0020, ret) // br x1
-	if _, err := Outcomes(img, fn); !errors.Is(err, ErrIndirectJump) {
-		t.Errorf("an unknown jump: %v", err)
-	}
+	// With all blocks, the way to a check that throws counts as well.
+	each(t, both, func(t *testing.T, img *facts.Image) {
+		fn, reachable, _ := blocks(t, img, "bwSmiConstStore")
+		all, err := Outcomes(img, fn, reachable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if some := outcomes(t, img, fn); len(some) >= len(all) || len(all)%2 != 0 {
+			t.Errorf("%d outcomes with the checks, %d without", len(all), len(some))
+		}
+	})
 }
+
+var both = []string{arm313, x64313}

@@ -1,0 +1,457 @@
+//go:build semoracle
+
+package run
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+
+	"aotopsy/internal/binfmt"
+	"aotopsy/internal/cluster"
+	"aotopsy/tools/semoracle/facts"
+	"aotopsy/tools/semoracle/judge"
+	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/replay"
+	"aotopsy/tools/semoracle/text"
+)
+
+const (
+	bases      = 4   // vectors in which nothing is chosen, for each descriptor
+	enough     = 16  // vectors, if they cover everything and agree
+	maxRepairs = 8   // of pointers, and as many of everything else
+	runsFor    = 6   // runs of the machine for each vector that may be judged
+	hardTries  = 6   // for an outcome
+	softTries  = 3   // for operands in a certain order
+	longRun    = 300 // events
+	longRuns   = 2   // that are judged
+)
+
+// Function judges the text src of the function fn: it makes vectors, runs the machine code
+// and the text on each, compares them and combines the findings. The result depends on its
+// arguments only.
+func Function(img *facts.Image, src string, fn facts.Func, cfg Config) Result {
+	r := Result{Func: fn.Name, VA: fn.VA}
+	s, finding := newSearch(img, src, fn, cfg.withDefaults())
+	if s == nil {
+		r.Finding = finding
+		return r
+	}
+	s.run()
+
+	r.Vectors, r.Covered, r.Reachable = len(s.findings), s.reached(), s.reachable()
+	r.Finding = judge.Combine(s.findings, r.Covered, r.Reachable)
+	if s.err != nil {
+		r.Finding = judge.Finding{Verdict: judge.Unmodelled, Reason: "engine", Detail: s.err.Error()}
+	}
+	r.NamesUnverified = r.Finding.NamesUnverified
+	return r
+}
+
+// search is the work on one function.
+type search struct {
+	*inputs
+	fn  facts.Func
+	ast *text.Func
+	cfg Config
+	loc judge.ReturnLoc
+
+	// blocks and points are what counts as coverage, true when a vector whose findings
+	// cover its run has reached them.
+	blocks map[uint64]bool
+	points map[goal]bool
+
+	had, covered map[goal]bool // by any vector, by one that covers
+	tries        map[goal]int
+	queue        []proposal
+	seen         []judged // to vary
+	findings     []judge.Finding
+	runs, long   int
+	hopeless     bool // the verdict can no longer be equal
+	err          error
+}
+
+// judged is a vector as it was in the end, with its run.
+type judged struct {
+	v  *vector
+	tr *machine.Trace
+	f  judge.Finding
+}
+
+// newSearch reads the text and the code. Without a search the finding says why there is none.
+func newSearch(img *facts.Image, src string, fn facts.Func, cfg Config) (*search, judge.Finding) {
+	ast, err := text.Parse(src)
+	if err != nil {
+		return nil, judge.Finding{Verdict: judge.Unreadable, Reason: "syntax", Detail: err.Error()}
+	}
+	unmodelled := func(err error) (*search, judge.Finding) {
+		reason := "code"
+		if errors.Is(err, machine.ErrIndirectJump) {
+			reason = "indirect-jump"
+		}
+		return nil, judge.Finding{Verdict: judge.Unmodelled, Reason: reason, Detail: err.Error()}
+	}
+	blocks, slow, err := machine.Blocks(img, fn)
+	if err != nil {
+		return unmodelled(err)
+	}
+	code, err := machine.Decode(img, fn)
+	if err != nil {
+		return unmodelled(err)
+	}
+	printed := printedChecks(ast)
+	blocks = slices.DeleteFunc(blocks, func(va uint64) bool {
+		return slices.Contains(slow, va) && !printed[checkIn(img, code, va)]
+	})
+	outcomes, err := machine.Outcomes(img, fn, blocks)
+	if err != nil {
+		return unmodelled(err)
+	}
+	s := &search{
+		inputs: newInputs(img, fn, code, ast, cfg.Seed), fn: fn, ast: ast, cfg: cfg, loc: judge.ReturnOf(img, fn),
+		points: map[goal]bool{}, blocks: map[uint64]bool{}, had: map[goal]bool{}, covered: map[goal]bool{}, tries: map[goal]int{},
+	}
+	for _, va := range blocks {
+		s.blocks[va] = false
+	}
+	for _, o := range outcomes {
+		s.points[goal{pc: o.PC, outcome: true, held: o.Held}] = false
+	}
+	return s, judge.Finding{}
+}
+
+const divisionByZero = "IntegerDivisionByZeroException"
+
+// checkName is the name of a shared error stub without what it does with FP registers.
+func checkName(stub string) string {
+	name, _, _ := strings.Cut(stub, "SharedWith")
+	return name
+}
+
+// printedChecks are the implicit checks that the text makes: calls of their stubs, and
+// operators that throw when they divide by zero.
+func printedChecks(ast *text.Func) map[string]bool {
+	out := map[string]bool{}
+	for _, x := range text.Exprs(ast) {
+		switch x := x.(type) {
+		case *text.Call:
+			if id, ok := x.Fn.(*text.Ident); ok {
+				out[checkName(id.Name)] = true
+			}
+		case *text.Binary:
+			if x.Op == "~/" || x.Op == "%" {
+				out[divisionByZero] = true
+			}
+		case *text.Assign:
+			if x.Op == "~/=" || x.Op == "%=" {
+				out[divisionByZero] = true
+			}
+		}
+	}
+	return out
+}
+
+// checkIn names the implicit check that the block at va throws for, "" if it does not.
+func checkIn(img *facts.Image, code *machine.Decoded, va uint64) string {
+	for {
+		i, ok := code.At(va)
+		if !ok {
+			return ""
+		}
+		if m, _ := machine.Model(img.Version, img.Arch, i.Stub); m.Effect == machine.Throws && m.Implicit {
+			return checkName(i.Stub)
+		}
+		if len(i.Next) != 1 || i.Next[0] != i.End {
+			return ""
+		}
+		va = i.End
+	}
+}
+
+// reachable is the number of points that count as coverage.
+func (s *search) reachable() int { return len(s.blocks) + len(s.points) }
+
+func (s *search) reached() int {
+	n := 0
+	for _, yes := range s.blocks {
+		if yes {
+			n++
+		}
+	}
+	for _, yes := range s.points {
+		if yes {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *search) run() {
+	if s.takesDescriptor() {
+		s.descriptors = descriptorsFor(s.img, s.fn, len(s.ast.Params))
+	}
+	for n := range bases * max(1, len(s.descriptors)) {
+		if s.over() {
+			return
+		}
+		s.try(s.base(n))
+	}
+	for n := 0; !s.over(); n++ {
+		if p, ok := s.next(); ok {
+			s.try(s.apply(p))
+			continue
+		}
+		if len(s.seen) == 0 || len(s.findings) >= enough && s.reached() == s.reachable() {
+			return
+		}
+		from := s.seen[n%min(len(s.seen), bases*max(1, len(s.descriptors)))]
+		s.try(s.variation(from.v, from.tr, n))
+	}
+}
+
+// over reports whether the search has come to its end: at a difference, which decides the
+// verdict, or when it has used up its vectors or runs.
+func (s *search) over() bool {
+	return s.err != nil || len(s.findings) >= s.cfg.Vectors || s.runs >= runsFor*s.cfg.Vectors ||
+		slices.ContainsFunc(s.findings, func(f judge.Finding) bool { return f.Verdict == judge.Differs || f.Verdict == judge.Unmodelled })
+}
+
+// next is the next proposal for a goal that is still open.
+func (s *search) next() (proposal, bool) {
+	for len(s.queue) > 0 {
+		p := s.queue[0]
+		s.queue = s.queue[1:]
+		limit := softTries
+		if p.outcome {
+			limit = hardTries
+		}
+		if s.met(p.goal) || s.tries[p.goal] >= limit {
+			continue
+		}
+		s.tries[p.goal]++
+		return p, true
+	}
+	return proposal{}, false
+}
+
+func (s *search) met(g goal) bool {
+	if g.block {
+		covered, counts := s.blocks[g.pc]
+		return covered || !counts
+	}
+	if _, counts := s.points[g]; g.outcome && !counts {
+		return true // it leads to a slow path only
+	}
+	return s.covered[g] || s.hopeless && s.had[g]
+}
+
+// try runs and judges a vector, after the repairs that it needs. A vector that no program
+// could have made says nothing.
+func (s *search) try(v *vector) {
+	faults, others := 0, 0
+	for {
+		m, in := s.memory(v), s.input(v)
+		tr, err := machine.Run(s.img, s.fn, m, in, s.cfg.MaxSteps)
+		s.runs++
+		if err != nil {
+			s.err = err
+			return
+		}
+		if s.learn(tr) {
+			s.recount()
+		}
+		if tr.Exit == machine.Fault {
+			if faults++; faults > maxRepairs || tr.BadBase == nil || !s.repairFault(v, tr.BadBase) {
+				return
+			}
+			continue
+		}
+		others++
+		mayRepair := others <= maxRepairs
+		if mayRepair && (s.repairNumbers(v, tr) || s.repairTested(v, tr)) {
+			continue
+		}
+		if tr.Exit == machine.Steps || len(tr.Events) > longRun {
+			// The hundredth turn of a loop says what the second one has said, for much more
+			// time in the replay.
+			if s.long++; s.long > longRuns {
+				return
+			}
+		}
+		out := replay.Run(s.ast, tr, m, s.img, in, 0)
+		if mayRepair && s.repairUnknown(v, tr, out) {
+			continue
+		}
+		if !s.isPlausible(tr) {
+			return
+		}
+		s.record(judged{v, tr, judge.Compare(s.img, s.fn, m, tr, out, s.loc)})
+		for _, p := range s.proposals(v, tr) {
+			if !s.met(p.goal) {
+				s.queue = append(s.queue, p)
+			}
+		}
+		return
+	}
+}
+
+// recount judges by the vectors that are still plausible, after something has been learned
+// about the places that they fill.
+func (s *search) recount() {
+	all := s.seen
+	s.seen, s.findings, s.hopeless = nil, nil, false
+	s.had, s.covered = map[goal]bool{}, map[goal]bool{}
+	for va := range s.blocks {
+		s.blocks[va] = false
+	}
+	for g := range s.points {
+		s.points[g] = false
+	}
+	for _, j := range all {
+		if s.isPlausible(j.tr) {
+			s.record(j)
+		}
+	}
+}
+
+// record takes a finding, and what its vector has reached.
+func (s *search) record(j judged) {
+	covers := j.f.Covers()
+	s.seen = append(s.seen, j)
+	j.f.Vector = len(s.seen)
+	s.findings = append(s.findings, j.f)
+	s.hopeless = s.hopeless || j.f.Verdict == judge.Honest && !covers
+	for va := range j.tr.Blocks {
+		if _, counts := s.blocks[va]; counts && covers {
+			s.blocks[va] = true
+		}
+	}
+	for _, d := range j.tr.Decisions {
+		reached := []goal{{pc: d.PC, outcome: true, held: d.Held}}
+		if order, ok := orderOf(d); ok {
+			reached = append(reached, goal{pc: d.PC, order: order})
+		}
+		for _, g := range reached {
+			s.had[g] = true
+			if covers {
+				s.covered[g] = true
+				if _, counts := s.points[g]; counts {
+					s.points[g] = true
+				}
+			}
+		}
+	}
+}
+
+// takesDescriptor reports whether the code looks into the arguments descriptor. It does so
+// before anything else, so a run whose descriptor is some other word shows it.
+func (s *search) takesDescriptor() bool {
+	tr, err := machine.Run(s.img, s.fn, s.memory(s.base(0)), s.input(s.base(0)), s.cfg.MaxSteps)
+	if err != nil {
+		s.err = err
+		return false
+	}
+	s.learn(tr)
+	return s.tagged[s.descriptorAt()]
+}
+
+// callers are, for each image, the descriptors that direct calls pass, by callee. An Image
+// never changes.
+var callers sync.Map // *facts.Image to func() map[uint64][]int
+
+// descriptorsFor are the addresses of the descriptors that callers of fn pass. If no direct
+// call shows one, they are the smallest of the pool that have an argument for every printed
+// parameter.
+func descriptorsFor(img *facts.Image, fn facts.Func, params int) []uint64 {
+	once, _ := callers.LoadOrStore(img, sync.OnceValue(func() map[uint64][]int { return descriptorsByCallee(img) }))
+	found := once.(func() map[uint64][]int)()[fn.VA]
+	if len(found) == 0 {
+		byCount := map[int]int{}
+		for n := 0; ; n++ {
+			p, ok := img.Pool(n)
+			if !ok {
+				break
+			}
+			if d := p.ArgsDesc; d != nil && d.TypeArgs == 0 && len(d.Names) == 0 && d.Count >= max(params, 1) {
+				if _, known := byCount[d.Count]; !known {
+					byCount[d.Count] = n
+				}
+			}
+		}
+		for count := max(params, 1); count < 16 && len(found) < 2; count++ {
+			if n, ok := byCount[count]; ok {
+				found = append(found, n)
+			}
+		}
+	}
+	var out []uint64
+	for _, n := range found {
+		out = append(out, img.PoolWord(n))
+	}
+	return out
+}
+
+func descriptorsByCallee(img *facts.Image) map[uint64][]int {
+	out := map[uint64][]int{}
+	for _, fn := range img.Funcs() {
+		d, err := machine.Decode(img, fn)
+		if err != nil {
+			continue
+		}
+		for _, va := range d.All() {
+			i, _ := d.At(va)
+			if !i.Call || i.Target == 0 {
+				continue
+			}
+			n, ok := d.Descriptor(i)
+			callee, isFunc := img.Func(i.Target)
+			if p, _ := img.Pool(n); ok && isFunc && p.ArgsDesc != nil && p.Kind == cluster.PoolTagged && !slices.Contains(out[callee.VA], n) {
+				out[callee.VA] = append(out[callee.VA], n)
+			}
+		}
+	}
+	for _, found := range out {
+		slices.Sort(found) // the order of the instructions is not fixed
+	}
+	return out
+}
+
+// Run runs a case. open gives the image of a sample.
+func (c Case) Run(open func(sample string) (*facts.Image, error), cfg Config) (Result, error) {
+	if c.IsSynthetic() {
+		img, fn := c.image()
+		r := Function(img, c.Text, fn, cfg)
+		r.Sample = c.Sample
+		return r, nil
+	}
+	img, err := open(c.Sample)
+	if err != nil {
+		return Result{}, err
+	}
+	n := slices.IndexFunc(img.Funcs(), func(f facts.Func) bool { return f.Name == c.Func })
+	if n < 0 {
+		return Result{}, errors.New("self-test case " + c.Name + ": " + c.Sample + " has no function " + c.Func)
+	}
+	r := Function(img, c.Text, img.Funcs()[n], cfg)
+	r.Sample = c.Sample
+	return r, nil
+}
+
+// image is that of a case with its own code: f, g, which returns at once, and a function that
+// calls f and adds 1 to what it returns, so that the result is known to be in X0.
+func (c Case) image() (*facts.Image, facts.Func) {
+	bytes := func(words ...uint32) []byte {
+		var out []byte
+		for _, w := range words {
+			out = append(out, byte(w), byte(w>>8), byte(w>>16), byte(w>>24))
+		}
+		return out
+	}
+	const ret = 0xD65F03C0
+	f := facts.Func{VA: 0x1000, Size: 4 * len(c.Code), Name: c.Func, Code: bytes(c.Code...)}
+	g := facts.Func{VA: 0x2000, Size: 4, Name: "g", Code: bytes(ret)}
+	// stp x29, x30, [x15, #-16]!; bl f; add x0, x0, #1; ldp x29, x30, [x15], #16; ret
+	caller := facts.Func{VA: 0x3000, Size: 20, Name: "caller", Code: bytes(0xA9BF79FD, 0x97FFF7FF, 0x91000400, 0xA8C179FD, ret)}
+	return facts.Synthetic("3.13.0", binfmt.ArchARM64, true, []facts.Func{f, g, caller}, nil, nil), f
+}

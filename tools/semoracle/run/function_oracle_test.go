@@ -1,0 +1,207 @@
+//go:build semoracle
+
+package run
+
+import (
+	"os"
+	"reflect"
+	"slices"
+	"sync"
+	"testing"
+
+	"aotopsy/internal/snapshot"
+	"aotopsy/tools/semoracle/facts"
+	"aotopsy/tools/semoracle/judge"
+	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/mem"
+)
+
+const (
+	arm313 = "dart-3.13.0-arm64"
+	x64313 = "dart-3.13.0-x64"
+	arm210 = "dart-2.10.0-arm64"
+	x64210 = "dart-2.10.0-x64"
+)
+
+func function(t *testing.T, sample, name string) (*facts.Image, facts.Func) {
+	t.Helper()
+	if _, err := os.Stat(samplePath(sample)); err != nil {
+		t.Skipf("sample %s is absent", sample)
+	}
+	img, err := openSample(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := slices.IndexFunc(img.Funcs(), func(f facts.Func) bool { return f.Name == name })
+	if n < 0 {
+		t.Fatalf("%s has no function %s", sample, name)
+	}
+	return img, img.Funcs()[n]
+}
+
+// searched is the search for a text as Function makes it.
+func searched(t *testing.T, sample, name, src string) *search {
+	t.Helper()
+	img, fn := function(t, sample, name)
+	s, f := newSearch(img, src, fn, Config{}.withDefaults())
+	if s == nil {
+		t.Fatalf("%s: %+v", name, f)
+	}
+	s.run()
+	if s.err != nil {
+		t.Fatal(s.err)
+	}
+	return s
+}
+
+// A check that the text prints is a statement of the text, so the vectors have to end in it.
+// bwSmiConstStore stores into the elements 0 and 1: that takes lists with none, with one and
+// with more elements.
+func TestPrintedChecksCount(t *testing.T) {
+	const (
+		plain = "int f(dynamic arg0) {\n  final a = arg0.f15;\n  a.f15 = 21;\n  a.f19 = -5;\n  return arg0.f11.toSigned(32) >> 1;\n}\n"
+		start = "int f(dynamic arg0) {\n  final n = arg0.f11.toSigned(32) >> 1;\n  if (n <= 0) {\n    RangeErrorSharedWithoutFPURegs();\n  }\n" +
+			"  final a = arg0.f15;\n  a.f15 = 21;\n  if (n <= 1) {\n"
+		end     = "    RangeErrorSharedWithoutFPURegs();\n  }\n  a.f19 = -5;\n  return n;\n}\n"
+		checked = start + end
+		damaged = start + "    a.f23 = 3;\n" + end
+	)
+	for _, sample := range []string{arm313, x64313} {
+		without, with := searched(t, sample, "bwSmiConstStore", plain), searched(t, sample, "bwSmiConstStore", checked)
+		if a, b := without.reachable(), with.reachable(); b <= a {
+			t.Errorf("%s: %d points with the checks printed, %d without", sample, b, a)
+		}
+		stores := map[int]bool{} // in front of the end
+		for _, j := range with.seen {
+			n := 0
+			for _, e := range j.tr.Events {
+				if e.Kind == machine.Store {
+					n++
+				}
+			}
+			stores[n] = true
+			if (n < 2) != (j.tr.Exit == machine.Threw) {
+				t.Errorf("%s: %s behind %d stores", sample, j.tr.Exit, n)
+			}
+		}
+		if len(stores) != 3 {
+			t.Errorf("%s: the runs end behind %v stores, want 0, 1 and 2", sample, stores)
+		}
+		img, fn := function(t, sample, "bwSmiConstStore")
+		if r := Function(img, plain, fn, Config{}); r.Finding.Verdict != judge.Equal {
+			t.Errorf("%s: without checks %+v", sample, r)
+		}
+		// Which of the two places the machine has ended in, package judge may leave open.
+		if r := Function(img, checked, fn, Config{}); r.Finding.Verdict == judge.Differs || r.Finding.Verdict == judge.Unmodelled {
+			t.Errorf("%s: with checks %+v", sample, r)
+		}
+		if r := Function(img, damaged, fn, Config{}); r.Finding.Verdict == judge.Equal {
+			t.Errorf("%s: with a store in front of a check %+v", sample, r)
+		}
+	}
+}
+
+// An operator that divides says that it throws for zero.
+func TestDivisionByZeroCounts(t *testing.T) {
+	for _, sample := range []string{arm313, x64313, arm210, x64210} {
+		s := searched(t, sample, "bwDivVar", "int f(int arg0, int arg1) {\n  return arg0 ~/ arg1;\n}\n")
+		if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Exit == machine.Threw }) || s.reached() != s.reachable() {
+			t.Errorf("%s: %d of %d covered in %d vectors", sample, s.reached(), s.reachable(), len(s.seen))
+		}
+	}
+}
+
+// bwWithOpt(int a, [int b = 2]) is called with one and with two arguments. The code finds
+// out from the descriptor that the caller passes.
+func TestOptionalArguments(t *testing.T) {
+	for _, sample := range []string{arm313, x64313, arm210, x64210} {
+		s := searched(t, sample, "bwWithOpt", "int f(int arg0) {\n  return arg0;\n}\n")
+		counts := map[int]bool{}
+		for _, w := range s.descriptors {
+			d, _ := s.img.ObjectAt(w)
+			counts[d.ArgsDesc.Count] = true
+		}
+		if len(s.descriptors) != 2 || !counts[1] || !counts[2] {
+			t.Errorf("%s: descriptors for %v arguments", sample, counts)
+		}
+		for va := range s.blocks {
+			if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Blocks[va] }) && len(s.seen) > 8 {
+				t.Errorf("%s: no vector runs the block at %#x", sample, va)
+			}
+		}
+	}
+}
+
+// What a function is called with decides nothing about other functions, and the order and
+// the number of workers nothing at all.
+func TestSameResultInAnyOrder(t *testing.T) {
+	names := []string{"bwFib", "bwDot", "bwPickConst", "bwSwitchSparse", "bwListGet", "bwIsNaN", "bwDivVar", "bwClassify", "bwNEqNullable", "bwWithOpt"}
+	const src = "int f(int arg0, int arg1) {\n  return arg0;\n}\n"
+	results := func(order []string, workers int) map[string]Result {
+		out := map[string]Result{}
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		work := make(chan string)
+		for range workers {
+			wg.Go(func() {
+				for name := range work {
+					img, fn := function(t, arm313, name)
+					r := Function(img, src, fn, Config{Vectors: 24})
+					mu.Lock()
+					out[name] = r
+					mu.Unlock()
+				}
+			})
+		}
+		for _, name := range order {
+			work <- name
+		}
+		close(work)
+		wg.Wait()
+		return out
+	}
+	first := results(names, 1)
+	backwards := slices.Clone(names)
+	slices.Reverse(backwards)
+	if second := results(backwards, 4); !reflect.DeepEqual(first, second) {
+		t.Errorf("%+v\n%+v", first, second)
+	}
+	img, fn := function(t, arm313, "bwFib")
+	other := Function(img, src, fn, Config{Vectors: 24, Seed: 2})
+	if again := Function(img, src, fn, Config{Vectors: 24, Seed: 2}); !reflect.DeepEqual(other, again) {
+		t.Errorf("%+v\n%+v", other, again)
+	}
+}
+
+// Integers for the code are never addresses of the oracle, an object never has the class of
+// a Smi, and what a place holds follows from how the code uses it.
+func TestVectorsAreInputsOfAProgram(t *testing.T) {
+	for sample, names := range map[string][]string{
+		arm313: {"bwFib", "bwDivVar", "bwListGet", "bwNEqNullable", "bwClassify", "bwBits", "bwNNullSum", "BwBox.scale"},
+		x64313: {"bwFib", "bwDivVar", "bwListGet", "bwNEqNullable", "bwNMaybe"},
+		arm210: {"bwFib", "bwListGet", "BwBox.scale", "bwModVar"},
+	} {
+		for _, name := range names {
+			s := searched(t, sample, name, "int f(dynamic arg0, dynamic arg1) {\n  return arg0;\n}\n")
+			smiClass := int32(snapshot.ProfileForVersion(s.img.Version).CIDs.Mint - 1)
+			for _, j := range s.seen {
+				for object, class := range j.v.classes {
+					if class == smiClass {
+						t.Errorf("%s: the object at %#x is a Smi", name, object)
+					}
+				}
+				u := s.uses(j.tr)
+				for n, src := range j.tr.Sources {
+					if f := s.formOf(u, n); f == anyNumber && src.Word >= mem.HeapBase && src.Word < machine.StackTop {
+						t.Errorf("%s: the number %#x in %+v", name, src.Word, src.At)
+					} else if f == smi && src.Word&1 == 1 && !s.isObject(s.full(src)) {
+						t.Errorf("%s: %#x for a tagged word in %+v", name, src.Word, src.At)
+					}
+				}
+			}
+			if len(s.seen) == 0 {
+				t.Errorf("%s %s: no vector", sample, name)
+			}
+		}
+	}
+}

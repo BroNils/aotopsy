@@ -1,0 +1,7 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwIsNaN
+verdict: equal
+---
+bool bwIsNaN(double farg0) {
+  return farg0.isNaN ? true : false;
+}

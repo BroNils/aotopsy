@@ -23,8 +23,6 @@ import (
 
 const steps = 20000
 
-var both = []string{arm313, x64313}
-
 func memory(img *facts.Image, seed uint64) *mem.Memory {
 	m := mem.New(seed, mem.Layout{Compressed: img.Compressed, WordSize: img.WordSize, DartVersion: img.Version})
 	img.Populate(m)

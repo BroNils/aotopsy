@@ -1,7 +1,6 @@
 package replay
 
 import (
-	"reflect"
 	"strings"
 
 	"aotopsy/tools/semoracle/facts"
@@ -16,33 +15,16 @@ type syntax struct {
 
 func syntaxOf(fn *text.Func) syntax {
 	s := syntax{called: map[string]bool{}}
-	var walk func(v reflect.Value)
-	walk = func(v reflect.Value) {
-		switch v.Kind() {
-		case reflect.Interface, reflect.Pointer:
-			if v.IsNil() {
-				return
-			}
-			switch x := v.Interface().(type) {
-			case *text.Binary:
-				s.binaries = append(s.binaries, x)
-			case *text.Call:
-				if name := printedPath(x.Fn); name != "" {
-					s.called[name] = true
-				}
-			}
-			walk(v.Elem())
-		case reflect.Slice:
-			for n := range v.Len() {
-				walk(v.Index(n))
-			}
-		case reflect.Struct:
-			for n := range v.NumField() {
-				walk(v.Field(n))
+	for _, x := range text.Exprs(fn) {
+		switch x := x.(type) {
+		case *text.Binary:
+			s.binaries = append(s.binaries, x)
+		case *text.Call:
+			if name := printedPath(x.Fn); name != "" {
+				s.called[name] = true
 			}
 		}
 	}
-	walk(reflect.ValueOf(fn))
 	return s
 }
 

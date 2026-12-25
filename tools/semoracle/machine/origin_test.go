@@ -215,10 +215,7 @@ func TestDecisionsFitTheFlow(t *testing.T) {
 	each(t, []string{arm313, x64313, arm210, x64210}, func(t *testing.T, img *facts.Image) {
 		decisions := 0
 		for _, fn := range bwFuncs(img) {
-			all, err := Outcomes(img, fn)
-			if err != nil {
-				t.Fatal(err)
-			}
+			all := outcomes(t, img, fn)
 			for seed := range uint64(4) {
 				tr := relearn(t, img, fn, memory(img, seed), Input{Seed: seed, InlineAlloc: seed&2 == 0})
 				for _, d := range tr.Decisions {

@@ -62,23 +62,16 @@ type Source struct {
 	Address, Number bool
 }
 
-// Outcomes lists what the reachable code of a function can decide, in order. An outcome
-// that leads to a block which is only a slow path (see Blocks) is left out, and so are the
-// conditions inside such blocks.
-func Outcomes(img *facts.Image, fn facts.Func) ([]Outcome, error) {
-	reachable, slow, err := Blocks(img, fn)
-	if err != nil {
-		return nil, err
-	}
+// Outcomes lists what the code in these blocks can decide, in their order. An outcome that
+// leads to another block is left out: the caller has left that one out too, because it is
+// only a slow path (see Blocks).
+func Outcomes(img *facts.Image, fn facts.Func, blocks []uint64) ([]Outcome, error) {
 	c, err := decode(img, fn)
 	if err != nil {
 		return nil, err
 	}
 	var out []Outcome
-	for _, va := range reachable {
-		if slices.Contains(slow, va) {
-			continue
-		}
+	for _, va := range blocks {
 		for _, i := range c.block(va) {
 			if c.conditionOf(i).on == nothing {
 				continue
@@ -88,7 +81,7 @@ func Outcomes(img *facts.Image, fn facts.Func) ([]Outcome, error) {
 				if held {
 					to = i.target
 				}
-				if i.flow != branch || !slices.Contains(slow, to) {
+				if i.flow != branch || !c.leaders[to] || slices.Contains(blocks, to) {
 					out = append(out, Outcome{i.va, held})
 				}
 			}

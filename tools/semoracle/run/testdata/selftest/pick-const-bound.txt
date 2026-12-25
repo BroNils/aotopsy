@@ -1,0 +1,18 @@
+# `< 10` for `<= 10`. Only the argument 10 shows it, which is even, and package judge does not
+# let the odd arguments of other vectors say that the parameter is no Smi. So the difference
+# is no accusation, but the text is not equal either.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwPickConst
+verdict: honest
+reason: smi-notation
+line: 8
+---
+int bwPickConst(int arg0) {
+  var phi_b3_x0;
+  if (arg0 < 10) {
+    phi_b3_x0 = 3;
+  } else {
+    phi_b3_x0 = 7;
+  }
+  return phi_b3_x0;
+}

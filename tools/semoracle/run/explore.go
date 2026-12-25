@@ -1,0 +1,268 @@
+//go:build semoracle
+
+package run
+
+import (
+	"math"
+
+	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/mem"
+)
+
+// goal is something that a run can do at a condition: have an outcome, or compare operands
+// that are equal, one apart or, of doubles, unordered; or it is a block that a jump through
+// a table can lead to. Outcomes and blocks are points of coverage. The others tell `<` from
+// `<=`.
+type goal struct {
+	pc             uint64
+	outcome, block bool
+	held           bool // of an outcome
+	order          int  // of the operands: left minus right, see orderOf
+}
+
+const unordered = 2 // of doubles
+
+// orderOf is the order of the operands of d, and whether it is one that a goal can have.
+func orderOf(d machine.Decision) (int, bool) {
+	switch d.Kind {
+	case machine.Integers:
+		l, r := signed(d.Left.Bits, d.Width), signed(d.Right.Bits, d.Width)
+		switch {
+		case l == r:
+			return 0, true
+		case l < r && l+1 == r:
+			return -1, true
+		case r < l && r+1 == l:
+			return 1, true
+		}
+	case machine.Doubles:
+		l, r := math.Float64frombits(d.Left.Bits), math.Float64frombits(d.Right.Bits)
+		switch {
+		case l < r:
+			return -1, true
+		case l > r:
+			return 1, true
+		case l == r:
+			return 0, true
+		}
+		return unordered, true
+	}
+	return 0, false
+}
+
+// proposal is a change of a vector that may lead to a goal.
+type proposal struct {
+	goal
+	from   *vector
+	at     mem.Loc
+	word   uint64
+	object uint64 // that gets a class, instead of a location that gets a word
+	class  int32
+}
+
+func (in *inputs) apply(p proposal) *vector {
+	v := p.from.clone()
+	if p.object != 0 {
+		v.classes[p.object] = p.class
+		return v
+	}
+	in.assign(v, assignment{at: p.at, trust: chosen, word: p.word})
+	return v
+}
+
+// proposals are the changes of v that can give one of its decisions another outcome, or
+// other operands. Which operation lies between a source and an operand is not known. It is
+// a difference to a constant, a shift by the tag bit, or nothing in nearly all code, so
+// these are tried, and the run shows what has become of it.
+func (in *inputs) proposals(v *vector, tr *machine.Trace) []proposal {
+	u := in.uses(tr)
+	var out []proposal
+	for _, d := range tr.Decisions {
+		flip := goal{pc: d.PC, outcome: true, held: !d.Held}
+		for n, s := range tr.Sources {
+			add := func(g goal, words ...uint64) {
+				for _, w := range words {
+					if s.At.Kind == mem.MemSlot && s.At.Width < 8 {
+						w &= 1<<(8*s.At.Width) - 1
+					}
+					if w != s.Word {
+						out = append(out, proposal{goal: g, from: v, at: s.At, word: w})
+					}
+				}
+			}
+			inLeft, inRight := d.Left.From>>n&1 == 1, d.Right.From>>n&1 == 1
+			switch {
+			case !inLeft && !inRight:
+			case isHeader(s.At):
+				object := latentObject(s.At.Addr)
+				for _, distance := range []int64{0, 1, -1} {
+					if class, ok := in.classAt(in.classOf(v, object), d, distance); ok {
+						g := goal{pc: d.PC, order: int(distance)}
+						out = append(out, proposal{goal: g, from: v, object: object, class: class}, proposal{goal: flip, from: v, object: object, class: class})
+					}
+				}
+				out = append(out, proposal{goal: flip, from: v, object: object, class: in.plain})
+			case d.Kind == machine.Table:
+				// The first entry is that of index 0, and behind the code's own checks the index
+				// is the number that the code has.
+				jump, _ := in.code.At(d.PC)
+				for index, target := range jump.Next {
+					w := uint64(index)
+					if in.formOf(u, n) == smi {
+						w <<= 1
+					}
+					add(goal{pc: target, block: true}, w)
+				}
+			case d.Kind == machine.Bits:
+				add(flip, in.flipped(u, v, n, d)...)
+			case d.Kind == machine.Doubles && s.FP:
+				in.proposeDoubles(d, s, inLeft, add)
+			case d.Kind == machine.Integers:
+				in.proposeIntegers(u, v, n, d, flip, inLeft, add)
+			}
+		}
+	}
+	return out
+}
+
+// flipped are words for source n with which a test of bits can go the other way.
+func (in *inputs) flipped(u use, v *vector, n int, d machine.Decision) []uint64 {
+	s := u.tr.Sources[n]
+	mask := d.Right.Bits
+	switch {
+	case mask == tagMask && u.tested>>n&1 == 1 && in.isTagged(s.At):
+		if s.Word&1 == 1 {
+			return []uint64{hashOf(v.seed, s.At) % 64 << 1}
+		}
+		return []uint64{in.pointerAt(v, s.At, chosen).word}
+	case u.bools>>n&1 == 1:
+		return []uint64{in.otherBool(s.Word)}
+	case s.Address:
+		return nil
+	}
+	var out []uint64
+	f := in.formOf(u, n)
+	low := mask & -mask
+	for _, w := range []uint64{s.Word ^ low, s.Word ^ low<<1, s.Word &^ mask, s.Word &^ (mask << 1), s.Word | mask} {
+		if f != noNumber && in.fits(f, w, s.At.Width) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func (in *inputs) otherBool(w uint64) uint64 {
+	return in.img.Bool(uint32(w) != uint32(in.img.Bool(true)))
+}
+
+// object is the tagged address that an operand of d can be, 0 for a number. A comparison of
+// 4 bytes is one of compressed words, in which an odd one is a pointer.
+func (in *inputs) object(d machine.Decision, bits uint64) uint64 {
+	switch {
+	case bits&1 == 0:
+		return 0
+	case d.Width == 4 && in.img.Compressed:
+		return bits | mem.HeapBase
+	case bits >= mem.HeapBase && bits < mem.HeapBase+1<<32:
+		return bits
+	}
+	return 0
+}
+
+// proposeIntegers looks for words with which the source s of d makes the operands equal, or
+// one apart in either direction.
+func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, flip goal, inLeft bool, add func(goal, ...uint64)) {
+	s := u.tr.Sources[n]
+	mine, other := d.Left, d.Right
+	if !inLeft {
+		mine, other = other, mine
+	}
+	// Null, a bool or another object is the same or it is not.
+	full := in.object(d, other.Bits)
+	if _, isConstant := in.img.ObjectAt(full); isConstant || latentObject(full) != 0 && s.Word&1 == 1 {
+		if d.Left.Bits != d.Right.Bits {
+			add(flip, full)
+			return
+		}
+		if in.isBool(full) {
+			add(flip, in.otherBool(full))
+			return
+		}
+		add(flip, in.pointerAt(v, s.At, chosen).word, hashOf(v.seed, s.At)%64<<1)
+		return
+	}
+	if u.bools>>n&1 == 1 {
+		return
+	}
+	f := in.formOf(u, n)
+	if f == noNumber && s.Address {
+		return // a pointer against a number, for which there is a test of the tag as well
+	}
+	distance := signed(other.Bits, d.Width) - signed(mine.Bits, d.Width)
+	// Whether the operand is the word, or the word without or with a tag bit, can show.
+	now, word := signed(mine.Bits, d.Width), signed(s.Word, max(s.At.Width, 4))
+	if s.At.Kind != mem.MemSlot && f != smi {
+		word = signed(s.Word, d.Width)
+	}
+	same, untagged, tagged := now == word, now == word>>1, now == word<<1
+	if !same && !untagged && !tagged {
+		same, untagged = true, true
+	}
+	for _, apart := range []int64{0, 1, -1} {
+		g := goal{pc: d.PC, order: int(apart)}
+		delta := distance + apart
+		if !inLeft {
+			delta = distance - apart
+		}
+		var words []uint64
+		if same {
+			words = append(words, s.Word+uint64(delta))
+		}
+		if untagged {
+			words = append(words, s.Word+uint64(2*delta))
+		}
+		if tagged && delta&1 == 0 {
+			words = append(words, s.Word+uint64(delta/2))
+		}
+		for _, w := range words {
+			if s.At.Kind != mem.MemSlot && in.img.Compressed && f == smi {
+				w = uint64(signed(w, 4))
+			}
+			if in.fits(f, w, s.At.Width) && !(u.limits>>n&1 == 1 && f == smi && signed(w, max(s.At.Width, 4)) < 0) {
+				add(g, w)
+				add(flip, w)
+			}
+		}
+	}
+}
+
+// proposeDoubles does the same for doubles: equal, less, greater, and not ordered.
+func (in *inputs) proposeDoubles(d machine.Decision, s machine.Source, inLeft bool, add func(goal, ...uint64)) {
+	mine, other := math.Float64frombits(d.Left.Bits), math.Float64frombits(d.Right.Bits)
+	if !inLeft {
+		mine, other = other, mine
+	}
+	if math.IsNaN(other) || s.At.Kind == mem.MemSlot && s.At.Width != 8 {
+		return
+	}
+	word := math.Float64frombits(s.Word)
+	for order, target := range []float64{other, math.Nextafter(other, math.Inf(1)), math.NaN(), math.Nextafter(other, math.Inf(-1))} {
+		switch {
+		case order == 3:
+			order = -1
+			fallthrough
+		case order == 1:
+			if !inLeft {
+				order = -order
+			}
+		}
+		words := []uint64{math.Float64bits(target)}
+		if moved := word + (target - mine); mine != word && !math.IsNaN(moved) {
+			words = append(words, math.Float64bits(moved))
+		}
+		if scaled := word * (target / mine); mine != word && !math.IsNaN(scaled) && !math.IsInf(scaled, 0) {
+			words = append(words, math.Float64bits(scaled))
+		}
+		add(goal{pc: d.PC, order: order}, words...)
+	}
+}

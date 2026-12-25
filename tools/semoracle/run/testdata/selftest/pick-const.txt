@@ -1,0 +1,13 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwPickConst
+verdict: equal
+---
+int bwPickConst(int arg0) {
+  var phi_b3_x0;
+  if (arg0 <= 10) {
+    phi_b3_x0 = 3;
+  } else {
+    phi_b3_x0 = 7;
+  }
+  return phi_b3_x0;
+}

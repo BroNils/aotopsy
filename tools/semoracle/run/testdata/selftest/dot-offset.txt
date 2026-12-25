@@ -1,0 +1,10 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwDot
+undamaged: dot
+verdict: differs
+reason: result
+line: 2
+---
+double bwDot(dynamic arg0, dynamic arg1) {
+  return arg0.f7 * arg1.f7 + arg0.f7 * arg1.f15;
+}
