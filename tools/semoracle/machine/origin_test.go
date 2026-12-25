@@ -90,6 +90,17 @@ func TestDecisions(t *testing.T) {
 			t.Errorf("bwSwitchDense: %+v from %+v", tr.Decisions, tr.Sources)
 		}
 
+		// The check of an index asks for "at least", that of a shift for "above".
+		for name, above := range map[string]bool{"bwCodeAt": false, "bwRUshr": true} {
+			tr = runTo(t, Threw, img, name, memory(img, 1), ints(img, -1, -1))
+			n = slices.IndexFunc(tr.Decisions, func(d Decision) bool {
+				return d.Unsigned && d.Kind == Integers && int64(d.Left.Bits) == -1 && d.Left.From != 0 && d.Right.From == 0
+			})
+			if n < 0 || tr.Decisions[n].Above != above || !tr.Decisions[n].Held {
+				t.Errorf("%s: %+v", name, tr.Decisions)
+			}
+		}
+
 		// A stub compares, and leaves the answer in the flags.
 		m = memory(img, 1)
 		in := Input{Regs: map[int]uint64{arg(img, 0): m.Pointer(1), arg(img, 1): m.Pointer(2)}}

@@ -46,8 +46,9 @@ type Operand struct {
 type Decision struct {
 	Outcome
 	Kind        Comparison
-	Width       int // of integers and bits, in bytes
-	Unsigned    bool
+	Width       int  // of integers and bits, in bytes
+	Unsigned    bool // the order is that of numbers without sign
+	Above       bool // of an unsigned order: whether Left is above Right, and not whether it is at least that
 	Equality    bool // the condition is whether both are equal, and not their order
 	Left, Right Operand
 	// Via is the way into the block, one of those that Ways lists, 0 if there is only one.

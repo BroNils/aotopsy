@@ -105,6 +105,7 @@ type Class struct {
 	ID        int32
 	Name      string
 	Super     int32          // -1 when it has none
+	Abstract  bool           // so that no object has it
 	SizeBytes int            // 0 for a class whose instances vary in size
 	TypeArgs  int            // offset of the type argument vector, 0 for a class without one
 	Fields    map[int]string // only Field objects that survived the precompiler
@@ -529,7 +530,7 @@ func (l *loader) addClasses() {
 			}
 			typeArgs, _ := c.TypeArgsByteOffset(int32(slot))
 			l.img.classes[c.ClassID] = Class{
-				ID: c.ClassID, Name: l.className(c.RefID), Super: super,
+				ID: c.ClassID, Name: l.className(c.RefID), Super: super, Abstract: c.IsAbstract(),
 				SizeBytes: int(c.InstanceSize) * slot, TypeArgs: int(typeArgs),
 				Fields: map[int]string{}, Unboxed: unboxedSlots(c.UnboxedFieldBitmap, slot),
 			}

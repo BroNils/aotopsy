@@ -72,8 +72,9 @@ type evaluated struct {
 // relation tells apart the ways to an outcome that Trace.Decisions lists.
 type relation struct {
 	Outcome
-	via   uint64
-	order int
+	via      uint64
+	order    int
+	negative bool
 }
 
 func newOrigins() origins {
@@ -484,21 +485,32 @@ func (r *runner) isEquality(cond condition) bool {
 	return cond.code>>1 == 2
 }
 
-// decide notes an outcome, unless there is one with operands in the same relation.
+// isAbove reports whether an unsigned condition is one of HI and LS, or A and BE.
+func (r *runner) isAbove(cond condition) bool {
+	if r.isARM64() {
+		return cond.code>>1 == 4
+	}
+	return cond.code>>1 == 3
+}
+
+// decide notes an outcome, unless there is one with operands in the same relation. Without
+// sign, a negative number is another one than a small one.
 func (r *runner) decide(i *insn, held bool, c evaluated) {
 	cond := r.conditionOf(i)
 	d := Decision{
 		Outcome: Outcome{i.va, held}, Kind: c.kind, Width: c.width, Unsigned: r.isUnsigned(cond), Equality: c.kind == Integers && r.isEquality(cond),
 		Left: c.l, Right: c.r, Via: r.org.via,
 	}
+	d.Above = d.Unsigned && r.isAbove(cond)
 	r.org.last = d.Outcome
-	key := relation{d.Outcome, d.Via, 0}
+	key := relation{Outcome: d.Outcome, via: d.Via}
 	switch c.kind {
 	case Table:
 		key.order = int(c.l.Bits)
 	case Integers:
 		unused := 64 - 8*c.width
-		key.order = compareNear(int64(c.l.Bits<<unused)>>unused, int64(c.r.Bits<<unused)>>unused)
+		a, b := int64(c.l.Bits<<unused)>>unused, int64(c.r.Bits<<unused)>>unused
+		key.order, key.negative = compareNear(a, b), d.Unsigned && (a < 0 || b < 0)
 	case Doubles:
 		a, b := math.Float64frombits(c.l.Bits), math.Float64frombits(c.r.Bits)
 		switch {

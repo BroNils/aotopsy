@@ -539,6 +539,11 @@ func TestBwVecLayout(t *testing.T) {
 		if _, ok := img.Class(1 << 30); ok {
 			t.Error("there is a class with id 1<<30")
 		}
+		for name, want := range map[string]bool{"BwShape": true, "_IntegerImplementation": true, "BwSquare": false, "_Mint": false, "_GrowableList": false} {
+			if c := classNamed(t, img, name); c.Abstract != want {
+				t.Errorf("%s is abstract: %v", name, c.Abstract)
+			}
+		}
 	})
 }
 
