@@ -986,6 +986,14 @@ func TestWhichOperatorIsTheCall(t *testing.T) {
 			t.Errorf("%s: %+v", body, o.Effects)
 		}
 	}
+	// Where each of them is a call of the machine, there is nothing to mix up.
+	both := newWorld(t).arg(0, 12).arg(1, 14)
+	both.calls(0x2900, 12, 14)
+	both.calls(0x2900, 14, 12)
+	o = both.run("dynamic arg0, dynamic arg1", "final t1 = arg0 < arg1; final t2 = arg1 < arg0; h(1); return t1;")
+	if len(o.Effects) != 3 || o.Effects[0].Unsure || o.Effects[1].Unsure || o.Effects[1].Callee != "<" {
+		t.Errorf("two calls: %+v", o.Effects)
+	}
 	// Two different literals are two different calls.
 	w := newWorld(t)
 	w.arg(0, w.m.Pointer(6))
@@ -1004,6 +1012,28 @@ func TestOperandsOfStubsThatThrowOrBox(t *testing.T) {
 	}
 	if o = newWorld(t).run("", "ArgumentErrorUnboxedInt64();"); len(o.Operands) != 0 {
 		t.Errorf("%+v", o)
+	}
+	// The text says how many checks of a kind it prints.
+	const checks = "if (arg0 > 9) { RangeErrorSharedWithoutFPURegs(); } if (arg0 > 8) { RangeErrorSharedWithFPURegs(); } if (arg0 > 7) { NullErrorSharedWithoutFPURegs(); } return 1;"
+	for value, want := range map[uint64]int{11: 2, 9: 2, 1: 0} {
+		if o := newWorld(t).arg(0, value).run("int arg0", checks); o.Checks != want {
+			t.Errorf("arg0 = %d: %d checks in %+v", value, o.Checks, o)
+		}
+	}
+	// A division prints one too, unless its divisor is a number. Where the printer repeats an
+	// expression, it is the same check.
+	for body, want := range map[string]int{
+		"return arg0 ~/ arg1;":                                                     1,
+		"return arg0 ~/ arg1 + arg0 ~/ arg1;":                                      1,
+		"return arg0 ~/ arg1 + arg0 % 3 + arg0 ~/ 7;":                              1,
+		"return arg0 % arg1 + arg1 ~/ arg0 + arg0.remainder(arg1);":                3,
+		"if (arg1 == 0) { IntegerDivisionByZeroException(); } return arg0 ~/ 3;":   1,
+		"if (arg1 == 0) { IntegerDivisionByZeroException(); } return arg1 % arg0;": 2,
+	} {
+		o := newWorld(t).arg(0, 5).arg(1, 0).run("int arg0, int arg1", body)
+		if o.Exit != machine.Threw || o.Reason != "IntegerDivisionByZeroException" || o.Checks != want {
+			t.Errorf("%s: %d checks in %+v", body, o.Checks, o)
+		}
 	}
 	want(t, newWorld(t).run("", "return AllocateDouble(77);"), "returned tainted operand of AllocateDouble")
 	want(t, newWorld(t).run("", "return AllocateDouble()..f7 = 2.5;"), "returned 2.5")

@@ -3,7 +3,12 @@
 package judge
 
 import (
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	"aotopsy/internal/binfmt"
@@ -14,6 +19,7 @@ import (
 	"aotopsy/tools/semoracle/mem"
 	"aotopsy/tools/semoracle/replay"
 	"aotopsy/tools/semoracle/text"
+	"aotopsy/tools/semoracle/text/source"
 )
 
 var samples = []string{"dart-2.10.0-arm64", "dart-3.13.0-arm64", "dart-3.13.0-x64"}
@@ -92,6 +98,59 @@ func numbers(args ...any) func(*mem.Memory) []any {
 	return func(*mem.Memory) []any { return args }
 }
 
+// The printer keeps the distance from the start of the code in the names of the functions
+// near it. The start lies on a page in 2.13.0 and 3.13.0 only.
+func TestSuffixesOfPrintedNames(t *testing.T) {
+	suffixed := regexp.MustCompile(`((?:[\w$<>…]+(?: ?& ?|\.))*[\w$<>]+)_([0-9a-f]{2,3})\(`)
+	for _, sample := range []string{
+		"dart-2.13.0-arm64", "dart-2.16.0-arm64", "dart-2.16.0-x64", "dart-3.1.0-arm64", "dart-3.1.0-x64",
+		"dart-3.7.0-arm64", "dart-3.7.0-x64", "dart-3.13.0-arm64", "dart-3.13.0-x64",
+	} {
+		t.Run(sample, func(t *testing.T) {
+			img := load(t, sample)
+			home, _ := os.UserHomeDir()
+			texts, err := source.Open(filepath.Join(home, "dev", "backward_gt", "out", sample+".so"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer texts.Close()
+			near := map[string]facts.Func{}
+			callers := map[uint64]bool{}
+			r := newReader(img)
+			for _, f := range img.Funcs() {
+				if _, isStub := img.StubAt(f.VA); isStub || f.Name == "" || f.Offset >= 0x1000 {
+					continue
+				}
+				near[fmt.Sprintf("%x", f.Offset)] = f
+				for _, c := range r.callers(f) {
+					callers[c.fn.VA] = true
+				}
+			}
+			found := 0
+			for va := range callers {
+				src, err := texts.Emit(va)
+				if err != nil {
+					continue
+				}
+				for _, m := range suffixed.FindAllStringSubmatch(src, -1) {
+					f, ok := near[m[2]]
+					if !ok || !sameMember(m[1], f.Name) {
+						continue
+					}
+					found++
+					if compareNames(m[1]+"_"+m[2], f.Name, f.Offset, sameName) != sameFunction {
+						t.Errorf("%#x prints %s_%s for %s at %#x", va, m[1], m[2], f.Name, f.VA)
+					}
+				}
+			}
+			t.Logf("%d printed", found)
+			if found == 0 {
+				t.Errorf("no suffix in %d callers of %d functions", len(callers), len(near))
+			}
+		})
+	}
+}
+
 // What the source says is equal, and each damage to it is found.
 func TestRealFunctions(t *testing.T) {
 	objects := func(m *mem.Memory) []any {
@@ -156,6 +215,60 @@ func TestComparisonInFrontOfACallOfTheSameOperator(t *testing.T) {
 	}
 	want(t, "the source", judged(t, "dart-2.10.0-x64", "bwDoubleMin", src("2.5"), vectors...), "thin coverage")
 	want(t, "wrong behind the calls", judged(t, "dart-2.10.0-x64", "bwDoubleMin", src("3.5"), vectors...), "differs result")
+}
+
+// The same function as below, with a text that prints both of its checks. Whatever else the
+// text does in front of a throw is found, also next to vectors that do not throw. 2.10.0
+// is not here: nothing tells the text of its lengths from words.
+func TestPrintedRangeErrors(t *testing.T) {
+	const (
+		name  = "bwSmiConstStore"
+		throw = "    RangeErrorSharedWithoutFPURegs();\n  }\n"
+		first = "  if (0 >= n) {\n"
+	)
+	vector := func(n uint64) func(m *mem.Memory) []any {
+		return func(m *mem.Memory) []any {
+			list, elements := m.Pointer(1), m.Pointer(2)
+			m.Set(list+11, 4, n<<1)
+			m.Set(list+15, 4, elements)
+			m.Set(elements+11, 4, n<<1)
+			return []any{list}
+		}
+	}
+	all := []func(m *mem.Memory) []any{vector(3), vector(1), vector(0)}
+	src := func(atFirst, atSecond string) string {
+		return "int f(dynamic arg0) {\n  final n = arg0.f11.toSigned(32) >> 1;\n  final a = arg0.f15;\n" +
+			first + atFirst + throw + "  a.f15 = 21;\n  if (1 >= n) {\n" + atSecond + throw + "  a.f19 = -5;\n  return n;\n}\n"
+	}
+	for _, sample := range []string{
+		"dart-3.13.0-arm64", "dart-3.13.0-x64", "dart-3.4.3-arm64", "dart-3.4.3-x64", "dart-2.19.0-arm64", "dart-2.19.0-x64",
+	} {
+		want(t, sample, judged(t, sample, name, src("", ""), all...), "equal")
+		for _, extra := range []string{"    arg0.f7 = 99;\n", "    bwHelper(3);\n"} {
+			for _, damaged := range []string{src(extra, ""), src("", extra)} {
+				if f := judged(t, sample, name, damaged, all...); f.Verdict != Differs {
+					t.Errorf("%s: %+v\n%s", sample, f, damaged)
+				}
+			}
+		}
+		// With one of the checks printed nobody knows which one it is.
+		one := strings.Replace(src("", ""), first+throw, "", 1)
+		want(t, sample+", one check printed", judged(t, sample, name, one, all...), "honest implicit-check")
+	}
+}
+
+// An operator that throws is the check that it stands for.
+func TestDivisionByZero(t *testing.T) {
+	for _, sample := range []string{"dart-3.13.0-arm64", "dart-3.13.0-x64", "dart-3.7.0-arm64", "dart-3.1.0-x64"} {
+		src := func(before string) string {
+			return "int f(int arg0, int arg1) {\n" + before + "  return arg0 ~/ arg1;\n}\n"
+		}
+		vectors := []func(*mem.Memory) []any{numbers(101, 7), numbers(5, 0), numbers(-9, 4)}
+		if f := judged(t, sample, "bwDivVar", src(""), vectors...); f.Verdict != Equal && f.Reason != "coverage" {
+			t.Errorf("%s: %+v", sample, f)
+		}
+		want(t, sample, judged(t, sample, "bwDivVar", src("  if (arg1 == 0) {\n    bwHelper(3);\n  }\n"), vectors...), "differs call-extra")
+	}
 }
 
 // The function stores into elements 0 and 1 of a list, and checks both indexes. With one

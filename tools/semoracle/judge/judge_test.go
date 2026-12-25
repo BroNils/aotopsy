@@ -3,9 +3,11 @@ package judge
 import (
 	"encoding/binary"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
@@ -58,7 +60,10 @@ func words(w ...uint32) []byte {
 // bl is a call at address at.
 func bl(at, to uint64) uint32 { return 0x94000000 | uint32(to-at)/4&0x3ffffff }
 
-const underTest = 0x1000
+const (
+	codeStart = 0xf40 // in most versions it is not on a page
+	underTest = 0x1000
+)
 
 // functions of the synthetic program.
 var functions = map[uint64]struct {
@@ -92,9 +97,9 @@ type world struct {
 
 func image(name string, code []byte) *facts.Image {
 	ct := snapshot.ProfileForVersion("3.13.0").CIDs
-	funcs := []facts.Func{{VA: underTest, Size: len(code), Name: name, Code: code}}
+	funcs := []facts.Func{{VA: underTest, Offset: underTest - codeStart, Size: len(code), Name: name, Code: code}}
 	for va, f := range functions {
-		funcs = append(funcs, facts.Func{VA: va, Size: len(f.code), Name: f.name, Code: f.code})
+		funcs = append(funcs, facts.Func{VA: va, Offset: va - codeStart, Size: len(f.code), Name: f.name, Code: f.code})
 	}
 	classes := []facts.Class{
 		{ID: classObject, Name: "Object", Super: -1}, {ID: classNum, Name: "num", Super: classObject}, {ID: classInt, Name: "int", Super: classNum},
@@ -446,6 +451,27 @@ func TestWhatCallersPass(t *testing.T) {
 	want(t, "behind a call that returns a record", record([]uint32{oneInX0, oneInX1}), "honest args")
 }
 
+// What is known about the callers of an image goes when the image does.
+func TestImagesAreNotKept(t *testing.T) {
+	gone := make(chan bool, 1)
+	func() {
+		img := image("f", words(ret))
+		if passingOf(img) == nil {
+			t.Error("no table")
+		}
+		runtime.SetFinalizer(img, func(*facts.Image) { gone <- true })
+	}()
+	for range 50 {
+		runtime.GC()
+		select {
+		case <-gone:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Error("the image is still there")
+}
+
 // A callee hands registers that it has not touched to somebody unknown, so they may hold
 // arguments that the text does not print.
 func TestArgumentsPassedThrough(t *testing.T) {
@@ -471,10 +497,13 @@ func TestCallees(t *testing.T) {
 	five := []uint64{5}
 	want(t, "another function", call(0x2100, five, "raw(5);"), "differs callee")
 	// The printer tells functions of one name apart by their distance from the start of
-	// the code, which lies on a page.
-	want(t, "with the printer's suffix", call(0x2100, five, "one_100(5);"), "equal")
-	want(t, "with a longer suffix", call(0x2100, five, "one_1100(5);"), "equal")
-	want(t, "a twin", call(0x2100, five, "one_104(5);"), "differs callee")
+	// the code.
+	want(t, "with the printer's suffix", call(0x2100, five, "one_11c0(5);"), "equal")
+	want(t, "with the printer's suffix, in a class", call(0x2800, five, "Shape.area_18c0(5);"), "equal")
+	want(t, "with the printer's suffix, the member only", call(0x2800, five, "area_18c0(5);"), "equal")
+	want(t, "a twin", call(0x2100, five, "one_11c4(5);"), "differs callee")
+	want(t, "a twin on another page", call(0x2100, five, "one_1c0(5);"), "differs callee")
+	want(t, "the address itself", call(0x2100, five, "one_2100(5);"), "differs callee")
 	want(t, "a twin in a class", call(0x2800, five, "Shape.area_900(5);"), "differs callee")
 	want(t, "a twin by its member only", call(0x2800, five, "area_900(5);"), "differs callee")
 	want(t, "member of a known class", call(0x2800, five, "Shape.area(5);"), "equal")
@@ -526,6 +555,20 @@ func TestDifferencesBehindAnUnsureCall(t *testing.T) {
 	want(t, "one of two", run(rival+"return 1;"), "equal")
 	want(t, "one of two, a call too many", run(rival+"none(); return 1;"), "honest call-or-load")
 	want(t, "one of two, another result", run(rival+"return 3;"), "honest call-or-load")
+
+	// If each of them is a call of the machine, none can be the wrong one.
+	both := func(calls int, body string) Finding {
+		w := newWorld(t).arg(0, 12).arg(1, 13)
+		for n := range calls {
+			w.call(0x3000, 12+uint64(n), 13-uint64(n))
+			w.last().Result = w.img.Bool(true)
+		}
+		return w.text(1, "dynamic arg0, dynamic arg1", "final a = arg0 < arg1; final b = arg1 < arg0; "+body+"return 1;")
+	}
+	want(t, "both", both(2, ""), "equal")
+	want(t, "both, a call too many", both(2, "none(); "), "differs call-extra")
+	want(t, "both, a call missing", both(3, ""), "differs call-missing")
+	want(t, "one of them inline, a call too many", both(1, "none(); "), "honest call-or-load")
 }
 
 // Stores between two calls can be printed in any order, but not across a call, and not
@@ -776,9 +819,21 @@ func TestImplicitChecks(t *testing.T) {
 	want(t, "one place", run("arg0.side = 3; "+printed, false, divisionError...), "differs store-extra")
 	const skipThrow = 0xb4000081 // CBZ X1, +16
 	twice := slices.Concat([]uint32{skipThrow}, divisionError, divisionError)
-	want(t, "a store that another check can have stopped", run("arg0.side = 3; "+printed, false, twice...), "thin implicit-check")
-	want(t, "a call that another check can have stopped", run("none(); "+printed, false, twice...), "thin implicit-check")
-	want(t, "two places, and the same up to there", run(printed, false, twice...), "equal")
+	want(t, "a store that another check can have stopped", run("arg0.side = 3; "+printed, false, twice...), "honest implicit-check")
+	want(t, "a call that another check can have stopped", run("none(); "+printed, false, twice...), "honest implicit-check")
+	want(t, "two places, and the same up to there", run(printed, false, twice...), "honest implicit-check")
+	want(t, "two places, content stored again", run(object("3")+"a.f7 = 9; "+printed, true, twice...), "honest implicit-check")
+	want(t, "two places, another content", run(object("4")+printed, true, twice...), "differs object-slot")
+	// If the text prints both, it is one of them.
+	const second = "if (arg1 > 100) { IntegerDivisionByZeroException(); } "
+	want(t, "both printed", run(printed+second, false, twice...), "equal")
+	want(t, "both printed, a store too many", run("arg0.side = 3; "+printed+second, false, twice...), "differs store-extra")
+	want(t, "both printed, a call too many", run("none(); "+printed+second, false, twice...), "differs call-extra")
+	want(t, "both printed, content stored again", run(object("3")+"a.f7 = 9; "+printed+second, true, twice...), "differs object-slot")
+	want(t, "one printed three times", run("arg0.side = 3; "+printed+second+second, false, twice...), "honest implicit-check")
+	if f := Combine([]Finding{run("arg0.side = 3; "+printed, false, twice...), {Verdict: Equal}}, 1, 1); f.Verdict != Honest {
+		t.Errorf("next to a vector that is equal: %+v", f)
+	}
 
 	// Not printed.
 	want(t, "not printed", run(object("3")+"arg0.side = 5; ", true), "thin implicit-check")

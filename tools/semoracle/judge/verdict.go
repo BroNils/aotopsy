@@ -30,9 +30,14 @@
 //
 // If the text prints the check that the machine ended in, both have come to an end, and
 // everything is compared as at a return. The text does not say which check of a kind it
-// prints. If the code has several, the machine can have ended in one that is not printed,
-// and what only the text does by then proves nothing. The same holds for a check that is
-// not printed at all. What the machine has done counts in any case: its calls and stores,
+// prints. If it does not print as many as the code has, the machine can have ended in one
+// that is not printed, and what only the text does by then proves nothing. The verdict
+// stays open (honest, implicit-check): coverage does not ask for a block that only throws,
+// so no other vector would answer for what the text does in front of it. If the text does
+// not end in a check, the run is as good as its beginning (thin, implicit-check), and what
+// comes behind has to be covered by another vector.
+//
+// What the machine has done counts in any case: its calls and stores,
 // and the last value in each slot of a new object that somebody else can see, which some
 // store of the text to that slot has to have.
 //
@@ -102,6 +107,8 @@
 //	            callee-open                   the text does not say who is called
 //	            call-or-load                  a difference behind an operator that was taken
 //	                                          for a call, where another can be that call
+//	            implicit-check                both sides end in a check of one kind, of which
+//	                                          the code has another number than the text
 //	            type-test                     a type test that the text leaves out
 //	            store-order                   see above
 //	            smi-notation, box-assumed     see above

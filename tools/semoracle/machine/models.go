@@ -122,16 +122,20 @@ func Model(version string, arch binfmt.Arch, stub string) (m StubModel, ok bool)
 			"SDK @3.13.0 runtime/vm/compiler/stub_code_compiler.cc:1362-1394; @2.17.6 stub_code_compiler.cc:905")
 	case "AllocateClosure", "AllocateClosureTA", "AllocateClosure1":
 		// Args: the function, the context, and the instantiator type arguments
-		// (AllocateClosureTA) or the length and flags (from 3.13). The other
-		// variants store the empty type arguments vector, whose address facts does
-		// not know.
+		// (AllocateClosureTA, there from 3.4.3 on) or the length and flags (from 3.13).
+		// AllocateClosure stores null in their place. The other variants store the empty
+		// type arguments vector, whose address facts does not know.
 		switch {
 		case atLeast("3.13.0"):
 			return call(Allocates, regs([]int{1, 3, 2}, []int{3, 1, 2}),
 				"SDK @3.13.0 runtime/vm/compiler/stub_code_compiler.cc:1243-1348, constants_arm64.h:341-347, constants_x64.h:307-313, backend/il.cc:959-975")
 		case atLeast("2.14.0"):
-			return call(Allocates, regs([]int{1, 2, 3}, []int{3, 2, 1}),
-				"SDK @3.12.2 runtime/vm/compiler/stub_code_compiler.cc:1246-1362, constants_arm64.h:341-347, constants_x64.h:307-313; @2.14.0 stub_code_compiler.cc:767, constants_arm64.h:298-303, constants_x64.h:270-275")
+			args := regs([]int{1, 2, 3}, []int{3, 2, 1})
+			if stub == "AllocateClosure" {
+				args = args[:2]
+			}
+			return call(Allocates, args,
+				"SDK @3.12.2 runtime/vm/compiler/stub_code_compiler.cc:1246-1362, constants_arm64.h:341-347, constants_x64.h:307-313; @3.4.3 stub_code_compiler.cc:1191-1321; @3.1.0 stub_code_compiler.cc:1177-1258; @2.14.0 stub_code_compiler.cc:767,constants_arm64.h:298-303, constants_x64.h:270-275")
 		}
 	case "Throw":
 		// Args: the exception.

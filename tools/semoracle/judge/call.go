@@ -73,7 +73,7 @@ func (c *comparer) callee(e *machine.Event, printed string) opinion {
 		// The set of targets can lack the one that is called and have some that are not, so
 		// it can only confirm a name.
 		for _, va := range c.img.DispatchTargets(int(target.Slot)) {
-			if f, _ := c.img.Func(va); f.Name != "" && compareNames(printed, f.Name, va, sameMember) == sameFunction {
+			if f, _ := c.img.Func(va); f.Name != "" && compareNames(printed, f.Name, f.Offset, sameMember) == sameFunction {
 				return opinion{}
 			}
 		}
@@ -86,7 +86,7 @@ func (c *comparer) callee(e *machine.Event, printed string) opinion {
 		best := otherName
 		for _, name := range []string{f.Name, symbol} {
 			if name != "" {
-				best = max(best, compareNames(printed, name, target.VA, same))
+				best = max(best, compareNames(printed, name, f.Offset, same))
 			}
 		}
 		return best
@@ -131,10 +131,10 @@ const (
 	sameFunction
 )
 
-// compareNames compares a printed name with that of the function at va, 0 for a name that
-// is no function's. The printer tells some functions of one name apart by their distance
-// from the start of the code, which lies on a page, in hexadecimal digits.
-func compareNames(printed, name string, va uint64, same func(printed, name string) bool) likeness {
+// compareNames compares a printed name with that of the function at an offset from the
+// start of the instructions. The printer tells some functions of one name apart by that
+// offset, in hexadecimal digits.
+func compareNames(printed, name string, offset uint64, same func(printed, name string) bool) likeness {
 	if same(printed, name) {
 		return sameFunction
 	}
@@ -142,8 +142,7 @@ func compareNames(printed, name string, va uint64, same func(printed, name strin
 	if suffix == nil || !same(printed[:suffix[0]], name) {
 		return otherName
 	}
-	const page = 1 << 12
-	if off, err := strconv.ParseUint(printed[suffix[2]:suffix[3]], 16, 64); err != nil || (va-off)%page != 0 {
+	if at, err := strconv.ParseUint(printed[suffix[2]:suffix[3]], 16, 64); err != nil || at != offset {
 		return twin
 	}
 	return sameFunction

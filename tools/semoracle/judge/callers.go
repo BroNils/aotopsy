@@ -1,8 +1,6 @@
 package judge
 
 import (
-	"sync"
-
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 )
@@ -37,12 +35,12 @@ type passing struct {
 	given registers // set at some call for nobody else, on all paths
 }
 
-// passings are those of an image, by function. An Image never changes.
-var passings sync.Map // *facts.Image to func() map[uint64]passing
+// passingsKey is the key of the table that passingOf keeps with an image.
+type passingsKey struct{}
 
+// passingOf is what the callers of each function do, by its address.
 func passingOf(img *facts.Image) map[uint64]passing {
-	once, _ := passings.LoadOrStore(img, sync.OnceValue(func() map[uint64]passing { return newReader(img).passings() }))
-	return once.(func() map[uint64]passing)()
+	return img.Derived(passingsKey{}, func() any { return newReader(img).passings() }).(map[uint64]passing)
 }
 
 // site is a direct call.

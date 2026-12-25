@@ -37,6 +37,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
@@ -53,6 +54,11 @@ type Func struct {
 	VA    uint64 // payload start
 	Size  int    // up to the next payload, so x86-64 sizes include padding
 	Entry uint64 // offset of the normal entry from VA
+	// Offset is the distance of VA from the start of the snapshot's instructions, where
+	// the symbol _kDartIsolateSnapshotInstructions is, _kDartVmSnapshotInstructions for a
+	// stub of the VM snapshot, and _kDartSnapshotText from 3.13 on (SDK @2.10.0
+	// runtime/include/dart_api.h:3710-3713, @3.13.0 :4036). It need not lie on a page.
+	Offset uint64
 	// Name is Class.member, with the enclosing function in front of a closure and
 	// "new " in front of a constructor. It keeps "get:", "set:", "init:" and
 	// "dyn:". It is "" for a stub, and when functions of different names share the
@@ -125,6 +131,15 @@ type Image struct {
 	opaque  []opaqueObject
 	poolImg []byte
 	thr     map[int]uint64
+
+	derived sync.Map // see Derived; a sync.OnceValue by key
+}
+
+// Derived is what another package has worked out of the image, by a key of its own. The
+// first call makes it. It is kept as long as the image is.
+func (i *Image) Derived(key any, make func() any) any {
+	once, _ := i.derived.LoadOrStore(key, sync.OnceValue(make))
+	return once.(func() any)()
 }
 
 // Open reads the snapshot in the ELF file at path.
@@ -448,7 +463,7 @@ func (l *loader) addCode(data []byte, header *snapshot.Header, text snapshot.Reg
 		// keeps those that have handlers or are called dynamically (SDK @3.13.0
 		// runtime/vm/compiler/aot/precompiler.cc:2969-2998): no handlers, and no
 		// monomorphic entry to skip.
-		f := Func{VA: va, Size: len(body), Code: body}
+		f := Func{VA: va, Offset: uint64(rg.PCOffset), Size: len(body), Code: body}
 		if rg.RefID >= 0 {
 			c := l.codes[rg.RefID]
 			l.codeVA[rg.RefID], l.codeAt[va] = va, c

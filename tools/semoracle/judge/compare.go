@@ -54,7 +54,6 @@ type comparer struct {
 	final   Finding // when it has been decided
 	open    Finding // the first component that leaves the verdict open
 	early   string  // why the machine ended in front of the text's end
-	cut     bool    // it did, and the text makes stores that it has not made
 	unsure  int     // the first effect behind a call that can be another one, 0 for none
 	rests   []claim
 	shows   []claim
@@ -294,10 +293,12 @@ func (c *comparer) run() {
 
 // complete reports whether the machine's run ended where the text says that the function
 // does, so that what it has not done by then it does not do. An implicit check is such an
-// end if the text prints it, and the code has no other that it could have been.
+// end if the text prints it. It does if it prints as many of that kind as the code has.
 func (c *comparer) complete() bool {
-	return c.tr.Exit == machine.Returned ||
-		c.tr.Exit == machine.Threw && (!c.isImplicit(c.tr.ExitStub) || c.printsCheck() && c.throwers(c.tr.ExitStub) <= 1)
+	if c.tr.Exit != machine.Threw || !c.isImplicit(c.tr.ExitStub) {
+		return c.tr.Exit == machine.Returned || c.tr.Exit == machine.Threw
+	}
+	return c.printsCheck() && c.out.Checks == max(1, c.throwers(c.tr.ExitStub))
 }
 
 // printsCheck reports whether both sides have ended in the same implicit check.
@@ -351,6 +352,11 @@ func (c *comparer) machineEnd(s spot) {
 	default:
 		c.escaped(s)
 		c.early = "implicit-check"
+		if c.printsCheck() {
+			// The text ends in a check too, but maybe in another one. Nobody will look at what
+			// it does in front of that: the block that throws is not one to be covered.
+			c.leave(c.early, "the code has another number of them than the text prints", s)
+		}
 	}
 	panic(decided{})
 }
@@ -373,19 +379,14 @@ func (c *comparer) textEnd(s spot) {
 
 // exit compares the ends of both sides.
 func (c *comparer) exit(s spot) {
-	if c.printsCheck() && (c.complete() || !c.cut) {
-		c.operandsOfError(s)
-		c.judge(opinion{}, s, "", "")
-		if c.complete() {
-			c.observe(len(c.tr.Events), len(c.out.Effects))
-		} else {
-			c.escaped(s)
-		}
-		return
-	}
 	c.machineEnd(s)
 	c.textEnd(s)
 	switch {
+	case c.printsCheck():
+		c.operandsOfError(s)
+		c.judge(opinion{}, s, "", "")
+		c.observe(len(c.tr.Events), len(c.out.Effects))
+		return // the run may not have come to where the code tests its parameters
 	case c.tr.Exit == machine.Threw && c.tr.ExitStub == "":
 		// Behind a call that does not return. The text says so, or goes on.
 		if c.out.Exit != machine.Threw {
@@ -554,9 +555,7 @@ func (c *comparer) stores(e0, e1, t0, t1 int, closed bool) {
 		text[e.Addr] = here[1:]
 	}
 	if e1 == len(c.tr.Events) && !c.complete() {
-		// The machine may have been about to make the others.
-		c.cut = slices.ContainsFunc(addrs, func(at uint64) bool { return len(text[at]) > 0 })
-		return
+		return // the machine may have been about to make the others
 	}
 	slices.SortStableFunc(addrs, func(a, b uint64) int {
 		first := func(at uint64) int {
