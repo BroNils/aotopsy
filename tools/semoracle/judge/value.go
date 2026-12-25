@@ -3,6 +3,7 @@ package judge
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 
@@ -208,7 +209,7 @@ func (c *comparer) integer(v replay.Value, w word) opinion {
 			switch {
 			case isInt && dart == v.Bits:
 				return proves(opinion{}, true)
-			case raw(v.Bits) && w.bits&1 == 0:
+			case c.is(w, v.Bits) && w.bits&1 == 0:
 				return wrong("smi-literal")
 			}
 			return wrong("")
@@ -521,6 +522,59 @@ func (c *comparer) observe(e1, t1 int) {
 	}
 }
 
+// escaped looks at the same objects where the machine has stopped in a check that the text
+// does not print (R21). The text may have gone on, so a slot is wrong only if no store
+// that the text makes there has the machine's last value.
+func (c *comparer) escaped(s spot) {
+	ended := c.out.Exit == machine.Returned || c.out.Exit == machine.Threw
+	for n := 0; n < len(c.objects.pairs); n++ {
+		p := c.objects.pairs[n]
+		if p.alloc == nil {
+			continue
+		}
+		if !p.checked {
+			c.operands(p)
+		}
+		class, _ := c.img.Class(p.event.AllocClass)
+		last := map[int64]int{}
+		for _, n := range p.stores {
+			last[int64(c.tr.Events[n].Addr-(p.addr-1))] = n
+		}
+		for _, off := range slices.Sorted(maps.Keys(last)) {
+			e := &c.tr.Events[last[off]]
+			w := c.inSlot(p, off, e)
+			at := spot{effect: s.effect, line: p.alloc.At, pc: e.PC}
+			best, printed := opinion{}, false
+			for _, n := range p.prints {
+				t := &c.out.Effects[n]
+				if t.Offset+1 != off {
+					continue
+				}
+				if o := c.value(t.Val, w); !printed || o.outcome < best.outcome {
+					best, printed = o, true
+					at.line = t.At
+				}
+			}
+			switch {
+			case printed:
+				c.judge(best, at, "object-slot", "object-open")
+			case c.continuesWide(last[off]):
+				c.leave("object-open", "the rest of a wide store", at)
+			case ended:
+				c.unprinted(p, class, off, e, !p.checked, at)
+			}
+		}
+	}
+}
+
+// inSlot is the word that a store of the machine writes into a new object.
+func (c *comparer) inSlot(p *pairing, off int64, e *machine.Event) word {
+	return word{
+		bits: e.Value, width: e.Width, fp: e.FPValue, epoch: e.Epoch, tag: c.slotTag(p.event.AllocClass, off, e.Width),
+		place: place{kind: storedAt, pc: e.PC}, hasPlace: true,
+	}
+}
+
 // interpolation compares the parts of a string interpolation. Its array is the only one
 // whose length the replay knows, as nobody prints it (R10). The printer writes literal
 // parts that follow each other as one, which gives the same string.
@@ -679,8 +733,7 @@ func (c *comparer) slots(p *pairing, stores, prints []int, first bool, seen int)
 		w := word{width: 8, epoch: p.event.Epoch}
 		s := c.spotOf(n, p.event.PC)
 		if e != nil {
-			w = word{bits: e.Value, width: e.Width, fp: e.FPValue, epoch: e.Epoch}
-			w.place, w.hasPlace, s.pc = place{kind: storedAt, pc: e.PC}, true, e.PC
+			w, s.pc = c.inSlot(p, off, e), e.PC
 		} else {
 			// Nothing but the allocation has written there, as far as the trace says.
 			if t.Val.Kind != replay.Double && c.small && !class.Unboxed[int(off)] {
@@ -688,8 +741,8 @@ func (c *comparer) slots(p *pairing, stores, prints []int, first bool, seen int)
 			}
 			w.fp = t.Val.Kind == replay.Double
 			w.bits = c.m.Load(p.addr-1+uint64(off), w.width, w.epoch, mem.Machine)
+			w.tag = c.slotTag(p.event.AllocClass, off, w.width)
 		}
-		w.tag = c.slotTag(p.event.AllocClass, off, w.width)
 		c.judge(c.value(t.Val, w), s, "object-slot", "object-open")
 	}
 }

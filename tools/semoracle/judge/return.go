@@ -373,11 +373,14 @@ func (r *reader) inputsFrom(d *machine.Decoded, depth int) (in inputs, ok bool) 
 			read.gprs |= s.gprs & i.Reads
 			for left := s.fprs; left != 0; left &= left - 1 {
 				n := bits.TrailingZeros32(left)
-				reads, writes, _ := i.TouchesFP(r.img.Arch, n)
+				reads, writes, known := i.TouchesFP(r.img.Arch, n)
 				if reads {
 					read.fprs |= 1 << n
 				}
-				if writes {
+				if !known {
+					read.passedFP |= 1 << n // it may take the argument
+				}
+				if writes || !known {
 					s.fprs &^= 1 << n
 				}
 			}

@@ -1,6 +1,7 @@
 package judge
 
 import (
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,6 +41,33 @@ func named(t *testing.T, img *facts.Image, name string) facts.Func {
 		t.Fatalf("no function %s", name)
 	}
 	return img.Funcs()[n]
+}
+
+// If a function reads a register that a caller has lost, the rule about lost registers is
+// wrong: what the function would have read there is nothing.
+func TestNoFunctionReadsWhatACallerHasLost(t *testing.T) {
+	for _, sample := range []string{"dart-3.13.0-arm64", "dart-3.13.0-x64"} {
+		t.Run(sample, func(t *testing.T) {
+			img := load(t, sample)
+			r := newReader(img)
+			called, reads := passingOf(img), 0
+			for _, fn := range img.Funcs() {
+				_, isStub := img.StubAt(fn.VA)
+				in, ok := r.inputsOf([]uint64{fn.VA}, 0)
+				if isStub || !ok {
+					continue
+				}
+				used := registers{in.gprs, in.fprs}
+				reads += bits.OnesCount32(used.gprs) + bits.OnesCount32(used.fprs)
+				if both := used.and(called[fn.VA].lost); both != (registers{}) {
+					t.Errorf("%s at %#x reads %+v", fn.Name, fn.VA, both)
+				}
+			}
+			if reads < 1000 {
+				t.Errorf("only %d registers", reads)
+			}
+		})
+	}
 }
 
 func TestReturnOfRealFunctions(t *testing.T) {

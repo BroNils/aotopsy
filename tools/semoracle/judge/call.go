@@ -73,7 +73,7 @@ func (c *comparer) callee(e *machine.Event, printed string) opinion {
 		// The set of targets can lack the one that is called and have some that are not, so
 		// it can only confirm a name.
 		for _, va := range c.img.DispatchTargets(int(target.Slot)) {
-			if f, _ := c.img.Func(va); f.Name != "" && sameMember(printed, f.Name) {
+			if f, _ := c.img.Func(va); f.Name != "" && compareNames(printed, f.Name, va, sameMember) == sameFunction {
 				return opinion{}
 			}
 		}
@@ -82,50 +82,81 @@ func (c *comparer) callee(e *machine.Event, printed string) opinion {
 
 	f, _ := c.img.Func(target.VA)
 	symbol := c.img.Symtab()[target.VA]
-	switch {
+	like := func(same func(printed, name string) bool) likeness {
+		best := otherName
+		for _, name := range []string{f.Name, symbol} {
+			if name != "" {
+				best = max(best, compareNames(printed, name, target.VA, same))
+			}
+		}
+		return best
+	}
+	switch full := like(sameName); {
 	case isSelector:
 		return different("callee", "a call by selector, the machine calls %s", c.nameOf(e))
-	case f.Name != "" && sameName(printed, f.Name), symbol != "" && sameName(printed, symbol):
+	case full == sameFunction:
 		return opinion{}
+	case full == twin:
+		return different("callee", "%s, the machine calls the one at %#x", printed, target.VA)
 	case f.Name == "" && symbol == "":
 		c.unnamed = true
 		return opinion{}
 	case f.Name == "":
 		return open("callee-open", printed+", the symbol table says "+symbol)
-	case !sameMember(printed, f.Name) && (symbol == "" || !sameMember(printed, symbol)):
+	case like(sameMember) == otherName:
 		return different("callee", "%s, the machine calls %s", printed, f.Name)
 	}
 	return open("callee-open", printed+" in another class than "+f.Name)
 }
 
 var (
-	addressSuffix = regexp.MustCompile(`_[0-9a-f]{3,}$`)
+	addressSuffix = regexp.MustCompile(`_([0-9a-f]{2,8})$`)
 	libraryKey    = regexp.MustCompile(`@\d+`)
 	accessor      = regexp.MustCompile(`^(dyn:)?(get:|set:)?`)
 )
 
-// spell brings a printed name and one of facts into one form. The printer tells functions
-// of one name apart by a piece of the address, writes the parts of a mixin application
-// and those of an extension member with spaces, and cuts long names off with an ellipsis.
+// spell brings a printed name and one of facts into one form. The printer writes the parts
+// of a mixin application and those of an extension member with spaces.
 func spell(name string) string {
 	name = strings.TrimPrefix(libraryKey.ReplaceAllString(name, ""), "new ")
 	return strings.ReplaceAll(name, " ", "")
 }
 
-func sameName(printed, name string) bool {
-	name = spell(name)
-	for _, p := range []string{spell(printed), addressSuffix.ReplaceAllString(spell(printed), "")} {
-		head, tail, isCut := strings.Cut(p, "…")
-		switch {
-		case p == name:
-			return true
-		case isCut && len(head)+len(tail) <= len(name) && strings.HasPrefix(name, head) && strings.HasSuffix(name, tail):
-			return true
-		case !strings.Contains(p, ".") && sameMember(p, name):
-			return true // x.name(...) does not print the class
-		}
+// likeness says how a printed name fits a function.
+type likeness uint8
+
+const (
+	otherName likeness = iota
+	twin               // a function of the same name at another address
+	sameFunction
+)
+
+// compareNames compares a printed name with that of the function at va, 0 for a name that
+// is no function's. The printer tells some functions of one name apart by their distance
+// from the start of the code, which lies on a page, in hexadecimal digits.
+func compareNames(printed, name string, va uint64, same func(printed, name string) bool) likeness {
+	if same(printed, name) {
+		return sameFunction
 	}
-	return false
+	suffix := addressSuffix.FindStringSubmatchIndex(printed)
+	if suffix == nil || !same(printed[:suffix[0]], name) {
+		return otherName
+	}
+	const page = 1 << 12
+	if off, err := strconv.ParseUint(printed[suffix[2]:suffix[3]], 16, 64); err != nil || (va-off)%page != 0 {
+		return twin
+	}
+	return sameFunction
+}
+
+// sameName reports whether two names are the same. The printer cuts long ones off with an
+// ellipsis, and x.name(...) does not print the class.
+func sameName(printed, name string) bool {
+	p, name := spell(printed), spell(name)
+	head, tail, isCut := strings.Cut(p, "…")
+	return p == name ||
+		isCut && len(head)+len(tail) <= len(name) && strings.HasPrefix(name, head) && strings.HasSuffix(name, tail) ||
+		!strings.Contains(p, ".") && sameMember(p, name)
 }
 
 // sameMember reports whether two names end in the same member.
@@ -134,9 +165,7 @@ func sameMember(printed, name string) bool {
 		s = memberOf(spell(s))
 		return strings.TrimSuffix(accessor.ReplaceAllString(s, ""), "=")
 	}
-	m := member(name)
-	p := member(printed)
-	return p == m || addressSuffix.ReplaceAllString(p, "") == m
+	return member(printed) == member(name)
 }
 
 // typeTest compares a type test. What it tests is printed as a type, which facts can only
@@ -211,6 +240,7 @@ type signature struct {
 	count            int  // how many there are, -1 when that is not known
 	boxed            bool // no argument is an untagged number
 	targets          []uint64
+	passing          passing // what the direct callers of the only target do
 }
 
 // reads reports whether the callee reads what lies at a location. A function that copies
@@ -251,6 +281,7 @@ func (c *comparer) signatureOf(e *machine.Event) signature {
 		sig.targets = c.img.DispatchTargets(int(t.Slot))
 	default:
 		sig.targets = []uint64{t.VA}
+		sig.passing = passingOf(c.img)[t.VA]
 	}
 	sig.in, sig.known = c.inputsOf(sig.targets, 0)
 	// The targets of a selector can include functions that are none of it.
@@ -402,20 +433,21 @@ func (c *comparer) arguments(e *machine.Event, t replay.Effect, s spot) {
 }
 
 // mayPassMore reports whether the register behind the last argument can hold another one:
-// the callee hands it on to somebody unknown, and it is not one of the registers that the
-// caller has lost in a call since it set them.
+// the callee hands it on to somebody unknown, or a caller sets it just for the call, and it
+// is not one of the registers that a caller has lost in a call since it set them.
 func (c *comparer) mayPassMore(e *machine.Event, sig signature, general, fp int) bool {
 	if !sig.registers {
 		return false
 	}
+	passed := registers{sig.in.passed, sig.in.passedFP}.or(sig.passing.given).without(sig.passing.lost)
 	if general < len(c.cc.GPR) {
-		if r := c.cc.GPR[general]; sig.in.passed>>r&1 == 1 && !isGarbage(e.Regs[r]) {
+		if r := c.cc.GPR[general]; passed.gprs>>r&1 == 1 && !isGarbage(e.Regs[r]) {
 			return true
 		}
 	}
 	if fp < len(c.cc.FPUName) {
 		r := c.firstFP() + fp
-		return sig.in.passedFP>>r&1 == 1 && !isGarbage(e.FP[r])
+		return passed.fprs>>r&1 == 1 && !isGarbage(e.FP[r])
 	}
 	return false
 }
@@ -457,6 +489,9 @@ var inLostRegister = different("argument-extra", "in a register that the code ha
 // argument compares one argument with the word at a location.
 func (c *comparer) argument(e *machine.Event, sig signature, v replay.Value, at location) opinion {
 	w := word{width: 8, epoch: e.Epoch, hasPlace: true, place: place{kind: argument, pc: e.PC, n: int(at.kind)<<8 | at.n}}
+	if sig.passing.lost.has(at) && !sig.reads(at) {
+		return different("argument-extra", "in a register that another caller has lost in a call and not set since")
+	}
 	switch at.kind {
 	case inFP:
 		w.bits, w.fp = e.FP[at.n], true

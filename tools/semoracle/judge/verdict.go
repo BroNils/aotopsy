@@ -26,6 +26,16 @@
 // A type test is no observer when it passes, but one that fails throws. A store on the
 // other side of a type test therefore leaves the verdict open (store-order).
 //
+// # Runs that end in an implicit check (R21)
+//
+// If the text prints the check that the machine ended in, both have come to an end, and
+// everything is compared as at a return. The text does not say which check of a kind it
+// prints. If the code has several, the machine can have ended in one that is not printed,
+// and what only the text does by then proves nothing. The same holds for a check that is
+// not printed at all. What the machine has done counts in any case: its calls and stores,
+// and the last value in each slot of a new object that somebody else can see, which some
+// store of the text to that slot has to have.
+//
 // # Integers (R1)
 //
 // At a place that holds tagged values the text has to give the Dart integer. A literal
@@ -69,7 +79,9 @@
 //
 //	differs     call-missing, call-extra      the text makes another number of calls
 //	            callee, selector              another callee, for certain
-//	            argument, argument-extra      a wrong argument, or one too many
+//	            argument, argument-extra      a wrong argument, or one too many: more than the
+//	                                          code passes, or in a register that some caller
+//	                                          of the function has lost by then
 //	            store-missing, store-extra    a store that only one side makes
 //	            store-value                   another value stored
 //	            object                        a new object where the other side has none,
@@ -88,6 +100,8 @@
 //	            object-open                   class, length, type arguments or another operand
 //	                                          of an allocation that is not printed
 //	            callee-open                   the text does not say who is called
+//	            call-or-load                  a difference behind an operator that was taken
+//	                                          for a call, where another can be that call
 //	            type-test                     a type test that the text leaves out
 //	            store-order                   see above
 //	            smi-notation, box-assumed     see above

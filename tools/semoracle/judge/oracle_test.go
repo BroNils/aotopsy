@@ -137,6 +137,27 @@ func TestRealFunctions(t *testing.T) {
 	}
 }
 
+// The code compares the argument with 0.0 itself, and only then calls _Double.== for its
+// box, which the text prints by name. The first comparison is not that call.
+func TestComparisonInFrontOfACallOfTheSameOperator(t *testing.T) {
+	src := func(last string) string {
+		return "double f(dynamic arg0, dynamic arg1) {\n  if (arg0 > 2.5) {\n    return 2.5;\n  }\n  if (arg0 < 2.5) {\n    return arg0;\n  }\n  if (arg0 != 0.0) {\n" +
+			"    final t1 = new _Double();\n    t1.f7 = arg0;\n    final t2 = _Double.==(t1, 0);\n    if (!t2) {\n      return arg0;\n    }\n" +
+			"    final t3 = _Double.get:isNegative(2.5);\n    if (!t3) {\n      return arg0;\n    }\n    return " + last + ";\n  }\n  return (arg0 + 2.5) * arg0 * 2.5;\n}\n"
+	}
+	var vectors []func(*mem.Memory) []any
+	for range 8 { // the calls answer in all ways
+		vectors = append(vectors, func(m *mem.Memory) []any {
+			for n := range 2 {
+				m.SetKind(mem.Loc{Kind: mem.CallResult, N: n}, mem.SlotBool)
+			}
+			return []any{math.NaN(), 1.5}
+		})
+	}
+	want(t, "the source", judged(t, "dart-2.10.0-x64", "bwDoubleMin", src("2.5"), vectors...), "thin coverage")
+	want(t, "wrong behind the calls", judged(t, "dart-2.10.0-x64", "bwDoubleMin", src("3.5"), vectors...), "differs result")
+}
+
 // The function stores into elements 0 and 1 of a list, and checks both indexes. With one
 // element it throws between the stores (R21).
 func TestRangeErrorBetweenStores(t *testing.T) {

@@ -42,6 +42,7 @@ const (
 	untagX0   uint32 = 0x93417c04 // SBFX X4, X0, #1, #31
 	doubleX1  uint32 = 0x937f7820 // SBFIZ X0, X1, #1, #31
 	oneInX0   uint32 = 0xd2800020 // MOV X0, #1
+	oneInX1   uint32 = 0xd2800021
 	readStack uint32 = 0xf94001e0 // LDR X0, [X15]
 	callX9    uint32 = 0xd63f0120 // BLR X9
 )
@@ -229,6 +230,7 @@ func TestIntegers(t *testing.T) {
 		{"another literal", No, 7, "return 8;", "differs result"},
 		{"another literal, tagged", Yes, smi(7), "return 8;", "differs result"},
 		{"negative", Yes, 0xffff_fff2, "return -7;", "equal"},
+		{"the raw word of a negative Smi", Yes, 0xffff_fffe, "return -2;", "differs smi-literal"},
 		{"zero is zero", Unknown, 0, "return 0;", "equal"},
 		{"an odd word is no Smi", Unknown, 7, "return 7;", "equal"},
 		{"nobody knows, one way", Unknown, 14, "return 14;", "honest smi-notation"},
@@ -392,6 +394,58 @@ func TestArguments(t *testing.T) {
 	want(t, "stack, more than passed", stack(1, "stacked(7, 5); return 1;"), "differs argument-extra")
 }
 
+// What the callers of a function do to a register says whether it is an argument of it (R8).
+func TestWhatCallersPass(t *testing.T) {
+	const (
+		caller, other = 0x3000, 0x3100
+		moveX2        = 0xaa0403e2 // MOV X2, X4
+		useX2         = 0xaa0203e5 // MOV X5, X2
+	)
+	run := func(body string, codes ...[]uint32) Finding {
+		for n, code := range codes {
+			functions[caller+0x100*uint64(n)] = struct {
+				name string
+				code []byte
+			}{"caller", words(append(code, ret)...)}
+			defer delete(functions, caller+0x100*uint64(n))
+		}
+		w := newWorld(t)
+		w.call(0x2100, 5, 7)
+		return w.text(1, "", body+" return 1;")
+	}
+	lost := []uint32{takeX1, bl(caller+4, 0x2000), oneInX1, bl(caller+12, 0x2100)}
+	want(t, "a caller has lost it", run("one(5, 7);", lost), "differs argument-extra")
+	want(t, "every caller sets it", run("one(5, 7);", []uint32{oneInX1, moveX2, bl(caller+8, 0x2100)}), "honest args")
+	want(t, "set again", run("one(5, 7);", []uint32{bl(caller, 0x2000), oneInX1, moveX2, bl(caller+12, 0x2100)}), "honest args")
+	want(t, "one of two callers has lost it", run("one(5, 7);", []uint32{oneInX1, moveX2, bl(caller+8, 0x2100)},
+		[]uint32{bl(other, 0x2000), oneInX1, bl(other+8, 0x2100)}), "differs argument-extra")
+	want(t, "lost on one of two paths", run("one(5, 7);", []uint32{moveX2, 0xb4000041, bl(caller+8, 0x2000), oneInX1, bl(caller+16, 0x2100)}), "differs argument-extra")
+	want(t, "an argument that the callee reads", run("one(5);", lost), "equal")
+
+	// Left out of the text.
+	want(t, "set just for the call", run("one(5);", []uint32{oneInX1, moveX2, bl(caller+8, 0x2100)}), "honest args")
+	want(t, "set and used", run("one(5);", []uint32{oneInX1, moveX2, useX2, bl(caller+12, 0x2100)}), "equal")
+
+	// The second field of a record that a call has returned is in X1.
+	record := func(callee []uint32) Finding {
+		functions[other] = struct {
+			name string
+			code []byte
+		}{"record", words(append(callee, ret)...)}
+		defer delete(functions, other)
+		functions[caller] = struct {
+			name string
+			code []byte
+		}{"caller", words(bl(caller, other), bl(caller+4, 0x2000), ret)}
+		defer delete(functions, caller)
+		w := newWorld(t)
+		w.call(0x2000, 5)
+		return w.text(1, "", "none(5); return 1;")
+	}
+	want(t, "behind a call that returns one value", record([]uint32{oneInX0}), "differs argument-extra")
+	want(t, "behind a call that returns a record", record([]uint32{oneInX0, oneInX1}), "honest args")
+}
+
 // A callee hands registers that it has not touched to somebody unknown, so they may hold
 // arguments that the text does not print.
 func TestArgumentsPassedThrough(t *testing.T) {
@@ -416,7 +470,13 @@ func TestCallees(t *testing.T) {
 	}
 	five := []uint64{5}
 	want(t, "another function", call(0x2100, five, "raw(5);"), "differs callee")
-	want(t, "with the printer's suffix", call(0x2100, five, "one_1a2b(5);"), "equal")
+	// The printer tells functions of one name apart by their distance from the start of
+	// the code, which lies on a page.
+	want(t, "with the printer's suffix", call(0x2100, five, "one_100(5);"), "equal")
+	want(t, "with a longer suffix", call(0x2100, five, "one_1100(5);"), "equal")
+	want(t, "a twin", call(0x2100, five, "one_104(5);"), "differs callee")
+	want(t, "a twin in a class", call(0x2800, five, "Shape.area_900(5);"), "differs callee")
+	want(t, "a twin by its member only", call(0x2800, five, "area_900(5);"), "differs callee")
 	want(t, "member of a known class", call(0x2800, five, "Shape.area(5);"), "equal")
 	want(t, "by its member only", call(0x2800, five, "area(5);"), "equal")
 	want(t, "of another class", call(0x2800, five, "Rect.area(5);"), "honest callee-open")
@@ -444,6 +504,28 @@ func TestCallees(t *testing.T) {
 	want(t, "none printed", call(0x2100, five, ""), "differs call-missing")
 	want(t, "one more", call(0x2000, nil, "none(); none();"), "differs call-extra")
 	want(t, "not reached", call(0x2100, five, "if (x9) { return 2; } one(5);"), "honest tainted-branch")
+}
+
+// Behind an operator that may be the wrong one for the machine's call, a difference proves
+// nothing. Agreement does.
+func TestDifferencesBehindAnUnsureCall(t *testing.T) {
+	functions[0x3000] = struct {
+		name string
+		code []byte
+	}{"_Mint.<", words(takeX1, takeX2, ret)}
+	defer delete(functions, 0x3000)
+	run := func(body string) Finding {
+		w := newWorld(t).arg(0, 12).arg(1, 13)
+		w.call(0x3000, 12, 13)
+		w.last().Result = w.img.Bool(true)
+		w.call(0x2000)
+		return w.text(1, "dynamic arg0, dynamic arg1", "final a = arg0 < arg1; "+body)
+	}
+	want(t, "the only one", run("none(); none(); return 1;"), "differs call-extra")
+	const rival = "if (a) { none(); } else { return arg0 < arg1 ? 1 : 2; } "
+	want(t, "one of two", run(rival+"return 1;"), "equal")
+	want(t, "one of two, a call too many", run(rival+"none(); return 1;"), "honest call-or-load")
+	want(t, "one of two, another result", run(rival+"return 3;"), "honest call-or-load")
 }
 
 // Stores between two calls can be printed in any order, but not across a call, and not
@@ -629,13 +711,81 @@ func TestExits(t *testing.T) {
 	// The text prints a check of its own.
 	w = newWorld(t).arg(0, 5)
 	w.tr.Exit, w.tr.ExitStub = machine.Threw, "ArgumentErrorUnboxedInt64"
-	want(t, "a printed check", w.text(0, "int arg0", "if (arg0 < 7) { ArgumentErrorUnboxedInt64(arg0); } return 1;"), "equal")
+	want(t, "a printed check", w.text(0, "int arg0", "if (arg0 < 7) { ArgumentErrorUnboxedInt64(); } return 1;"), "equal")
+	want(t, "with an operand", w.text(0, "int arg0", "if (arg0 < 7) { ArgumentErrorUnboxedInt64(99); } return 1;"), "honest thrown-open")
+	w = newWorld(t)
+	w.loc = ReturnLoc{Where: D0}
+	w.tr.D0 = math.Float64bits(2.5)
+	want(t, "a box", w.text(1, "", "return AllocateDouble()..f7 = 2.5;"), "equal")
+	want(t, "a box with an operand", w.text(1, "", "return AllocateDouble(77)..f7 = 2.5;"), "honest tainted-store")
+	w = newWorld(t)
+	w.loc.Tagged = Yes
+	made := w.alloc(int32(snapshot.ProfileForVersion("3.13.0").CIDs.Array), 2)
+	want(t, "a list with an operand", w.text(made, "", "return AllocateArray(77);"), "honest object-open")
 
 	// What the run did before it stopped counts in any case.
 	w = newWorld(t)
 	w.call(0x2100, 5)
 	w.tr.Exit, w.tr.ExitStub = machine.Threw, implicit
 	want(t, "wrong in front of an implicit check", w.text(0, "", "one(9); return 1;"), "differs argument")
+}
+
+// divisionError is what 3.13.0 calls when a divisor is zero: LDR X5, [X26, #1152], the
+// runtime entry; LDR X30, [X26, #528]; BLR X30.
+var divisionError = []uint32{0xf9424345, 0xf9410b5e, 0xd63f03c0}
+
+// A run that ends in an implicit check has done all that the function does if the text
+// prints that check. If it does not, what the machine did before it still has to be there.
+func TestImplicitChecks(t *testing.T) {
+	const (
+		check   = "IntegerDivisionByZeroException"
+		printed = "if (arg1 < 7) { IntegerDivisionByZeroException(); } "
+	)
+	thrower := newWorld(t, divisionError...)
+	d, err := machine.Decode(thrower.img, thrower.fn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i, _ := d.At(underTest + 8); i.Stub != check {
+		t.Fatalf("the code calls %q", i.Stub)
+	}
+	// The machine stores a new Shape with 3 in it into an old object, if it is to.
+	run := func(body string, stores bool, code ...uint32) Finding {
+		w := newWorld(t, code...)
+		p := w.object(3)
+		w.arg(0, p).arg(1, 5)
+		if stores {
+			a := w.alloc(classShape, -1)
+			w.store(a+7, 4, smi(3))
+			w.store(p+11, 4, a)
+		}
+		w.tr.Exit, w.tr.ExitStub = machine.Threw, check
+		return w.text(0, "dynamic arg0, int arg1", body+"return 1;")
+	}
+	want(t, "nothing happens", run(printed, false), "equal")
+	want(t, "a store too many", run("arg0.side = 3; "+printed, false), "differs store-extra")
+	want(t, "a call too many", run("none(); "+printed, false), "differs call-extra")
+	want(t, "with operands", run("if (arg1 < 7) { IntegerDivisionByZeroException(99); } ", false), "honest thrown-open")
+	object := func(value string) string {
+		return "final a = Shape(); a.f7 = " + value + "; arg0.next = a; "
+	}
+	want(t, "a new object", run(object("3")+printed, true), "equal")
+	want(t, "a new object with another content", run(object("4")+printed, true), "differs object-slot")
+
+	// A second place in the code that ends in the same stub can be the one that has thrown.
+	want(t, "one place", run("arg0.side = 3; "+printed, false, divisionError...), "differs store-extra")
+	const skipThrow = 0xb4000081 // CBZ X1, +16
+	twice := slices.Concat([]uint32{skipThrow}, divisionError, divisionError)
+	want(t, "a store that another check can have stopped", run("arg0.side = 3; "+printed, false, twice...), "thin implicit-check")
+	want(t, "a call that another check can have stopped", run("none(); "+printed, false, twice...), "thin implicit-check")
+	want(t, "two places, and the same up to there", run(printed, false, twice...), "equal")
+
+	// Not printed.
+	want(t, "not printed", run(object("3")+"arg0.side = 5; ", true), "thin implicit-check")
+	want(t, "not printed, another content", run(object("4"), true), "differs object-slot")
+	want(t, "not printed, content missing", run("final a = Shape(); arg0.next = a; ", true), "differs object-slot")
+	want(t, "not printed, stored again behind it", run(object("3")+"a.f7 = 9; a.f11 = 1; ", true), "thin implicit-check")
+	want(t, "not printed, unknown content", run(object("x9"), true), "honest object-open")
 }
 
 // The callers say where the result is; without them only a value that is in neither place

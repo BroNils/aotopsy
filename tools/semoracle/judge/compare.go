@@ -54,6 +54,8 @@ type comparer struct {
 	final   Finding // when it has been decided
 	open    Finding // the first component that leaves the verdict open
 	early   string  // why the machine ended in front of the text's end
+	cut     bool    // it did, and the text makes stores that it has not made
+	unsure  int     // the first effect behind a call that can be another one, 0 for none
 	rests   []claim
 	shows   []claim
 	unnamed bool
@@ -109,6 +111,10 @@ func (c *comparer) spotOf(effect int, pc uint64) spot {
 func (c *comparer) judge(o opinion, s spot, reason, openReason string) {
 	switch o.outcome {
 	case isDifferent:
+		if c.unsure > 0 && s.effect >= c.unsure {
+			c.leave("call-or-load", "differs behind an operator that may not be the call it is taken for: "+cmp.Or(o.reason, reason)+" "+o.detail, s)
+			panic(decided{})
+		}
 		if c.isBehind(c.out.RawFrom, s) {
 			claims, ok := c.untagged(c.out.RawParams)
 			if !ok || len(claims) > 0 {
@@ -259,6 +265,9 @@ func (c *comparer) run() {
 		}
 		c.stores(event, calls[t.Call], effect, n, true)
 		c.call(e, t, c.spotOf(n, e.PC))
+		if t.Unsure && c.unsure == 0 {
+			c.unsure = n + 1
+		}
 		event, effect = calls[t.Call]+1, n+1
 		c.observe(event, effect)
 	}
@@ -283,10 +292,30 @@ func (c *comparer) run() {
 	c.exit(end)
 }
 
-// complete reports whether the machine's run ended where the function does, so that what
-// it has not done by then it does not do.
+// complete reports whether the machine's run ended where the text says that the function
+// does, so that what it has not done by then it does not do. An implicit check is such an
+// end if the text prints it, and the code has no other that it could have been.
 func (c *comparer) complete() bool {
-	return c.tr.Exit == machine.Returned || c.tr.Exit == machine.Threw && !c.isImplicit(c.tr.ExitStub)
+	return c.tr.Exit == machine.Returned ||
+		c.tr.Exit == machine.Threw && (!c.isImplicit(c.tr.ExitStub) || c.printsCheck() && c.throwers(c.tr.ExitStub) <= 1)
+}
+
+// printsCheck reports whether both sides have ended in the same implicit check.
+func (c *comparer) printsCheck() bool {
+	return c.tr.Exit == machine.Threw && c.out.Exit == machine.Threw && c.isImplicit(c.tr.ExitStub) && sameError(c.tr.ExitStub, c.out.Reason)
+}
+
+// throwers is the number of places in the code that end in the same error.
+func (c *comparer) throwers(stub string) int {
+	n := 0
+	if d := c.decode(c.fn.VA); d != nil {
+		for _, va := range d.All() {
+			if i, _ := d.At(va); i.Call && i.Stub != "" && sameError(stub, i.Stub) {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 func (c *comparer) isImplicit(stub string) bool {
@@ -320,6 +349,7 @@ func (c *comparer) machineEnd(s spot) {
 	case c.tr.Exit == machine.Steps:
 		c.early = "machine-steps"
 	default:
+		c.escaped(s)
 		c.early = "implicit-check"
 	}
 	panic(decided{})
@@ -343,8 +373,14 @@ func (c *comparer) textEnd(s spot) {
 
 // exit compares the ends of both sides.
 func (c *comparer) exit(s spot) {
-	if c.tr.Exit == machine.Threw && c.out.Exit == machine.Threw && c.isImplicit(c.tr.ExitStub) && sameError(c.tr.ExitStub, c.out.Reason) {
-		c.judge(opinion{}, s, "", "") // a check that the text does print
+	if c.printsCheck() && (c.complete() || !c.cut) {
+		c.operandsOfError(s)
+		c.judge(opinion{}, s, "", "")
+		if c.complete() {
+			c.observe(len(c.tr.Events), len(c.out.Effects))
+		} else {
+			c.escaped(s)
+		}
 		return
 	}
 	c.machineEnd(s)
@@ -363,6 +399,8 @@ func (c *comparer) exit(s spot) {
 		m, _ := machine.Model(c.img.Version, c.img.Arch, c.tr.ExitStub)
 		if len(m.Args) > 0 && c.out.Ret.Kind != 0 {
 			c.judge(c.value(c.out.Ret, word{bits: c.tr.X0, width: 8, tag: Yes, epoch: c.m.Epoch()}), s, "thrown", "thrown-open")
+		} else {
+			c.operandsOfError(s)
 		}
 	case c.tr.Exit == machine.Threw:
 		c.judge(different("throw-missing", "%s", c.tr.ExitStub), s, "", "")
@@ -373,6 +411,13 @@ func (c *comparer) exit(s spot) {
 	}
 	c.observe(len(c.tr.Events), len(c.out.Effects))
 	c.showParameters()
+}
+
+// operandsOfError leaves printed operands of a stub open whose own nobody has modelled.
+func (c *comparer) operandsOfError(s spot) {
+	if len(c.out.Operands) > 0 {
+		c.leave("thrown-open", "the operands of "+c.out.Reason, s)
+	}
 }
 
 // sameError reports whether a printed error is the one that a stub throws: a throw
@@ -509,7 +554,9 @@ func (c *comparer) stores(e0, e1, t0, t1 int, closed bool) {
 		text[e.Addr] = here[1:]
 	}
 	if e1 == len(c.tr.Events) && !c.complete() {
-		return // the machine may have been about to make the others
+		// The machine may have been about to make the others.
+		c.cut = slices.ContainsFunc(addrs, func(at uint64) bool { return len(text[at]) > 0 })
+		return
 	}
 	slices.SortStableFunc(addrs, func(a, b uint64) int {
 		first := func(at uint64) int {
