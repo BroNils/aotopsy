@@ -20,6 +20,7 @@ import (
 	"aotopsy/tools/semoracle/judge"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
+	"aotopsy/tools/semoracle/replay"
 )
 
 const (
@@ -275,6 +276,23 @@ func TestNoNegativeLength(t *testing.T) {
 			if !lengths[0] || len(lengths) < 4 {
 				t.Errorf("%s %s: only the lengths %v", sample, name, lengths)
 			}
+		}
+	}
+}
+
+// The first six doubles are passed in registers. A text can print any number of arguments.
+func TestExplainsManyDoubles(t *testing.T) {
+	for arch, code := range map[binfmt.Arch]string{binfmt.ArchARM64: "c0035fd6", binfmt.ArchX86_64: "c3"} {
+		img, fn := assembled(t, arch, code)
+		s, _ := newSearch(img, "dynamic f() {\n  return null;\n}\n", fn, Config{}.withDefaults())
+		e := &explained{search: s, out: &strings.Builder{}}
+		printed := make([]replay.Value, 20)
+		for n := range printed {
+			printed[n].Kind = replay.Double
+		}
+		register := map[binfmt.Arch]string{binfmt.ArchARM64: "D", binfmt.ArchX86_64: "XMM"}[arch]
+		if got := e.event(&machine.Event{Kind: machine.Call}, printed); strings.Count(got, register) != 6 {
+			t.Errorf("%s: %s", arch, got)
 		}
 	}
 }

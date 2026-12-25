@@ -165,15 +165,13 @@ func newSearch(img *facts.Image, src string, fn facts.Func, cfg Config) (*search
 	return s, judge.Finding{}
 }
 
-const divisionByZero = "IntegerDivisionByZeroException"
-
 // printedChecks are the implicit checks that the text makes: calls of their stubs, and
 // operators that throw when they divide by zero.
 func printedChecks(ast *text.Func) map[string]bool {
 	out := map[string]bool{}
 	for _, x := range text.Exprs(ast) {
 		if text.Divisor(x) != nil {
-			out[divisionByZero] = true
+			out[machine.DivisionByZero] = true
 		}
 		if x, ok := x.(*text.Call); ok {
 			if id, ok := x.Fn.(*text.Ident); ok {
@@ -589,16 +587,17 @@ func (s *search) startOver() {
 
 // record takes a finding, and what its vector has reached.
 func (s *search) record(j judged) {
-	covers, before := j.f.Covers(), s.reached()
+	f := s.doubted(j.f, j.v, j.tr) // s.seen keeps the other one, since more can be learned
+	covers, before := f.Covers(), s.reached()
 	defer func() {
 		if s.reached() > before {
 			s.lastNew = len(s.seen)
 		}
 	}()
 	s.seen = append(s.seen, j)
-	j.f.Vector = len(s.seen)
-	s.findings = append(s.findings, j.f)
-	s.hopeless = s.hopeless || j.f.Verdict == judge.Honest && !covers
+	f.Vector = len(s.seen)
+	s.findings = append(s.findings, f)
+	s.hopeless = s.hopeless || f.Verdict == judge.Honest && !covers
 	s.gone[s.wayOf(j.tr)]++
 	for va := range j.tr.Blocks {
 		if _, counts := s.blocks[va]; counts && covers {
@@ -612,15 +611,29 @@ func (s *search) record(j judged) {
 	}
 	outcomes, orders := j.reaches()
 	u := s.uses(j.v, j.tr)
-	for _, d := range j.tr.Decisions {
-		point, reached, ok := s.negatives(u, d)
-		if _, counts := s.points[goal{pc: d.PC, outcome: true, held: point.held}]; !ok || !counts {
-			continue
-		}
+	// A point that only a vector shows.
+	add := func(point goal) {
 		if _, known := s.points[point]; !known {
 			s.points[point] = false
 		}
-		outcomes = append(outcomes, reached...)
+	}
+	counts := func(d machine.Decision, held bool) bool {
+		_, counts := s.points[goal{pc: d.PC, outcome: true, held: held}]
+		return counts
+	}
+	for _, d := range j.tr.Decisions {
+		if point, reached, ok := s.negatives(u, d); ok && counts(d, point.held) {
+			add(point)
+			outcomes = append(outcomes, reached...)
+		}
+		for _, sign := range s.signsAsDoubles(u, d) {
+			if !counts(d, true) && !counts(d, false) {
+				break
+			}
+			if add(sign.point); sign.reached {
+				outcomes = append(outcomes, sign.point)
+			}
+		}
 	}
 	for _, x := range j.tr.Sources {
 		if s.isGiven(x.At) && x.Word&1 == 1 && !s.isObject(x.Word) {

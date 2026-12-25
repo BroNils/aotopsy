@@ -62,7 +62,9 @@
 //   - the same outcomes for each way into the block, if there are several (machine.Ways):
 //     what is compared can come from another place on each of them;
 //   - for every comparison without sign, a number that is negative as one with sign, on the
-//     side that is no length: the text may have lost that there is no sign; and
+//     side that is no length: the text may have lost that there is no sign;
+//   - for every integer that is compared as a double, a negative number at least as large as
+//     the other side: the text may have lost the sign, and a smaller one does not show it; and
 //   - both answers to every question of the text (text.Conditions), so that nothing is
 //     printed that no vector has replayed.
 //
@@ -85,7 +87,9 @@
 // can have
 //
 //	unreadable  syntax         package text refuses the text
-//	thin        budget         the steps were used up
+//	honest      length-open    a difference for a number below zero, in a place where a
+//	                           growable list has its length, of an object that can be one
+//	thin        budget        the steps were used up
 //	            vectors        the vectors were, and something was left to try
 //	unmodelled  indirect-jump  a jump whose targets nobody knows
 //	            code           code that nobody can decode

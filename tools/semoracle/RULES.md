@@ -102,6 +102,7 @@ A function is `equal` only if vectors whose comparison was complete and agreed h
 - a negative number in each comparison without sign, on the side that is checked: the index, and not the length, which
   is never negative. For a range of class ids that is a class in front of the range, if an object can have one. It
   counts only if the outcome that it leads to counts;
+- for an integer that the code compares as a double, a negative number that is at least as large as the other side;
 - both answers to each question that the text asks: the operands of its conditions, `?:`, `??`, `?.` and the values of a
   `switch`.
 
@@ -114,7 +115,8 @@ second condition had only been false where the first one was. And text that no r
 
 Why the negative numbers: the code checks an index with one comparison without sign, and throws for a negative one.
 `bwCodeAt` with `if (arg0 >= 8) RangeError...` was `equal`, and so was `(arg0 & 0xffffffffffffffff) >= 8`, which is how
-the decompiler prints it and which means the same in Dart.
+the decompiler prints it and which means the same in Dart. `x.toDouble().abs() >= 8.0` for `x.toDouble() >= 8.0` differs
+only from -8 on, so a small negative number does not show it.
 
 Why the slow paths: `equal` cannot be reached by functions with a runtime slow path. With a zero THR page the
 `stack_limit` branch is never taken: 31 of 106 `bw` functions and 925 of 1500 in the wide listing have that check. With
@@ -141,7 +143,11 @@ shown what a place holds:
 - The first argument of a member is of its class.
 - No object is of an abstract class.
 - No list has a negative length, whatever the code compares it with. That a word is a length shows in a run that goes to
-  an element of the list. An allocation that asks for a negative length ends the run too.
+  an element with an index: it is the one Smi in front of the elements. What the same instruction loads from the same
+  place is one in every run. An allocation that asks for a negative length ends the run too.
+- A growable list has its elements in another object, and an object of the program with a number and a list at the same
+  two places looks the same. Unless a class says which it is, a vector with a negative number there is kept, and a
+  difference that it shows is only `honest`, reason `length-open`.
 
 **What is tried.** For each comparison that a run or the text has made: operands that are equal and one apart, and for
 doubles NaN, in up to six different ways through the function; and an odd number in each argument, which shows that it
@@ -152,6 +158,9 @@ can be modelled.
 
 Why: `ListBase.get:isNotEmpty` (3.13.0) was `equal` with `length >> 2` for `length >> 1`. Only a list of one element
 shows that, and the vectors had run out before one was tried.
+
+Why so much about lengths: when every operand of a comparison counted as a length that had been one in some run,
+`(o.limit ?? o.list.length) > 0` was `equal` with `!= 0`, because no negative limit was left.
 
 **Classes.** A class counts as known if the code has compared the class id with it and found it, if a type test for it
 has passed, if the object is the first argument of a member of that class, or if the object is a constant or was

@@ -11,6 +11,7 @@ import (
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 	"aotopsy/tools/semoracle/facts"
+	"aotopsy/tools/semoracle/judge"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
 	"aotopsy/tools/semoracle/replay"
@@ -83,7 +84,7 @@ type inputs struct {
 	// source, and leaves the other word as the only one.
 	computed map[tagTest]bool
 	together map[uint64]bool
-	lengths  map[operandAt]bool // that hold the length of a list
+	lengths  map[lengthLoad]certainty
 	// params are the parameters, by their first place, printed how many the text has, and
 	// receiver the class of the first argument, 0 if that is not known or one of numbers,
 	// null or bools.
@@ -106,7 +107,7 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[operandAt]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, plain: plainClass(img), concrete: map[int32]int32{},
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
@@ -377,86 +378,97 @@ func (in *inputs) learn(v *vector, tr *machine.Trace) bool {
 	return changed
 }
 
-// operandAt is an operand of the comparison at a pc.
-type operandAt struct {
-	pc     uint64
-	isLeft bool
+// lengthLoad is an instruction that loads a word of a certain place in an object. If that is
+// the length of a list in one run, it is so in every run.
+type lengthLoad struct{ pc, off uint64 }
+
+func lengthLoadOf(s machine.Source) lengthLoad {
+	return lengthLoad{s.PC, s.At.Addr - latentObject(s.At.Addr)}
 }
 
-// learnLengths notes which operands of comparisons are lengths of lists. That a word is one
-// shows only in a run that goes to an element of the list. The same comparison has the length
-// in the others too.
+// certainty says whether a word is the length of a list.
+type certainty uint8
+
+const (
+	noLength  certainty = iota
+	mayLength           // if the object is a growable list
+	isLength
+)
+
+// learnLengths notes which instructions load the length of a list, or may do so. That shows
+// only in a run that goes to an element.
 func (in *inputs) learnLengths(v *vector, tr *machine.Trace) bool {
 	changed := false
-	lengths := in.lengthsIn(v, tr)
-	for _, d := range tr.Decisions {
-		for _, isLeft := range []bool{true, false} {
-			if at := (operandAt{d.PC, isLeft}); in.lengthOperand(d, isLeft)&lengths != 0 && !in.lengths[at] {
-				in.lengths[at] = true
-				changed = true
-			}
+	for _, s := range tr.Sources {
+		if c, at := in.lengthByElements(v, tr, s), lengthLoadOf(s); c > in.lengths[at] {
+			in.lengths[at] = c
+			changed = true
 		}
 	}
 	return changed
 }
 
-// lengthOperand is the source that is one side of the comparison d, as a mask, 0 if it is
-// made of several or if d compares no integers.
-func (in *inputs) lengthOperand(d machine.Decision, isLeft bool) uint64 {
-	from := d.Right.From
-	if isLeft {
-		from = d.Left.From
+// lengthByElements says whether s is a length, by the elements that the run has gone to with an
+// index. Only a list, a string or typed data has such in itself, and only one Smi in front of
+// them. A growable list has its elements in another object. One of the program can look like
+// that too, and what its fields are called is no evidence.
+func (in *inputs) lengthByElements(v *vector, tr *machine.Trace, s machine.Source) certainty {
+	object := latentObject(s.At.Addr)
+	if object == 0 || !in.isTagged(s.At) || s.Word&1 == 1 {
+		return noLength
 	}
-	if d.Kind != machine.Integers || from&(from-1) != 0 {
-		return 0
+	start := object - 1
+	if elements := tr.Elements[object]; len(elements) > 0 && int64(s.At.Addr-start) < elements[0].Start {
+		return isLength
 	}
-	return from
+	if s.At.Addr == start+uint64(in.core.GrowableLengthOff) && in.canBeGrowable(v, tr, object) &&
+		slices.ContainsFunc(tr.Sources, func(data machine.Source) bool {
+			return data.At.Addr == start+uint64(in.core.GrowableDataOff) && len(tr.Elements[latentObject(in.full(data))]) > 0
+		}) {
+		return mayLength
+	}
+	return noLength
 }
 
-// lengthsIn are the sources that are the length of a list of the vector, as a mask: the only
-// Smi in front of the elements that the code has gone to with an index. A growable list has
-// its elements in another object. One of the program can look like that, but not if its class
-// says that it is something else.
-func (in *inputs) lengthsIn(v *vector, tr *machine.Trace) uint64 {
-	var out uint64
-	lists := map[uint64]bool{} // growable ones
-	for _, s := range tr.Sources {
-		object := latentObject(s.At.Addr)
-		class, known := v.classes[object]
-		if object != 0 && s.At.Addr == object-1+uint64(in.core.GrowableDataOff) && len(tr.Elements[latentObject(in.full(s))]) > 0 &&
-			(!known || class == int32(in.ct.GrowableObjectArray)) {
-			lists[object] = true
-		}
+// canBeGrowable reports whether nothing speaks against an object being a growable list: the
+// class that the vector gives it, or one that it is known to have or to be a subclass of.
+func (in *inputs) canBeGrowable(v *vector, tr *machine.Trace, object uint64) bool {
+	list := int32(in.ct.GrowableObjectArray)
+	if class, known := v.classes[object]; known {
+		return class == list
 	}
-	for n, s := range tr.Sources {
-		object := latentObject(s.At.Addr)
-		if object == 0 || !in.isTagged(s.At) || s.Word&1 == 1 {
+	declared := in.declared(v, tr, object)
+	return declared == 0 || in.img.IsSubclass(list, declared)
+}
+
+// negativeLength says whether a list of the vector has fewer than no elements.
+func (in *inputs) negativeLength(v *vector, tr *machine.Trace) certainty {
+	worst := noLength
+	for _, s := range tr.Sources {
+		if s.At.Kind != mem.MemSlot || signed(s.Word, s.At.Width) >= 0 {
 			continue
 		}
-		off := int64(s.At.Addr - (object - 1))
-		if elements := tr.Elements[object]; len(elements) > 0 && off < elements[0].Start || lists[object] && off == in.core.GrowableLengthOff {
-			out |= 1 << n
-		}
-	}
-	return out
-}
-
-// hasNegativeLength reports whether a list of the vector has fewer than no elements.
-func (in *inputs) hasNegativeLength(v *vector, tr *machine.Trace) bool {
-	lengths := in.lengthsIn(v, tr)
-	for _, d := range tr.Decisions {
-		for _, isLeft := range []bool{true, false} {
-			if in.lengths[operandAt{d.PC, isLeft}] {
-				lengths |= in.lengthOperand(d, isLeft)
+		c := max(in.lengthByElements(v, tr, s), in.lengths[lengthLoadOf(s)])
+		if object := latentObject(s.At.Addr); c == mayLength {
+			switch class, known := v.classes[object]; {
+			case known && class == int32(in.ct.GrowableObjectArray):
+				c = isLength
+			case !in.canBeGrowable(v, tr, object):
+				c = noLength
 			}
 		}
+		worst = max(worst, c)
 	}
-	for n, s := range tr.Sources {
-		if lengths>>n&1 == 1 && s.At.Kind == mem.MemSlot && signed(s.Word, s.At.Width) < 0 {
-			return true
-		}
+	return worst
+}
+
+// doubted is the finding on a vector, unless it is a difference and nobody knows whether a
+// program can have made the vector.
+func (in *inputs) doubted(f judge.Finding, v *vector, tr *machine.Trace) judge.Finding {
+	if in.negativeLength(v, tr) == noLength {
+		return f
 	}
-	return false
+	return f.Doubted("length-open", "for a number below zero that can be the length of a list")
 }
 
 // tagTest is a source of a test of tags at a pc.
@@ -523,7 +535,7 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 			return false
 		}
 	}
-	if in.hasNegativeLength(v, tr) {
+	if in.negativeLength(v, tr) == isLength {
 		return false
 	}
 	// An object ends with its page. What the code finds behind that is another one.

@@ -30,7 +30,7 @@ type goal struct {
 	// negative says that what an unsigned comparison checks is negative as a number with sign,
 	// see checked. That is a point of coverage of its own: the text may have lost that the
 	// comparison is unsigned. With the order -1 or farthest it is one certain such number, which
-	// is no point.
+	// is no point. Of a comparison of doubles it is the point of signOf.
 	negative bool
 	order    int // of the operands: left minus right, see orderOf
 	// way tells apart the runs in which operands get an order. That a comparison is wrong
@@ -163,6 +163,63 @@ func (in *inputs) negatives(u use, d machine.Decision) (point goal, reached []go
 	return point, reached, true
 }
 
+// signOf is the question whether the text has the sign of an integer that the code only
+// compares as a double: source n, on one side of a comparison.
+type signOf struct {
+	point goal // of which held says that it is the left side
+	n     int
+	words []uint64 // for the source, with which the side can be negative
+	// reached says that the side is negative, and at least as large as the other one. For a
+	// smaller number it can make no difference that the sign is lost.
+	reached bool
+}
+
+// signsAsDoubles are those questions about d. There is none about a side that is no integer, or
+// is made of several, nor if no integer is as large as the other side.
+func (in *inputs) signsAsDoubles(u use, d machine.Decision) []signOf {
+	if d.Kind != machine.Doubles {
+		return nil
+	}
+	var out []signOf
+	for _, isLeft := range []bool{true, false} {
+		x, other := d.Left, math.Abs(math.Float64frombits(d.Right.Bits))
+		if !isLeft {
+			x, other = d.Right, math.Abs(math.Float64frombits(d.Left.Bits))
+		}
+		if x.From == 0 || x.From&(x.From-1) != 0 {
+			continue
+		}
+		n, value := index(x.From), math.Float64frombits(x.Bits)
+		s, f := u.tr.Sources[n], in.formOf(u, n)
+		if s.FP || f != anyNumber && f != smi || in.lengths[lengthLoadOf(s)] == isLength {
+			continue
+		}
+		// The first one is no multiple of 1<<32, see fits. The second one is a compressed Smi.
+		for _, w := range []int64{-1<<61 + 4, -1 << 29} {
+			largest := math.Abs(float64(w))
+			if f == smi {
+				largest /= 2
+			}
+			sign := signOf{point: goal{pc: d.PC, negative: true, held: isLeft}, n: n, reached: value < 0 && -value >= other}
+			for _, word := range []uint64{uint64(w), uint64(-w)} {
+				if s.At.Kind == mem.MemSlot && s.At.Width < 8 {
+					word &= 1<<(8*s.At.Width) - 1
+				}
+				if in.fits(f, word, s.At.Width) {
+					sign.words = append(sign.words, word)
+				}
+			}
+			if len(sign.words) > 0 {
+				if other <= largest {
+					out = append(out, sign)
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
 func (g goal) ordered(order int) goal {
 	g.order = order
 	return g
@@ -264,6 +321,11 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answe
 	}
 	for _, d := range tr.Decisions {
 		out = append(out, in.proposeNegatives(u, v, d)...)
+		for _, sign := range in.signsAsDoubles(u, d) {
+			for _, w := range sign.words {
+				out = append(out, proposal{goal: sign.point, from: v, at: tr.Sources[sign.n].At, word: w})
+			}
+		}
 	}
 	for n, s := range tr.Sources {
 		if !in.isGiven(s.At) || s.Word&1 == 1 || in.formOf(u, n) != anyNumber {
@@ -521,8 +583,8 @@ func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, a
 			if s.At.Kind != mem.MemSlot && in.img.Compressed && f == smi {
 				w = uint64(signed(w, 4))
 			}
-			isLength := u.limits>>n&1 == 1 || in.lengths[operandAt{d.PC, inLeft}]
-			if in.fits(f, w, s.At.Width) && !(isLength && f == smi && signed(w, max(s.At.Width, 4)) < 0) {
+			isLimit := u.limits>>n&1 == 1 || in.lengths[lengthLoadOf(s)] == isLength
+			if in.fits(f, w, s.At.Width) && !(isLimit && f == smi && signed(w, max(s.At.Width, 4)) < 0) {
 				add(g, w)
 				add(flip, w)
 			}

@@ -180,6 +180,22 @@ func (f Finding) Covers() bool {
 	return f.Verdict == Equal || f.Verdict == Honest && len(f.rests) > 0 && f.early == "" && f.wrong == nil
 }
 
+// Doubted is f for a caller that does not know whether a program can make the vector: a
+// difference, also one that rests on claims, leaves the verdict open then, for that reason.
+func (f Finding) Doubted(reason, detail string) Finding {
+	of := &f
+	if f.wrong != nil {
+		of = f.wrong
+	}
+	if of.Verdict != Differs {
+		return f
+	}
+	return Finding{
+		Verdict: Honest, Reason: reason, Detail: "differs " + detail + ": " + strings.TrimSpace(of.Reason+" "+of.Detail),
+		Vector: f.Vector, Line: of.Line, PC: of.PC, NamesUnverified: f.NamesUnverified,
+	}
+}
+
 // claim says that a place holds tagged, or untagged, integers.
 type claim struct {
 	place  place

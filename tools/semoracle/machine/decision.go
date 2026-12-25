@@ -61,6 +61,8 @@ type Source struct {
 	At   mem.Loc
 	Word uint64
 	FP   bool // read into, or passed in, an FP register
+	// PC is the first instruction that has loaded a word of memory, 0 for any other word.
+	PC uint64
 	// Address says that memory was accessed through the word, Number that it was an operand
 	// of arithmetic. A test of the tag, or a comparison with null or a bool, is no
 	// arithmetic.

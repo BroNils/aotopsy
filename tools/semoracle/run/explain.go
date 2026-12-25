@@ -179,7 +179,7 @@ func (e *explained) vector(j judged) error {
 	}
 	e.prove(v, tr, e.m)
 	text := replay.Run(e.ast, tr, e.m, e.img, in, 0)
-	again := judge.Compare(e.img, e.fn, e.m, tr, text, e.loc)
+	again := e.doubted(judge.Compare(e.img, e.fn, e.m, tr, text, e.loc), v, tr)
 	// The finding on this vector alone: judge.Combine can make more of it.
 	alone := e.findings[e.finding.Vector-1]
 	if again.Verdict != alone.Verdict || again.Reason != alone.Reason || again.PC != alone.PC || again.Line != alone.Line {
@@ -364,7 +364,7 @@ func (e *explained) event(ev *machine.Event, printed []replay.Value) string {
 	cc, _ := sdk.DartRegisterCallingConvention(e.img.Version, e.isARM64())
 	general, fp := cc.GPR, cc.FirstFPU
 	for _, v := range printed {
-		if v.Kind == replay.Double && len(cc.FPUName) > 0 {
+		if v.Kind == replay.Double && fp < cc.FirstFPU+len(cc.FPUName) {
 			args = append(args, fmt.Sprintf("%s=%s", e.location(mem.Loc{Kind: mem.FPReg, N: fp}), e.word(ev.FP[fp], true)))
 			fp++
 		}
