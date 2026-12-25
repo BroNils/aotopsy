@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	bases      = 4   // vectors in which nothing is chosen, for each descriptor
-	enough     = 16  // vectors, if the text is equal by then
-	maxRepairs = 8   // of pointers, and as many of everything else
-	runsFor    = 6   // runs of the machine for each vector that may be judged
-	hardTries  = 6   // for an outcome
-	softTries  = 3   // for operands in a certain order
+	bases      = 4  // vectors in which nothing is chosen, for each descriptor
+	enough     = 16 // vectors, if the text is equal by then
+	maxRepairs = 8  // of pointers, and as many of everything else
+	runsFor    = 6  // runs of the machine for each vector that may be judged
+	hardTries  = 6  // for an outcome
+	softTries  = 3  // for operands in a certain order, in each way
+	waysTried  = 6
 	longRun    = 300 // events
 	longRuns   = 2   // that are judged
 )
@@ -81,8 +82,10 @@ type search struct {
 	// covered what one has done that covers.
 	done, had, covered map[goal]bool
 	tries              map[goal]int
-	hard, soft         []proposal // for points of coverage, and for the other goals
-	seen               []judged   // to vary
+	hard, soft         []proposal        // for points of coverage, and for the other goals
+	ways               map[goal][]uint64 // in which an order has been proposed
+	gone               map[uint64]int    // vectors by way
+	seen               []judged          // to vary
 	findings           []judge.Finding
 	runs, long         int
 	hopeless           bool // the verdict can no longer be equal
@@ -130,7 +133,7 @@ func newSearch(img *facts.Image, src string, fn facts.Func, cfg Config) (*search
 	}
 	s := &search{
 		inputs: newInputs(img, fn, code, ast, cfg.Seed), fn: fn, ast: ast, cfg: cfg, loc: judge.ReturnOf(img, fn),
-		points: map[goal]bool{}, blocks: map[uint64]bool{}, done: map[goal]bool{}, had: map[goal]bool{}, covered: map[goal]bool{}, tries: map[goal]int{},
+		points: map[goal]bool{}, blocks: map[uint64]bool{}, done: map[goal]bool{}, had: map[goal]bool{}, covered: map[goal]bool{}, tries: map[goal]int{}, ways: map[goal][]uint64{}, gone: map[uint64]int{},
 	}
 	for _, va := range blocks {
 		s.blocks[va] = false
@@ -218,8 +221,8 @@ func (s *search) run() {
 		s.try(s.base(n))
 	}
 	for n := 0; !s.over(); n++ {
-		if p, ok := s.next(); ok {
-			s.try(s.apply(p))
+		if p, ok := s.next(n); ok {
+			s.reach(p)
 			continue
 		}
 		first := bases * max(1, len(s.descriptors))
@@ -229,7 +232,7 @@ func (s *search) run() {
 		case len(s.seen) < bases && n < first:
 			// The first ones have faulted, or have turned out to be no inputs.
 			s.try(s.base(first + n))
-		case len(s.findings) >= enough && judge.Combine(s.findings, s.reached(), s.reachable()).Verdict == judge.Equal:
+		case len(s.soft) == 0 && len(s.findings) >= enough && judge.Combine(s.findings, s.reached(), s.reachable()).Verdict == judge.Equal:
 			return
 		default:
 			from := s.seen[n%min(len(s.seen), first)]
@@ -249,29 +252,35 @@ func (s *search) over() bool {
 		slices.ContainsFunc(s.findings, func(f judge.Finding) bool { return f.Verdict == judge.Differs || f.Verdict == judge.Unmodelled })
 }
 
-// next is the next proposal for a goal that is still open. What no run has done comes first.
-func (s *search) next() (proposal, bool) {
-	n := slices.IndexFunc(s.hard, func(p proposal) bool { return !s.done[p.goal] && s.tries[p.goal] < hardTries && !s.met(p.goal) })
-	if n >= 0 {
-		p := s.hard[n]
-		s.hard = slices.Delete(s.hard, n, n+1)
+// next is the next proposal for a goal that is still open. What no run has done comes first,
+// and what is no point of coverage takes turns with other numbers.
+func (s *search) next(turn int) (proposal, bool) {
+	open := func(queue []proposal, tries int) []proposal {
+		return slices.DeleteFunc(queue, func(p proposal) bool { return s.tries[p.goal] >= tries || s.met(p.goal) })
+	}
+	take := func(queue *[]proposal, n int) (proposal, bool) {
+		p := (*queue)[n]
+		*queue = slices.Delete(*queue, n, n+1)
 		s.tries[p.goal]++
 		return p, true
 	}
-	for _, q := range []struct {
-		queue *[]proposal
-		tries int
-	}{{&s.hard, hardTries}, {&s.soft, softTries}} {
-		for len(*q.queue) > 0 {
-			p := (*q.queue)[0]
-			*q.queue = (*q.queue)[1:]
-			if !s.met(p.goal) && s.tries[p.goal] < q.tries {
-				s.tries[p.goal]++
-				return p, true
-			}
+	if s.hard = open(s.hard, hardTries); len(s.hard) > 0 {
+		return take(&s.hard, max(0, slices.IndexFunc(s.hard, func(p proposal) bool { return !s.done[p.goal] })))
+	}
+	if turn%2 == 1 {
+		return proposal{}, false
+	}
+	if s.soft = open(s.soft, softTries); len(s.soft) == 0 {
+		return proposal{}, false
+	}
+	// A way that few vectors have gone is one that much depends on.
+	rarest := 0
+	for n, p := range s.soft {
+		if s.gone[p.way] < s.gone[s.soft[rarest].way] {
+			rarest = n
 		}
 	}
-	return proposal{}, false
+	return take(&s.soft, rarest)
 }
 
 func (s *search) met(g goal) bool {
@@ -338,13 +347,38 @@ func (s *search) try(v *vector) {
 }
 
 func (s *search) propose(v *vector, tr *machine.Trace) {
+	way := s.wayOf(tr)
 	for _, p := range s.proposals(v, tr) {
-		switch {
-		case s.met(p.goal):
-		case p.outcome || p.block:
-			s.hard = append(s.hard, p)
-		default:
+		if p.outcome || p.block {
+			if !s.met(p.goal) {
+				s.hard = append(s.hard, p)
+			}
+			continue
+		}
+		ways := s.ways[p.goal]
+		if !slices.Contains(ways, way) {
+			if len(ways) == waysTried {
+				continue
+			}
+			s.ways[p.goal] = append(ways, way)
+		}
+		if p.way = way; !s.met(p.goal) {
 			s.soft = append(s.soft, p)
+		}
+	}
+}
+
+// reach tries a proposal. The order of two operands has been tried in the way of the
+// vector that it comes from if they have it in the changed vector.
+func (s *search) reach(p proposal) {
+	before := len(s.seen)
+	s.try(s.apply(p))
+	if p.way == 0 || len(s.seen) <= before {
+		return
+	}
+	for _, d := range s.seen[len(s.seen)-1].tr.Decisions {
+		if order, ok := orderOf(d); ok && d.PC == p.pc && order == p.order {
+			s.covered[p.goal] = true
 		}
 	}
 }
@@ -421,6 +455,7 @@ func (s *search) record(j judged) {
 	j.f.Vector = len(s.seen)
 	s.findings = append(s.findings, j.f)
 	s.hopeless = s.hopeless || j.f.Verdict == judge.Honest && !covers
+	s.gone[s.wayOf(j.tr)]++
 	for va := range j.tr.Blocks {
 		if _, counts := s.blocks[va]; counts && covers {
 			s.blocks[va] = true

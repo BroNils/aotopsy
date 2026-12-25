@@ -3,7 +3,9 @@
 package run
 
 import (
+	"maps"
 	"math"
+	"slices"
 
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
@@ -19,6 +21,22 @@ type goal struct {
 	outcome, block bool
 	held           bool // of an outcome
 	order          int  // of the operands: left minus right, see orderOf
+	// way tells apart the runs in which operands get an order. That a comparison is wrong
+	// for equal ones shows only in a run whose result depends on it.
+	way uint64
+}
+
+// wayOf is the way that a run has gone: the blocks that it has executed, and which of null
+// and the bools it has returned.
+func (in *inputs) wayOf(tr *machine.Trace) uint64 {
+	way := uint64(1)
+	for _, va := range slices.Sorted(maps.Keys(tr.Blocks)) {
+		way = hash(way, va)
+	}
+	if tr.X0 == mem.Null || in.isBool(tr.X0) {
+		way = hash(way, uint64(uint32(tr.X0)))
+	}
+	return way
 }
 
 const unordered = 2 // of doubles
