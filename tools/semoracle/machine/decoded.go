@@ -223,6 +223,13 @@ func fpARM64(raw, n uint32) (reads, writes, known bool) {
 		return rn || rm, rd, true
 	case raw&0xFFE0FC00 == 0x6E201C00: // EOR, which makes 0.0 of a register with itself
 		return (rn || rm) && raw>>16&31 != raw>>5&31, rd, true
+	case raw&0xBFE0FC00 == 0x0E003C00: // UMOV, an element into a general-purpose register
+		return rn, false, true
+	case raw&0x9F200000 == 0x0E200000: // three vectors of the same shape
+		switch raw >> 10 & 63 {
+		case 0x21, 0x35, 0x37, 0x3D: // ADD and SUB, FADD and FSUB, FMUL, FMAX and FMIN
+			return rn || rm, rd, true
+		}
 	}
 	return false, false, false
 }
@@ -247,10 +254,11 @@ func fpX64(x x86asm.Inst, r x86asm.Reg) (reads, writes, known bool) {
 			return false, true, true
 		}
 		return true, is(0), true
-	case x86asm.ADDSD, x86asm.SUBSD, x86asm.MULSD, x86asm.DIVSD, x86asm.MINSD, x86asm.MAXSD, x86asm.ANDPS, x86asm.ANDPD:
+	case x86asm.ADDSD, x86asm.SUBSD, x86asm.MULSD, x86asm.DIVSD, x86asm.MINSD, x86asm.MAXSD, x86asm.ANDPS, x86asm.ANDPD,
+		x86asm.ADDPS, x86asm.ADDPD, x86asm.SUBPS, x86asm.SUBPD, x86asm.MULPS, x86asm.MULPD, x86asm.PADDD, x86asm.PSUBD:
 		return true, is(0), true
-	case x86asm.COMISD, x86asm.UCOMISD, x86asm.MOVMSKPD:
-		return is(0) && x.Op != x86asm.MOVMSKPD || is(1), false, true
+	case x86asm.COMISD, x86asm.UCOMISD, x86asm.MOVMSKPD, x86asm.PMOVMSKB:
+		return is(0) || is(1), false, true // the first operand of the last two is no FP register
 	}
 	return false, false, false
 }
