@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/judge"
@@ -276,10 +277,11 @@ func (b *binary) population() ([]facts.Func, error) {
 	return slices.DeleteFunc(funcs, func(f facts.Func) bool { return !inBW(f.Name) }), errors.Join(failed...)
 }
 
-// nameOf is the name of a function in the population. The initialiser of a global always has
-// the snapshot's, init:x, because a symbol table calls it x like the global.
+// nameOf is the name of a function in the population. The initialiser of a global or of a
+// member always has the snapshot's, init:x or C.init:x, because a symbol table calls it x or
+// C.x like what it initialises.
 func (b *binary) nameOf(fn facts.Func) (string, error) {
-	if strings.HasPrefix(fn.Name, "init:") {
+	if strings.HasPrefix(fn.Name, "init:") || strings.Contains(fn.Name, ".init:") {
 		return fn.Name, nil
 	}
 	if name := cmp.Or(b.img.Symtab()[fn.VA], fn.Name); name != "" {
@@ -287,7 +289,10 @@ func (b *binary) nameOf(fn facts.Func) (string, error) {
 	}
 	text, err := b.emit(fn.VA)
 	if err == nil {
-		return headerName(text), nil
+		if name := headerName(text); name != "" {
+			return name, nil
+		}
+		err = fmt.Errorf("the header %q cannot be read", header(text))
 	}
 	if stub, ok := b.img.StubAt(fn.VA); ok {
 		// Those of the VM lie in front of the code that has text. If it allocates an object of
@@ -303,22 +308,44 @@ func inBW(name string) bool {
 	return strings.HasPrefix(name, "bw") || strings.HasPrefix(name, "Bw")
 }
 
-var (
-	printedName = regexp.MustCompile(`(?:^| )([\w$]+)\(`)
-	nameSuffix  = regexp.MustCompile(`_[0-9a-f]+(_[0-9a-f]{32})?$`) // the offset, and a hash
-)
+var nameSuffix = regexp.MustCompile(`_[0-9a-f]+(_[0-9a-f]{32})?$`) // the offset, and a hash
+
+// header is the line of an emitted text that has the function's signature.
+func header(text string) string {
+	for line := range strings.Lines(text) {
+		if !strings.HasPrefix(line, "//") {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
 
 // headerName is the function's name in the header of an emitted text, without the suffix
-// that makes it unique, "" if there is none.
+// that makes it unique, "" if the header cannot be read. The name is the word in front of the
+// parameters, with type parameters in between or without. The parentheses of a record or a
+// function type, which can stand in front of it, are no parameters.
 func headerName(text string) string {
-	for line := range strings.Lines(text) {
-		if strings.HasPrefix(line, "//") {
-			continue
+	word, angles, parens := "", 0, 0
+	for _, c := range header(text) {
+		switch {
+		case c == '<':
+			angles++
+		case c == '>':
+			angles--
+		case angles > 0:
+		case c == '(':
+			if parens == 0 && word != "" && word != "Function" {
+				return nameSuffix.ReplaceAllString(word, "")
+			}
+			parens++
+		case c == ')':
+			parens--
+		case parens > 0:
+		case c == '_' || c == '$' || unicode.IsLetter(c) || unicode.IsDigit(c):
+			word += string(c)
+		default:
+			word = ""
 		}
-		if m := printedName.FindStringSubmatch(line); m != nil {
-			return nameSuffix.ReplaceAllString(m[1], "")
-		}
-		break
 	}
 	return ""
 }

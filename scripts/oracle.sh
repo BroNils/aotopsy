@@ -9,6 +9,11 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bin="$root/.tmp/oracle/oracle"
 
+# Whatever goes wrong from here on, nobody finds the results of an earlier run.
+case "${1:-}" in
+  run | check | record) rm -f "$root/.tmp/oracle/bw.jsonl" ;;
+esac
+
 command -v go >/dev/null || { echo "oracle: go is not installed" >&2; exit 2; }
 mkdir -p "$root/.tmp/oracle"
 if ! (cd "$root" && go build -tags semoracle -o "$bin" ./tools/semoracle/cmd/oracle); then

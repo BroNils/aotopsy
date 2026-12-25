@@ -22,10 +22,15 @@ import (
 
 func TestNames(t *testing.T) {
 	for header, want := range map[string]string{
-		"dynamic BwVec_1709dc_db217a988517ca2f2c1c6eecb2bc0ca2() {\n":  "BwVec",
-		"// also: bwNBang\ndynamic bwCastLen_169100(dynamic arg0) {\n": "bwCastLen",
-		"// a (b)\nMap<int, (int, int)> bwPairs_16(dynamic arg0) {\n":  "bwPairs",
-		"bwNoType() {\n": "bwNoType",
+		"dynamic BwVec_1709dc_db217a988517ca2f2c1c6eecb2bc0ca2() {\n":                                   "BwVec",
+		"// also: bwNBang\ndynamic bwCastLen_169100(dynamic arg0) {\n":                                  "bwCastLen",
+		"// a (b)\nMap<int, (int, int)> bwPairs_16(dynamic arg0) {\n":                                   "bwPairs",
+		"R bwGeneric_16a<R, T extends List<int>>(Map<R, T> arg0) {\n":                                   "bwGeneric",
+		"List<T> bwListOf_16<T>(List<T> arg0, dynamic arg1) {\n":                                        "bwListOf",
+		"(int, int) bwPair_16(dynamic arg0) {\n":                                                        "bwPair",
+		"void Function(int) bwCallback_16() {\n":                                                        "bwCallback",
+		"dynamic {\n":                                                                                   "",
+		"bwNoType() {\n":                                                                                "bwNoType",
 		"Uint8List WriteBuffer_init__zeroBuffer_40185525_1731ac_da413c579d71c7489325d5ecbcdecf20() {\n": "WriteBuffer_init__zeroBuffer_40185525",
 		"": "",
 	} {
@@ -136,25 +141,37 @@ func TestRunnerFails(t *testing.T) {
 }
 
 // A function that nothing names can be one of the population. If the decompiler gives no text
-// for it either, nobody knows, and the run has to say so.
+// for it either, or one whose header cannot be read, nobody knows, and the run has to say so.
 func TestRunnerFailsOnAFunctionWithoutAName(t *testing.T) {
-	r := fakes(4, 2, fine)
-	open := r.open
-	r.open = func(b Binary) (*binary, error) {
-		out, err := open(b)
-		funcs := append(slices.Clone(out.img.Funcs()), facts.Func{VA: 0x9000, Size: 4, Code: []byte{0xC0, 0x03, 0x5F, 0xD6}})
-		out.img = facts.Synthetic("3.13.0", binfmt.ArchARM64, true, funcs, nil, nil)
-		out.emit = func(uint64) (string, error) { return "", errors.New("decompiler panic: the reason") }
-		return out, err
-	}
-	results, err := r.Run(twoBinaries()[1:])
-	if err == nil || len(results) > 0 {
-		t.Fatalf("%d results, %v", len(results), err)
-	}
-	for _, want := range []string{"dart-1-x64", "0x9000", "the reason"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("no %q in %v", want, err)
-		}
+	for name, c := range map[string]struct {
+		text string
+		err  error
+		want string
+	}{
+		"no text":      {"", errors.New("decompiler panic: the reason"), "the reason"},
+		"empty text":   {"", nil, "header"},
+		"other header": {"// also: bwF\ndynamic bwF {\n}\n", nil, "dynamic bwF {"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := fakes(4, 2, fine)
+			open := r.open
+			r.open = func(b Binary) (*binary, error) {
+				out, err := open(b)
+				funcs := append(slices.Clone(out.img.Funcs()), facts.Func{VA: 0x9000, Size: 4, Code: []byte{0xC0, 0x03, 0x5F, 0xD6}})
+				out.img = facts.Synthetic("3.13.0", binfmt.ArchARM64, true, funcs, nil, nil)
+				out.emit = func(uint64) (string, error) { return c.text, c.err }
+				return out, err
+			}
+			results, err := r.Run(twoBinaries()[1:])
+			if err == nil || len(results) > 0 {
+				t.Fatalf("%d results, %v", len(results), err)
+			}
+			for _, want := range []string{"dart-1-x64", "0x9000", c.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("no %q in %v", want, err)
+				}
+			}
+		})
 	}
 }
 
@@ -202,7 +219,7 @@ func TestFunctionsOfRealBinaries(t *testing.T) {
 		// share those in the header.
 		arm210: {in: []string{"bwFib", "BwVec.plus", "BwVec", "bwEvens.:sync_op_gen.<anonymous closure>", "init:bwTable"}, out: []string{"init_bwTable"}, count: 80},
 		// The symbol table has the initialiser under the name of the global.
-		arm313:              {in: []string{"bwFib", "BwVec.plus", "new BwVec", "init:bwTable"}, out: []string{"bwTable"}, count: 100},
+		arm313:              {in: []string{"bwFib", "BwVec.plus", "new BwVec", "init:bwTable", "BwNLazy.init:label"}, out: []string{"bwTable", "BwNLazy.label"}, count: 100},
 		"dart-2.14.0-arm64": {in: []string{"init:bwTable", "init:bwNLateFinalTop"}, count: 90},
 	} {
 		b, err := openBinary(realBinary(t, sample))

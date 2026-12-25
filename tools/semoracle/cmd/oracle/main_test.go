@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -113,6 +114,36 @@ func TestCheckWithABadBaselineLeavesNoResults(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(dir, ".tmp/oracle/bw.jsonl")); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%q: results of another run are still there: %v", content, err)
+		}
+	}
+}
+
+// The script takes away the results of an earlier run before it builds: if the build fails,
+// this program does not get to do it.
+func TestScriptLeavesNoResultsWhenTheBuildFails(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "scripts", "oracle.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for command, stays := range map[string]bool{"run bw": false, "check": false, "record bw": false, "explain a.so f": true, "self-test": true} {
+		dir := root(t)
+		for name, content := range map[string]string{"scripts/oracle.sh": string(script), "bin/go": "#!/bin/sh\nexit 1\n"} {
+			path := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command(filepath.Join(dir, "scripts/oracle.sh"), strings.Fields(command)...)
+		cmd.Env = append(os.Environ(), "PATH="+filepath.Join(dir, "bin")+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "the build failed") {
+			t.Errorf("%s: %v\n%s", command, err, out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".tmp/oracle/bw.jsonl")); errors.Is(err, os.ErrNotExist) == stays {
+			t.Errorf("%s: the results: %v", command, err)
 		}
 	}
 }
