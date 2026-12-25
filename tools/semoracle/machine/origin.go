@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/arch/x86/x86asm"
 
+	"aotopsy/internal/arch/x86"
 	"aotopsy/internal/sdk"
 	"aotopsy/tools/semoracle/mem"
 )
@@ -24,13 +25,23 @@ type origins struct {
 	fpAt       [32]*mem.Loc      // FP registers that still hold a word from outside
 	touched    map[*insn][2]uint32
 
+	// pointers are the numbers, from 1, of the sources that registers and the stack hold as
+	// addresses: unchanged, or with something added that can be a displacement or an index.
+	// 0 is none.
+	pointers [32]int
+	spilled  map[uint64]int
+
 	// Of the instruction cur, which has been announced but not executed.
 	inputs  uint64 // sources of all that it reads
 	base    uint64 // and of its base register
+	through int    // the source that its base register holds as an address
+	makes   int    // the one that the register it writes will hold so
 	loaded  uint64
 	word    uint64 // what it has loaded last
 	compare *evaluated
 	waits   bool // its own condition depends on memory
+	// accesses are those that it has made so far.
+	accesses int
 
 	flags   evaluated // the comparison that has left the flags
 	goesTo  uint64    // where cur, a branch, says that it goes, 0 when it is none
@@ -50,7 +61,64 @@ type relation struct {
 }
 
 func newOrigins() origins {
-	return origins{cells: map[uint64]uint64{}, index: map[Source]int{}, decided: map[relation]bool{}, touched: map[*insn][2]uint32{}}
+	return origins{
+		cells: map[uint64]uint64{}, index: map[Source]int{}, decided: map[relation]bool{}, touched: map[*insn][2]uint32{},
+		spilled: map[uint64]int{},
+	}
+}
+
+// pointerIn is the source that a register holds as an address.
+func (r *runner) pointerIn(n int) int {
+	if n < 0 || n >= len(r.e.gprs) {
+		return 0
+	}
+	if r.holder[n] > 0 {
+		return bits.Len64(r.gprFrom(n))
+	}
+	return r.org.pointers[n]
+}
+
+// makesPointer is the source that the register which i writes holds as an address when i is
+// a move or adds something. The operand that is not scaled is the address.
+func (r *runner) makesPointer(i *insn) int {
+	if r.isARM64() {
+		rn, rm := int(i.raw>>5&31), int(i.raw>>16&31)
+		switch op := i.raw >> 24 & 31; {
+		case op == 0x0A && i.raw>>29&3 == 1 && rn == 31: // MOV
+			return r.pointerIn(rm)
+		case op == 0x11, op == 0x0B: // ADD and SUB
+			return r.pointerIn(rn)
+		}
+		return 0
+	}
+	switch i.x.Op {
+	case x86asm.MOV:
+		if src, ok := i.x.Args[1].(x86asm.Reg); ok {
+			return r.pointerIn(x86.CanonReg(src))
+		}
+	case x86asm.ADD, x86asm.SUB:
+		return r.pointerIn(x86.CanonReg(regArg(i.x.Args[0])))
+	case x86asm.LEA:
+		if m, ok := i.x.Args[1].(x86asm.Mem); ok {
+			return r.pointerIn(x86.CanonReg(m.Base))
+		}
+	}
+	return 0
+}
+
+// isHollow reports whether cur goes through a word that is no pointer, though what the code
+// has added to it may have made the address of something.
+func (r *runner) isHollow() bool {
+	n := r.org.through
+	if n == 0 {
+		return false
+	}
+	s := r.tr.Sources[n-1]
+	if s.At.Kind == mem.MemSlot && s.At.Width == 4 {
+		full := r.pointer(s.Word, 4)
+		return r.img.Compressed && (s.Word&1 == 0 || full == mem.Null && r.base != mem.Null)
+	}
+	return !exists(s.Word) || s.Word == mem.Null && r.base != mem.Null
 }
 
 // source is the mask of the word at a location.
@@ -116,9 +184,11 @@ func (r *runner) follow(i *insn) {
 		r.retire(r.cur)
 	}
 	o.inputs, o.base, o.loaded, o.compare, o.waits, o.goesTo = 0, 0, 0, nil, false, 0
+	o.through, o.accesses = 0, 0
 	if i.accesses && i.base >= 0 && i.base < len(r.e.gprs) && !r.pinnedBase(i.base) {
-		o.base = r.gprFrom(i.base)
+		o.base, o.through = r.gprFrom(i.base), r.pointerIn(i.base)
 	}
+	o.makes = r.makesPointer(i)
 	for reads := i.reads; reads != 0; reads &= reads - 1 {
 		if n := bits.TrailingZeros32(reads); !i.accesses || n != i.base {
 			o.inputs |= r.gprFrom(n)
@@ -184,8 +254,11 @@ func (r *runner) retire(i *insn) {
 		}
 	}
 	from := o.inputs | o.loaded
-	if r.isARM64() && i.accesses {
-		from = o.loaded // the index has no part in what is loaded
+	switch {
+	case i.accesses && o.accesses > 0 && o.loaded == 0:
+		from |= o.base // out of a table of constants, where the index says what is loaded
+	case r.isARM64() && i.accesses:
+		from = o.loaded
 	}
 	if r.conditionOf(i).on == onFlags {
 		from |= o.flags.l.From | o.flags.r.From
@@ -199,8 +272,9 @@ func (r *runner) retire(i *insn) {
 	}
 	for writes := i.writes; writes != 0; writes &= writes - 1 {
 		n := bits.TrailingZeros32(writes)
-		if o.gprs[n] = from; i.accesses && n == i.base {
+		if o.gprs[n], o.pointers[n] = from, o.makes; i.accesses && n == i.base {
 			o.gprs[n] |= o.base
+			o.pointers[n] = o.through
 		}
 	}
 	_, writes := r.fprsOf(i)
@@ -289,8 +363,19 @@ func (r *runner) fprsOf(i *insn) (reads, writes uint32) {
 
 // loadedFrom notes a load of cur.
 func (r *runner) loadedFrom(addr uint64, size int) {
-	r.org.loaded |= r.memoryFrom(addr, size, r.cur.fp)
+	from := r.memoryFrom(addr, size, r.cur.fp)
+	r.org.loaded |= from
 	r.org.word = r.load(addr, size)
+	r.org.accesses++
+	switch _, stored := r.org.cells[addr&^3]; {
+	case r.cur.x.Op == x86asm.ADD: // of the heap base in the Thread
+	case r.org.accesses > 1:
+		r.org.makes = 0 // two registers, and nothing says which is which
+	case stored:
+		r.org.makes = r.org.spilled[addr]
+	default:
+		r.org.makes = bits.Len64(from)
+	}
 	r.wentThrough(addr)
 }
 
@@ -299,7 +384,25 @@ func (r *runner) storedFrom(addr uint64, size int) {
 	for unit := addr &^ 3; unit < addr+uint64(size); unit += 4 {
 		r.org.cells[unit] = r.org.inputs
 	}
+	r.org.spilled[addr] = r.pointerIn(r.storedRegister(r.org.accesses))
+	r.org.accesses++
 	r.wentThrough(addr)
+}
+
+// storedRegister is the register that access n of cur stores, -1 when it is no
+// general-purpose one.
+func (r *runner) storedRegister(n int) int {
+	switch {
+	case r.cur.fp:
+		return -1
+	case r.isARM64() && n == 1: // the second of a pair
+		return int(r.cur.raw >> 10 & 31)
+	case r.isARM64():
+		return int(r.cur.raw & 31)
+	case r.cur.x.Op == x86asm.PUSH:
+		return x86.CanonReg(regArg(r.cur.x.Args[0]))
+	}
+	return x86.CanonReg(regArg(r.cur.x.Args[1]))
 }
 
 // wentThrough marks the sources of cur's address that are pointers to the object there.
@@ -349,6 +452,8 @@ func (r *runner) decide(i *insn, held bool, c evaluated, unsigned bool) {
 	d := Decision{Outcome: Outcome{i.va, held}, Kind: c.kind, Width: c.width, Unsigned: unsigned, Left: c.l, Right: c.r}
 	key := relation{d.Outcome, 0}
 	switch c.kind {
+	case Table:
+		key.order = int(c.l.Bits)
 	case Integers:
 		unused := 64 - 8*c.width
 		key.order = compareNear(int64(c.l.Bits<<unused)>>unused, int64(c.r.Bits<<unused)>>unused)

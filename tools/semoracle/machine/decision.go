@@ -28,6 +28,7 @@ const (
 	Integers                   // Left against Right
 	Doubles                    // the same, both as 64 bits
 	Bits                       // whether any bit of Right is set in Left
+	Table                      // no comparison: a jump through a table to Left
 )
 
 // Operand is one side of a comparison. Bit n of From is set if Trace.Sources[n] had a part
@@ -38,7 +39,9 @@ type Operand struct {
 }
 
 // Decision is an outcome that a run has had, with the first operands that led to it in one
-// of the ways that a search for inputs tells apart: less, less by one, equal, and so on.
+// of the ways that a search for inputs tells apart: less, less by one, equal, and so on. A
+// jump through a table is a decision too, one for each target, but its Outcome is none that
+// Outcomes lists: the targets are blocks.
 type Decision struct {
 	Outcome
 	Kind        Comparison

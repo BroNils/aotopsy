@@ -189,8 +189,10 @@ type Trace struct {
 // BadBase says which pointer a faulting access went through.
 type BadBase struct {
 	PC, Addr, Base uint64
-	// From is every location read so far that holds Base, or its compressed form.
-	// A slot of memory is as wide as the load that read it. It is empty when no
+	// From is the location that Base came from, if the code has only moved the word or
+	// added to it, and the word is no pointer. Otherwise it is every location read so far
+	// that holds Base, or its compressed form. A slot of memory is as wide as the load that
+	// read it. It is empty when no
 	// location explains the value, and when the Fault has a reason.
 	From []mem.Loc
 }

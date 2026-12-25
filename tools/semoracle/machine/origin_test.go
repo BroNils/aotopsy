@@ -82,6 +82,13 @@ func TestDecisions(t *testing.T) {
 			t.Errorf("bwSwitchStr: %+v from %+v", tr.Decisions, tr.Sources)
 		}
 
+		// A jump through a table comes from the word that the index was made of.
+		tr = runTo(t, Returned, img, "bwSwitchDense", memory(img, 1), ints(img, 5))
+		n = slices.IndexFunc(tr.Decisions, func(d Decision) bool { return d.Kind == Table })
+		if n < 0 || !tr.Blocks[tr.Decisions[n].Left.Bits] || !slices.Equal(locations(from(tr, tr.Decisions[n].Left)), []mem.Loc{reg(img)}) {
+			t.Errorf("bwSwitchDense: %+v from %+v", tr.Decisions, tr.Sources)
+		}
+
 		// A stub compares, and leaves the answer in the flags.
 		m = memory(img, 1)
 		in := Input{Regs: map[int]uint64{arg(img, 0): m.Pointer(1), arg(img, 1): m.Pointer(2)}}
@@ -142,6 +149,53 @@ func TestSources(t *testing.T) {
 	})
 }
 
+// bwListGet adds the index to what it takes for the array before it goes through it. If the
+// field holds a Smi or null, there is no array, wherever the sum leads.
+func TestFaultBehindAnIndex(t *testing.T) {
+	each(t, []string{arm313, x64313, arm210, x64210}, func(t *testing.T, img *facts.Image) {
+		length, data, width := uint64(11), uint64(15), 4
+		if !img.Compressed {
+			length, data, width = 15, 23, 8
+		}
+		for _, kind := range []mem.SlotKind{mem.SlotSmi, mem.SlotNull} {
+			m := memory(img, 1)
+			list := m.Pointer(1)
+			m.Set(list+length, width, 200)
+			field := mem.Loc{Kind: mem.MemSlot, Addr: list + data, Width: width}
+			m.SetKind(field, kind)
+			in := Input{Stack: []uint64{3 << 1, list}}
+			if img.Compressed {
+				in = Input{Regs: map[int]uint64{arg(img, 0): list, arg(img, 1): 3}}
+			}
+			tr := runTo(t, Fault, img, "bwListGet", m, in)
+			if !slices.Equal(tr.BadBase.From, []mem.Loc{field}) {
+				t.Errorf("kind %d: %+v, want %+v", kind, tr.BadBase, field)
+			}
+		}
+	})
+}
+
+// Another argument that happens to hold the same word has nothing to do with a fault.
+func TestFaultNamesOnlyWhatTheCodeWentThrough(t *testing.T) {
+	each(t, []string{arm313, x64313}, func(t *testing.T, img *facts.Image) {
+		in := ints(img, 14, 14) // the list and the index, which is read too
+		tr := runTo(t, Fault, img, "bwListGet", memory(img, 1), in)
+		if want := []mem.Loc{{Kind: mem.Reg, N: arg(img, 0)}}; !slices.Equal(tr.BadBase.From, want) {
+			t.Errorf("%+v, want %+v", tr.BadBase, want)
+		}
+	})
+	each(t, []string{arm210, x64210}, func(t *testing.T, img *facts.Image) {
+		m := memory(img, 1)
+		list := m.Pointer(1)
+		m.Set(list+15, 8, 20)
+		m.Set(list+23, 8, 6)
+		tr := runTo(t, Fault, img, "bwListGet", m, Input{Stack: []uint64{6, list}})
+		if want := []mem.Loc{{Kind: mem.MemSlot, Addr: list + 23, Width: 8}}; !slices.Equal(tr.BadBase.From, want) {
+			t.Errorf("%+v, want %+v", tr.BadBase, want)
+		}
+	})
+}
+
 // A vector can say what a call returns, in either register.
 func TestResultsOfAVector(t *testing.T) {
 	each(t, both, func(t *testing.T, img *facts.Image) {
@@ -168,6 +222,9 @@ func TestDecisionsFitTheFlow(t *testing.T) {
 			for seed := range uint64(4) {
 				tr := relearn(t, img, fn, memory(img, seed), Input{Seed: seed, InlineAlloc: seed&2 == 0})
 				for _, d := range tr.Decisions {
+					if d.Kind == Table {
+						continue
+					}
 					decisions++
 					has, other := slices.Contains(all, d.Outcome), slices.Contains(all, Outcome{d.PC, !d.Held})
 					if !has && !other {

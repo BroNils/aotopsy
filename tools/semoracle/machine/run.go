@@ -362,7 +362,7 @@ func (r *runner) hold(reg int, at mem.Loc, v uint64) {
 
 // set puts a value of the oracle's own into a register.
 func (r *runner) set(reg int, v uint64) {
-	r.holder[reg], r.org.gprs[reg] = 0, 0
+	r.holder[reg], r.org.gprs[reg], r.org.pointers[reg] = 0, 0, 0
 	r.clobbered &^= 1 << reg
 	delete(r.tableCalls, reg)
 	r.check(r.e.setReg(reg, v))
@@ -486,6 +486,8 @@ func (r *runner) onCode(va uint64) {
 			// An index that the code has no reason to check, and that no enum has.
 			r.tr.BadBase = &BadBase{PC: va, Addr: to, Base: to}
 			r.end(Fault, "", "indirect-jump")
+		default:
+			r.decide(i, true, evaluated{comparison: comparison{kind: Table, width: 8}, l: Operand{to, r.org.inputs}}, false)
 		}
 	case trap:
 		// Behind a call that does not return.
@@ -603,6 +605,9 @@ func (r *runner) bad(addr uint64) bool {
 		header := mem.Null - sdk.HeapObjectTag
 		return addr < header || addr >= header+8
 	}
+	if r.isHollow() {
+		return true
+	}
 	low := r.base - mem.HeapBase
 	return r.img.Compressed && r.base&sdk.HeapObjectTag == 0 && low < 1<<32 && (low < 16 || r.smis[uint32(low)])
 }
@@ -630,6 +635,12 @@ func (r *runner) fault(addr uint64) {
 		if !slices.Contains(b.From, at) {
 			b.From = append(b.From, at)
 		}
+	}
+	if r.isHollow() {
+		b.From = []mem.Loc{r.tr.Sources[r.org.through-1].At}
+		r.tr.BadBase = b
+		r.end(Fault, "", "")
+		return
 	}
 	for _, h := range r.held {
 		if h.read && h.word == base {
