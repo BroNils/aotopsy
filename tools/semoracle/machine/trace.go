@@ -3,8 +3,8 @@
 // package mem and records what the code does (docs/rsi/ORACLE.md). Only Run needs
 // the build tag semoracle; the static half, Blocks and Model, does not.
 //
-// Calls are not entered. A call to a Dart function is an event with a result from
-// the seed, after which memory changes (R7) and every register a callee may use is
+// Calls are not entered. A call to a Dart function or a closure is an event with a
+// result from the seed, after which memory changes (R7) and every register a callee may use is
 // poisoned (R11). A call to a stub does what Model says the SDK's stub does. A run
 // that needs something nobody has read in the SDK ends as Unmodelled.
 //
@@ -68,7 +68,7 @@ const (
 // Target is what a call leads to.
 type Target struct {
 	// VA is the start of the callee's code, whichever of its entries is called
-	// (R20); 0 for a call through the dispatch table.
+	// (R20); 0 for a call through the dispatch table or of a closure.
 	VA       uint64
 	Indirect bool // the address came out of a register or memory
 	// Slot is the selector offset of a call through the dispatch table, what
@@ -77,6 +77,13 @@ type Target struct {
 	// and -1 otherwise.
 	Slot int64
 	Stub string // facts.Stub.Name, "" for a Dart function
+	// Closure marks the call of a closure object, whose callee nobody knows: VA is
+	// 0, Slot -1 and Stub "". All its arguments are in Event.Stack, last one first;
+	// the closure is the first argument, with only a type argument vector behind it.
+	// Regs[0] is the closure too, before 2.14.0 its Function. The register of the
+	// arguments descriptor (sdk.ARM64ArgsDesc, sdk.X86ArgsDesc) holds the address of
+	// one that facts.Image.ObjectAt knows.
+	Closure bool
 }
 
 // Event is one thing the code did, in order.

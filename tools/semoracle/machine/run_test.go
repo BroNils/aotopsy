@@ -531,6 +531,89 @@ func TestCopyLoop(t *testing.T) {
 	})
 }
 
+// bwApply(f, x) boxes x, pushes f and the box, and calls the entry point that it
+// finds in f, or in its Function before 2.14.
+func TestClosureCall(t *testing.T) {
+	names := []string{arm210, x64210, "2.13.0-arm64", "2.14.0-x64", "3.4.3-arm64", "3.4.3-x64", arm313, x64313, arm314, x64314}
+	each(t, names, func(t *testing.T, img *facts.Image) {
+		m := memory(img, 1)
+		f := m.Pointer(1)
+		in := Input{Stack: []uint64{21, f}}
+		if sdk.HasDartRegisterCallingConvention(img.Version) {
+			in = ints(img, int64(f), 21)
+		}
+		m.SetKind(mem.Loc{Kind: mem.CallResult, N: 0}, mem.SlotSmi)
+		if closure, _ := sdk.ClosureObjectLayout(img.Version, img.Compressed); closure.EntryPointOff < 0 {
+			m.SetKind(mem.Loc{Kind: mem.MemSlot, Addr: f - 1 + uint64(closure.FunctionOff), Width: 8}, mem.SlotPointer)
+		}
+		tr := runTo(t, Returned, img, "bwApply", m, in)
+		if len(tr.Events) != 1 {
+			t.Fatalf("events %+v", tr.Events)
+		}
+		e := tr.Events[0]
+		if want := (Target{Indirect: true, Slot: -1, Closure: true}); e.Kind != Call || e.Target != want {
+			t.Errorf("target %+v", e.Target)
+		}
+		if e.Stack[0] != 42 || e.Stack[1] != f {
+			t.Errorf("arguments %#x, want 42 and %#x", e.Stack[:2], f)
+		}
+		descriptor := sdk.X86ArgsDesc
+		if img.Arch == binfmt.ArchARM64 {
+			descriptor = sdk.ARM64ArgsDesc
+		}
+		if s, _ := img.ObjectAt(e.Regs[descriptor]); s.ArgsDesc == nil || s.ArgsDesc.Count != 2 {
+			t.Errorf("arguments descriptor %+v", s)
+		}
+		if fromClosure := snapshot.VersionAtLeast(img.Version, "2.14.0"); (e.Regs[0] == f) != fromClosure {
+			t.Errorf("the entry point comes from %#x, the closure is %#x", e.Regs[0], f)
+		}
+		if tr.X0 != e.Result && tr.X0 != e.Result>>1 || m.Epoch() != 1 {
+			t.Errorf("returns %#x, the closure %#x", tr.X0, e.Result)
+		}
+		// A closure that is none is a bad input, not an unknown target.
+		if in.Regs != nil {
+			in.Regs[arg(img, 0)] = 6
+		} else {
+			in.Stack[1] = 6
+		}
+		if tr := runTo(t, Fault, img, "bwApply", memory(img, 1), in); tr.BadBase.Base != 6 || len(tr.BadBase.From) != 1 {
+			t.Errorf("bad base %+v", tr.BadBase)
+		}
+	})
+	// Anything less is a call that may lead anywhere.
+	const (
+		descriptor = 0xf9400b64 // LDR X4, [X27, #16]
+		other      = 0xf9400f64 // LDR X4, [X27, #24]
+		entry      = 0xf8407002 // LDUR X2, [X0, #7]
+		call       = 0xd63f0040 // BLR X2
+	)
+	pool := []facts.PoolSlot{{Class: -1, ArgsDesc: &facts.ArgsDescriptor{Count: 1}}, {Class: -1}}
+	for _, x := range []struct {
+		name    string
+		code    []byte
+		closure bool
+	}{
+		{"closure", words(descriptor, entry, call), true},
+		{"no descriptor", words(movFrame, entry, call), false},
+		{"another pool entry", words(other, entry, call), false},
+		{"another field", words(descriptor, 0xf840f002, call), false},                 // LDUR X2, [X0, #15]
+		{"another object", words(descriptor, 0xf8407022, call), false},                // LDUR X2, [X1, #7]
+		{"another register", words(descriptor, 0xf8407003, 0xd63f0060), false},        // X3
+		{"changed after the load", words(descriptor, entry, 0x91000442, call), false}, // ADD X2, X2, #1
+	} {
+		code := slices.Concat(words(pushFrame, movFrame), x.code, words(leaveFrame, popFrame, retLR))
+		f := facts.Func{VA: fVA, Size: len(code), Name: "f", Code: code}
+		img := facts.Synthetic("3.13.0", binfmt.ArchARM64, true, []facts.Func{f}, nil, pool)
+		tr, err := Run(img, f, memory(img, 1), Input{Regs: map[int]uint64{0: 0x1_2000_0001, 1: 0x1_2000_0001}}, steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if x.closure && (tr.Exit != Returned || len(tr.Events) != 1 || !tr.Events[0].Target.Closure) || !x.closure && (tr.Reason != "unknown-target" || len(tr.Events) != 0) {
+			t.Errorf("%s: %s %q, events %+v", x.name, tr.Exit, tr.Reason, tr.Events)
+		}
+	}
+}
+
 func TestUnmodelled(t *testing.T) {
 	for _, x := range []struct{ sample, fn, reason, stub string }{
 		{arm313, "bwMultiCatch", "handlers", ""},
@@ -539,8 +622,6 @@ func TestUnmodelled(t *testing.T) {
 		{x64313, "bwEvens", "suspend", "InitSyncStar"},
 		{"2.18.0-arm64", "bwEvens", "suspend", "InitSyncStar"},
 		{arm313, "bwCopyBytes", "thr-content", "MemoryMove_entry_point"}, // from 1 KiB on
-		{arm313, "bwApply", "unknown-target", ""},
-		{x64313, "bwApply", "unknown-target", ""},
 	} {
 		img := open(t, x.sample)
 		m := memory(img, 1)
@@ -548,7 +629,7 @@ func TestUnmodelled(t *testing.T) {
 		if img.Version == "3.13.0" {
 			in.Regs[arg(img, 0)] = 65
 		}
-		if x.fn == "bwApply" || x.fn == "bwCopyBytes" {
+		if x.fn == "bwCopyBytes" {
 			in.Regs[arg(img, 0)] = m.Pointer(3)
 			m.Set(m.Pointer(3)+19, 4, 5000<<1)
 			m.Set(m.Pointer(3)+7, 8, m.Pointer(4))
@@ -930,8 +1011,8 @@ func relearn(t *testing.T, img *facts.Image, f facts.Func, m *mem.Memory, in Inp
 // On the versions whose stubs were read first, no run of a bw function ends for a
 // reason that would mean a gap in what this package knows.
 func TestReferenceFunctionsNeedNoGuess(t *testing.T) {
-	allowed := map[string]bool{"handlers": true, "suspend": true, "thr-content": true, "unknown-target": true}
-	each(t, reference, func(t *testing.T, img *facts.Image) {
+	allowed := map[string]bool{"handlers": true, "suspend": true, "thr-content": true}
+	each(t, append([]string{arm314, x64314}, reference...), func(t *testing.T, img *facts.Image) {
 		done := 0
 		for _, f := range bwFuncs(img) {
 			finished := false

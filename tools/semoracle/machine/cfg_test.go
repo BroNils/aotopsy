@@ -22,6 +22,8 @@ const (
 	x64313 = "3.13.0-x64"
 	arm210 = "2.10.0-arm64"
 	x64210 = "2.10.0-x64"
+	arm314 = "3.14.0-bw-arm64"
+	x64314 = "3.14.0-bw-x64"
 )
 
 // reference are the versions whose stubs were modelled first.
@@ -39,7 +41,11 @@ func open(t *testing.T, name string) *facts.Image {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(home, "dev", "backward_gt", "out", "dart-"+name+".so")
+	dir := filepath.Join("backward_gt", "out")
+	if strings.Contains(name, "-bw-") {
+		dir = "rsi_samples"
+	}
+	path := filepath.Join(home, "dev", dir, "dart-"+name+".so")
 	if _, err := os.Stat(path); err != nil {
 		t.Skipf("sample %s is absent", path)
 	}

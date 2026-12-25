@@ -74,6 +74,7 @@ type insn struct {
 	accesses      bool // memory, other than the stack slot of PUSH, POP, CALL and RET
 	base          int  // register of the memory operand, -1 when it has none
 	fp            bool // the memory operand is loaded into or stored from an FP register
+	closure       bool // a call of a closure
 }
 
 func (i *insn) end() uint64 { return i.va + uint64(i.size) }
@@ -174,6 +175,7 @@ func (c *code) run(va uint64) []uint64 {
 		case ret, trap:
 			return nil
 		case call:
+			i.closure = c.closureCall(line)
 			if name := c.stubCall(line); name != "" {
 				c.stubCalls[i.va] = name
 				if m, ok := Model(c.img.Version, c.img.Arch, name); ok && m.Effect == Throws {
@@ -226,6 +228,56 @@ func (c *code) stubCall(line []*insn) string {
 		entry = sdk.ARM64ICData
 	}
 	return strings.TrimSuffix(c.thread[c.threadLoad(line, entry)], "_entry_point")
+}
+
+// closureCall reports whether the call at the end of line calls a closure.
+// ClosureCallInstr is emitted in one piece: it loads an arguments descriptor from
+// the pool, the entry point from the object in R0 or RAX, and calls that (SDK
+// @3.13.0 runtime/vm/compiler/backend/il_arm64.cc:643-680, il_x64.cc:6570-6610;
+// @2.14.0 il_arm64.cc:518-549, il_x64.cc:6888-6920). Before 2.14.0 the object is
+// the closure's Function, called at its normal or its unchecked entry (SDK @2.10.0
+// il_arm64.cc:507-533, il_x64.cc:6926-6954, and AOT_Function_entry_point_offset in
+// runtime/vm/compiler/runtime_offsets_extracted.h:4736).
+func (c *code) closureCall(line []*insn) bool {
+	if len(line) < 3 {
+		return false
+	}
+	last, load := line[len(line)-1], line[len(line)-2]
+	entry, ok := sdk.ClosureCallEntryReg(c.img.Version, c.isARM64())
+	if !ok {
+		return false
+	}
+	argsDesc, from, to, off := sdk.X86ArgsDesc, -1, -1, 0
+	if c.isARM64() {
+		argsDesc = sdk.ARM64ArgsDesc
+		if reg, ok := arm64.BLR(last.raw); !ok || reg != entry {
+			return false
+		}
+		if from, to, off, ok = arm64.LDUR64(load.raw); !ok {
+			return false
+		}
+	} else {
+		m, ok := load.x.Args[1].(x86asm.Mem)
+		if !ok || load.x.Op != x86asm.MOV || m.Index != 0 || x86.CanonReg(regArg(last.x.Args[0])) != entry {
+			return false
+		}
+		from, to, off = x86.CanonReg(m.Base), x86.CanonReg(regArg(load.x.Args[0])), int(m.Disp)
+	}
+	if from != 0 || to != entry {
+		return false
+	}
+	if disp, ok := sdk.ClosureEntryPointDisp(c.img.Version, c.img.Compressed); ok && off != disp || !ok && off != 7 && off != 15 {
+		return false
+	}
+	if line[len(line)-3].writes != 1<<argsDesc {
+		return false
+	}
+	idx, ok := c.poolLoad(line[:len(line)-2])
+	if !ok {
+		return false
+	}
+	s, _ := c.img.Pool(idx)
+	return s.ArgsDesc != nil
 }
 
 // threadLoad is the offset of the Thread field that the line loads into reg last,
