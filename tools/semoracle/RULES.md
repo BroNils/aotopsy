@@ -11,23 +11,27 @@ A vector and a function each get one verdict. A function gets the one of its vec
 with these exceptions:
 
 - An `honest` vector whose agreement rests only on claims about which integers are tagged counts as `equal`, or as
-  `thin` if its run ended early, where other vectors prove those claims (R1).
+  `thin` if its run ended early, where other vectors prove those claims (R1). One whose difference rests on them counts
+  as `differs` then.
 - Beside an `equal` vector, `thin` vectors do not count against the function.
 - A function that would be `equal` is `thin`, reason `coverage`, if the vectors that count have not reached every point
-  of its code.
+  of its code and its text (R4). If the search ran out of its budget before that, the reason is `budget` (R5).
 - A vector without a verdict, of a run that no program would have made, counts for nothing. A function without any
   other vector is `unmodelled`, reason `no-input`.
 
 | Verdict | Meaning |
 |---|---|
-| `differs` | the text makes a statement that the machine code shows to be false |
+| `differs` | on some vector the text says something else than the machine code does, as far as the oracle can tell |
 | `unmodelled` | the oracle has no model for something that the code or the text needs, or no input that runs; the reason says which |
 | `unreadable` | there is no text, or the text has syntax that the oracle cannot read |
 | `honest` | no difference was found, but the text or the oracle leaves something open |
-| `thin` | no difference was found, but not every point of the code was reached, or no run came to the function's end |
-| `equal` | no difference on any vector, and every point of the code was reached |
+| `thin` | no difference was found, but not every point of code and text was reached, or no run came to the function's end |
+| `equal` | no difference on any vector, and every point of code and text was reached |
 
-An unsure oracle says so: a situation without a rule is never `equal` and never `differs`.
+An unsure oracle says so: a situation without a rule is never `equal` and never `differs`. It can still be wrong. A
+`differs` can come from a wrong rule, a wrong model of a stub, or a vector that no program can make, and all three have
+happened (`bwNEqNullable`, `bwRUshr`). So a new `differs` is a reason to read the disassembly, with `scripts/oracle.sh
+explain`, before anyone changes the decompiler.
 
 ## What is built
 
@@ -52,8 +56,9 @@ bits: `arg0.f11.toSigned(32) >> 1`; `return 2` for source `return 1` (`bwSwitchS
 
 **Rule.** when a fresh object is returned, passed or stored into an old object, compare the reachable fresh graph by
 isomorphism: class, length, every slot written since allocation. Boxes (`_Mint`, `_Double`) compare by value and are not
-counted as allocations. A class or length the text does not print is tainted. Add "store dropped into a returned fresh
-object" to the self-test.
+counted as allocations. A class or length the text does not print is tainted. A string that the code interpolates out of
+several parts is compared part by part; if a printed part is open, their number says nothing, and the verdict is
+`honest`, reason `object-open`. Add "store dropped into a returned fresh object" to the self-test.
 
 Why: Contents of a fresh object are never compared. `bwMakeTable` (2.10) fills a new array and passes it on;
 `BwVec.plus` (3.13) fills a new `BwVec` and returns it. Dropping or changing any of those stores leaves both effect
@@ -74,14 +79,32 @@ result is the object in X0, so a D0 comparison agrees. The snapshot cannot decid
 read from an AOT snapshot (`app_snapshot.cc:1960-1965` @3.12.2, inside `#if !defined(DART_PRECOMPILED_RUNTIME)`) and the
 text says `dynamic`.
 
-## R4. Block coverage and runtime slow paths
+## R4. Coverage and runtime slow paths
 
 **Rule.** `stack_limit`, `top`/`end` and the barrier mask are part of each vector, and each is run in both states; or
 blocks that only call a modelled runtime stub are excluded from the denominator and listed.
 
-Why: `equal` cannot be reached by functions with a runtime slow path. With a zero THR page the `stack_limit` branch is
-never taken: 31 of 106 `bw` functions and 925 of 1500 in the wide listing have that check. With `THR.top` = `THR.end` =
-0 the inline allocation path never runs (`bwRMinMax`, `bwInterp`). The write-barrier branch has the same problem.
+A function is `equal` only if vectors whose comparison was complete and agreed have reached every one of these points:
+
+- each block of the code;
+- both outcomes of each condition of the code;
+- the same outcomes for each way into the condition's block, if there are several. A slow path is no way of its own. A
+  way on which the code compares only constants does not count, nor does an outcome behind which the code goes through
+  its own null;
+- both answers to each question that the text asks: the operands of its conditions, `?:`, `??`, `?.` and the values of a
+  `switch`.
+
+Some of these points are impossible for reasons that nobody can see locally. In `bwRMinMax` on x86-64 the smallest value
+so far is NaN exactly if the largest one is. Such a function stays `thin`.
+
+Why the ways and the text: `if (arg0 != null)` for `if (phi_b4_x1 != null)` in `bwNNullAwareCall` was `equal`, since the
+second condition had only been false where the first one was. And text that no run came to said nothing: `if (arg0 ==
+12345) return 7;` in `bwHelper` was `equal` too.
+
+Why the slow paths: `equal` cannot be reached by functions with a runtime slow path. With a zero THR page the
+`stack_limit` branch is never taken: 31 of 106 `bw` functions and 925 of 1500 in the wide listing have that check. With
+`THR.top` = `THR.end` = 0 the inline allocation path never runs (`bwRMinMax`, `bwInterp`). The write-barrier branch has
+the same problem.
 
 ## R5. Building runnable inputs
 
@@ -92,11 +115,42 @@ most two of the pool, those with the fewest arguments that cover the printed par
 arguments. A vector that still faults is dropped. If the machine runs out of steps, the common prefix is compared. No
 vector left: `unmodelled`, reason `no-input`.
 
+**No impossible inputs.** A vector that no program can make is repaired or dropped, also later, when another run has
+shown what a place holds:
+
+- An integer is never an address of the oracle, whether in a register, in a field or in a box.
+- A place that holds a tagged word has a Smi or an object. A place is tagged if the code goes through it, or if the code
+  tests its tag together with that of a word that it has made out of an integer itself.
+- A word whose lower half is that of null or a bool, and which the code compares with it by that half, is that object.
+- An object ends with its page. A run that gets from one into another is dropped.
+- The first argument of a member is of its class.
+
+**Classes.** A class counts as known if the code has compared the class id with it and found it, if a type test for it
+has passed, if the object is the first argument of a member of that class, or if the object is a constant or was
+allocated in the run. Everything else about a class is an assumption of the vector. What rests on it is open: never
+`equal`, and never `differs`. The name of a field in the text is no evidence, as some class has a field of that name
+almost everywhere. An assumed box is the one exception: agreement is `honest`, reason `box-assumed`, but a difference
+counts, because the text is wrong for that box.
+
+**Elements.** Whether an object is a list, and of what, follows from its class if that is known. Otherwise it follows
+from the code: where it goes to an address that it has computed with an index, what it adds besides says where the
+elements start, and the instruction how wide they are and whether they have a sign. Without either, `a[i]` is open,
+reason `element-layout`.
+
+**Budget.** The work on one function is bounded by steps, not by time, so that a result is the same on every machine. A
+step is an instruction, and a call counts as 50 more. When the steps of all runs together reach fifteen times what one
+run may take, the search ends, and a function that would be `equal` is `thin`, reason `budget`.
+
 Why: Sets of boundary values do not produce runnable inputs. `bwCastLen`, `bwDot`, `bwNPointSum`, `bwMultiCatch` and
 `bwAwaitLoop` dereference parameters without any type check, so "objects of classes that the function's type checks
 name" gives nothing, and 0, 1, -1 or a random word faults on the first `LDUR`. The arguments descriptor (R4/R10) is not
 an input either, yet `bwWithOpt`, `bwWithNamed`, `bwNRequired` and `Utf8Codec.decode` branch on it. No verdict covers a
 machine fault or a machine that runs out of steps (`bwFib` with n = Smi max).
+
+Why the limits on inputs and classes: `bwNEqNullable` was `differs` in four versions, with an odd number in a tagged
+argument, or the address of `false` as an integer. `bwDot` with `arg0._handle` for `arg0.f7` was `equal`, because the
+vector had made the argument an object of the first class with such a field. For the same reason right text of
+`SemanticsConfiguration.set:value` (2.10.0) was `differs`.
 
 ## R6. Width and kind of a load
 
@@ -129,6 +183,13 @@ printed argument that is wrong is `differs`. A surplus one is `differs` only whe
 smaller count, or the argument would lie in a register that has been lost in a call and not set since, or in a stack
 word that the code does not pass. A surplus one that nothing rules out, a pushed value that the callee does not take,
 and a missing argument leave the verdict `honest`, reason `args`. `push(x)` binds to the next call.
+
+Functions with the same code share one address. What one of their callers passes, or has lost, says nothing about the
+others, so callers are no evidence for shared code. The symbol table has one name for all of them, and another printed
+name leaves the verdict `honest`, reason `callee-open`.
+
+Why the shared code: at 0x2958d8 (3.13.0 arm64, `return null`) 37 of 42 callers pass a second argument and one has lost
+that register, which made the right text of `Opacity.updateRenderObject` `differs`.
 
 Why: Arguments are not part of the call effect, and no mapping is given. The text prints calls with arguments missing:
 `int.parse()`, `BwVec.plus()`, `_getValueOrData()` (3.13), `push("alpha"); _OneByteString.==()` (2.10),
@@ -163,8 +224,10 @@ them.
 ## R11. Registers after a call
 
 **Rule.** a Dart call poisons everything except SP, FP, THR, PP and, on ARM64, NULL, HEAP_BITS, the dispatch-table
-register, LR, R18 and, on Dart 2.13, R23, its heap base. A stub poisons exactly what its `*ABI` struct for that version
-lists; that is part of its cited model.
+register, LR, R18 and, on Dart 2.13, R23, its heap base. What a stub poisons is what the compiler of its caller counts
+as lost, and part of its cited model: a stub that an instruction with a `kCall` summary calls poisons all that a Dart
+call does, whatever its `*ABI` struct or its fast path leaves alone, because its slow path runs C++ code. A shared
+slow-path stub poisons only its result and the scratch registers.
 
 Why: The register set is wrong in both directions. Dart-to-Dart calls clobber every allocatable register
 (`linearscan.cc:1645-1656` @3.12.2 blocks `kAllCpuRegistersList` and all FPU registers); `kDartVolatileCpuRegs` leaves
@@ -188,7 +251,8 @@ while the text enters `catch (e, st)`, stores `"rethrow"` and calls `ReThrow()`.
 
 **Rule.** list `InitAsync` as omitted. A tail jump is call plus return; to a `ReturnAsync*` stub it is `return` of the
 tagged R0. `await x` is one call event with argument x. A stub model names the frame slots it writes. `SP`/`FP`
-expressions are tainted.
+expressions are tainted. Until this is built, `await`, `yield`, and `return;` in a text with a `yield` are `unmodelled`,
+reason `suspend`: before 2.18 the code of a sync* function returns `false` there, for `moveNext`.
 
 Why: Suspend stubs have no agreed form in the text. `InitAsync` is printed only as a comment (`call.go:681`), but
 `InitAsyncStar()`, `SuspendSyncStarAtStart()` and `YieldAsyncStar()` as calls. The return of an async function is a tail
@@ -276,4 +340,12 @@ Why: Calls to functions with a monomorphic or unchecked entry land past the payl
 one of their shared error stubs while the text shows no throw ends the comparison at that point: everything before it
 must agree, and the block counts as slow path.
 
-Why: `bwSmiConstStore` on a list of length 1 exits after the first store; correct text goes on to the second.
+If the text does print such a check, as a call of the stub or as an operator that divides, it is a statement like any
+other, and its block is a point of coverage. A machine that ends in it while the text goes on is then `differs`, reason
+`throw-missing` or `thrown`, if the text prints as many checks of that kind as the code has. If it prints another
+number, nobody knows which one is meant: `honest`, reason `implicit-check`. The same holds if the text goes on only
+because an operation is open that may throw the same error, such as a shift by a count that is negative in one reading.
+
+Why: `bwSmiConstStore` on a list of length 1 exits after the first store; correct text goes on to the second. `bwCodeAt`
+with its range check under a wrong condition was `equal`. `bwRUshr` and `bwRotl32` on ARM64 were `differs`, although
+`arg0 >>> arg1` throws the same error for a negative count.

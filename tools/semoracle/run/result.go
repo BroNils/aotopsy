@@ -14,7 +14,8 @@
 //
 // What a place holds follows from how the code uses it, which machine.Trace says. A word
 // that the code goes through is a pointer; one that it compares with a bool is a bool; one
-// that it computes with is a number, in the form that the place has: a double, any integer,
+// that it computes with, or asks to be less than something, is a number, in the form that
+// the place has: a double, any integer,
 // a Smi in a tagged field, or what does not fit a Smi in a _Mint. An integer is never an
 // address of the oracle. An object gets a class if the code decides something on its header,
 // or if the replay says that it needs one: that of a box where the code reads the number in
@@ -29,8 +30,9 @@
 // A vector is repaired until this holds, and is judged only then. A repair changes a word
 // only to one of a more certain sort (seeded, number, pointer, chosen) or gives an object its
 // first class, so that no repair undoes another, and there are at most eight of pointers and
-// eight of all others. A vector that still faults says nothing. If a later run shows that
-// some place holds a tagged word, the vectors that had something else there are dropped.
+// eight of all others. A vector that still faults says nothing, nor does one that no program
+// can make (inputs.isPlausible). If a later run shows that some place holds a tagged word,
+// the vectors that had something else there are dropped.
 //
 // From there, each comparison that a run or the text has made is taken as a lead. The words
 // that had a part in it are changed so that the comparison goes the other way, or so that its operands
@@ -69,7 +71,8 @@
 // for a way on which the code compares only constants with each other.
 //
 // Some outcomes are impossible for reasons that the search does not know, as in `if (a < b)
-// ... if (a <= b) ... if (a > b) ... if (a >= b)`. Such a function stays thin.
+// ... if (a <= b) ... if (a > b) ... if (a >= b)`, or because of what holds in every turn of
+// a loop (bwRMinMax on x86-64). Such a function stays thin.
 //
 // # Results
 //
