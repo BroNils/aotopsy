@@ -133,6 +133,8 @@ shown what a place holds:
 - An object ends with its page. A run that gets from one into another is dropped.
 - The first argument of a member is of its class.
 - No object is of an abstract class.
+- No list has a negative length, whatever the code compares it with. That a word is a length shows in a run that goes to
+  an element of the list. An allocation that asks for a negative length ends the run too.
 
 **What is tried.** For each comparison that a run or the text has made: operands that are equal and one apart, and for
 doubles NaN, in up to six different ways through the function; and an odd number in each argument, which shows that it
