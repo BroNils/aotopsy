@@ -1,0 +1,11 @@
+# What the decompiler prints. The class is that of the setter, which has no field "value".
+sample: dart-2.10.0-arm64
+function: SemanticsConfiguration.set:value
+verdict: honest
+reason: tainted-store
+---
+void set_value(dynamic arg0, dynamic arg1) {
+  arg0.value = arg1;
+  arg0.f31 = true;
+  return;
+}

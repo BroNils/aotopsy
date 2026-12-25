@@ -77,8 +77,12 @@ type inputs struct {
 	// conventions has it. A vector puts the same word into them.
 	places map[mem.Loc][]mem.Loc
 	tagged map[mem.Loc]bool // see isTagged
-	// params are the parameters, by their first place.
-	params []parameter
+	// params are the parameters, by their first place, printed how many the text has, and
+	// receiver the class of the first argument, 0 if that is not known or one of numbers,
+	// null or bools.
+	params   []parameter
+	printed  int
+	receiver int32
 	// descriptors are the arguments descriptors that callers pass, as tagged addresses.
 	descriptors []uint64
 	plain       int32   // a class whose objects are no boxes
@@ -98,6 +102,12 @@ func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
 	in.fixed = append(img.ClassesNamed("Null"), img.ClassesNamed("bool")...)
+	in.printed, in.receiver = len(ast.Params), fn.Receiver
+	for _, of := range append(img.ClassesNamed("num"), in.fixed...) {
+		if in.receiver > 0 && (img.IsSubclass(in.receiver, of) || img.IsSubclass(of, in.receiver)) {
+			in.receiver = 0
+		}
+	}
 
 	// The places are those in which package replay looks for a parameter.
 	cc, _ := sdk.DartRegisterCallingConvention(img.Version, img.Arch == binfmt.ArchARM64)
@@ -200,7 +210,7 @@ func (in *inputs) memory(v *vector) *mem.Memory {
 		}
 	}
 	for at, class := range v.classes {
-		m.SetClass(at, uint32(class))
+		m.AssumeClass(at, uint32(class)) // see prove
 	}
 	return m
 }
@@ -371,6 +381,9 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 		if at := s.At; at.Kind != mem.MemSlot && in.tagged[at] && !in.fits(smi, s.Word, 8) && !in.isObject(s.Word) {
 			return false
 		}
+	}
+	if class, known := v.classes[in.receiverOf(v, tr)]; known && in.receiver > 0 && !in.img.IsSubclass(class, in.receiver) {
+		return false
 	}
 	for _, d := range tr.Decisions {
 		if d.Kind != machine.Integers || d.Width != 4 || !in.img.Compressed {

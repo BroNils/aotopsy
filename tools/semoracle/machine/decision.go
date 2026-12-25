@@ -48,6 +48,7 @@ type Decision struct {
 	Kind        Comparison
 	Width       int // of integers and bits, in bytes
 	Unsigned    bool
+	Equality    bool // the condition is whether both are equal, and not their order
 	Left, Right Operand
 	// Via is the way into the block, one of those that Ways lists, 0 if there is only one.
 	Via uint64

@@ -4,6 +4,7 @@ package machine
 
 import (
 	"math"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -93,6 +94,10 @@ func TestDecisions(t *testing.T) {
 		m = memory(img, 1)
 		in := Input{Regs: map[int]uint64{arg(img, 0): m.Pointer(1), arg(img, 1): m.Pointer(2)}}
 		tr = runTo(t, Returned, img, "bwSame", m, in)
+		if len(tr.Decisions) == 1 && !tr.Decisions[0].Equality || slices.ContainsFunc(runTo(t, Returned, img, "bwPickConst", memory(img, 1), ints(img, 3)).Decisions,
+			func(d Decision) bool { return d.Equality }) {
+			t.Error("what asks for equality, and what for an order")
+		}
 		if len(tr.Decisions) != 1 || tr.Decisions[0].Kind != Integers || tr.Decisions[0].Left.From+tr.Decisions[0].Right.From != 3 || len(tr.Sources) != 2 {
 			t.Errorf("bwSame: %+v from %+v", tr.Decisions, tr.Sources)
 		}
@@ -192,6 +197,51 @@ func TestFaultNamesOnlyWhatTheCodeWentThrough(t *testing.T) {
 		tr := runTo(t, Fault, img, "bwListGet", m, Input{Stack: []uint64{6, list}})
 		if want := []mem.Loc{{Kind: mem.MemSlot, Addr: list + 23, Width: 8}}; !slices.Equal(tr.BadBase.From, want) {
 			t.Errorf("%+v, want %+v", tr.BadBase, want)
+		}
+	})
+}
+
+// An address with an index shows where the elements of an object start, for any index. A
+// field, and an element with a constant index, show nothing.
+func TestElements(t *testing.T) {
+	each(t, []string{arm313, x64313, arm210, x64210}, func(t *testing.T, img *facts.Image) {
+		length, data, width, first := uint64(11), uint64(15), 4, int64(16)
+		if !img.Compressed {
+			length, data, width, first = 15, 23, 8, 24
+		}
+		for _, index := range []uint64{0, 3} {
+			m := memory(img, 1)
+			list, array := m.Pointer(1), m.Pointer(2)
+			m.Set(list+length, width, 200)
+			m.Set(list+data, width, array)
+			m.Set(array-1+uint64(first)+index*uint64(width), width, 10)
+			in := Input{Stack: []uint64{index << 1, list}}
+			if img.Compressed {
+				in = Input{Regs: map[int]uint64{arg(img, 0): list, arg(img, 1): index}}
+			}
+			tr := runTo(t, Returned, img, "bwListGet", m, in)
+			if want := map[uint64][]Elements{array: {{Start: first, Width: width, Loaded: true}}}; !reflect.DeepEqual(tr.Elements, want) {
+				t.Errorf("index %d: %+v, want %+v", index, tr.Elements, want)
+			}
+		}
+
+		// The untagged pointer to the elements is a field of the list.
+		m := memory(img, 1)
+		list := m.Pointer(1)
+		m.Set(list+19, 4, 3<<1)
+		if !img.Compressed {
+			m.Set(list+15, 8, 3<<1)
+		}
+		m.Set(list+7, 8, list+23)
+		tr := runTo(t, Returned, img, "bwSumBytes", m, Input{Stack: []uint64{list}, Regs: map[int]uint64{1: list, 7: list}})
+		if want := map[uint64][]Elements{list: {{Start: 24, Width: 1, Loaded: true}}}; !reflect.DeepEqual(tr.Elements, want) {
+			t.Errorf("bytes: %+v, want %+v", tr.Elements, want)
+		}
+
+		a, b := m.Pointer(1), m.Pointer(2)
+		tr = runTo(t, Returned, img, "bwDot", memory(img, 1), Input{Stack: []uint64{b, a}, Regs: map[int]uint64{1: a, 2: b, 7: a, 6: b}})
+		if len(tr.Elements) != 0 {
+			t.Errorf("fields: %+v", tr.Elements)
 		}
 	})
 }

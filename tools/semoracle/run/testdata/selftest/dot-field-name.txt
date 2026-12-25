@@ -1,0 +1,8 @@
+# Some class of the program has a field of this name at that place. Nobody says that the
+# argument is of that class.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: dot
+verdict: honest
+reason: result-open
+damage: arg0.f7 => arg0._handle
+---

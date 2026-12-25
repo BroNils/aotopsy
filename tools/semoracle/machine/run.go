@@ -355,14 +355,14 @@ func (r *runner) unknownField(v uint64) (string, bool) {
 // hold puts a value from outside into a register.
 func (r *runner) hold(reg int, at mem.Loc, v uint64) {
 	r.held = append(r.held, held{at: at, word: v})
-	r.holder[reg] = len(r.held)
+	r.holder[reg], r.org.inner[reg] = len(r.held), inner{}
 	r.clobbered &^= 1 << reg
 	r.check(r.e.setReg(reg, v))
 }
 
 // set puts a value of the oracle's own into a register.
 func (r *runner) set(reg int, v uint64) {
-	r.holder[reg], r.org.gprs[reg], r.org.pointers[reg] = 0, 0, 0
+	r.holder[reg], r.org.gprs[reg], r.org.pointers[reg], r.org.inner[reg] = 0, 0, 0, inner{}
 	r.clobbered &^= 1 << reg
 	delete(r.tableCalls, reg)
 	r.check(r.e.setReg(reg, v))
@@ -489,7 +489,7 @@ func (r *runner) onCode(va uint64) {
 			r.tr.BadBase = &BadBase{PC: va, Addr: to, Base: to}
 			r.end(Fault, "", "indirect-jump")
 		default:
-			r.decide(i, true, evaluated{comparison: comparison{kind: Table, width: 8}, l: Operand{to, r.org.inputs}}, false)
+			r.decide(i, true, evaluated{comparison: comparison{kind: Table, width: 8}, l: Operand{to, r.org.inputs}})
 		}
 	case trap:
 		// Behind a call that does not return.

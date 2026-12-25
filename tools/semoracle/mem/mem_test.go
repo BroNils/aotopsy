@@ -298,6 +298,25 @@ func TestBools(t *testing.T) {
 	}
 }
 
+// A class can be a fact, or only what this vector makes of an object.
+func TestAssumedClass(t *testing.T) {
+	m := New(9, Layout{Compressed: true, WordSize: 8, DartVersion: "3.13.0"})
+	p, q := m.Pointer(1), m.Pointer(2)
+	m.AssumeClass(p, 61)
+	m.SetClass(q, 61)
+	if !m.HasClass(p) || m.KnowsClass(p) || !m.KnowsClass(q) || m.KnowsClass(m.Pointer(3)) {
+		t.Error("an assumed class is a known one, or the other way round")
+	}
+	pos, size, _ := snapshot.ClassIdTagLayout("3.13.0")
+	if cid := m.Load(p-1, 4, 0, Machine) >> pos & (1<<size - 1); cid != 61 {
+		t.Errorf("class %d", cid)
+	}
+	m.Load(p-1, 4, 0, Machine)
+	if m.SetClass(p, 61); !m.KnowsClass(p) {
+		t.Error("the class has not become a fact")
+	}
+}
+
 func TestHeaderCarriesClass(t *testing.T) {
 	for _, version := range []string{"2.18.0", "3.13.0"} {
 		pos, size, ok := snapshot.ClassIdTagLayout(version)

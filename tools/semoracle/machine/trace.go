@@ -190,6 +190,20 @@ type Trace struct {
 	// the run has had.
 	Sources   []Source
 	Decisions []Decision
+	// Elements are the ways in which the code has gone to elements of latent objects, by
+	// tagged address: only of a list, a string or typed data does code compute the address
+	// with an index.
+	Elements map[uint64][]Elements
+}
+
+// Elements is how the elements of an object lie in it: Start is the distance of the first one
+// from the start of the object, which the compiler adds as a constant of the class of the list
+// (SDK @3.13.0 runtime/vm/compiler/assembler/assembler_arm64.cc:2210-2252, HeapDataOffset).
+// Loaded tells loads from stores, and Signed says that the load has extended the sign.
+type Elements struct {
+	Start              int64
+	Width              int
+	FP, Loaded, Signed bool
 }
 
 // BadBase says which pointer a faulting access went through.

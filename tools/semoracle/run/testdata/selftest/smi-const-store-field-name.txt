@@ -1,0 +1,11 @@
+# The argument is a growable list, and .f15 the array in it. The code uses no index, so it
+# does not show that the argument has elements either.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: smi-const-store
+verdict: honest
+reason: tainted-store
+damage: arg0.f15.f15 => arg0.fontFamily.f15
+damage: arg0.f15.f15 => arg0.previousSibling.f15
+damage: arg0.f15.f15 => arg0.localPan.f15
+damage: arg0.f15.f15 => arg0[0].f15
+---

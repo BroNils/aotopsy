@@ -44,7 +44,7 @@
 // vector shares them, only Set overrides them.
 //
 // Reset starts another run of the same vector: epoch 0, no stores, no access
-// log, no handed-out pages, no Protect. Set, SetValue, SetClass, SetKind, SetBools,
+// log, no handed-out pages, no Protect. Set, SetValue, classes, SetKind, SetBools,
 // ProtectImage and MapImage stay.
 //
 // With Unicorn. Page is the Machine side's image at the current epoch. After
@@ -193,6 +193,8 @@ type Memory struct {
 	image  []span                 // ProtectImage
 	bytes  []mapped               // MapImage
 	bools  [2]uint64              // SetBools
+	// assumed are the objects, by tagged address, whose class is from AssumeClass.
+	assumed map[uint64]bool
 
 	// Of the current run.
 	started  bool // Mutate, Page or Load has been called
@@ -217,7 +219,7 @@ func New(seed uint64, l Layout) *Memory {
 	m := &Memory{
 		seed: seed, layout: l, slot: slot, cidPos: pos, cidSize: size,
 		fixed: map[uint64]unitContent{}, slots: map[uint64]learnedSlot{}, kinds: map[Loc]SlotKind{},
-		values: map[Loc]uint64{}, pages: map[uint64]bool{},
+		values: map[Loc]uint64{}, assumed: map[uint64]bool{}, pages: map[uint64]bool{},
 	}
 	m.Reset()
 	return m
@@ -290,6 +292,18 @@ func (m *Memory) Set(addr uint64, width int, v uint64) {
 // runtime/vm/raw_object.h:171-172, @3.13.0 runtime/vm/raw_object.h:309-310); it
 // lies in the low 4 bytes of the tags word on every version.
 func (m *Memory) SetClass(objAddr uint64, cid uint32) {
+	m.writeClass(objAddr, cid)
+	delete(m.assumed, objAddr)
+}
+
+// AssumeClass does the same for a class that nobody knows to be the right one: the program
+// may never have such an object there.
+func (m *Memory) AssumeClass(objAddr uint64, cid uint32) {
+	m.writeClass(objAddr, cid)
+	m.assumed[objAddr] = true
+}
+
+func (m *Memory) writeClass(objAddr uint64, cid uint32) {
 	tags := objAddr - uint64(sdk.HeapObjectTag)
 	b, _ := m.shared(tags, 0) // objects are aligned to more than a unit
 	word := uint64(binary.LittleEndian.Uint32(b[:]))
@@ -303,6 +317,9 @@ func (m *Memory) HasClass(objAddr uint64) bool {
 	c := m.fixed[objAddr-uint64(sdk.HeapObjectTag)]
 	return !slices.Contains(c.known[:], false)
 }
+
+// KnowsClass reports whether SetClass has said what the class of an object is.
+func (m *Memory) KnowsClass(objAddr uint64) bool { return m.HasClass(objAddr) && !m.assumed[objAddr] }
 
 // Epoch is the number of Mutate calls since Reset.
 func (m *Memory) Epoch() int { return m.epoch }

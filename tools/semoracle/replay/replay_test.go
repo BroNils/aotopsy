@@ -90,6 +90,14 @@ func (w *world) reads(addr uint64, width int, fp bool) uint64 {
 	return w.m.Load(addr, width, w.m.Epoch(), mem.Machine)
 }
 
+// indexes says that the code goes to elements of the object p with an index.
+func (w *world) indexes(p uint64, start int64, width int, fp bool) {
+	if w.tr.Elements == nil {
+		w.tr.Elements = map[uint64][]machine.Elements{}
+	}
+	w.tr.Elements[p] = append(w.tr.Elements[p], machine.Elements{Start: start, Width: width, FP: fp, Loaded: true})
+}
+
 // calls appends a call of the function at va, 0 for a dispatch table call, with the
 // given argument registers.
 func (w *world) calls(va uint64, args ...uint64) uint64 {
@@ -546,6 +554,8 @@ func TestStores(t *testing.T) {
 		base+"+15 = 21; "+base+"+19 = -5; returned 21|42")
 	want(t, w.run("dynamic arg0", "arg0.f15.f15 = 21;\nif (arg0.f15.f15 == 42) { return 1; }"), base+"+15 = 21; unmodelled tainted-branch tainted smi-notation")
 	// The index decides the address: elements of an Array start at 16 and have 4 bytes.
+	want(t, w.run("dynamic arg0", "arg0.f15[1] = 21;"), "unmodelled tainted-store tainted element-layout")
+	w.indexes(list, 16, 4, false)
 	want(t, w.run("dynamic arg0", "arg0.f15[1] = 21;"), base+"+19 = 21; returned null")
 	want(t, w.run("dynamic arg0", "arg0.f15[2] = 21;"), base+"+23 = 21; returned null")
 	want(t, w.run("dynamic arg0", "arg0.f15.f15 = x7;\nreturn 1;"), base+"+15 = tainted raw-register; returned 1")
@@ -580,10 +590,23 @@ func TestStores(t *testing.T) {
 }
 
 func TestElements(t *testing.T) {
-	array := func(w *world, p uint64) { w.reads(p+11, 4, false); w.reads(p+15, 4, false) }
-	bytes := func(w *world, p uint64) { w.reads(p+19, 4, false); w.reads(p+23, 1, false) }
-	doubles := func(w *world, p uint64) { w.reads(p+19, 4, false); w.reads(p+23+16, 8, true) }
-	str := func(w *world, p uint64) { w.reads(p+7, 4, false); w.reads(p+15+3, 1, false) }
+	fields := func(w *world, p uint64) { w.reads(p+11, 4, false); w.reads(p+15, 4, false) }
+	array := func(w *world, p uint64) { fields(w, p); w.indexes(p, 16, 4, false) }
+	bytes := func(w *world, p uint64) {
+		w.reads(p+19, 4, false)
+		w.reads(p+23, 1, false)
+		w.indexes(p, 24, 1, false)
+	}
+	doubles := func(w *world, p uint64) {
+		w.reads(p+19, 4, false)
+		w.reads(p+23+16, 8, true)
+		w.indexes(p, 24, 8, true)
+	}
+	str := func(w *world, p uint64) {
+		w.reads(p+7, 4, false)
+		w.reads(p+15+3, 1, false)
+		w.indexes(p, 16, 1, false)
+	}
 	for name, c := range map[string]struct {
 		reads func(w *world, p uint64)
 		index string
@@ -599,10 +622,28 @@ func TestElements(t *testing.T) {
 		"parameter as index": {str, "arg1", 18, 1, ""},
 		"unknown index":      {array, "x7", 0, 0, "raw-register"},
 		"nothing read":       {func(*world, uint64) {}, "0", 0, 0, "element-layout"},
-		"two layouts": {func(w *world, p uint64) {
-			w.reads(p+23, 4, false) // element 2 of an array, or element 0 of a Uint32List
+		// The object can be any with two fields there.
+		"no index": {fields, "0", 0, 0, "element-layout"},
+		"words of 32 bits": {func(w *world, p uint64) {
+			w.reads(p+23, 4, false) // element 2 of an array, if the code did not say where they start
+			w.indexes(p, 24, 4, false)
+		}, "0", 23, 4, ""},
+		"two doubles": {func(w *world, p uint64) {
+			w.reads(p+23, 8, true)
+			w.reads(p+31, 8, true)
+			w.indexes(p, 24, 8, true)
+		}, "1", 31, 8, ""},
+		"both halves of a Float32x4": {func(w *world, p uint64) {
+			w.reads(p+23, 8, true)
+			w.reads(p+31, 8, true)
+			w.indexes(p, 24, 16, true)
+		}, "0", 0, 0, "load-width"},
+		"no layout": {func(w *world, p uint64) {
+			w.reads(p+15, 4, false)
+			w.reads(p+18, 8, false)
+			w.indexes(p, 16, 4, false)
 		}, "0", 0, 0, "element-layout"},
-		"no layout": {func(w *world, p uint64) { w.reads(p+15, 4, false); w.reads(p+18, 8, false) }, "0", 0, 0, "element-layout"},
+		"no start": {func(w *world, p uint64) { fields(w, p); w.indexes(p, 12, 4, false) }, "0", 0, 0, "element-layout"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t)
@@ -615,7 +656,7 @@ func TestElements(t *testing.T) {
 				return
 			}
 			v := w.m.Load(p+c.off, c.width, 0, mem.Machine)
-			if c.width == 4 && v&1 == 1 {
+			if c.width == 4 && c.off < 23 && v&1 == 1 {
 				v |= mem.HeapBase
 			}
 			if o.Ret.Kind == Tainted || o.Ret.Bits != v {
@@ -633,6 +674,20 @@ func TestElements(t *testing.T) {
 	w.m.Set(p+23, 1, 200)
 	w.reads(p+23, 1, false)
 	want(t, w.run("dynamic arg0", "return arg0[0];"), "returned -56")
+
+	// Without a class the instruction that loads an element says whether it has a sign. A
+	// class that the vector only assumes says nothing.
+	for _, signed := range []bool{false, true} {
+		w = newWorld(t)
+		w.arg(0, p)
+		w.m.AssumeClass(p, uint32(ct.TypedDataInt8ArrayCid))
+		w.m.Set(p+23, 1, 200)
+		w.reads(p+23, 1, false)
+		want(t, w.run("dynamic arg0", "return arg0[0];"), "returned tainted element-layout")
+		w.indexes(p, 24, 1, false)
+		w.tr.Elements[p][0].Signed = signed
+		want(t, w.run("dynamic arg0", "return arg0[0];"), map[bool]string{false: "returned 200", true: "returned -56"}[signed])
+	}
 
 	// A constant string has its characters.
 	w = newWorld(t)
@@ -892,6 +947,7 @@ func TestSyntaxThatCanBeACall(t *testing.T) {
 	w.arg(0, p(w))
 	w.reads(p(w)+11, 4, false)
 	w.reads(p(w)+15, 4, false)
+	w.indexes(p(w), 16, 4, false)
 	w.calls(0x2400, w.m.Pointer(8), 6)
 	if o = w.run("dynamic arg0", "return arg0[0];"); len(o.Effects) != 0 || o.Ret.Origin != Loaded {
 		t.Errorf("a[b] as a load: %v", o)
@@ -901,6 +957,7 @@ func TestSyntaxThatCanBeACall(t *testing.T) {
 	w.arg(0, p(w))
 	w.reads(p(w)+11, 4, false)
 	w.reads(p(w)+15, 4, false)
+	w.indexes(p(w), 16, 4, false)
 	w.calls(0x2400, p(w), 0)
 	if o = w.run("dynamic arg0", "return arg0[0];"); o.Reason != "call-or-load" {
 		t.Errorf("a[b] as either: %v", o)
@@ -920,6 +977,14 @@ func TestSyntaxThatCanBeACall(t *testing.T) {
 	if o = w.run("dynamic arg0", "return arg0.length;"); len(o.Effects) != 0 || uint32(o.Ret.Bits) != uint32(v) {
 		t.Errorf("a field: %v, want %#x", o, v)
 	}
+	// A subclass has it in the same place.
+	w.m.SetClass(p(w), classRect)
+	if o = w.run("dynamic arg0", "return arg0.length;"); uint32(o.Ret.Bits) != uint32(v) {
+		t.Errorf("an inherited field: %v, want %#x", o, v)
+	}
+	// That the vector makes the object one with such a field says nothing about the program.
+	w.m.AssumeClass(p(w), classShape)
+	want(t, w.run("dynamic arg0", "return arg0.length;"), "returned tainted field length")
 	// Nobody knows where this dispatch table call goes.
 	w = newWorld(t)
 	w.arg(0, p(w))

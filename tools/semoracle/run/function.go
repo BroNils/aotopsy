@@ -401,6 +401,7 @@ func (s *search) try(v *vector) {
 				return
 			}
 		}
+		s.prove(v, tr, m)
 		out := replay.Run(s.ast, tr, m, s.img, in, 0)
 		if mayRepair && s.repairUnknown(v, tr, out) {
 			continue

@@ -632,6 +632,36 @@ func TestStores(t *testing.T) {
 	want(t, "type test left out", tested("arg0.side = 3;"), "honest type-test")
 	want(t, "type test left out, store wrong", tested("arg0.side = 4;"), "differs store-value")
 
+	// Whether an element is tagged says the place where the elements start, or the class if it
+	// is known, and not one that the vector assumes.
+	array := uint32(snapshot.ProfileForVersion("3.13.0").CIDs.Array)
+	for _, c := range []struct {
+		name         string
+		start        int64
+		class        func(m *mem.Memory, p uint64)
+		dart, asWord string
+	}{
+		{"nothing known", 0, func(*mem.Memory, uint64) {}, "honest smi-notation", "honest smi-notation"},
+		{"elements of a list of objects", 16, func(*mem.Memory, uint64) {}, "equal", "differs smi-literal"},
+		{"elements of typed data", 24, func(*mem.Memory, uint64) {}, "differs smi-literal", "equal"},
+		{"a known class", 0, func(m *mem.Memory, p uint64) { m.SetClass(p, array) }, "equal", "differs smi-literal"},
+		{"an assumed class", 0, func(m *mem.Memory, p uint64) { m.AssumeClass(p, array) }, "honest smi-notation", "honest smi-notation"},
+	} {
+		run := func(value string) Finding {
+			w := newWorld(t)
+			p := w.m.Pointer(3)
+			c.class(w.m, p)
+			w.arg(0, p)
+			w.store(p+23, 4, smi(21))
+			if c.start != 0 {
+				w.tr.Elements = map[uint64][]machine.Elements{p: {{Start: c.start, Width: 4}}}
+			}
+			return Combine([]Finding{w.text(1, "dynamic arg0", "arg0.f23 = "+value+"; return 1;")}, 1, 1)
+		}
+		want(t, c.name+", the integer", run("21"), c.dart)
+		want(t, c.name+", its word", run("42"), c.asWord)
+	}
+
 	// The run ends in a check between two stores.
 	checked := func(body string) Finding {
 		w := newWorld(t)

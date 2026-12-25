@@ -25,11 +25,13 @@
 // Every other slot starts as null, or as zero in a typed list, without an effect.
 // Boxes are no objects: a value in a box is the number (R2).
 //
-// Classes. The name of a field and the number behind a pointer depend on the class of
-// the object: the printed one, that of a constant, or the one in the header, if the
-// vector has set it with mem.Memory.SetClass. Without it the value is tainted ("field
-// length", "class of a box"), even where the machine's accesses fit: they fit a text
-// that has lost a field too.
+// Classes. The name of a field, the place of an element and the number behind a pointer
+// depend on the class of the object: the printed one, that of a constant, or one that is
+// known (mem.Memory.KnowsClass). Without it the value is tainted ("field length"), even
+// where the machine's accesses fit: they fit a text that has lost a field too. Two things
+// do without a class. Where the code goes to an object with an index, the elements start at
+// the place that it adds (machine.Trace.Elements). And a box can be one that the vector
+// assumes, as follows.
 //
 // A text that uses a pointer as a number, in an operation or where the machine passes
 // or stores the number, reads through a box without saying so. Of an object of another

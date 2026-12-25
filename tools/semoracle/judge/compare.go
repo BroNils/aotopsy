@@ -629,10 +629,25 @@ func (c *comparer) stored(e *machine.Event) word {
 		// Latent objects lie one page apart.
 		start := e.Addr &^ (mem.PageSize - 1)
 		class := int32(-1)
-		if c.m.HasClass(start + 1) {
+		if c.m.KnowsClass(start + 1) {
 			class = c.header(start+1, 0)
 		}
-		w.tag = c.slotTag(class, int64(e.Addr-start), e.Width)
+		off := int64(e.Addr - start)
+		if w.tag = c.slotTag(class, off, e.Width); w.tag != Unknown || c.core.ArrayDataOff == typedDataPayload {
+			break
+		}
+		for _, x := range c.tr.Elements[start+1] {
+			if off < x.Start || e.Width != x.Width {
+				continue
+			}
+			// The code says where the elements start, and so whether it is a list of objects.
+			switch x.Start {
+			case c.core.ArrayDataOff:
+				w.tag = Yes
+			case typedDataPayload:
+				w.tag = No
+			}
+		}
 	}
 	return w
 }

@@ -33,11 +33,15 @@ type origins struct {
 	pointers [32]int
 	spilled  map[uint64]int
 
+	inner [32]inner // what the registers hold, as far as it is no object itself
+
 	// Of the instruction cur, which has been announced but not executed.
 	inputs  uint64 // sources of all that it reads
 	base    uint64 // and of its base register
 	through int    // the source that its base register holds as an address
 	makes   int    // the one that the register it writes will hold so
+	goes    inner  // where it goes, see destination
+	leaves  inner  // what it leaves in the register it writes
 	loaded  uint64
 	word    uint64 // what it has loaded last
 	compare *evaluated
@@ -201,6 +205,7 @@ func (r *runner) follow(i *insn) {
 		o.base, o.through = r.gprFrom(i.base), r.pointerIn(i.base)
 	}
 	o.makes = r.makesPointer(i)
+	o.goes, o.leaves = r.destination(i), r.makesInner(i)
 	for reads := i.reads; reads != 0; reads &= reads - 1 {
 		if n := bits.TrailingZeros32(reads); !i.accesses || n != i.base {
 			o.inputs |= r.gprFrom(n)
@@ -219,7 +224,7 @@ func (r *runner) follow(i *insn) {
 	switch cond := r.conditionOf(i); cond.on {
 	case onFlags:
 		held := r.holds(cond.code, r.e.read(r.e.flags))
-		r.decide(i, held, o.flags, r.isUnsigned(cond))
+		r.decide(i, held, o.flags)
 		if i.flow == branch {
 			r.goTo(i, held)
 		}
@@ -284,6 +289,7 @@ func (r *runner) retire(i *insn) {
 	}
 	for writes := i.writes; writes != 0; writes &= writes - 1 {
 		n := bits.TrailingZeros32(writes)
+		o.inner[n] = o.leaves
 		if o.gprs[n], o.pointers[n] = from, o.makes; i.accesses && n == i.base {
 			o.gprs[n] |= o.base
 			o.pointers[n] = o.through
@@ -379,6 +385,8 @@ func (r *runner) loadedFrom(addr uint64, size int) {
 	r.org.loaded |= from
 	r.org.word = r.load(addr, size)
 	r.org.accesses++
+	r.org.leaves = r.payload(addr, size, r.org.word)
+	r.noteElements(addr, size, true)
 	switch _, stored := r.org.cells[addr&^3]; {
 	case r.cur.x.Op == x86asm.ADD: // of the heap base in the Thread
 	case r.org.accesses > 1:
@@ -402,6 +410,7 @@ func (r *runner) storedFrom(addr uint64, size int) {
 	}
 	r.org.spilled[addr] = r.pointerIn(reg)
 	r.org.accesses++
+	r.noteElements(addr, size, false)
 	r.wentThrough(addr)
 }
 
@@ -446,13 +455,13 @@ func (r *runner) decideAlone(i *insn, c evaluated) {
 		if c.kind == Bits {
 			held = (c.l.Bits&c.r.Bits == 0) == (i.raw>>24&1 == 0)
 		}
-		r.decide(i, held, c, false)
+		r.decide(i, held, c)
 		r.goTo(i, held)
 		return
 	}
 	a, b := math.Float64frombits(c.l.Bits), math.Float64frombits(c.r.Bits)
 	if a < b || a > b { // else it is the same whichever it takes
-		r.decide(i, (a < b) == r.isMinimum(i), c, false)
+		r.decide(i, (a < b) == r.isMinimum(i), c)
 	}
 }
 
@@ -463,9 +472,25 @@ func (r *runner) goTo(i *insn, held bool) {
 	}
 }
 
+// isEquality reports whether a condition is that both operands are equal, or that they are
+// not. CBZ and CBNZ ask that too.
+func (r *runner) isEquality(cond condition) bool {
+	switch {
+	case cond.on == onOperands:
+		return true
+	case r.isARM64():
+		return cond.code>>1 == 0
+	}
+	return cond.code>>1 == 2
+}
+
 // decide notes an outcome, unless there is one with operands in the same relation.
-func (r *runner) decide(i *insn, held bool, c evaluated, unsigned bool) {
-	d := Decision{Outcome: Outcome{i.va, held}, Kind: c.kind, Width: c.width, Unsigned: unsigned, Left: c.l, Right: c.r, Via: r.org.via}
+func (r *runner) decide(i *insn, held bool, c evaluated) {
+	cond := r.conditionOf(i)
+	d := Decision{
+		Outcome: Outcome{i.va, held}, Kind: c.kind, Width: c.width, Unsigned: r.isUnsigned(cond), Equality: c.kind == Integers && r.isEquality(cond),
+		Left: c.l, Right: c.r, Via: r.org.via,
+	}
 	r.org.last = d.Outcome
 	key := relation{d.Outcome, d.Via, 0}
 	switch c.kind {

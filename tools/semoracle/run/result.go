@@ -17,11 +17,14 @@
 // that it computes with is a number, in the form that the place has: a double, any integer,
 // a Smi in a tagged field, or what does not fit a Smi in a _Mint. An integer is never an
 // address of the oracle. An object gets a class if the code decides something on its header,
-// or if the replay says that it needs one, and never one that the program could contradict:
-// a box where the code reads the number in it, a list with the elements that the code reads,
-// a closure, a class with the field that the text names. An object that the text takes for a
-// number gets no other class than that of a box. For another class, right text would be
-// wrong as well: only a wrong program has one there.
+// or if the replay says that it needs one: that of a box where the code reads the number in
+// it, or the class that the object is known to have, because it is the first argument of a
+// member of that class or has passed a type test for it. What the text calls a field is no
+// evidence of a class. An object that the text takes for a number gets no other class than
+// that of a box: for another one, right text would be wrong as well.
+//
+// The replay and the judge take a class for a fact only if it is known in that way, or if
+// the code has compared the class id with it and found it.
 //
 // A vector is repaired until this holds, and is judged only then. A repair changes a word
 // only to one of a more certain sort (seeded, number, pointer, chosen) or gives an object its
