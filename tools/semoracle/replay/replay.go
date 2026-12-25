@@ -111,8 +111,9 @@ type Effect struct {
 	// that of the Call before plus one where the text leaves out type tests, and lies
 	// behind the machine's last call where the text goes on calling.
 	Call int
-	// Unsure marks a Call that an operator stands for, where another operator of the text
-	// can be that call instead. If it is, everything behind the first has gone wrong.
+	// Unsure marks a Call that an operator stands for, where another operator of the text,
+	// which this replay takes for no call or does not reach, can be that call instead. If it
+	// is, everything behind the first has gone wrong.
 	Unsure bool
 }
 
@@ -126,6 +127,7 @@ type Outcome struct {
 	Pair      bool
 	Operands  []Value // what is printed as the operands of a stub that throws
 	Reason    string  // of Unmodelled; of Threw the stub, "" for a throw statement
+	Checks    int     // of Threw: how many calls of that stub the whole text prints
 	At        int     // the line of the statement where it ended, like Effect.At
 	// RawFrom is the number of effects in front of the first branch or address that
 	// depends on parameters being raw words, -1 when there is none.
@@ -144,13 +146,14 @@ type Outcome struct {
 type halt struct{}
 
 type replayer struct {
-	fn     *text.Func
-	syntax syntax
-	tr     *machine.Trace
-	m      *mem.Memory
-	img    *facts.Image
-	in     machine.Input
-	out    Outcome
+	fn        *text.Func
+	syntax    syntax
+	operators operators
+	tr        *machine.Trace
+	m         *mem.Memory
+	img       *facts.Image
+	in        machine.Input
+	out       Outcome
 
 	ct         *snapshot.CIDTable
 	core       sdk.CoreVMLayout
@@ -199,7 +202,8 @@ func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in m
 		loads: map[uint64][]mem.Access{}, storeWidth: map[uint64]int{}, pool: map[string][]uint64{},
 		cells: map[uint64]cell{}, sites: map[any]uint64{}, vars: map[string]Value{},
 		labels: map[text.Stmt]map[string]int{}, tested: map[uint64]bool{},
-		budget: max(maxSteps, 4*tr.Instructions, 1000),
+		operators: operators{taken: map[int]*text.Binary{}, inline: map[*text.Binary]bool{}},
+		budget:    max(maxSteps, 4*tr.Instructions, 1000),
 	}
 	r.ct = snapshot.ProfileForVersion(img.Version).CIDs
 	r.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
@@ -227,6 +231,14 @@ func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in m
 		r.out.At = r.current.Base().Line
 	}
 	r.out.RawParams = r.paramsOf(r.raw)
+	if r.out.Exit == machine.Threw && r.out.Reason != "" {
+		r.out.Checks = r.syntax.checks(r.out.Reason)
+	}
+	for n, x := range r.operators.taken {
+		if n < len(r.out.Effects) { // the replay takes back what it has only tried at its end
+			r.out.Effects[n].Unsure = r.isUnsure(x)
+		}
+	}
 	return r.out
 }
 

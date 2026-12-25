@@ -388,6 +388,7 @@ func (r *replayer) operator(x *text.Binary) Value {
 		name = "=="
 	}
 	if isInline(x) || r.namesNextCallee() {
+		r.operators.inline[x] = true
 		return r.binary(x.Op, a, b)
 	}
 	switch fits := r.fits(name, a, b); {
@@ -395,9 +396,8 @@ func (r *replayer) operator(x *text.Binary) Value {
 	case fits == yes && (a.Kind == Tainted || b.Kind == Tainted):
 		r.end(machine.Unmodelled, "call-or-load", tainted(name))
 	case fits == yes:
-		called := len(r.out.Effects)
+		r.operators.taken[len(r.out.Effects)] = x
 		v := r.invoke(name, []Value{a, b}, x)
-		r.out.Effects[called].Unsure = r.syntax.hasRival(x)
 		if x.Op == "!=" {
 			v = r.unary("!", v)
 		}
@@ -407,6 +407,7 @@ func (r *replayer) operator(x *text.Binary) Value {
 		// one that the VM looks up for just these operands.
 		r.end(machine.Unmodelled, "call-or-load", tainted(name))
 	}
+	r.operators.inline[x] = true
 	return r.binary(x.Op, a, b)
 }
 
