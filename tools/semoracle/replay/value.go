@@ -67,9 +67,6 @@ type reading struct {
 // maxReadings bounds the readings of one value. Beyond it the value is tainted.
 const maxReadings = 16
 
-// isConstant reports whether v is null or a bool, which code compares without a call.
-func (v Value) isConstant() bool { return v.Kind == Null || v.Kind == Bool }
-
 func tainted(why string) Value { return Value{Kind: Tainted, Origin: Computed, Why: why} }
 
 func number(v int64) Value { return Value{Kind: Int, Bits: uint64(v), Origin: Computed} }
@@ -253,6 +250,18 @@ func (r *replayer) payloads(box uint64, fp bool) []uint64 {
 		}
 	}
 	return out
+}
+
+// unknownBox reports whether the machine reads 8 bytes behind the pointer v, where a
+// box holds its number, although the object is not known to be such a box. Either it is
+// meant to be one and the vector has not said so, or the text has lost the field that
+// the code reads.
+func (r *replayer) unknownBox(v Value) bool {
+	if v.Kind != Ref {
+		return false
+	}
+	class := int(r.classAt(v.Bits))
+	return class != r.ct.Double && len(r.payloads(v.Bits, true)) > 0 || class != r.ct.Mint && len(r.payloads(v.Bits, false)) > 0
 }
 
 // give is v as it leaves the replay: a box is the number in it, and Alts are the

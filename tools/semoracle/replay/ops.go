@@ -144,6 +144,9 @@ func (r *replayer) integer(v Value, op string) (Value, string) {
 		if onWords[op] {
 			return v, ""
 		}
+		if r.unknownBox(v) {
+			return v, unknownBox
+		}
 		// A pointer is a number only as a Mint, whatever its site is elsewhere.
 		var in []reading
 		for _, x := range v.all() {
@@ -196,6 +199,13 @@ func (r *replayer) both(a, b Value, with func(x, y uint64) reading) []reading {
 
 // binary is a op b for the operators that evaluate both operands.
 func (r *replayer) binary(op string, a, b Value) Value {
+	if op == "&" && r.compressed && a.Kind == Fresh && b.Kind == Int && b.Origin == Literal && b.Bits == math.MaxUint32 {
+		// This is how the printer writes a compressed store of the object.
+		if o := r.fresh(a); int(o.class) == r.ct.Mint {
+			return tainted("address of a new object")
+		}
+		return a
+	}
 	a, b = r.unbox(a), r.unbox(b)
 	switch {
 	case a.Kind == Tainted:
@@ -210,8 +220,24 @@ func (r *replayer) binary(op string, a, b Value) Value {
 		return r.equal(a, b)
 	case op == "!=":
 		return r.not(r.equal(a, b))
+	case (op == "min" || op == "max") && (a.Kind == Double) != (b.Kind == Double):
+		return r.extreme(op, a, b)
 	case r.onDoubles(op, a, b):
 		return r.doubles(op, a, b)
+	case a.Kind == Bool && b.Kind == Bool && (op == "&" || op == "|" || op == "^"):
+		f, yes := intOps[op], r.img.Bool(true)
+		bit := func(x uint64) int64 {
+			if x == yes {
+				return 1
+			}
+			return 0
+		}
+		return r.withReadings(Bool, r.both(a, b, func(x, y uint64) reading {
+			z, _ := f(bit(x), bit(y))
+			return reading{bits: r.img.Bool(z == 1)}
+		}))
+	case (op == "+" || op == "-") && a.Kind == Ref && b.Kind == Ref && (r.unknownBox(a) || r.unknownBox(b)):
+		return tainted(unknownBox)
 	}
 	if a.Kind == Fresh || b.Kind == Fresh {
 		return r.interior(op, a, b)
@@ -279,14 +305,56 @@ func (r *replayer) interior(op string, a, b Value) Value {
 	return tainted("address of a new object")
 }
 
-// isDouble reports whether v is a double, or a pointer behind which the machine reads
-// one where a box holds it, unless the object is known to be no box.
+// unknownBox is why a pointer is not taken for a number, see replayer.unknownBox.
+const unknownBox = "class of a box"
+
+// isDouble reports whether v is a double, or the address of an object whose class is
+// _Double. What the code reads behind another pointer is a field, which the text has
+// to name.
 func (r *replayer) isDouble(v Value) bool {
-	if v.Kind != Ref {
-		return v.Kind == Double
+	return v.Kind == Double || v.Kind == Ref && int(r.classAt(v.Bits)) == r.ct.Double
+}
+
+// extreme is min or max of an integer and a double, which gives one of the two as it
+// is (SDK @3.13.0 sdk/lib/_internal/vm/lib/math_patch.dart:20-67).
+func (r *replayer) extreme(op string, a, b Value) Value {
+	number := func(v Value) (float64, string) {
+		if v.Kind == Double || r.isDouble(v) {
+			return r.asDouble(v)
+		}
+		n, ok := r.settle(v)
+		switch {
+		case v.Kind != Int || v.Origin == FromCall:
+			return 0, "no number for " + op
+		case !ok:
+			return 0, "smi-notation"
+		case int64(n) > 1<<53 || int64(n) < -1<<53:
+			return 0, "integer that is no double"
+		}
+		return float64(int64(n)), ""
 	}
-	class, why := r.class(v)
-	return (why != "" || int(class) == r.ct.Double) && len(r.payloads(v.Bits, true)) > 0
+	x, why := number(a)
+	if why != "" {
+		return tainted(why)
+	}
+	y, why := number(b)
+	if why != "" {
+		return tainted(why)
+	}
+	first := a
+	switch {
+	case x == y && op == "min" && b.Kind == Double:
+		if x == 0 && math.Signbit(y) {
+			first = b
+		}
+	case x == y && op == "max" && b.Kind != Double:
+		if y == 0 && math.Signbit(x) {
+			first = b
+		}
+	case math.IsNaN(y), (op == "min") == (x > y) && x != y && !math.IsNaN(x):
+		first = b
+	}
+	return first.as(Computed)
 }
 
 // onDoubles reports whether op works on doubles here. A pointer with an integer
@@ -307,9 +375,13 @@ func (r *replayer) asDouble(v Value) (float64, string) {
 	case v.Kind == Int && v.Origin == Literal:
 		return float64(int64(v.Bits)), ""
 	}
+	if r.unknownBox(v) {
+		return 0, unknownBox
+	}
 	if r.isDouble(v) {
 		switch found := r.payloads(v.Bits, true); len(found) {
 		case 0:
+			return 0, "unread"
 		case 1:
 			return math.Float64frombits(found[0]), ""
 		default:
@@ -402,13 +474,42 @@ func (r *replayer) equal(a, b Value) Value {
 			b = b.raw()
 		}
 	}
-	if low := a.Bits ^ b.Bits; r.compressed && a.Bits != b.Bits && uint32(low) == 0 && (isPointer(a.Bits) || isPointer(b.Bits)) {
+	printed := a.Kind == Int && a.Origin == Literal || b.Kind == Int && b.Origin == Literal
+	if low := a.Bits ^ b.Bits; r.compressed && !printed && low != 0 && uint32(low) == 0 && (isPointer(a.Bits) || isPointer(b.Bits)) {
 		return tainted("compressed-comparison") // the code compares 32 bits, the text all
 	}
 	if a.Bits != b.Bits && r.isDouble(a) && r.isDouble(b) {
 		return tainted("box identity")
 	}
 	return r.withReadings(Bool, r.both(a, b, func(x, y uint64) reading { return reading{bits: r.img.Bool(x == y)} }))
+}
+
+// identical is identical(a, b): the same object, or numbers of one class with equal
+// bits (SDK @3.13.0 runtime/vm/compiler/stub_code_compiler_arm64.cc:3486-3576).
+func (r *replayer) identical(a, b Value) Value {
+	a, b = r.unbox(a), r.unbox(b)
+	canBeNumber := func(v Value) bool { return v.Kind == Int || v.Kind == Double || v.Kind == Ref }
+	switch {
+	case a.Kind == Tainted:
+		return a
+	case b.Kind == Tainted:
+		return b
+	case a.Bits != b.Bits && (r.unknownBox(a) && canBeNumber(b) || r.unknownBox(b) && canBeNumber(a)):
+		return tainted(unknownBox)
+	case !r.isDouble(a) && !r.isDouble(b):
+		return r.equal(a, b)
+	case !r.isDouble(a) || !r.isDouble(b):
+		return r.boolean(false)
+	}
+	x, why := r.asDouble(a)
+	if why != "" {
+		return tainted(why)
+	}
+	y, why := r.asDouble(b)
+	if why != "" {
+		return tainted(why)
+	}
+	return r.boolean(math.Float64bits(x) == math.Float64bits(y))
 }
 
 // isBool reports whether v is one bool whatever the readings.
@@ -453,7 +554,7 @@ func (r *replayer) unary(op string, v Value) Value {
 	if op == "-" && v.Origin == FromCall {
 		return tainted("result-register")
 	}
-	x, why := r.integer(v, op)
+	x, why := r.integer(v, "*") // a number, not an address
 	if why != "" {
 		return tainted(why)
 	}

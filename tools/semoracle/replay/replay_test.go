@@ -32,7 +32,7 @@ const (
 var functions = map[uint64]string{
 	0x1000: "f", 0x2000: "g", 0x2100: "h", 0x2200: "_StringBase._interpolate", 0x2300: "_StringBase._interpolateSingle",
 	0x2400: "_StringBase.[]", 0x2500: "BwList.get:length", 0x2600: "_OneByteString.==", 0x2700: "new Shape", 0x2800: "BwList.[]=",
-	0x2900: "_IntegerImplementation.<",
+	0x2900: "_IntegerImplementation.<", 0x2a00: "_Double.get:isNaN", 0x2b00: "_Double.toInt",
 }
 
 func cids(version string) *snapshot.CIDTable { return snapshot.ProfileForVersion(version).CIDs }
@@ -360,7 +360,7 @@ func TestAddressesOfObjectsWithDoubles(t *testing.T) {
 	want(t, w.run("dynamic arg0", "return arg0 + 23 - arg0;"), "returned 23")
 	w.m.SetClass(p, classShape)
 	w.reads(p-1, 8, false)
-	want(t, w.run("dynamic arg0", "return arg0 * 2.0;"), "returned tainted no double")
+	want(t, w.run("dynamic arg0", "return arg0 * 2.0;"), "returned tainted class of a box")
 }
 
 // No integer is null, whatever lies where a Mint would have its value.
@@ -368,6 +368,7 @@ func TestNullIsNoInteger(t *testing.T) {
 	w := newWorld(t)
 	p := w.m.Pointer(3)
 	w.arg(0, p)
+	w.m.SetClass(p, uint32(cids("3.13.0").Mint))
 	w.m.Set(p+7, 8, w.img.Null())
 	w.reads(p+7, 8, false)
 	o := w.run("dynamic arg0", "if (arg0 == null || arg0 == true) { return 0; } return arg0 * 1;")
@@ -912,14 +913,325 @@ func TestBoxes(t *testing.T) {
 	want(t, newWorld(t).run("", "return AllocateDouble()..f7 = 1.5 * 2.0;"), "returned 3")
 	want(t, newWorld(t).run("", "final t1 = AllocateDouble();\nt1.f7 = 0.5;\nh(t1, t1.f7, t1 * 2.0);\nreturn (t1, AllocateDouble()..f7 = 2.5);"), "h[0.5 0.5 1]; returned 0.5, 2.5")
 	want(t, newWorld(t).run("", "return AllocateDouble();"), "returned tainted operand of an allocation")
-	// A double is whatever the code reads as one behind a pointer.
+	// An object is a number only if it is a _Double. That the code reads a double
+	// behind the pointer says nothing: with any other object the text has lost a
+	// field, `arg0.f7 * 2.0`.
+	double := uint32(cids("3.13.0").Double)
+	unknown := []string{"returned tainted class of a box", "returned tainted class of a box", "returned tainted class of a box"}
+	for class, s := range map[uint32][]string{
+		double: {"returned 5", "returned bool true", "returned 6.25"}, classShape: unknown, 0: unknown,
+	} {
+		w := newWorld(t)
+		p := w.m.Pointer(3)
+		w.arg(0, p)
+		w.m.Set(p+7, 8, math.Float64bits(2.5))
+		w.reads(p+7, 8, true)
+		if class != 0 {
+			w.m.SetClass(p, class)
+		}
+		for n, body := range []string{"return arg0 * 2.0;", "return arg0 < 2.75;", "return arg0 * arg0;"} {
+			want(t, w.run("dynamic arg0", body), s[n])
+		}
+	}
+	// The same for integers.
+	for class, s := range map[uint32]string{
+		uint32(cids("3.13.0").Mint): "returned 33", classShape: "returned tainted class of a box", 0: "returned tainted class of a box",
+	} {
+		w := newWorld(t)
+		p := w.m.Pointer(3)
+		w.arg(0, p)
+		w.m.Set(p+7, 8, 11)
+		w.reads(p+7, 8, false)
+		if class != 0 {
+			w.m.SetClass(p, class)
+		}
+		want(t, w.run("dynamic arg0", "return arg0 * 3;"), s)
+	}
+}
+
+// The printer masks what a compressed store writes. That is the lower half of the
+// object's address, not a number out of the box. For a _Mint it can be either.
+func TestMaskOfAStoredObject(t *testing.T) {
+	w := newWorld(t)
+	w.calls(0x2000)
+	w.arg(0, w.m.Pointer(3))
+	o := w.run("dynamic arg0", "final t1 = g(); final t2 = AllocateDouble(); t2.f7 = t1; arg0.f15 = t2 & 0xffffffff;")
+	if n := len(o.Effects) - 1; n != 1 || o.Effects[n].Val.Origin != FromCall || o.Effects[n].Val.Kind == Tainted {
+		t.Errorf("a box: %v", o)
+	}
+	want(t, newWorld(t).run("", "final t1 = AllocateArray(); h(t1 & 0xffffffff);"), "new 1 = AllocateArray; h[new 1]; returned null")
+	want(t, newWorld(t).run("", "final t1 = AllocateMint(); t1.f7 = 5; return t1 & 0xffffffff;"), "returned tainted address of a new object")
+}
+
+// The machine allocates an object and then calls its constructor on it: `C()` is the
+// allocation, whether or not the text writes `new`.
+func TestAllocationBeforeItsConstructor(t *testing.T) {
+	for _, form := range []string{"Shape()", "new Shape()"} {
+		w := newWorld(t)
+		w.allocates(classShape, -1)
+		w.calls(0x2700)
+		r := w.calls(0x2000)
+		o := w.run("", "final t1 = "+form+";\nfinal t2 = new Shape.(t1, 3);\nfinal t3 = g();\nreturn t3;")
+		if len(o.Effects) != 3 || o.Effects[0].Kind != machine.Alloc || o.Effects[1].Callee != "new Shape" || o.Ret.Bits != r {
+			t.Errorf("%s: %v", form, o)
+		}
+		// An object that the machine allocates later is not this one.
+		w = newWorld(t)
+		w.calls(0x2700)
+		w.allocates(classShape, -1)
+		if o := w.run("", "final t1 = "+form+";"); o.Effects[0].Kind != machine.Call {
+			t.Errorf("%s in front of the allocation: %v", form, o)
+		}
+	}
+}
+
+// The code asks for the name of a class that the text does not print.
+func TestAllocationWithoutAClassIsNoneInParticular(t *testing.T) {
+	w := newWorld(t)
+	w.allocates(classRect, -1)
+	w.allocates(classShape, -1)
+	want(t, w.run("", "final t1 = AllocateObject(); final t2 = Shape(); return t1.side;"),
+		"new 1 = AllocateObject; new 2 = Shape; returned tainted field side")
+	want(t, w.run("", "final t1 = AllocateObject(); return t1.f7;"), "new 1 = AllocateObject; returned tainted class of a new object")
+}
+
+// The operands of a call lie in its argument registers or, in reverse, on top of the
+// stack. A value found anywhere else is no operand.
+func TestOperandsLieAtTheirPlaces(t *testing.T) {
+	const compare = "return arg0 == arg1;"
+	run := func(place func(w *world, e *machine.Event, a, b uint64)) Outcome {
+		w := newWorld(t)
+		a, b := w.m.Pointer(3), w.m.Pointer(4)
+		w.arg(0, a).arg(1, b)
+		w.calls(0x2600)
+		place(w, &w.tr.Events[0], a, b)
+		return w.run("dynamic arg0, dynamic arg1", compare)
+	}
+	for name, c := range map[string]struct {
+		call  bool
+		place func(w *world, e *machine.Event, a, b uint64)
+	}{
+		"registers":       {true, func(_ *world, e *machine.Event, a, b uint64) { e.Regs[1], e.Regs[2] = a, b }},
+		"stack":           {true, func(_ *world, e *machine.Event, a, b uint64) { e.Stack[1], e.Stack[0] = a, b }},
+		"swapped":         {false, func(_ *world, e *machine.Event, a, b uint64) { e.Regs[1], e.Regs[2] = b, a }},
+		"caller's frame":  {false, func(_ *world, e *machine.Event, a, b uint64) { e.Stack[8], e.Stack[9] = b, a }},
+		"half and half":   {false, func(_ *world, e *machine.Event, a, b uint64) { e.Regs[1], e.Stack[0] = a, b }},
+		"receiver only":   {false, func(_ *world, e *machine.Event, a, _ uint64) { e.Regs[1] = a }},
+		"other registers": {false, func(_ *world, e *machine.Event, a, b uint64) { e.Regs[5], e.Regs[6] = a, b }},
+	} {
+		if o := run(c.place); (len(o.Effects) == 1) != c.call {
+			t.Errorf("%s: %v", name, o)
+		}
+	}
+
+	// A pointer is a boxed integer only if its class says so.
+	for class, call := range map[uint32]bool{uint32(cids("3.13.0").Mint): true, classShape: false} {
+		w := newWorld(t).arg(0, 11)
+		box := w.m.Pointer(5)
+		w.m.SetClass(box, class)
+		w.m.Set(box+7, 8, 11)
+		w.calls(0x2900, box, 10)
+		if o := w.run("dynamic arg0", "return arg0 < 5;"); (len(o.Effects) == 1) != call {
+			t.Errorf("boxed in class %d: %v", class, o)
+		}
+	}
+
+	// An integer that looks like a pointer is boxed like any other, and the upper half
+	// of a register with a compressed Smi says nothing.
+	for _, c := range []struct{ value, word uint64 }{{mem.HeapBase + 0x5001, 0}, {10, mem.HeapBase + 10}} {
+		w := newWorld(t).arg(0, c.value)
+		if c.word == 0 {
+			c.word = w.m.Pointer(5)
+			w.m.SetClass(c.word, uint32(cids("3.13.0").Mint))
+			w.m.Set(c.word+7, 8, c.value)
+		}
+		w.calls(0x2900, c.word, 10)
+		if o := w.run("dynamic arg0", "return arg0 < 5;"); len(o.Effects) != 1 {
+			t.Errorf("%#x in %#x: %v", c.value, c.word, o)
+		}
+	}
+
+	// Without compression a Smi has 63 bits, enough for such an integer.
+	wide := newWorldFor(t, "2.10.0", false)
+	like := wide.m.Pointer(5)
+	wide.in.Stack = []uint64{like}
+	wide.calls(0x2900, like<<1, 10)
+	if o := wide.run("dynamic arg0", "return arg0 < 5;"); len(o.Effects) != 1 {
+		t.Errorf("%#x as a Smi: %v", like, o)
+	}
+
+	// The result of a bit test and a literal are compared by the code itself.
+	w := newWorld(t).arg(0, 0x11)
+	w.calls(0x2600, 2, 0)
+	want(t, w.run("dynamic arg0", "return (arg0 >> 4 & 1) == 0;"), "returned bool false")
+	want(t, w.run("dynamic arg0", "return 1 == 0;"), "returned bool false")
+	// So is anything with the constant null, but not with a value that is null.
+	w = newWorld(t)
+	w.arg(0, w.img.Null()).arg(1, w.m.Pointer(4))
+	w.calls(0x2600, w.img.Null(), w.m.Pointer(4))
+	want(t, w.run("dynamic arg0, dynamic arg1", "return arg1 == null;"), "returned bool false")
+	if o := w.run("dynamic arg0, dynamic arg1", compare); len(o.Effects) != 1 || o.Effects[0].Callee != "==" {
+		t.Errorf("a receiver that is null: %v", o)
+	}
+}
+
+// Members of numbers can be calls too.
+func TestConversionsThatAreCalls(t *testing.T) {
 	w := newWorld(t)
 	p := w.m.Pointer(3)
 	w.arg(0, p)
-	w.m.Set(p+7, 8, math.Float64bits(2.5))
-	w.reads(p+7, 8, true)
-	want(t, w.run("dynamic arg0", "return arg0 * 2.0;"), "returned 5")
-	want(t, w.run("dynamic arg0", "return arg0 < 2.75;"), "returned bool true")
+	r := w.calls(0x2a00, p)
+	if o := w.run("dynamic arg0", "return arg0.isNaN;"); len(o.Effects) != 1 || o.Effects[0].Callee != "isNaN" || o.Ret.Bits != r {
+		t.Errorf("isNaN: %v", o)
+	}
+	w = newWorld(t)
+	w.arg(0, p)
+	w.calls(0x2b00, p)
+	if o := w.run("dynamic arg0", "return arg0.toInt();"); len(o.Effects) != 1 || o.Effects[0].Callee != "toInt" {
+		t.Errorf("toInt: %v", o)
+	}
+	w = newWorld(t)
+	w.arg(0, p)
+	w.calls(0, p)
+	want(t, w.run("dynamic arg0", "return arg0.isNaN;"), "unmodelled call-or-load tainted isNaN")
+	want(t, w.run("dynamic arg0", "return arg0.toInt();"), "unmodelled call-or-load tainted toInt")
+	want(t, w.run("dynamic arg0", "return arg0.toSigned(1);"), "returned -1")
+	// A double in a register is no argument on the stack.
+	w = newWorld(t)
+	w.in.FP[0] = math.Float64bits(1.5)
+	w.calls(0x2a00, p)
+	want(t, w.run("double farg0", "return farg0.isNaN;"), "returned bool false")
+	w.tr.Events[0].FP[0] = w.in.FP[0]
+	if o := w.run("double farg0", "return farg0.isNaN;"); len(o.Effects) != 1 {
+		t.Errorf("isNaN of a double in a register: %v", o)
+	}
+}
+
+// The next event can be the printed call around a getter of the same name, whose
+// operand register still holds the getter's receiver.
+func TestGetterInsideACallOfTheSameName(t *testing.T) {
+	w := newWorld(t)
+	p := w.m.Pointer(3)
+	w.arg(0, p)
+	w.calls(0x2500, p)
+	want(t, w.run("dynamic arg0", "return BwList.get:length(arg0.length);"), "unmodelled call-or-load tainted length")
+	if o := w.run("dynamic arg0", "return h(arg0.length);"); len(o.Effects) != 2 || o.Effects[0].Callee != "length" {
+		t.Errorf("inside another call: %v", o)
+	}
+}
+
+// The bounds of the allocation area are bookkeeping of the VM: the trace has the
+// object, and text that writes them out does not say which.
+func TestAllocationSpelledOut(t *testing.T) {
+	want(t, newWorld(t).run("", "g(); THR.top = THR.top + 16; THR.top.f0 = 3;"), "g[]; unmodelled inline-allocation tainted top")
+}
+
+// Whatever a call writes over a literal, the text reads it as loaded.
+func TestLiteralsDoNotSurviveACall(t *testing.T) {
+	overwritten := 0
+	for seed := range uint64(400) {
+		w := newWorld(t)
+		w.m = mem.New(seed, mem.Layout{Compressed: true, WordSize: 8, DartVersion: "3.13.0"})
+		w.img.Populate(w.m)
+		p := w.m.Pointer(4)
+		w.arg(0, p)
+		w.m.SetKind(mem.Loc{Kind: mem.MemSlot, Addr: p + 15, Width: 4}, mem.SlotSmi)
+		w.reads(p+15, 4, false)
+		w.m.Store(p+15, 4, 1001, 0, mem.Machine)
+		w.calls(0x2000)
+		v := w.m.Load(p+15, 4, 1, mem.Machine)
+		o := w.run("dynamic arg0", "arg0.f15 = 6; g(); return arg0.f15;")
+		if v == 1001 {
+			want(t, Outcome{Exit: o.Exit, Ret: o.Ret}, "returned 6|12")
+			continue
+		}
+		overwritten++
+		if o.Ret.Origin != Loaded || o.Ret.Bits != v {
+			t.Errorf("seed %d: the call wrote %d, the text reads %v %+v", seed, v, o.Ret, o.Ret)
+		}
+	}
+	if overwritten < 100 {
+		t.Errorf("%d of 400 calls wrote there", overwritten)
+	}
+}
+
+// A field name means something only in a known class.
+func TestFieldsOfUnknownClasses(t *testing.T) {
+	w := newWorld(t)
+	p := w.m.Pointer(4)
+	w.arg(0, p)
+	w.reads(p+7, 4, false) // the length of a string, or anything else
+	want(t, w.run("dynamic arg0", "return arg0.length;"), "returned tainted field length")
+	want(t, w.run("dynamic arg0", "arg0.length = 3;"), "unmodelled tainted-store tainted field length")
+	// The header says it, whether the code looks at it or not.
+	w.m.SetClass(p, uint32(cids("3.13.0").OneByteString))
+	if o := w.run("dynamic arg0", "return arg0.length;"); o.Ret.Kind == Tainted || uint32(o.Ret.Bits) != uint32(w.m.Load(p+7, 4, 0, mem.Machine)) {
+		t.Errorf("the length of a string is %v", o.Ret)
+	}
+	w.m.SetClass(p, classShape)
+	want(t, w.run("dynamic arg0", "return arg0.length;"), "returned tainted unread") // at 12
+}
+
+func TestBoolLogic(t *testing.T) {
+	for x, s := range map[string]string{
+		"true & false": "bool false", "true & true": "bool true", "true | false": "bool true", "false | false": "bool false",
+		"true ^ true": "bool false", "true ^ false": "bool true", "(1 < 2) & (3 < 2)": "bool false",
+		"min(1, 1.0)": "1", "min(1.0, 1)": "1", "min(2, 1.0)": "1", "max(1, 1.0)": "1", "min(1, double.nan)": "NaN",
+		"min(0, -0.0)": "-0", "max(-0.0, 0)": "0", "min(3, 4.5)": "3",
+	} {
+		o := newWorld(t).run("", "return "+x+";")
+		want(t, o, "returned "+s)
+		if k := map[string]Kind{"min(1, 1.0)": Int, "min(1.0, 1)": Double, "max(1, 1.0)": Int, "max(-0.0, 0)": Int, "min(3, 4.5)": Int}[x]; k != 0 && o.Ret.Kind != k {
+			t.Errorf("%s has kind %d, want %d", x, o.Ret.Kind, k)
+		}
+	}
+}
+
+func TestIdentical(t *testing.T) {
+	for x, s := range map[string]string{
+		"double.nan, double.nan": "true", "0.0, -0.0": "false", "0.0, 0.0": "true", "1, 1.0": "false", "1.0, 1": "false",
+		"1, 1": "true", "1, 2": "false", "null, null": "true", "null, 1": "false", "true, true": "true",
+	} {
+		want(t, newWorld(t).run("", "return identical("+x+");"), "returned bool "+s)
+	}
+	w := newWorld(t)
+	a, b := w.m.Pointer(3), w.m.Pointer(4)
+	w.arg(0, a).arg(1, b)
+	for _, p := range []uint64{a, b} {
+		w.m.SetClass(p, uint32(cids("3.13.0").Double))
+		w.m.Set(p+7, 8, math.Float64bits(1.5))
+		w.reads(p+7, 8, true)
+	}
+	want(t, w.run("dynamic arg0, dynamic arg1", "return identical(arg0, arg1);"), "returned bool true")
+	want(t, w.run("dynamic arg0, dynamic arg1", "return identical(arg0, 1.5);"), "returned bool true")
+	want(t, w.run("dynamic arg0, dynamic arg1", "return identical(arg0, null);"), "returned bool false")
+}
+
+// What push(...) leaves belongs to the next call, also when that is one without an
+// event.
+func TestPushedArgumentsGoToOneCall(t *testing.T) {
+	want(t, newWorld(t).run("", "push(1); push(1); final a = identical(); f(a);"), "f[bool true]; returned null")
+	want(t, newWorld(t).run("", "push(1); Subtype1TestCache(); f(2);"), "f[2]; returned null")
+	want(t, newWorld(t).run("", "push(1); final t1 = Shape(); f(2);"), "new 1 = Shape; f[2]; returned null")
+	want(t, newWorld(t).run("", "push(1); final t1 = AllocateArray(); f(2);"), "new 1 = AllocateArray; f[2]; returned null")
+	// An interpolation passes only its parts.
+	o := newWorld(t).run("", `push(1); f("a${2}");`)
+	want(t, o, fmt.Sprintf(`new 1 = AllocateArray; (new 1)+15 = "a"; (new 1)+19 = 2; _StringBase._interpolate[new 1]; f[1 %v]; returned null`, o.Effects[4].Args[1]))
+}
+
+func TestResultOfATypeTestNamesItsCall(t *testing.T) {
+	w := newWorld(t).arg(0, 7)
+	w.calls(0x2000)
+	w.typeTest("InstanceOf", w.img.Bool(true))
+	if o := w.run("dynamic arg0", "g(); return InstanceOf(arg0, List<int>);"); o.Ret.Call != 1 || o.Ret.Origin != FromCall {
+		t.Errorf("%+v", o.Ret)
+	}
+}
+
+func TestClassOfAStringLiteral(t *testing.T) {
+	ct := cids("3.13.0")
+	want(t, newWorld(t).run("", `return classId("caf\u00e9");`), fmt.Sprint("returned ", ct.OneByteString))
+	want(t, newWorld(t).run("", `return classId("\u03c0");`), fmt.Sprint("returned ", ct.TwoByteString))
 }
 
 // A call changes a new object that it can reach, as it does the machine's.

@@ -24,6 +24,11 @@
 // Every other slot starts as null, or as zero in a typed list, without an effect.
 // Boxes are no objects: a value in a box is the number (R2).
 //
+// Classes. The name of a field and the number behind a pointer depend on the class of
+// the object: the printed one, that of a constant, or the one in the header, which the
+// vector sets. Without it the value is tainted ("field length", "class of a box"),
+// even where the machine's accesses fit: they fit a text that has lost a field too.
+//
 // Integers (R1). A machine word that can be tagged stands for itself or for the
 // Dart integer in it, and the text does not say for which. The replay follows both
 // readings, see Value.Alts. If a branch or an address depends on the reading of a
@@ -39,6 +44,8 @@
 //	tainted-store         a store to an address the text does not say
 //	call-or-load          a member or an index can be a call or a load
 //	call-or-store         an assignment can be a call or a store
+//	inline-allocation     a store to the bounds of the allocation area: the text spells
+//	                      out an allocation, and does not say of what
 //	type-test             a type test that the text does not decide, and that can be
 //	                      the machine's next event
 //	unknown-call          a call of an unknown callee that the machine's next event
@@ -124,12 +131,13 @@ type replayer struct {
 	touches    []touch // by address
 	storeWidth map[uint64]int
 	calls      []*machine.Event // Call events
-	allocs     []*machine.Event // Alloc events no object of the text is bound to
+	allocs     []allocation     // that no object of the text is bound to
 	pool       map[string][]uint64
 
 	next    int // number of the next call
 	epoch   int
 	pushed  []Value
+	around  []string // members of the printed calls whose arguments are being evaluated
 	objects []*object
 	pairs   [][2]Value
 	cells   map[uint64]cell // the text's stores, by address
@@ -174,7 +182,7 @@ func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in m
 		case machine.Call:
 			r.calls = append(r.calls, e)
 		case machine.Alloc:
-			r.allocs = append(r.allocs, e)
+			r.allocs = append(r.allocs, allocation{e, len(r.calls)})
 		case machine.Store:
 			r.storeWidth[e.Addr] = e.Width
 			r.touches = append(r.touches, touch{e.Addr, e.Width})

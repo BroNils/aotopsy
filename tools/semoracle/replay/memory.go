@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
@@ -19,7 +20,7 @@ import (
 type object struct {
 	class   int32          // -1 when the text does not print it
 	box     bool           // a _Mint or _Double
-	event   *machine.Event // nil when the machine has no such allocation left
+	event   *machine.Event // nil when the machine has no allocation of that class left
 	opaque  string         // why slots that the text has not written are not null, or ""
 	escaped bool
 	slots   map[int64]cell // of an object without an event
@@ -32,20 +33,11 @@ type cell struct {
 	v     Value
 	width int
 	mark  uint64
-	words bool // mark is the word the machine would have stored
+	words bool // mark is the word the machine would have stored, else a mark of its own
 	epoch int
 }
 
 func (r *replayer) fresh(v Value) *object { return r.objects[v.Bits-1] }
-
-// classOf is the class that names the fields of a new object: the printed one, or
-// that of the machine's object.
-func (o *object) classOf() int32 {
-	if o.class < 0 && o.event != nil {
-		return o.event.AllocClass
-	}
-	return o.class
-}
 
 // access is how the machine reads the memory at addr: the width and the register
 // class of its loads there in the whole run (R6).
@@ -166,9 +158,11 @@ func (r *replayer) put(addr uint64, width, epoch int, v Value) {
 	c := cell{v: v, width: width}
 	switch v.Kind {
 	case Int, Double, Bool, Null, Ref:
-		// The other readings of v would have left other bytes.
+		// The other readings of v would have left other bytes, and so can the integer
+		// that a literal is printed for.
 		c.mark, c.words = v.Bits, v.readings == nil && v.Origin != Literal
-	default:
+	}
+	if !c.words {
 		r.marks++
 		c.mark = 0xa5a5a5a5_00000000 | uint64(uint32(0xa5000000+r.marks))
 	}
@@ -229,9 +223,8 @@ func (r *replayer) loadFresh(base Value, off int64, width int, at any) Value {
 
 // rereadFresh is reread for a slot of a new object, which can also be a raw one.
 func (r *replayer) rereadFresh(o *object, off int64, v Value, at any) Value {
-	class := o.classOf()
-	c, _ := r.img.Class(class)
-	if _, _, _, isTyped := r.typedData(class); o.box || isTyped || c.Unboxed[int(off)+1] {
+	c, _ := r.img.Class(o.class)
+	if _, _, _, isTyped := r.typedData(o.class); o.box || isTyped || c.Unboxed[int(off)+1] {
 		return v
 	}
 	return r.reread(v, at)
@@ -240,7 +233,7 @@ func (r *replayer) rereadFresh(o *object, off int64, v Value, at any) Value {
 // untouched is a slot of a new object that the text has not written: the operands
 // of an allocation are not printed, everything else is null, or zero in a typed list.
 func (r *replayer) untouched(o *object, off int64) Value {
-	class := o.classOf()
+	class := o.class
 	c, _ := r.img.Class(class)
 	e, hasElements := r.elementsOf(class)
 	_, _, fp, isTyped := r.typedData(class)
@@ -346,9 +339,9 @@ var (
 )
 
 // offsetOf is where the field name lies behind the tagged address base, or why that
-// is not known. `f7` and `m8` are displacements. Any other name is the field of a
-// class: of the object, or, when its class is not known, of whichever VM object the
-// machine's accesses fit.
+// is not known. `f7` and `m8` are displacements, `captured_N` a variable of a
+// Context. Any other name is a field of the object's class, which the text prints for
+// a new object and the header holds for any other.
 func (r *replayer) offsetOf(base Value, name string) (int64, string) {
 	if m := displacement.FindStringSubmatch(name); m != nil {
 		n, err := strconv.ParseInt(m[2], 10, 64)
@@ -373,31 +366,23 @@ func (r *replayer) offsetOf(base Value, name string) (int64, string) {
 	}
 
 	class, _ := r.class(base)
-	if base.Kind == Fresh {
-		class = r.fresh(base).classOf()
+	if base.Kind == Ref {
+		class = r.classAt(base.Bits)
 	}
-	c, known := r.img.Class(class)
-	if !known && r.vmFields[int(class)] == nil {
-		class = -1
-	}
+	c, _ := r.img.Class(class)
 	var found []int64
 	for off, field := range c.Fields {
 		if field == name {
 			found = append(found, int64(off)-1)
 		}
 	}
-	closure, _ := sdk.ClosureObjectLayout(r.img.Version, r.img.Compressed)
-	for cid, fields := range r.vmFields {
-		if class >= 0 && int(class) != cid {
-			continue
-		}
-		for off, f := range fields {
-			if f.Name == name && !slices.Contains(found, off-1) {
-				found = append(found, off-1)
-			}
+	for off, f := range r.vmFields[int(class)] {
+		if f.Name == name && !slices.Contains(found, off-1) {
+			found = append(found, off-1)
 		}
 	}
-	if (name == "context" || name == "receiver") && (class < 0 || int(class) == r.ct.Closure) {
+	closure, _ := sdk.ClosureObjectLayout(r.img.Version, r.img.Compressed)
+	if (name == "context" || name == "receiver") && int(class) == r.ct.Closure {
 		// A tear-off holds the receiver where other closures have the context. From
 		// 3.13 it is the last of the closure's elements.
 		if closure.ContextOff >= 0 {
@@ -437,6 +422,9 @@ func (r *replayer) class(v Value) (int32, string) {
 	case Double:
 		return int32(r.ct.Double), ""
 	case Str:
+		if strings.ContainsFunc(v.Str, func(c rune) bool { return c > 0xff }) {
+			return int32(r.ct.TwoByteString), ""
+		}
 		return int32(r.ct.OneByteString), ""
 	case Fresh:
 		if c := r.fresh(v).class; c >= 0 && v.off == 0 {
@@ -465,13 +453,30 @@ func (r *replayer) class(v Value) (int32, string) {
 	if !read {
 		return -1, "unread"
 	}
-	return r.header(v.Bits), ""
+	return r.header(v.Bits, 0, mem.Text), ""
 }
 
-// header is the class id in the header of the object at a tagged address.
-func (r *replayer) header(tagged uint64) int32 {
+// header is the class id in the header of the object at a tagged address, as side
+// sees it.
+func (r *replayer) header(tagged uint64, epoch int, side mem.Side) int32 {
 	pos, size, _ := snapshot.ClassIdTagLayout(r.img.Version)
-	return int32(r.m.Load(tagged-1, 4, 0, mem.Text) >> pos & (1<<size - 1))
+	return int32(r.m.Load(tagged-1, 4, epoch, side) >> pos & (1<<size - 1))
+}
+
+// classAt is the class of the object at a tagged address, whether or not the code
+// looks at its header: that of a constant, or the one the vector gave it. It is -1
+// when no class has the id in the header, so that the vector has given it none.
+func (r *replayer) classAt(tagged uint64) int32 {
+	id := int32(-1)
+	if o, ok := r.img.ObjectAt(tagged); ok {
+		id = o.Class
+	} else {
+		id = r.header(tagged, 0, mem.Text)
+	}
+	if _, known := r.img.Class(id); known || r.vmFields[int(id)] != nil {
+		return id
+	}
+	return -1
 }
 
 // typedDataPayload is where the elements of a typed list start (SDK @2.10.0
@@ -599,8 +604,7 @@ func (r *replayer) element(base, i Value) (int64, elements, string) {
 		return 0, elements{}, "smi-notation"
 	}
 	if base.Kind == Fresh {
-		class := r.fresh(base).classOf()
-		if e, ok := r.elementsOf(class); ok && base.off == 0 {
+		if e, ok := r.elementsOf(r.fresh(base).class); ok && base.off == 0 {
 			return e.at(n) - 1, e, ""
 		}
 		return 0, elements{}, "element-layout"
@@ -630,7 +634,7 @@ func (r *replayer) element(base, i Value) (int64, elements, string) {
 	possible = slices.DeleteFunc(possible, func(e elements) bool { return e.size == 16 && !r.pairwise(e, start) })
 	// The header decides between layouts that fit, whether the code reads it or not,
 	// and whether the numbers in it are signed.
-	if e, ok := r.elementsOf(r.header(at)); ok {
+	if e, ok := r.elementsOf(r.classAt(at)); ok {
 		fit := slices.IndexFunc(possible, func(p elements) bool { return p.data == e.data && p.size == e.size && p.tagged == e.tagged })
 		if fit >= 0 {
 			possible = []elements{e}

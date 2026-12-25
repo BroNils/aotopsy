@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"aotopsy/internal/binfmt"
@@ -203,6 +204,28 @@ func TestDotProductOfRealObjects(t *testing.T) {
 				t.Errorf("%v, the machine returns %v", o, math.Float64frombits(tr.D0))
 			}
 		})
+	}
+}
+
+// A field that the text has lost is noticed, whether or not the vector says which
+// class the objects have.
+func TestLostFieldIsNoticed(t *testing.T) {
+	for _, sample := range samples {
+		f := open(t, sample, "bwDot")
+		f.src = strings.ReplaceAll(f.src, ".f7", "")
+		for seed := uint64(1); seed <= 12; seed++ {
+			m := f.memory(seed)
+			a, b := m.Pointer(1), m.Pointer(2)
+			for _, class := range []string{"", "BwVec"} {
+				for _, id := range f.img.ClassesNamed(class) {
+					m.SetClass(a, uint32(id))
+					m.SetClass(b, uint32(id))
+				}
+				if tr, o := f.run(t, m, f.vector(a, b)); o.Ret.Kind != Tainted && o.Ret.Bits == tr.D0 {
+					t.Errorf("%s seed %d class %q: %v", sample, seed, class, o)
+				}
+			}
+		}
 	}
 }
 

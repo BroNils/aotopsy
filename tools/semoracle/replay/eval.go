@@ -181,6 +181,9 @@ func (r *replayer) place(x text.Expr) place {
 func (r *replayer) assign(x *text.Assign) Value {
 	var old func() Value
 	var set func(v Value)
+	if f, ok := x.Target.(*text.Field); ok && isThread(f) && (f.Name == "top" || f.Name == "end") {
+		r.end(machine.Unmodelled, "inline-allocation", tainted(f.Name))
+	}
 	if id, ok := x.Target.(*text.Ident); ok {
 		old = func() Value { return r.ident(id) }
 		set = func(v Value) { r.vars[id.Name] = v }
@@ -194,12 +197,13 @@ func (r *replayer) assign(x *text.Assign) Value {
 		}
 		set = func(v Value) {
 			fits := no
+			operands := append(append([]Value{p.base}, p.index...), v)
 			if p.method != "" {
-				fits = r.fits(p.method, p.base)
+				fits = r.fits(p.method, operands...)
 			}
 			switch {
 			case fits == yes && !r.storesAt(p):
-				r.invoke(p.method, append(append([]Value{p.base}, p.index...), v), x)
+				r.invoke(p.method, operands, x)
 			case fits == yes || fits == maybe && p.why != "":
 				r.end(machine.Unmodelled, "call-or-store", tainted(p.method))
 			case p.why != "":
@@ -285,8 +289,7 @@ func (r *replayer) member(x *text.Field) Value {
 		}
 	}
 	if conversions[x.Name] {
-		v, _ := r.convert(of, x.Name, nil)
-		return v
+		return r.converted(x.Name, of, nil, x)
 	}
 	if of.Kind == Pair && (x.Name == "$1" || x.Name == "$2") {
 		return r.pairs[of.Bits][x.Name[1]-'1']
@@ -338,7 +341,7 @@ func (r *replayer) subscript(x *text.Index) Value {
 		}
 		return tainted("argsDesc")
 	}
-	return r.loadOrCall(r.fits("[]", base), r.index(base, i, x), "[]", []Value{base, i}, x)
+	return r.loadOrCall(r.fits("[]", base, i), r.index(base, i, x), "[]", []Value{base, i}, x)
 }
 
 func (r *replayer) operator(x *text.Binary) Value {
@@ -363,11 +366,11 @@ func (r *replayer) operator(x *text.Binary) Value {
 	if name == "!=" {
 		name = "=="
 	}
-	if a.isConstant() || b.isConstant() {
+	if isInline(x) {
 		return r.binary(x.Op, a, b)
 	}
-	switch fits := r.fits(name, a); {
-	case fits == no || !r.passes(b):
+	switch fits := r.fits(name, a, b); {
+	case fits == no:
 	case fits == yes && (a.Kind == Tainted || b.Kind == Tainted):
 		r.end(machine.Unmodelled, "call-or-load", tainted(name))
 	case fits == yes:
@@ -376,14 +379,44 @@ func (r *replayer) operator(x *text.Binary) Value {
 			v = r.unary("!", v)
 		}
 		return v
-	case x.Op == ">>" && b.Kind == Int && b.Origin == Literal:
-		// A test of one bit of the word, not of the object.
 	case a.Kind == Ref || b.Kind == Ref || r.upcoming().Target.Stub != "":
 		// A method that nobody can name, on objects that are no plain numbers, or
 		// one that the VM looks up for just these operands.
 		r.end(machine.Unmodelled, "call-or-load", tainted(name))
 	}
 	return r.binary(x.Op, a, b)
+}
+
+// isInline reports whether the form of x says that the code computes it itself: a
+// comparison with the constant null or a bool, a shift by a constant, which is how the
+// printer writes a test of a bit, and anything whose left operand is a number that is
+// printed or comes out of a bit operation.
+func isInline(x *text.Binary) bool {
+	isConstant := func(x text.Expr) bool {
+		switch x.(type) {
+		case *text.Null, *text.Bool:
+			return true
+		}
+		return false
+	}
+	isNumber := func(x text.Expr) bool {
+		switch x.(type) {
+		case *text.Int, *text.Double:
+			return true
+		}
+		return false
+	}
+	left := x.L
+	if u, ok := left.(*text.Unary); ok {
+		left = u.X
+	}
+	if b, ok := left.(*text.Binary); ok {
+		switch b.Op {
+		case "&", "|", "^", "<<", ">>", ">>>":
+			return true
+		}
+	}
+	return isConstant(x.L) || isConstant(x.R) || isNumber(left) || x.Op == ">>" && isNumber(x.R)
 }
 
 func (r *replayer) shortCircuit(x *text.Binary) Value {
