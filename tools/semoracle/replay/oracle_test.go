@@ -211,18 +211,39 @@ func TestDotProductOfRealObjects(t *testing.T) {
 // class the objects have.
 func TestLostFieldIsNoticed(t *testing.T) {
 	for _, sample := range samples {
-		f := open(t, sample, "bwDot")
-		f.src = strings.ReplaceAll(f.src, ".f7", "")
-		for seed := uint64(1); seed <= 12; seed++ {
-			m := f.memory(seed)
-			a, b := m.Pointer(1), m.Pointer(2)
-			for _, class := range []string{"", "BwVec"} {
-				for _, id := range f.img.ClassesNamed(class) {
-					m.SetClass(a, uint32(id))
-					m.SetClass(b, uint32(id))
-				}
-				if tr, o := f.run(t, m, f.vector(a, b)); o.Ret.Kind != Tainted && o.Ret.Bits == tr.D0 {
-					t.Errorf("%s seed %d class %q: %v", sample, seed, class, o)
+		for _, name := range []string{"bwDot", "bwNPointSum", "bwCastLen"} {
+			if name == "bwNPointSum" && sample == samples[0] {
+				continue // 2.10 has no such function
+			}
+			f := open(t, sample, name)
+			whole := f.src
+			for seed := uint64(1); seed <= 12; seed++ {
+				for _, class := range []string{"", "BwVec", "_Double", "_Mint"} {
+					run := func(src string) (agree bool, o Outcome) {
+						m := f.memory(seed)
+						a, b := m.Pointer(1), m.Pointer(2)
+						if class != "" { // which is the name of some classes too
+							for _, id := range f.img.ClassesNamed(class) {
+								m.SetClass(a, uint32(id))
+								m.SetClass(b, uint32(id))
+							}
+						}
+						f.src = src
+						tr, o := f.run(t, m, f.vector(a, b))
+						if o.Ret.Kind == Tainted {
+							return false, o
+						}
+						for _, x := range append(o.Ret.Alts, o.Ret.Bits) {
+							agree = agree || o.Ret.Kind == Double && x == tr.D0 || o.Ret.Kind != Double && (x == tr.X0 || x<<1 == tr.X0)
+						}
+						return agree, o
+					}
+					if agree, o := run(strings.ReplaceAll(whole, ".f7", "")); agree && o.BoxFrom != 0 {
+						t.Errorf("%s %s seed %d class %q: %v agrees, BoxFrom %d", sample, name, seed, class, o, o.BoxFrom)
+					}
+					if agree, o := run(whole); !agree || o.BoxFrom != -1 {
+						t.Errorf("%s %s seed %d class %q, the whole text: %v, BoxFrom %d", sample, name, seed, class, o, o.BoxFrom)
+					}
 				}
 			}
 		}

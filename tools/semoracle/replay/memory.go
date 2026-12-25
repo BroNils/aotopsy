@@ -464,13 +464,16 @@ func (r *replayer) header(tagged uint64, epoch int, side mem.Side) int32 {
 }
 
 // classAt is the class of the object at a tagged address, whether or not the code
-// looks at its header: that of a constant, or the one the vector gave it. It is -1
-// when no class has the id in the header, so that the vector has given it none.
+// looks at its header: that of a constant, of an object the machine has allocated, whose
+// header only its side of the memory has, the one the vector gave it, or the one the
+// text has found in a test. Otherwise, and when there is no such class, it is -1.
 func (r *replayer) classAt(tagged uint64) int32 {
 	id := int32(-1)
 	if o, ok := r.img.ObjectAt(tagged); ok {
 		id = o.Class
-	} else {
+	} else if isAllocated(tagged) {
+		id = r.header(tagged, r.m.Epoch(), mem.Machine)
+	} else if r.m.HasClass(tagged) || r.tested[tagged] {
 		id = r.header(tagged, 0, mem.Text)
 	}
 	if _, known := r.img.Class(id); known || r.vmFields[int(id)] != nil {

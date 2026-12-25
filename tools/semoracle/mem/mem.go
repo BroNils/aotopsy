@@ -277,6 +277,13 @@ func (m *Memory) SetClass(objAddr uint64, cid uint32) {
 	m.Set(tags, 4, word&^(mask<<m.cidPos)|(uint64(cid)&mask)<<m.cidPos)
 }
 
+// HasClass reports whether the header of the object at the tagged address objAddr has
+// been set. Any other header holds seeded content, which can look like a class id.
+func (m *Memory) HasClass(objAddr uint64) bool {
+	c := m.fixed[objAddr-uint64(sdk.HeapObjectTag)]
+	return !slices.Contains(c.known[:], false)
+}
+
 // Epoch is the number of Mutate calls since Reset.
 func (m *Memory) Epoch() int { return m.epoch }
 

@@ -277,7 +277,13 @@ func TestHeaderCarriesClass(t *testing.T) {
 			m := New(9, Layout{Compressed: comp, WordSize: 8, DartVersion: version})
 			for id := uint32(1); id < 20; id++ {
 				p := m.Pointer(id)
+				if m.HasClass(p) {
+					t.Fatalf("%s object %d has a class before SetClass", version, id)
+				}
 				m.SetClass(p, 61)
+				if !m.HasClass(p) {
+					t.Fatalf("%s object %d has no class", version, id)
+				}
 				for epoch := 0; epoch <= 3; epoch++ {
 					tags := m.Load(p-1, 8, epoch, Text)
 					if cid := tags >> pos & (1<<size - 1); cid != 61 {

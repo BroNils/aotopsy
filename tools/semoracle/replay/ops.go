@@ -135,27 +135,29 @@ var orderings = map[string]bool{"<": true, "<=": true, ">": true, ">=": true}
 // integer returns v as an operand of the integer operator op, or why it is none.
 func (r *replayer) integer(v Value, op string) (Value, string) {
 	bitwise := onWords[op] && op != "+" && op != "-"
+	if r.isMisread(v) {
+		return v, misread
+	}
 	switch v.Kind {
 	case Tainted:
 		return v, v.Why
 	case Int:
 		return v, ""
 	case Ref, Null:
-		if onWords[op] {
-			return v, ""
-		}
 		if r.unknownBox(v) {
 			return v, unknownBox
 		}
-		// A pointer is a number only as a Mint, whatever its site is elsewhere.
-		var in []reading
-		for _, x := range v.all() {
-			if x.dart != 0 {
-				in = append(in, reading{bits: x.bits})
+		if in := r.inMint(v); len(in) > 0 {
+			r.openBox(v.Bits)
+			if !onWords[op] {
+				// It is a number only as a Mint, whatever its site is elsewhere.
+				v.Kind, v.Bits, v.readings = Int, in[0].bits, in
+			} else if v.readings == nil {
+				v.readings = append([]reading{{bits: v.Bits}}, in...)
 			}
+			return v, ""
 		}
-		if len(in) > 0 {
-			v.Kind, v.Bits, v.readings = Int, in[0].bits, in
+		if onWords[op] {
 			return v, ""
 		}
 	case Bool:
@@ -168,6 +170,18 @@ func (r *replayer) integer(v Value, op string) (Value, string) {
 		return v, "no number for " + op
 	}
 	return v, ""
+}
+
+// inMint are the integers the machine reads in the _Mint that v points at, none when v
+// is no _Mint.
+func (r *replayer) inMint(v Value) []reading {
+	var in []reading
+	if v.Kind == Ref && int(r.classAt(v.Bits)) == r.ct.Mint {
+		for _, n := range r.payloads(v.Bits, false) {
+			in = append(in, reading{bits: n})
+		}
+	}
+	return in
 }
 
 // both combines the readings of two operands that do not contradict each other. Two
@@ -199,6 +213,39 @@ func (r *replayer) both(a, b Value, with func(x, y uint64) reading) []reading {
 
 // binary is a op b for the operators that evaluate both operands.
 func (r *replayer) binary(op string, a, b Value) Value {
+	v := r.compute(op, a, b)
+	if a.classOf != 0 && b.Kind == Int && b.Origin == Literal {
+		switch {
+		case op == "+" || op == "-":
+			v.classOf = a.classOf
+		case v.Kind == Bool && r.provesClass(op, a, b.Bits):
+			v.provesOf = a.classOf
+		}
+	}
+	return v
+}
+
+// provesClass reports whether only the class that the object has gives this outcome of
+// comparing its id, or a number that differs from it by a printed one, with n. The
+// neighbours decide, as the outcomes of a comparison are ranges. A Smi has an id but is
+// no object.
+func (r *replayer) provesClass(op string, id Value, n uint64) bool {
+	outcome := func(step int64) bool {
+		x := int64(id.Bits) + step
+		switch op {
+		case "==", "!=":
+			return x == int64(n)
+		}
+		return ordered(op, x, int64(n))
+	}
+	below := int64(-1)
+	if int(r.classAt(id.classOf)) == r.ct.Mint {
+		below = -2
+	}
+	return outcome(0) != outcome(below) && outcome(0) != outcome(1)
+}
+
+func (r *replayer) compute(op string, a, b Value) Value {
 	if op == "&" && r.compressed && a.Kind == Fresh && b.Kind == Int && b.Origin == Literal && b.Bits == math.MaxUint32 {
 		// This is how the printer writes a compressed store of the object.
 		if o := r.fresh(a); int(o.class) == r.ct.Mint {
@@ -236,11 +283,16 @@ func (r *replayer) binary(op string, a, b Value) Value {
 			z, _ := f(bit(x), bit(y))
 			return reading{bits: r.img.Bool(z == 1)}
 		}))
-	case (op == "+" || op == "-") && a.Kind == Ref && b.Kind == Ref && (r.unknownBox(a) || r.unknownBox(b)):
-		return tainted(unknownBox)
 	}
 	if a.Kind == Fresh || b.Kind == Fresh {
 		return r.interior(op, a, b)
+	}
+	if op == ">>" && b.Kind == Int && b.Origin == Literal && b.Bits == 0 {
+		// Only a test of the lowest bit, the tag of a word, is printed like this.
+		a = a.raw()
+		if a.Kind == Ref {
+			a.Kind = Int
+		}
 	}
 	x, why := r.integer(a, op)
 	if why != "" {
@@ -258,10 +310,6 @@ func (r *replayer) binary(op string, a, b Value) Value {
 	f, ok := intOps[op]
 	if !ok {
 		return tainted("operator " + op)
-	}
-	if op == ">>" && b.Kind == Int && b.Origin == Literal && b.Bits == 0 {
-		// Only a test of the lowest bit, the tag of a word, is printed like this.
-		x = x.raw()
 	}
 	thrown := map[string]bool{}
 	rs := r.both(x, y, func(x, y uint64) reading {
@@ -322,6 +370,9 @@ func (r *replayer) extreme(op string, a, b Value) Value {
 		if v.Kind == Double || r.isDouble(v) {
 			return r.asDouble(v)
 		}
+		if r.unknownBox(v) {
+			return 0, unknownBox
+		}
 		n, ok := r.settle(v)
 		switch {
 		case v.Kind != Int || v.Origin == FromCall:
@@ -379,6 +430,7 @@ func (r *replayer) asDouble(v Value) (float64, string) {
 		return 0, unknownBox
 	}
 	if r.isDouble(v) {
+		r.openBox(v.Bits)
 		switch found := r.payloads(v.Bits, true); len(found) {
 		case 0:
 			return 0, "unread"
@@ -474,6 +526,29 @@ func (r *replayer) equal(a, b Value) Value {
 			b = b.raw()
 		}
 	}
+	if a.Bits == b.Bits && slices.ContainsFunc(r.payloads(a.Bits, true), func(n uint64) bool { return math.IsNaN(math.Float64frombits(n)) }) {
+		return tainted("box identity") // NaN is not equal to itself
+	}
+	if a.Bits != b.Bits {
+		// Two pointers are compared as numbers only if the machine reads both.
+		number := func(v Value) bool { return v.Kind == Int || r.unknownBox(v) || len(r.inMint(v)) > 0 }
+		for _, v := range []*Value{&a, &b} {
+			in := r.inMint(*v)
+			switch {
+			case !number(a) || !number(b):
+				if v.Kind == Ref {
+					*v = v.raw()
+				}
+			case r.unknownBox(*v):
+				return tainted(unknownBox)
+			case len(in) > 0:
+				r.openBox(v.Bits)
+				if v.readings == nil {
+					v.readings = append([]reading{{bits: v.Bits}}, in...)
+				}
+			}
+		}
+	}
 	printed := a.Kind == Int && a.Origin == Literal || b.Kind == Int && b.Origin == Literal
 	if low := a.Bits ^ b.Bits; r.compressed && !printed && low != 0 && uint32(low) == 0 && (isPointer(a.Bits) || isPointer(b.Bits)) {
 		return tainted("compressed-comparison") // the code compares 32 bits, the text all
@@ -540,7 +615,9 @@ func (r *replayer) unary(op string, v Value) Value {
 	}
 	if op == "!" {
 		if v.Kind == Bool {
-			return r.not(v)
+			out := r.not(v)
+			out.provesOf = v.provesOf
+			return out
 		}
 		return tainted("no bool")
 	}
@@ -590,7 +667,7 @@ func (r *replayer) convert(v Value, name string, args []Value) (out Value, known
 		if why != "" {
 			return tainted(why), true
 		}
-		if x.bare {
+		if x.bare && x.Kind != Ref {
 			// The conversion of a word that nothing has been done with is the code's
 			// own, for the word as it is.
 			x = x.raw()

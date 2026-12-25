@@ -111,30 +111,42 @@ func (r *replayer) passes(e *machine.Event, operands []Value) bool {
 // holds reports whether the argument word at the event e can be v: v itself, the Smi
 // or the box of a number. What the text does not say can be anything.
 func (r *replayer) holds(e *machine.Event, word uint64, v Value) bool {
-	// The upper half of a register with a compressed word is the heap base or nothing.
-	is := func(w uint64) bool { return word == w || r.compressed && uint32(word) == uint32(w) }
-	boxed := func(class int, bits uint64) bool {
-		return isPointer(word) && int(r.header(word, e.Epoch, mem.Machine)) == class &&
-			r.m.Load(word-1+uint64(r.core.MintValueOff), 8, e.Epoch, mem.Machine) == bits
-	}
-	integer := func(x uint64) bool {
-		return is(x) || r.isSmi(int64(x)) && is(x<<1) || boxed(r.ct.Mint, x)
-	}
 	switch v.Kind {
 	case Ref, Null, Bool:
-		return integer(v.Bits) // or a number that looks like one of these
+		return r.isInteger(word, v.Bits, e.Epoch) // or a number that looks like one of these
 	case Str:
 		at := r.strings(v.Str)
-		return len(at) == 0 || slices.ContainsFunc(at, is)
+		return len(at) == 0 || slices.ContainsFunc(at, func(w uint64) bool { return r.isWord(word, w) })
 	case Int:
-		return slices.ContainsFunc(v.all(), func(x reading) bool { return integer(x.bits) })
+		return slices.ContainsFunc(v.all(), func(x reading) bool { return r.isInteger(word, x.bits, e.Epoch) })
 	case Double:
-		return word == v.Bits || boxed(r.ct.Double, v.Bits)
+		return word == v.Bits || r.isBoxOf(word, r.ct.Double, v.Bits, e.Epoch)
 	case Fresh:
 		o := r.fresh(v)
-		return o.event == nil || is(o.event.Addr+uint64(v.off))
+		return o.event == nil || r.isWord(word, o.event.Addr+uint64(v.off))
 	}
 	return true
+}
+
+// isWord reports whether a register or a slot holds the word w. The upper half of a
+// register with a compressed word is the heap base or nothing.
+func (r *replayer) isWord(held, w uint64) bool {
+	return held == w || r.compressed && uint32(held) == uint32(w)
+}
+
+// isInteger reports whether a register or a slot holds n as it is, as a Smi or in a box.
+func (r *replayer) isInteger(held, n uint64, epoch int) bool {
+	return r.isWord(held, n) || r.isSmi(int64(n)) && r.isWord(held, n<<1) || r.isBoxOf(held, r.ct.Mint, n, epoch)
+}
+
+// isBoxOf reports whether held is the address of a box of a class with that content,
+// as the machine sees it.
+func (r *replayer) isBoxOf(held uint64, class int, content uint64, epoch int) bool {
+	if r.compressed && held>>32 == 0 {
+		held |= mem.HeapBase
+	}
+	return isPointer(held) && int(r.header(held, epoch, mem.Machine)) == class &&
+		r.m.Load(held-1+uint64(r.core.MintValueOff), 8, epoch, mem.Machine) == content
 }
 
 // invoke makes the next call, with what push(...) has left in front of args, and
@@ -402,7 +414,11 @@ func (r *replayer) classID(args []Value) Value {
 	if why != "" {
 		return tainted(why)
 	}
-	return number(int64(id))
+	n := number(int64(id))
+	if v.Kind == Ref {
+		n.classOf = v.Bits
+	}
+	return n
 }
 
 func (r *replayer) math(name string, args []Value) Value {

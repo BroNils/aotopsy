@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 
+	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/mem"
 )
 
@@ -38,8 +39,8 @@ const (
 // in the text's expressions is read as it is. A tagged word can also stand for the
 // Dart integer in it, and the text does not say which (docs/rsi/ORACLE.md R1):
 // Alts are the results under the other readings, those equal to Bits left out. The
-// same goes for an integer that the text stores into a tagged field and reads again.
-// Alts is set in effects and results only.
+// same goes for an integer that the text stores into a tagged field and reads again. The
+// Alts of a Ref are the integers in a _Mint. Alts is set in effects and results only.
 type Value struct {
 	Kind   Kind
 	Bits   uint64
@@ -54,6 +55,10 @@ type Value struct {
 	readings []reading
 	bare     bool  // a word that nothing has been done with
 	off      int64 // of Fresh: how far the address lies behind the object's own
+
+	assumed  bool   // it rests on a number in a box that only the vector calls one
+	classOf  uint64 // of a class id, plus or minus a printed number: the object's address
+	provesOf uint64 // of a bool: an object that has the class it has whenever the bool is this one
 }
 
 // reading is one possible value. The bits of known say which sites it depends on,
@@ -183,14 +188,12 @@ func (r *replayer) object(w uint64, o Origin) Value {
 func (r *replayer) word(w uint64, o Origin, at any) Value {
 	v := r.object(w, o)
 	var dart []uint64
-	switch v.Kind {
-	case Bool:
-	default:
-		if w&1 == 0 {
-			dart = []uint64{r.untag(w)}
-			break
-		}
-		// Code reads the integer behind any odd word that it takes for a Mint.
+	switch {
+	case w&1 == 0:
+		dart = []uint64{r.untag(w)}
+	case v.Kind == Int && len(r.payloads(w, true))+len(r.payloads(w, false)) > 0:
+		v.Kind = Ref // the machine takes it for one, wherever it lies
+	case v.Kind == Ref && int(r.classAt(w)) == r.ct.Mint:
 		dart = r.payloads(w, false)
 	}
 	raws := []uint64{w}
@@ -252,16 +255,109 @@ func (r *replayer) payloads(box uint64, fp bool) []uint64 {
 	return out
 }
 
-// unknownBox reports whether the machine reads 8 bytes behind the pointer v, where a
-// box holds its number, although the object is not known to be such a box. Either it is
-// meant to be one and the vector has not said so, or the text has lost the field that
-// the code reads.
+// A text that uses a pointer as a number, without a printed field, reads through a box
+// implicitly. That is what it says only if the object is a _Double or a _Mint. The
+// class is a fact, or an assumption of the vector (openBox), or not known (unknownBox).
+
+// unknownBox reports whether v points at an object of unknown class behind which the
+// machine reads 8 bytes where a box holds its number. Either it is meant to be one, or
+// the text has lost the field that the code reads.
 func (r *replayer) unknownBox(v Value) bool {
-	if v.Kind != Ref {
-		return false
+	return v.Kind == Ref && r.classAt(v.Bits) < 0 && len(r.payloads(v.Bits, true))+len(r.payloads(v.Bits, false)) > 0
+}
+
+// isMisread reports whether the machine reads a number behind null or a bool: the vector
+// has put it where the code expects a box, and what is there is not for the text to say.
+func (r *replayer) isMisread(v Value) bool {
+	return (v.Kind == Null || v.isBool()) && len(r.payloads(v.Bits, true))+len(r.payloads(v.Bits, false)) > 0
+}
+
+// misread is why such a value is none.
+const misread = "no number"
+
+// isFact reports whether the class of the object at a tagged address is known without
+// the vector: it is a constant, the machine has allocated it, or the text has tested
+// its class.
+func (r *replayer) isFact(tagged uint64) bool {
+	_, constant := r.img.ObjectAt(tagged)
+	return constant || r.tested[tagged] || isAllocated(tagged)
+}
+
+// openBox notes that the value being evaluated rests on the number in the box at a
+// tagged address.
+func (r *replayer) openBox(tagged uint64) {
+	r.assumes = r.assumes || !r.isFact(tagged)
+}
+
+// isAllocated reports whether the machine has allocated the object at a tagged address
+// in this run.
+func isAllocated(tagged uint64) bool {
+	return tagged >= facts.FreshBase && tagged < mem.HeapBase+mem.ImageSize
+}
+
+// mark says that what the text does from here on rests on an assumed box.
+func (r *replayer) mark() {
+	if r.out.BoxFrom < 0 {
+		r.out.BoxFrom = len(r.out.Effects)
 	}
+}
+
+// counterpart are the words the machine has where the text hands a value on, in
+// general and in FP registers, at an epoch.
+type counterpart struct {
+	words, fp []uint64
+	epoch     int
+}
+
+// hand is v as an argument, a stored value or a result. A pointer is the number behind
+// it if the machine does not have the pointer there, but maybe the number.
+func (r *replayer) hand(v Value, to counterpart) Value {
+	v = r.unbox(v)
+	if r.isMisread(v) && !slices.ContainsFunc(to.words, func(w uint64) bool { return r.isWord(w, v.Bits) }) {
+		return tainted(misread)
+	}
+	if v.Kind != Ref {
+		return r.give(v)
+	}
+	ints, doubles := r.payloads(v.Bits, false), r.payloads(v.Bits, true)
 	class := int(r.classAt(v.Bits))
-	return class != r.ct.Double && len(r.payloads(v.Bits, true)) > 0 || class != r.ct.Mint && len(r.payloads(v.Bits, false)) > 0
+	switch {
+	case class == r.ct.Mint:
+		doubles = nil
+	case class == r.ct.Double:
+		ints = nil
+	case class >= 0:
+		ints, doubles = nil, nil
+	}
+	pointer, number := false, false
+	for _, w := range to.words {
+		if r.isWord(w, v.Bits) {
+			pointer = true
+			continue
+		}
+		number = number || slices.ContainsFunc(ints, func(n uint64) bool { return r.isInteger(w, n, to.epoch) }) ||
+			slices.ContainsFunc(doubles, func(n uint64) bool { return w == n || r.isBoxOf(w, r.ct.Double, n, to.epoch) })
+	}
+	number = number || slices.ContainsFunc(to.fp, func(w uint64) bool { return slices.Contains(doubles, w) })
+	switch {
+	case len(ints)+len(doubles) == 0, pointer && !number:
+		v.readings = nil
+	case class < 0:
+		return tainted(unknownBox)
+	case len(doubles) > 1:
+		return tainted("box with two values")
+	default:
+		v.assumed = v.assumed || !r.isFact(v.Bits)
+		if len(doubles) == 1 {
+			v.Kind, v.Bits = Double, doubles[0]
+			break
+		}
+		v.readings = []reading{{bits: v.Bits}}
+		for _, n := range ints {
+			v.readings = append(v.readings, reading{bits: n})
+		}
+	}
+	return r.give(v)
 }
 
 // give is v as it leaves the replay: a box is the number in it, and Alts are the
@@ -291,5 +387,7 @@ func (r *replayer) unbox(v Value) Value {
 	if v.Kind != Fresh || v.off != 0 || !r.fresh(v).box {
 		return v
 	}
-	return r.loadFresh(v, r.core.DoubleValueOff-1, 8, nil)
+	n := r.loadFresh(v, r.core.DoubleValueOff-1, 8, nil)
+	n.assumed = n.assumed || v.assumed
+	return n
 }

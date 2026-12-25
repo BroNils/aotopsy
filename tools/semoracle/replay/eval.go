@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -17,6 +18,15 @@ import (
 
 // eval is the value of x. A nil x is the receiver of the cascade around it.
 func (r *replayer) eval(x text.Expr) Value {
+	outer := r.assumes
+	r.assumes = false
+	v := r.evaluate(x)
+	v.assumed = v.assumed || r.assumes
+	r.assumes = outer || v.assumed
+	return v
+}
+
+func (r *replayer) evaluate(x text.Expr) Value {
 	switch x := x.(type) {
 	case nil:
 		return r.receiver
@@ -37,7 +47,7 @@ func (r *replayer) eval(x text.Expr) Value {
 	case *text.Index:
 		return r.subscript(x)
 	case *text.Deref:
-		return r.field(r.eval(x.X), 0, x)
+		return r.field(r.pointer(x.X), 0, x)
 	case *text.Unary:
 		return r.unary(x.Op, r.eval(x.X))
 	case *text.Binary:
@@ -147,11 +157,12 @@ type place struct {
 func (r *replayer) place(x text.Expr) place {
 	switch x := x.(type) {
 	case *text.Deref:
-		return place{base: r.eval(x.X)}
+		return place{base: r.pointer(x.X)}
 	case *text.Index:
 		base := r.eval(x.X)
 		i := r.eval(x.Index)
 		off, _, why := r.element(base, i)
+		base.assumed = r.assumes
 		return place{base: base, off: off, why: why, method: "[]=", index: []Value{i}}
 	case *text.Field:
 		if of, ok := x.X.(*text.Ident); ok && of.Name == "THR" {
@@ -176,6 +187,26 @@ func (r *replayer) place(x text.Expr) place {
 		return place{base: base, off: off, why: why, method: "set:" + x.Name}
 	}
 	return place{why: "no place"}
+}
+
+// pointer evaluates what `*(x)` reads or writes. The pointers that it is computed from
+// are addresses, never the numbers in boxes.
+func (r *replayer) pointer(x text.Expr) Value {
+	b, ok := x.(*text.Binary)
+	if !ok || b.Op != "+" && b.Op != "-" {
+		return r.eval(x)
+	}
+	word := func(x text.Expr) Value {
+		v := r.pointer(x)
+		if v.Kind == Ref {
+			v = Value{Kind: Int, Bits: v.Bits, Origin: Computed, assumed: v.assumed}
+		}
+		return v
+	}
+	left := word(b.L)
+	v := r.binary(b.Op, left, word(b.R))
+	v.assumed = r.assumes
+	return v
 }
 
 func (r *replayer) assign(x *text.Assign) Value {
@@ -224,7 +255,10 @@ func (r *replayer) assign(x *text.Assign) Value {
 		v = r.eval(x.Value)
 	default:
 		left := old()
-		v = r.binary(strings.TrimSuffix(x.Op, "="), left, r.eval(x.Value))
+		right := r.eval(x.Value)
+		r.assumes = r.assumes || left.assumed
+		v = r.binary(strings.TrimSuffix(x.Op, "="), left, right)
+		v.assumed = r.assumes
 	}
 	set(v)
 	return v
@@ -455,9 +489,10 @@ func (r *replayer) unlessPure(x text.Expr, why string) (v Value) {
 	if !computes(x) {
 		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
 	}
-	assumed, from, out := r.assumed, r.out.RawFrom, r.out
+	assumed, tested, out := r.assumed, maps.Clone(r.tested), r.out
 	defer func() {
-		r.assumed, r.out.RawFrom = assumed, from
+		r.assumed, r.tested = assumed, tested
+		r.out.RawFrom, r.out.BoxFrom = out.RawFrom, out.BoxFrom
 		if e := recover(); e != nil {
 			if _, ok := e.(halt); !ok {
 				panic(e)
@@ -531,8 +566,16 @@ func (r *replayer) is(x *text.Is) Value {
 	if why != "" {
 		return tainted(why)
 	}
-	return result(r.boolean(b))
+	is := r.boolean(b)
+	if b && v.Kind == Ref && oneClass[libraryKey.ReplaceAllString(x.Type, "")] {
+		is.provesOf = v.Bits
+	}
+	return result(is)
 }
+
+// oneClass are the types of numbers to which only objects of one class belong; a Smi
+// is no object.
+var oneClass = map[string]bool{"double": true, "_Double": true, "int": true, "_Mint": true}
 
 // cast is x as T, which gives x itself. The machine calls a type testing stub, or
 // has tested the class before.

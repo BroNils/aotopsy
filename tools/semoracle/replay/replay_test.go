@@ -26,6 +26,7 @@ const (
 	classRect
 	classCircle
 	classFar
+	classDouble
 )
 
 // Functions of the synthetic program, by address.
@@ -63,6 +64,7 @@ func newWorldFor(t *testing.T, version string, compressed bool) *world {
 		{ID: classShape, Name: "Shape", Super: classObject, SizeBytes: 16, Fields: map[int]string{8: "side", 12: "length"}},
 		{ID: classRect, Name: "Rect", Super: classShape, SizeBytes: 16}, {ID: classCircle, Name: "Circle", Super: classShape, SizeBytes: 16},
 		{ID: classFar, Name: "Far", Super: classObject, SizeBytes: 16},
+		{ID: classDouble, Name: "double", Super: classObject}, {ID: int32(ct.Double), Name: "_Double", Super: classDouble},
 	}
 	pool := []facts.PoolSlot{
 		{IsStr: true, Str: "backward", Ref: 900, Class: int32(ct.OneByteString)}, {IsStr: true, Str: "alpha", Ref: 901, Class: int32(ct.OneByteString)},
@@ -357,10 +359,11 @@ func TestAddressesOfObjectsWithDoubles(t *testing.T) {
 	p := w.m.Pointer(3)
 	w.arg(0, p)
 	w.reads(p+7, 8, true)
-	want(t, w.run("dynamic arg0", "return arg0 + 23 - arg0;"), "returned 23")
+	want(t, w.run("dynamic arg0", "return arg0 + 23 - arg0;"), "returned tainted class of a box")
 	w.m.SetClass(p, classShape)
 	w.reads(p-1, 8, false)
-	want(t, w.run("dynamic arg0", "return arg0 * 2.0;"), "returned tainted class of a box")
+	want(t, w.run("dynamic arg0", "return arg0 + 23 - arg0;"), "returned 23")
+	want(t, w.run("dynamic arg0", "return arg0 * 2.0;"), "returned tainted no double")
 }
 
 // No integer is null, whatever lies where a Mint would have its value.
@@ -375,6 +378,28 @@ func TestNullIsNoInteger(t *testing.T) {
 	want(t, o, "returned "+fmt.Sprint(w.img.Null()))
 	if o.RawFrom != -1 {
 		t.Errorf("RawFrom = %d", o.RawFrom)
+	}
+}
+
+// A vector can put null or a bool where the code expects a boxed integer. Then the code
+// computes with what lies behind that object, and the text cannot say with what.
+func TestNullWhereANumberIsMeant(t *testing.T) {
+	for _, word := range []uint64{newWorld(t).img.Null(), newWorld(t).img.Bool(true)} {
+		w := newWorld(t).arg(0, word)
+		w.reads(word+7, 8, false)
+		for _, x := range []string{"arg0 + 4", "arg0 * 4", "arg0 < 4", "-arg0", "arg0"} {
+			w.tr.X0 = 7
+			if o := w.run("dynamic arg0", "return "+x+";"); o.Ret.Kind != Tainted {
+				t.Errorf("%s of %#x: %v", x, word, o)
+			}
+		}
+		w.tr.X0 = word
+		if o := w.run("dynamic arg0", "return arg0;"); o.Ret.Bits != word || o.Ret.Kind == Tainted {
+			t.Errorf("%#x itself: %v", word, o)
+		}
+		want(t, w.run("dynamic arg0", "return arg0 == 4;"), "returned bool false")
+		want(t, w.run("dynamic arg0", "return arg0 == null || arg0 == true;"), "returned bool true")
+		want(t, w.run("dynamic arg0", "return arg0 & 1;"), "returned tainted no number")
 	}
 }
 
@@ -917,13 +942,13 @@ func TestBoxes(t *testing.T) {
 	// behind the pointer says nothing: with any other object the text has lost a
 	// field, `arg0.f7 * 2.0`.
 	double := uint32(cids("3.13.0").Double)
-	unknown := []string{"returned tainted class of a box", "returned tainted class of a box", "returned tainted class of a box"}
+	p := newWorld(t).m.Pointer(3)
 	for class, s := range map[uint32][]string{
-		double: {"returned 5", "returned bool true", "returned 6.25"}, classShape: unknown, 0: unknown,
+		double:     {"returned 5", "returned bool true", "returned 6.25"},
+		classShape: {"returned tainted no double", "returned tainted no double", fmt.Sprint("returned ", int64(p*p))},
+		0:          {"returned tainted class of a box", "returned tainted class of a box", "returned tainted class of a box"},
 	} {
-		w := newWorld(t)
-		p := w.m.Pointer(3)
-		w.arg(0, p)
+		w := newWorld(t).arg(0, p)
 		w.m.Set(p+7, 8, math.Float64bits(2.5))
 		w.reads(p+7, 8, true)
 		if class != 0 {
@@ -935,17 +960,287 @@ func TestBoxes(t *testing.T) {
 	}
 	// The same for integers.
 	for class, s := range map[uint32]string{
-		uint32(cids("3.13.0").Mint): "returned 33", classShape: "returned tainted class of a box", 0: "returned tainted class of a box",
+		uint32(cids("3.13.0").Mint): "returned 33", classShape: fmt.Sprint("returned ", 3*p), 0: "returned tainted class of a box",
 	} {
-		w := newWorld(t)
-		p := w.m.Pointer(3)
-		w.arg(0, p)
+		w := newWorld(t).arg(0, p)
 		w.m.Set(p+7, 8, 11)
 		w.reads(p+7, 8, false)
 		if class != 0 {
 			w.m.SetClass(p, class)
 		}
 		want(t, w.run("dynamic arg0", "return arg0 * 3;"), s)
+	}
+}
+
+// boxed is a world whose first parameter points at an object of a class, 0 for one
+// that the vector does not give, with 8 bytes that the machine reads where a box has
+// its number.
+func boxed(t *testing.T, class int, bits uint64, fp bool) (*world, uint64) {
+	w := newWorld(t)
+	p := w.m.Pointer(3)
+	w.arg(0, p)
+	if class != 0 {
+		w.m.SetClass(p, uint32(class))
+	}
+	w.m.Set(p+7, 8, bits)
+	w.reads(p+7, 8, fp)
+	return w, p
+}
+
+// has reports whether s is what v is under one of its readings. The other readings of a
+// pointer are integers.
+func (v Value) has(s string) bool {
+	alts := v.Alts
+	v.Alts = nil
+	if v.String() == s {
+		return true
+	}
+	if v.Kind == Ref {
+		v.Kind = Int
+	}
+	return slices.ContainsFunc(alts, func(a uint64) bool {
+		v.Bits = a
+		return v.String() == s
+	})
+}
+
+// A text that uses a pointer as a number reads through a box. That is so only if the
+// object is one: with any other class the text has lost a field, and without a class
+// nobody knows. If only the vector says that it is one, the outcome is marked. The
+// machine computes with the 11 or the 2.5 behind the pointer in all of these.
+func TestNumbersInAssumedBoxes(t *testing.T) {
+	ct := cids("3.13.0")
+	check := func(o Outcome, x, right string, class, box int) {
+		t.Helper()
+		switch {
+		case class == box && (!o.Ret.has(right) || o.BoxFrom != 0):
+			t.Errorf("%s in a box: %v, BoxFrom %d, want %s and 0", x, o, o.BoxFrom, right)
+		case class == 0 && (o.Ret.Kind != Tainted || o.Ret.Why != "class of a box"):
+			t.Errorf("%s without a class: %v", x, o)
+		case class != box && (o.Ret.has(right) || o.BoxFrom != -1):
+			t.Errorf("%s in class %d: %v, BoxFrom %d", x, class, o, o.BoxFrom)
+		}
+	}
+	for x, right := range map[string]string{
+		"arg0 + 4": "15", "4 + arg0": "15", "arg0 - 4": "7", "arg0 * 4": "44", "arg0 ~/ 4": "2", "arg0 % 4": "3",
+		"arg0 & 2": "2", "arg0 | 4": "15", "arg0 ^ 3": "8", "arg0 << 2": "44", "arg0 >> 2": "2", "arg0 >>> 2": "2",
+		"-arg0": "-11", "~arg0": "-12", "arg0 < 12": "bool true", "arg0 <= 11": "bool true", "arg0 > 11": "bool false",
+		"arg0 == 11": "bool true", "arg0 != 11": "bool false", "identical(arg0, 11)": "bool true", "arg0.toSigned(8)": "11",
+		"arg0.toUnsigned(8)": "11", "arg0.abs()": "11", "arg0.toDouble()": "11", "arg0.remainder(4)": "3", "min(arg0, 20)": "11",
+	} {
+		for _, class := range []int{ct.Mint, classShape, 0} {
+			w, _ := boxed(t, class, 11, false)
+			o := w.run("dynamic arg0", "return "+x+";")
+			if class == classShape && x == "arg0 > 11" { // an address is a larger number too
+				continue
+			}
+			check(o, x, right, class, ct.Mint)
+		}
+	}
+	for x, right := range map[string]string{
+		"arg0 + 1.5": "4", "arg0 - 1.5": "1", "arg0 * arg0": "6.25", "arg0 / 2": "1.25", "-arg0": "-2.5", "arg0 < 3.0": "bool true",
+		"arg0 == 2.5": "bool true", "identical(arg0, 2.5)": "bool true", "sqrt(arg0 * 2.5)": "2.5", "min(arg0, 3.0)": "2.5",
+		"arg0.isNaN": "bool false", "arg0.abs()": "2.5", "arg0.toInt()": "2",
+	} {
+		for _, class := range []int{ct.Double, classShape, 0} {
+			w, _ := boxed(t, class, math.Float64bits(2.5), true)
+			check(w.run("dynamic arg0", "return "+x+";"), x, right, class, ct.Double)
+		}
+	}
+	// The content of a header that the vector has not set can be the id of a class by
+	// chance. It is none all the same.
+	for _, class := range []uint32{uint32(ct.Mint), classShape} {
+		w, p := boxed(t, 0, 11, false)
+		pos, _, _ := snapshot.ClassIdTagLayout("3.13.0")
+		for _, side := range []mem.Side{mem.Machine, mem.Text} {
+			w.m.Store(p-1, 4, uint64(class)<<pos, 0, side)
+		}
+		check(w.run("dynamic arg0", "return arg0 + 4;"), "arg0 + 4 with a class by chance", "15", 0, ct.Mint)
+		want(t, w.run("dynamic arg0", "return arg0.length;"), "returned tainted field length")
+	}
+	// A seeded word that lies outside the heap is an object too if the machine reads
+	// behind it.
+	far := newWorld(t).arg(0, 0x20ca0ff7d)
+	want(t, far.run("dynamic arg0", "return arg0 + 4;"), fmt.Sprint("returned ", 0x20ca0ff7d+4))
+	far.reads(0x20ca0ff7d+7, 8, false)
+	want(t, far.run("dynamic arg0", "return arg0 + 4;"), "returned tainted class of a box")
+	// An index is a number too.
+	for _, class := range []int{ct.Mint, classShape, 0} {
+		w, _ := boxed(t, class, 1, false)
+		list := w.m.Pointer(5)
+		w.arg(1, list)
+		w.m.SetClass(list, uint32(ct.TypedDataInt8ArrayCid))
+		w.m.Set(list+24, 1, 9)
+		w.reads(list+24, 1, false)
+		o := w.run("dynamic arg0, dynamic arg1", "return arg1[arg0];")
+		if got := o.Ret.has("9"); got != (class == ct.Mint) || o.BoxFrom != map[bool]int{true: 0, false: -1}[got] {
+			t.Errorf("an index of class %d: %v, BoxFrom %d", class, o, o.BoxFrom)
+		}
+	}
+}
+
+// Passing a pointer on uses it as a number where the machine passes the number.
+func TestNumbersInAssumedBoxesPassedOn(t *testing.T) {
+	ct := cids("3.13.0")
+	bits := map[int]uint64{ct.Mint: 11, ct.Double: math.Float64bits(2.5)}
+	for box, number := range bits {
+		fp := box == ct.Double
+		for _, class := range []int{box, classShape, 0} {
+			for _, unboxes := range []bool{true, false} {
+				run := func(how string) (Value, int) {
+					w, p := boxed(t, class, number, fp)
+					to := w.m.Pointer(6)
+					w.arg(1, to)
+					word := p
+					if unboxes {
+						word = number
+					}
+					body := "return arg0;"
+					switch how {
+					case "argument":
+						body = "h(arg0); return 0;"
+						w.calls(0x2100, word)
+						if unboxes && fp {
+							w.tr.Events[0].Regs[1], w.tr.Events[0].FP[0] = 7, number
+						}
+					case "store":
+						body = "arg1.f15 = arg0; return 0;"
+						w.stores(to+15, 8, word)
+					default:
+						w.tr.X0 = word
+						if unboxes && fp {
+							w.tr.X0, w.tr.D0 = 7, number
+						}
+					}
+					o := w.run("dynamic arg0, dynamic arg1", body)
+					switch how {
+					case "argument":
+						return o.Effects[0].Args[0], o.BoxFrom
+					case "store":
+						return o.Effects[0].Val, o.BoxFrom
+					}
+					return o.Ret, o.BoxFrom
+				}
+				for _, how := range []string{"argument", "store", "result"} {
+					v, from := run(how)
+					right := map[bool]string{true: "2.5", false: "11"}[fp]
+					switch {
+					case !unboxes:
+						if v.Kind != Ref || len(v.Alts) > 0 || from != -1 {
+							t.Errorf("%s: the machine passes the pointer to class %d: %v %v, BoxFrom %d", how, class, v, v.Alts, from)
+						}
+					case class == box:
+						if !v.has(right) || from != 0 {
+							t.Errorf("%s: box of class %d: %v, BoxFrom %d", how, class, v, from)
+						}
+					case class == 0:
+						if v.Kind != Tainted || v.Why != "class of a box" || from != -1 {
+							t.Errorf("%s: no class: %v, BoxFrom %d", how, v, from)
+						}
+					case v.Kind != Ref || v.has(right) || from != -1:
+						t.Errorf("%s: another class: %v, BoxFrom %d", how, v, from)
+					}
+				}
+			}
+		}
+	}
+}
+
+// The mark is on the first effect that rests on the number, or on the exit.
+func TestWhereABoxIsAssumed(t *testing.T) {
+	ct := cids("3.13.0")
+	for body, from := range map[string]int{
+		"return 1;": -1, "h(arg1); return arg1;": -1,
+		"h(1); return arg0 * 2;":                              1,
+		"h(1); final t1 = arg0 * 2; h(2); return 5;":          -1,
+		"h(1); final t1 = arg0 * 2; h(2); return t1;":         2,
+		"h(1); final t1 = arg0 * 2; h(2); h(t1); return 5;":   2,
+		"h(1); if (arg0 < 12) { h(2); } return 5;":            1,
+		"h(1); return arg0 < 12 ? 3 : 4;":                     1,
+		"h(1); arg1.f15 = arg0 * 2; return 5;":                1,
+		"arg1.f15 = 3; arg1.f15 = arg0 * 2; h(1); return 5;":  1,
+		"var x = arg0 * 2; x = 3; h(x); return 5;":            -1,
+		"arg0 * 2; h(1); return 5;":                           -1,
+		"final t1 = AllocateMint(); t1.f7 = arg0; return t1;": 0,
+		"h(1); throw arg0 * 2;":                               1,
+		"h(1); switch (arg0 * 2) { case 22: h(2); }":          1,
+		"h(1); return (arg1, arg0 * 2);":                      1,
+		// A printed field and an address are what they are.
+		"return arg0.f7 * 2;":                  -1,
+		"h(arg0.f7); return arg0.f7;":          -1,
+		"return *(arg0 + 7);":                  -1,
+		"return (arg0 >> 0 & 1) != 0;":         -1,
+		"return arg0 == null || arg0 == true;": -1,
+	} {
+		w, _ := boxed(t, ct.Mint, 11, false)
+		w.arg(1, 21)
+		if strings.Contains(body, "f15") {
+			w.arg(1, w.m.Pointer(5))
+		}
+		w.tr.X0 = 11
+		if o := w.run("dynamic arg0, dynamic arg1", body); o.BoxFrom != from {
+			t.Errorf("%s: BoxFrom %d, want %d: %v", body, o.BoxFrom, from, o)
+		}
+	}
+	// Neither needs the class.
+	w, _ := boxed(t, 0, 11, false)
+	want(t, w.run("dynamic arg0", "return *(arg0 + 7);"), "returned 11")
+	want(t, w.run("dynamic arg0", "return (arg0 >> 0 & 1) != 0;"), "returned bool true")
+}
+
+// What the snapshot, an allocation or a test of the text says is no assumption.
+func TestKnownBoxes(t *testing.T) {
+	ct := cids("3.13.0")
+	check := func(what string, o Outcome, s string, from int) {
+		t.Helper()
+		if !o.Ret.has(s) || o.BoxFrom != from {
+			t.Errorf("%s: %v, BoxFrom %d, want %s and %d", what, o, o.BoxFrom, s, from)
+		}
+	}
+	w := newWorld(t)
+	w.arg(0, w.img.PoolWord(4))
+	w.reads(w.img.PoolWord(4)+7, 8, false)
+	check("a constant", w.run("dynamic arg0", "return arg0 * 2;"), fmt.Sprint(int64(2)<<40), -1)
+
+	// A test of the text makes the class known even if the vector has not set it.
+	w, p := boxed(t, 0, math.Float64bits(2.5), true)
+	w.m.Store(p-1, 4, uint64(ct.Double)<<12, 0, mem.Text)
+	w.reads(p-1, 8, false)
+	check("a tested object", w.run("dynamic arg0", "if (arg0 is double) { return arg0 * 2.0; } return 0;"), "5", -1)
+
+	check("a box of the text", newWorld(t).run("", "final t1 = AllocateMint(); t1.f7 = 5; return t1 * 2;"), "10", -1)
+
+	// The machine's own box comes back from a call.
+	w = newWorld(t)
+	at := facts.FreshBase + 257
+	pos, _, _ := snapshot.ClassIdTagLayout("3.13.0")
+	w.m.Store(at-1, 8, uint64(ct.Mint)<<pos, 0, mem.Machine)
+	w.m.Store(at+7, 8, 11, 0, mem.Machine)
+	w.m.Protect(at-1, at+15)
+	w.calls(0x2000)
+	w.tr.Events[0].Result = at
+	w.reads(at+7, 8, false)
+	check("a box of the machine", w.run("", "return g() * 2;"), "22", -1)
+
+	for body, from := range map[string]int{
+		"if (arg0 is double) { return arg0 * 2.0; } return 0;":                               -1,
+		"if (arg0 is! double) { return 0; } return arg0 * 2.0;":                              -1,
+		"return arg0 is double && arg0 * 2.0 > 1.0 ? arg0 * 2.0 : 0;":                        -1,
+		"final t1 = classId(arg0); if (t1 != %d) { return 0; } return arg0 * 2.0;":           -1,
+		"if (classId(arg0) - %d == 0) { return arg0 * 2.0; } return 0;":                      -1,
+		"if (classId(arg0) == 5) { return 0; } return arg0 * 2.0;":                           0,
+		"if (classId(arg0) > 5) { return arg0 * 2.0; } return 0;":                            0,
+		"if (arg0 is! Shape) { return arg0 * 2.0; } return 0;":                               0,
+		"final t1 = arg0 is double; return arg0 * 2.0;":                                      0,
+		"final t1 = arg0 * 2.0; h(t1); if (arg0 is double) { return arg0 * 2.0; } return 0;": 0,
+		"if (arg1 is double) { return arg0 * 2.0; } return arg0 * 2.0;":                      0,
+	} {
+		w, p := boxed(t, ct.Double, math.Float64bits(2.5), true)
+		w.reads(p-1, 8, false)
+		if strings.Contains(body, "%d") {
+			body = fmt.Sprintf(body, ct.Double)
+		}
+		check(body, w.arg(1, 10).run("dynamic arg0, dynamic arg1", body), "5", from)
 	}
 }
 
