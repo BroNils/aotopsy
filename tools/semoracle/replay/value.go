@@ -49,6 +49,11 @@ type Value struct {
 	Why    string // of Tainted
 	Call   int    // of FromCall: the n-th machine.Call event, whose other result registers may be meant
 	Alts   []uint64
+	// With Alts, RawParams are the parameters that have to be raw words for Bits to be
+	// the value, by position in the signature. Words says that it also depends on words
+	// from somewhere else.
+	RawParams []int
+	Words     bool
 
 	// readings are what the value is under each way to read the words it was made
 	// from. The first is Bits. A nil slice means that the reading does not matter.
@@ -365,11 +370,16 @@ func (r *replayer) give(v Value) Value {
 		return tainted("interior-pointer")
 	case v.readings != nil:
 		rs := r.live(v)
-		v.Bits = rs[0].bits
+		v.Bits, v.Alts = rs[0].bits, nil
+		sites := uint64(0)
 		for _, x := range rs {
+			sites |= x.known
 			if x.bits != v.Bits && !slices.Contains(v.Alts, x.bits) {
 				v.Alts = append(v.Alts, x.bits)
 			}
+		}
+		if len(v.Alts) > 0 {
+			v.RawParams, v.Words = r.paramsOf(sites), sites&^r.params != 0
 		}
 	}
 	v.readings, v.bare, v.off = nil, false, 0

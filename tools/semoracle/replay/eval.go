@@ -286,10 +286,11 @@ func (r *replayer) record(x *text.Record) Value {
 	return Value{Kind: Pair, Bits: uint64(len(r.pairs) - 1), Origin: Computed}
 }
 
-// members of numbers that the printer writes without a call.
-var conversions = map[string]bool{
-	"isNaN": true, "isInfinite": true, "isNegative": true, "toSigned": true, "toUnsigned": true, "toDouble": true,
-	"toInt": true, "abs": true, "remainder": true, "round": true, "floor": true, "ceil": true,
+// conversions are the members of numbers that the printer writes without a call, with the
+// number of their arguments.
+var conversions = map[string]int{
+	"isNaN": 0, "isInfinite": 0, "isNegative": 0, "toSigned": 1, "toUnsigned": 1, "toDouble": 0,
+	"toInt": 0, "abs": 0, "remainder": 1, "round": 0, "floor": 0, "ceil": 0,
 }
 
 // member is x.name: a static field, a field of an object, or a getter.
@@ -307,7 +308,7 @@ func (r *replayer) member(x *text.Field) Value {
 			return r.object(r.img.Null(), Computed)
 		}
 	}
-	if conversions[x.Name] {
+	if _, ok := conversions[x.Name]; ok {
 		return r.converted(x.Name, of, nil, x)
 	}
 	if of.Kind == Pair && (x.Name == "$1" || x.Name == "$2") {
@@ -399,7 +400,7 @@ func (r *replayer) operator(x *text.Binary) Value {
 			v = r.unary("!", v)
 		}
 		return v
-	case a.Kind == Ref || b.Kind == Ref || r.upcoming().Target.Stub != "":
+	case a.Kind == Ref || b.Kind == Ref || r.callAt(r.untested()).Target.Stub != "":
 		// A method that nobody can name, on objects that are no plain numbers, or
 		// one that the VM looks up for just these operands.
 		r.end(machine.Unmodelled, "call-or-load", tainted(name))
@@ -526,7 +527,8 @@ func computes(x text.Expr) bool {
 		return computes(x.X)
 	case *text.Call:
 		if f, ok := x.Fn.(*text.Field); ok {
-			return conversions[f.Name] && computes(f.X)
+			_, known := conversions[f.Name]
+			return known && computes(f.X)
 		}
 		id, ok := x.Fn.(*text.Ident)
 		return ok && id.Name == "classId" && len(x.Args) == 1 && computes(x.Args[0].Value)

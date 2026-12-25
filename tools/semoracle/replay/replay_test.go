@@ -106,6 +106,7 @@ func (w *world) calls(va uint64, args ...uint64) uint64 {
 			e.Regs[cc.GPR[i]] = a
 		} else {
 			e.Stack[len(args)-1-i] = a
+			e.Passed |= 1 << i
 		}
 	}
 	w.tr.Events = append(w.tr.Events, e)
@@ -674,6 +675,86 @@ func TestCallsTakeTheEventAtTheirPosition(t *testing.T) {
 	o = newWorld(t).run("", "final t1 = g(); final t2 = g(); h(t2);")
 	if v := newWorld(t).m.Value(mem.Loc{Kind: mem.CallResult, N: 1}); o.Effects[2].Args[0].Bits != v {
 		t.Errorf("%v", o)
+	}
+}
+
+// A text that leaves out a type test of the machine still takes the results of the calls
+// it does print.
+func TestTypeTestsThatTheTextLeavesOut(t *testing.T) {
+	w := newWorld(t).arg(0, 4)
+	w.calls(0x2000)
+	w.typeTest("assert type is Shape", 0)
+	w.typeTest("assert type is Rect", 0)
+	result := w.calls(0x2500, 4)
+	w.typeTest("assert type is Rect", 0)
+	for _, body := range []string{"g(); return h(arg0);", "g(); return arg0.length;"} {
+		o := w.run("dynamic arg0", body)
+		if len(o.Effects) != 2 || o.Effects[0].Call != 0 || o.Effects[1].Call != 3 || o.Ret.Call != 3 || o.Ret.Bits != result {
+			t.Errorf("%s: %+v", body, o)
+		}
+	}
+	// A printed one takes the first of them.
+	o := w.run("dynamic arg0", "g(); assertAssignable(arg0, T); h(arg0); g();")
+	if len(o.Effects) != 4 || o.Effects[1].Call != 1 || o.Effects[2].Call != 3 || o.Effects[3].Call != 5 {
+		t.Errorf("%+v", o)
+	}
+}
+
+// What is thrown is an object. If it is a box, it is not the number in it either.
+func TestThrownPointers(t *testing.T) {
+	w := newWorld(t)
+	p := w.m.Pointer(3)
+	w.arg(0, p)
+	w.m.SetClass(p, uint32(cids("3.13.0").Mint))
+	w.reads(p+7, 8, false)
+	o := w.run("dynamic arg0", "h(1); throw arg0;")
+	if o.Exit != machine.Threw || o.Ret.Kind != Ref || o.Ret.Bits != p || len(o.Ret.Alts) != 0 || o.BoxFrom != -1 || o.RawFrom != -1 {
+		t.Errorf("%+v", o)
+	}
+}
+
+// An address that is computed from a parameter depends on how that is read, and a call
+// says which arguments were pushed.
+func TestWhatTheJudgeHasToKnow(t *testing.T) {
+	w := newWorld(t)
+	list := w.m.Pointer(2)
+	data := w.m.Pointer(5)
+	w.m.Set(list+7, 8, data)
+	w.arg(0, list).arg(1, 12).reads(list+7, 8, false)
+	o := w.run("dynamic arg0, int arg1", "h(1); *(arg0.f7 + arg1) = 8; push(1); h(2, 3); h(4);")
+	if o.RawFrom != 1 || !slices.Equal(o.RawParams, []int{1}) || o.Effects[1].Base.Bits != data+12 {
+		t.Errorf("RawFrom %d of %v in %v", o.RawFrom, o.RawParams, o)
+	}
+	if o.Effects[2].Pushed != 1 || len(o.Effects[2].Args) != 3 || o.Effects[3].Pushed != 0 {
+		t.Errorf("%+v", o.Effects[2:])
+	}
+	if o.At != 2 {
+		t.Errorf("ends on line %d", o.At)
+	}
+}
+
+// Bits is the all raw reading; what that takes is said, by parameter.
+func TestWhatAReadingRestsOn(t *testing.T) {
+	w := newWorld(t).arg(0, 7).arg(1, 14).arg(2, 20)
+	list := w.m.Pointer(2)
+	w.m.Set(list+11, 4, 6)
+	w.arg(3, list).reads(list+11, 4, false)
+	for body, want := range map[string]string{
+		"return arg0 + 1;":                         "[] false; []",
+		"return arg1 + 1;":                         "[1] false; []",
+		"return arg0 + arg2 + arg1;":               "[1 2] false; []",
+		"return arg1 + arg3.f11;":                  "[1] true; []",
+		"return arg3.f11;":                         "[] true; []",
+		"if (arg2 > 15) { return 1; } return 2;":   "[] false; [2]",
+		"if (arg2 > 5) { return arg2; } return 2;": "[2] false; []",
+	} {
+		o := w.run("dynamic arg0, dynamic arg1, dynamic arg2, dynamic arg3", body)
+		if got := fmt.Sprint(o.Ret.RawParams, " ", o.Ret.Words, "; ", o.RawParams); got != want {
+			t.Errorf("%s: %s, want %s", body, got, want)
+		}
+		if len(o.Params) != 4 || o.Params[1].Bits != 14 || o.Params[3].Kind != Ref {
+			t.Errorf("parameters %v", o.Params)
+		}
 	}
 }
 
@@ -1396,10 +1477,11 @@ func TestOperandsLieAtTheirPlaces(t *testing.T) {
 		place func(w *world, e *machine.Event, a, b uint64)
 	}{
 		"registers":       {true, func(_ *world, e *machine.Event, a, b uint64) { e.Regs[1], e.Regs[2] = a, b }},
-		"stack":           {true, func(_ *world, e *machine.Event, a, b uint64) { e.Stack[1], e.Stack[0] = a, b }},
+		"stack":           {true, func(_ *world, e *machine.Event, a, b uint64) { e.Stack[1], e.Stack[0], e.Passed = a, b, 3 }},
+		"own frame":       {false, func(_ *world, e *machine.Event, a, b uint64) { e.Stack[1], e.Stack[0] = a, b }},
 		"swapped":         {false, func(_ *world, e *machine.Event, a, b uint64) { e.Regs[1], e.Regs[2] = b, a }},
-		"caller's frame":  {false, func(_ *world, e *machine.Event, a, b uint64) { e.Stack[8], e.Stack[9] = b, a }},
-		"half and half":   {false, func(_ *world, e *machine.Event, a, b uint64) { e.Regs[1], e.Stack[0] = a, b }},
+		"caller's frame":  {false, func(_ *world, e *machine.Event, a, b uint64) { e.Stack[8], e.Stack[9], e.Passed = b, a, 3<<8 }},
+		"half and half":   {false, func(_ *world, e *machine.Event, a, b uint64) { e.Regs[1], e.Stack[0], e.Passed = a, b, 1 }},
 		"receiver only":   {false, func(_ *world, e *machine.Event, a, _ uint64) { e.Regs[1] = a }},
 		"other registers": {false, func(_ *world, e *machine.Event, a, b uint64) { e.Regs[5], e.Regs[6] = a, b }},
 	} {
@@ -1480,6 +1562,13 @@ func TestConversionsThatAreCalls(t *testing.T) {
 	want(t, w.run("dynamic arg0", "return arg0.isNaN;"), "unmodelled call-or-load tainted isNaN")
 	want(t, w.run("dynamic arg0", "return arg0.toInt();"), "unmodelled call-or-load tainted toInt")
 	want(t, w.run("dynamic arg0", "return arg0.toSigned(1);"), "returned -1")
+	// None of them takes these.
+	w = newWorld(t)
+	w.arg(0, p)
+	w.calls(0, 5, 6)
+	if o := w.run("dynamic arg0", "return arg0.round(arg0);"); len(o.Effects) != 1 || o.Effects[0].Callee != "round" || len(o.Effects[0].Args) != 2 {
+		t.Errorf("round with an argument: %v", o)
+	}
 	// A double in a register is no argument on the stack.
 	w = newWorld(t)
 	w.in.FP[0] = math.Float64bits(1.5)

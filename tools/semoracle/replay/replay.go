@@ -5,8 +5,9 @@
 // outcome with exit machine.Unmodelled and a Reason; everything before that end
 // still stands.
 //
-// Calls. The n-th call of the text takes the result of the machine's n-th Call
-// event, whoever is called, and memory is from then on what that call left (R7).
+// Calls. A call of the text takes the result of the machine's next Call event,
+// whoever is called, and memory is from then on what that call left (R7). Only type
+// tests that the text does not print are passed over, see Effect.Call.
 // Behind the machine's last call, results come from the same seeded locations. So a
 // load sees the epoch of the place where the text has it. Syntax that can stand for
 // a call (R10) is one when the next event calls a function of that name with those
@@ -103,8 +104,13 @@ type Effect struct {
 	Val    Value
 	Callee string
 	Args   []Value
+	Pushed int   // how many of Args come from push(...)
 	Class  int32 // of an Alloc, -1 when the text does not say it
 	At     int   // the line its statement begins on, see text.StmtBase
+	// Call is the number of the machine's Call event whose result a Call takes. It is not
+	// that of the Call before plus one where the text leaves out type tests, and lies
+	// behind the machine's last call where the text goes on calling.
+	Call int
 }
 
 // Outcome is what the text does in one run.
@@ -116,9 +122,14 @@ type Outcome struct {
 	Ret, Ret2 Value
 	Pair      bool
 	Reason    string // of Unmodelled; of Threw the stub, "" for a throw statement
+	At        int    // the line of the statement where it ended, like Effect.At
 	// RawFrom is the number of effects in front of the first branch or address that
 	// depends on parameters being raw words, -1 when there is none.
 	RawFrom int
+	// RawParams are the parameters that RawFrom is about, by position in the signature,
+	// and Params what each parameter is bound to.
+	RawParams []int
+	Params    []Value
 	// BoxFrom is the number of effects in front of the first number that the text reads
 	// in a box which is one only because the vector says so, -1 when there is none. All
 	// that follows counts as resting on it.
@@ -207,6 +218,10 @@ func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in m
 	}
 	slices.SortFunc(r.touches, func(a, b touch) int { return cmp.Compare(a.addr, b.addr) })
 	r.replay()
+	if r.current != nil {
+		r.out.At = r.current.Base().Line
+	}
+	r.out.RawParams = r.paramsOf(r.raw)
 	return r.out
 }
 
@@ -333,9 +348,22 @@ func (r *replayer) bindParams() {
 			reg = r.word(r.register(general[0]), Param, p.Name)
 			general = general[1:]
 		}
-		r.vars[p.Name] = r.parameter(p.Name, reg, stack)
+		v := r.parameter(p.Name, reg, stack)
+		r.vars[p.Name] = v
 		r.params |= r.sites[p.Name]
+		r.out.Params = append(r.out.Params, r.give(v))
 	}
+}
+
+// paramsOf are the parameters among sites, by position in the signature.
+func (r *replayer) paramsOf(sites uint64) []int {
+	var out []int
+	for n, p := range r.fn.Params {
+		if r.sites[p.Name]&sites != 0 {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // parameter chooses between a register and a stack slot. A vector puts the same

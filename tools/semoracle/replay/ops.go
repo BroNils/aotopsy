@@ -754,10 +754,14 @@ func (r *replayer) sqrt(v Value) Value {
 	return double(math.Sqrt(x))
 }
 
-// throw ends the outcome as a throw by the named stub.
+// throw ends the outcome as a throw by the named stub. What is thrown is an object, so a
+// pointer is never the number in the box behind it.
 func (r *replayer) throw(stub string, thrown Value) {
 	if r.tries > 0 {
 		r.end(machine.Unmodelled, "handlers", Value{})
+	}
+	if thrown.Kind == Ref {
+		thrown = thrown.raw()
 	}
 	r.end(machine.Threw, stub, thrown)
 }

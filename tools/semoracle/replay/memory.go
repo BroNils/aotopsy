@@ -304,8 +304,16 @@ func (r *replayer) escape(v Value) {
 	}
 }
 
-// address is the word v as an address: a word that is dereferenced is no integer.
+// address is the word v as an address: a word that is dereferenced is no integer, but one
+// that is added to an address can be.
 func (r *replayer) address(v Value) (uint64, string) {
+	if v.Kind == Int && !v.bare {
+		at, ok := r.settle(v)
+		if !ok {
+			return 0, "smi-notation"
+		}
+		return at, ""
+	}
 	switch v.Kind {
 	case Tainted:
 		return 0, v.Why

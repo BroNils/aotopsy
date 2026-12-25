@@ -13,12 +13,7 @@ import (
 )
 
 // upcoming is the machine's next call, nil behind the last one.
-func (r *replayer) upcoming() *machine.Event {
-	if r.next < len(r.calls) {
-		return r.calls[r.next]
-	}
-	return nil
-}
+func (r *replayer) upcoming() *machine.Event { return r.callAt(r.next) }
 
 func (r *replayer) isTypeTest(e *machine.Event) bool {
 	if e.Target.Stub == "" {
@@ -26,6 +21,33 @@ func (r *replayer) isTypeTest(e *machine.Event) bool {
 	}
 	s, _ := machine.Model(r.img.Version, r.img.Arch, e.Target.Stub)
 	return s.Effect == machine.TypeTest
+}
+
+// testsType reports whether a printed callee is a type test.
+func (r *replayer) testsType(callee string) bool {
+	if callee == "assertAssignable" || strings.HasPrefix(callee, "as ") || strings.HasPrefix(callee, "TypeTestingStub") {
+		return true
+	}
+	s, _ := machine.Model(r.img.Version, r.img.Arch, callee)
+	return s.Effect == machine.TypeTest
+}
+
+// untested is the number of the machine's next event that is no type test. A text that
+// leaves a type test out calls what comes behind it.
+func (r *replayer) untested() int {
+	n := r.next
+	for n < len(r.calls) && r.isTypeTest(r.calls[n]) {
+		n++
+	}
+	return n
+}
+
+// callAt is call n of the machine, nil behind the last one.
+func (r *replayer) callAt(n int) *machine.Event {
+	if n < len(r.calls) {
+		return r.calls[n]
+	}
+	return nil
 }
 
 // answer says whether the machine's next event is a certain call.
@@ -42,7 +64,7 @@ const (
 // table can lead to a function that the snapshot does not name or that facts do not
 // find there.
 func (r *replayer) fits(name string, operands ...Value) answer {
-	e := r.upcoming()
+	e := r.callAt(r.untested())
 	if e == nil || !r.passes(e, operands) {
 		return no
 	}
@@ -85,7 +107,8 @@ func (r *replayer) fits(name string, operands ...Value) answer {
 func (r *replayer) passes(e *machine.Event, operands []Value) bool {
 	onStack := len(operands) <= len(e.Stack)
 	for n, v := range operands {
-		onStack = onStack && r.holds(e, e.Stack[len(operands)-1-n], v)
+		at := len(operands) - 1 - n
+		onStack = onStack && e.Passed>>at&1 == 1 && r.holds(e, e.Stack[at], v)
 	}
 	if onStack {
 		return true
@@ -150,14 +173,19 @@ func (r *replayer) isBoxOf(held uint64, class int, content uint64, epoch int) bo
 }
 
 // invoke makes the next call, with what push(...) has left in front of args, and
-// returns its result. at is its place in the text.
+// returns its result. at is its place in the text. Type tests of the machine that lie in
+// front of a call which is none are left out by the text.
 func (r *replayer) invoke(callee string, args []Value, at any) Value {
+	pushed := len(r.pushed)
 	args = append(r.pushed, args...)
 	r.pushed = nil
+	if callee != "" && !r.testsType(callee) {
+		r.next = r.untested()
+	}
 	for _, a := range args {
 		r.escape(a)
 	}
-	r.effect(Effect{Kind: machine.Call, Callee: callee, Args: args, Class: -1})
+	r.effect(Effect{Kind: machine.Call, Callee: callee, Args: args, Pushed: pushed, Class: -1, Call: r.next})
 
 	n, e := r.next, r.upcoming()
 	r.next++
@@ -214,7 +242,7 @@ func (r *replayer) call(x *text.Call) Value {
 		return r.object(r.img.Null(), Computed)
 	}
 	args := r.argumentsOf(field.Name, x.Args)
-	if conversions[field.Name] {
+	if takes, ok := conversions[field.Name]; ok && takes == len(args) {
 		return r.converted(field.Name, r.unbox(of), args, x)
 	}
 	return r.invoke(r.unlessGuessed(field.Name), append([]Value{of}, args...), x)
@@ -521,7 +549,7 @@ func (r *replayer) allocates(name string) bool {
 	if len(classes) == 0 {
 		return false
 	}
-	e := r.upcoming()
+	e := r.callAt(r.untested())
 	if e == nil || e.Target.VA == 0 {
 		return true
 	}
@@ -529,7 +557,7 @@ func (r *replayer) allocates(name string) bool {
 		return true
 	}
 	return slices.ContainsFunc(r.allocs, func(a allocation) bool {
-		return a.before <= r.next && slices.Contains(classes, a.event.AllocClass)
+		return a.before <= r.untested() && slices.Contains(classes, a.event.AllocClass)
 	})
 }
 
