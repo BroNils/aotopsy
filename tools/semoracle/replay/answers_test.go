@@ -24,6 +24,7 @@ func TestAnswers(t *testing.T) {
 		{"return arg0 > 9 || arg0 == 5;", []string{"0 false 5 9"}},
 		{"return arg0 > 9 ? 1 : 2;", []string{"0 false 5 9"}},
 		{"return null ?? 3;", []string{"0 true"}},
+		{"return arg0 ?? 3;", []string{"0 false"}},
 		{"if (x9) { return 1; } return 2;", nil},
 		{"return x9 || arg0 == 5;", nil},
 		{"switch (arg0) { case 1: return 1; case 5: return 2; case 6: return 3; }", []string{"0 false 5 1", "1 true 5 5"}},

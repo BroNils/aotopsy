@@ -287,7 +287,7 @@ func (in *inputs) uses(v *vector, tr *machine.Trace) use {
 			switch {
 			case d.Kind == machine.Bits && other.Bits == tagMask && same && !s.FP:
 				u.tested |= from
-			case d.Kind == machine.Bits && other.Bits == boolMask && same, d.Kind == machine.Integers && same && in.isBool(in.object(u, d, other)):
+			case d.Kind == machine.Bits && other.Bits == boolMask && same, d.Kind == machine.Integers && same && in.isBool(in.object(d, other.Bits)):
 				u.bools |= from
 			}
 		}
@@ -465,9 +465,15 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 	}
 	for _, d := range tr.Decisions {
 		// Of several words whose tags are tested at once, those that the code has not computed
-		// are tagged.
+		// are tagged, and the others are integers, unless the code has only found the word
+		// through them, as through the arguments descriptor. If the code has made a box of the
+		// integer, that is not among the sources of the test.
+		tests := in.testsTags(tr, d)
 		for n, s := range tr.Sources {
-			if in.testsTags(tr, d)>>n&1 == 1 && !in.computed[tagTest{d.PC, s.At}] && !in.fits(smi, s.Word, 8) && !in.isObject(s.Word) {
+			switch isComputed := in.computed[tagTest{d.PC, s.At}]; {
+			case isComputed && !s.Address && in.isObject(s.Word):
+				return false
+			case tests>>n&1 == 1 && !isComputed && !in.fits(smi, s.Word, 8) && !in.isObject(s.Word):
 				return false
 			}
 		}

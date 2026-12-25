@@ -1,4 +1,4 @@
-sample: dart-3.13.0-arm64 dart-3.13.0-x64
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.18.0-x64
 function: bwSmiConstStore
 verdict: equal
 ---

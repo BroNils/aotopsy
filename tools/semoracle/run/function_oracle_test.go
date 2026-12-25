@@ -330,7 +330,9 @@ func TestProvenClasses(t *testing.T) {
 // It tests both tags at once, so that it goes through the first one only if the second is no
 // Smi, and until then only the comparison with the Smi of the second shows what the first is.
 func TestTagOfTwoWordsAtOnce(t *testing.T) {
-	for _, sample := range []string{"dart-2.12.0-x64", "dart-2.13.0-arm64", "dart-2.15.0-arm64", "dart-2.19.0-x64", "dart-3.6.2-x64"} {
+	for _, sample := range []string{
+		"dart-2.12.0-x64", "dart-2.13.0-arm64", "dart-2.15.0-arm64", "dart-2.18.0-arm64", "dart-2.19.0-x64", "dart-3.1.0-x64", "dart-3.6.2-x64", "dart-3.9.2-arm64",
+	} {
 		s := searched(t, sample, "bwNEqNullable", "int f(dynamic arg0, dynamic arg1) {\n  goto nowhere;\n}\n")
 		odd := 0
 		for n, j := range s.seen {
@@ -348,6 +350,30 @@ func TestTagOfTwoWordsAtOnce(t *testing.T) {
 		}
 		if odd == 0 {
 			t.Errorf("%s: no vector of %d has an odd integer", sample, len(s.seen))
+		}
+	}
+}
+
+// An object has a page of its own. A list says that it is as long as a vector likes, and the
+// code then finds its element 600 in the next object.
+func TestObjectsEndWithTheirPage(t *testing.T) {
+	s := searched(t, x64210, "bwListGet", "int f(dynamic arg0, dynamic arg1) {\n  return arg0.f23[arg1];\n}\n")
+	for _, c := range []struct {
+		index uint64
+		want  bool
+	}{{7, true}, {600, false}} {
+		v := s.base(0)
+		list := s.pointerAt(v, s.params[0].at, chosen)
+		s.assign(v, list)
+		s.assign(v, assignment{at: s.params[1].at, trust: chosen, word: c.index})
+		s.assign(v, assignment{at: mem.Loc{Kind: mem.MemSlot, Addr: list.word - 1 + 16, Width: 8}, trust: chosen, word: 2000})
+		s.assign(v, assignment{at: mem.Loc{Kind: mem.MemSlot, Addr: list.word - 1 + 24, Width: 8}, trust: chosen, word: s.memory(v).Pointer(9)})
+		tr, err := s.machine(s.memory(v), s.input(v))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s.isPlausible(v, tr); tr.Exit != machine.Returned || got != c.want {
+			t.Errorf("element %d: %v, plausible %v, want %v", c.index, tr.Exit, got, c.want)
 		}
 	}
 }
