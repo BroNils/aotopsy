@@ -424,11 +424,15 @@ func (s *search) try(v *vector) {
 func (s *search) propose(v *vector, tr *machine.Trace, answers []replay.Answer) {
 	way := s.wayOf(tr)
 	for _, p := range s.proposals(v, tr, answers) {
-		if p.outcome || p.block {
+		if p.outcome || p.block || p.odd != (mem.Loc{}) {
 			if _, counts := s.points[p.goal]; !counts {
 				p.via = 0
 			}
-			if !s.met(p.goal) {
+			switch {
+			case s.met(p.goal):
+			case p.isLast:
+				s.hard = slices.Insert(s.hard, 0, p)
+			default:
 				s.hard = append(s.hard, p)
 			}
 			continue
@@ -567,6 +571,11 @@ func (s *search) record(j judged) {
 		}
 	}
 	outcomes, orders := j.reaches()
+	for _, x := range j.tr.Sources {
+		if s.isGiven(x.At) && x.Word&1 == 1 && !s.isObject(x.Word) {
+			outcomes = append(outcomes, goal{odd: x.At})
+		}
+	}
 	for _, g := range slices.Concat(outcomes, orders) {
 		s.done[g], s.had[g] = true, s.had[g] || j.whole
 		if covers {

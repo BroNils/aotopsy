@@ -24,7 +24,11 @@ type goal struct {
 	outcome, block bool
 	held           bool   // of an outcome
 	via            uint64 // of an outcome that is wanted for one way into the block, see machine.Ways
-	order          int    // of the operands: left minus right, see orderOf
+	// odd is a place outside memory that is wanted to hold an odd number, which shows that it
+	// is no Smi. Without that the judge does not know how to read any other number there. It
+	// is no point of coverage.
+	odd   mem.Loc
+	order int // of the operands: left minus right, see orderOf
 	// way tells apart the runs in which operands get an order. That a comparison is wrong
 	// for equal ones shows only in a run whose result depends on it.
 	way uint64
@@ -82,6 +86,9 @@ type proposal struct {
 	word   uint64
 	object uint64 // that gets a class, instead of a location that gets a word
 	class  int32
+	// isLast says that the vector lacks nothing else for the goal. Others have to change two
+	// words for it, and would use up its tries.
+	isLast bool
 }
 
 func (in *inputs) apply(p proposal) *vector {
@@ -144,7 +151,13 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answe
 					add(goal{pc: target, block: true}, w)
 				}
 			case d.Kind == machine.Bits:
+				before := len(out)
 				add(flip, in.flipped(u, v, n, d.Decision)...)
+				if in.computed[tagTest{d.PC, s.At}] && in.otherIsObject(tr, d.Decision) {
+					for i := range out[before:] {
+						out[before+i].isLast = true
+					}
+				}
 			case d.Kind == machine.Doubles && s.FP:
 				in.proposeDoubles(d.Decision, s, at, flip, inLeft, add)
 			case d.Kind == machine.Integers && inLeft && inRight:
@@ -157,7 +170,34 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answe
 			}
 		}
 	}
+	for n, s := range tr.Sources {
+		if !in.isGiven(s.At) || s.Word&1 == 1 || in.formOf(u, n) != anyNumber {
+			continue
+		}
+		for _, w := range []uint64{s.Word + 1, s.Word - 1} { // one of them can be beyond a limit
+			if in.fits(anyNumber, w, 8) && !(u.limits>>n&1 == 1 && int64(w) < 0) {
+				out = append(out, proposal{goal: goal{odd: s.At}, from: v, at: s.At, word: w})
+			}
+		}
+	}
 	return out
+}
+
+// otherIsObject reports whether the words that a test of several tags takes as they are are
+// all objects.
+func (in *inputs) otherIsObject(tr *machine.Trace, d machine.Decision) bool {
+	tests := in.testsTags(tr, d)
+	for n, s := range tr.Sources {
+		if tests>>n&1 == 1 && !in.computed[tagTest{d.PC, s.At}] && s.Word&1 == 0 {
+			return false
+		}
+	}
+	return tests != 0
+}
+
+// isGiven reports whether a place holds an argument or what a call has returned.
+func (in *inputs) isGiven(at mem.Loc) bool {
+	return at.Kind == mem.CallResult || in.places[at] != nil
 }
 
 // decision is one of the code, or an answer of the text that is written like one, with the
@@ -223,7 +263,20 @@ func (in *inputs) flipped(u use, v *vector, n int, d machine.Decision) []uint64 
 	s := u.tr.Sources[n]
 	mask := d.Right.Bits
 	switch {
-	case mask == tagMask && (u.tested>>n&1 == 1 && in.isTagged(s.At) || in.testsTags(u.tr, d)>>n&1 == 1 && !in.computed[tagTest{d.PC, s.At}]):
+	case mask == tagMask && in.testsTags(u.tr, d)>>n&1 == 1:
+		small := hashOf(v.seed, s.At) % 64
+		switch areObjects, isComputed := d.Left.Bits&1 == 1, in.computed[tagTest{d.PC, s.At}]; {
+		case isComputed && areObjects:
+			return []uint64{small}
+		case isComputed:
+			return []uint64{in.boundary(inMint, 8, hashOf(v.seed, s.At), false)} // the code has to box it
+		case areObjects:
+			return []uint64{small << 1}
+		case s.Word&1 == 1:
+			return nil // it is the other word that is no object
+		}
+		return []uint64{in.pointerAt(v, s.At, chosen).word}
+	case mask == tagMask && u.tested>>n&1 == 1 && in.isTagged(s.At):
 		if s.Word&1 == 1 {
 			return []uint64{hashOf(v.seed, s.At) % 64 << 1}
 		}
@@ -310,6 +363,9 @@ func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, a
 	same, untagged, tagged := now == word, now == word>>1, now == word<<1
 	if !same && !untagged && !tagged {
 		same, untagged = true, true
+	}
+	if w := -s.Word; s.At.Kind != mem.MemSlot && other.Bits == 0 && other.From == 0 && in.fits(f, w, 8) {
+		add(flip, w) // a remainder has the sign of the number that is divided
 	}
 	for _, apart := range []int64{0, 1, -1, -2} {
 		g := at

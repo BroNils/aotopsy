@@ -1,4 +1,5 @@
-sample: dart-3.13.0-arm64 dart-3.13.0-x64
+# Some versions only compare the argument, which is the only sign that it is a number.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.14.0-arm64 dart-3.10.7-arm64 dart-3.10.7-x64
 function: bwLoopWithCall
 verdict: equal
 ---

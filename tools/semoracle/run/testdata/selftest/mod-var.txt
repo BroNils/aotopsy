@@ -1,4 +1,4 @@
-sample: dart-3.13.0-arm64 dart-3.13.0-x64
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.13.0-x64 dart-2.14.0-x64 dart-2.16.0-x64 dart-3.11.0-x64
 function: bwModVar
 verdict: equal
 ---

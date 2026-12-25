@@ -219,8 +219,9 @@ func TestExplain(t *testing.T) {
 		// The same places have the same names on both sides.
 		{arm313, "bwMakeTable", []string{"M1.f15 = ", "T1.f15 = 3"}},
 		{x64313, "bwBumpCounter", []string{"line 2 store static field 0x11b0"}},
-		// Hundreds of turns of a loop.
-		{"dart-3.12.2-arm64", "bwCopyBytes", []string{"argument-extra", "<-", "RangeError.checkValidRange", " more\n"}},
+		// So many effects that some are left out, and an argument too many.
+		{arm313, "ThemeData.copyWith", []string{"honest", "<-", "ThemeData", " more\n"}},
+		{arm313, "ChannelBuffers.resize", []string{"differs argument-extra", "<-", "ChannelBuffers"}},
 		{arm313, "bwFib", []string{"equal", "points"}},
 		{arm313, "bwDoubleBranch", []string{"thin coverage", "not reached", "condition"}},
 		{x64313, "bwRMinMax", []string{"thin coverage", "not reached", "coming from the block at 0x"}},

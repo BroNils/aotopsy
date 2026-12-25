@@ -264,8 +264,9 @@ type use struct {
 	v  *vector
 	tr *machine.Trace
 	// tested are the sources whose tag the code has tested, bools those that it has
-	// compared with true or false, limits those that bound an index.
-	tested, bools, limits uint64
+	// compared with true or false, limits those that bound an index, and ordered those that
+	// it has asked whether they are less than something, which it asks of no address.
+	tested, bools, limits, ordered uint64
 }
 
 const (
@@ -292,6 +293,9 @@ func (in *inputs) uses(v *vector, tr *machine.Trace) use {
 		}
 		if d.Unsigned {
 			u.limits |= d.Right.From | d.Left.From
+		}
+		if d.Kind == machine.Integers && d.Width == 8 && !d.Equality {
+			u.ordered |= d.Right.From | d.Left.From
 		}
 	}
 	return u
@@ -441,6 +445,21 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 			return false
 		}
 	}
+	// An object ends with its page. What the code finds behind that is another one.
+	pages := map[uint64]bool{0: true}
+	for _, s := range tr.Sources {
+		pages[latentObject(in.full(s))] = true
+	}
+	for _, a := range tr.Loads {
+		if !pages[latentObject(a.Addr)] {
+			return false
+		}
+	}
+	for _, e := range tr.Events {
+		if e.Kind == machine.Store && !pages[latentObject(e.Addr)] {
+			return false
+		}
+	}
 	if class, known := v.classes[in.receiverOf(v, tr)]; known && in.receiver > 0 && !in.img.IsSubclass(class, in.receiver) {
 		return false
 	}
@@ -461,6 +480,12 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 			}
 			// Only the comparison of compressed Smis is one of 32 bits of a doubled number.
 			s := tr.Sources[index(side.From)]
+			// Null and the bools are compared by their lower halves. A word with such a half is the
+			// object, or it is none that a program compares with it.
+			if full := side.Bits | mem.HeapBase; s.At.Kind != mem.MemSlot && d.Equality && d.Left.Bits == d.Right.Bits &&
+				(in.isBool(full) || full == in.img.Null()) && uint32(s.Word) == uint32(side.Bits) && s.Word != full {
+				return false
+			}
 			if s.At.Kind != mem.MemSlot && uint32(side.Bits) == uint32(s.Word<<1) && s.Word != 0 && !in.isSmi(int64(s.Word)) {
 				return false
 			}
@@ -493,7 +518,7 @@ func (in *inputs) isObject(w uint64) bool {
 func (in *inputs) formOf(u use, n int) form {
 	s := u.tr.Sources[n]
 	// Whether a word is even is a question about a number, unless the word has a tag.
-	isNumber := s.Number || u.tested>>n&1 == 1 && !in.isTagged(s.At)
+	isNumber := s.Number || u.ordered>>n&1 == 1 || u.tested>>n&1 == 1 && !in.isTagged(s.At)
 	switch {
 	case s.FP && (s.At.Kind != mem.MemSlot || s.At.Width == 8):
 		return double
@@ -582,6 +607,11 @@ func (in *inputs) repairNumbers(v *vector, tr *machine.Trace) bool {
 		}
 		f := in.formOf(u, n)
 		inMemory := s.At.Kind == mem.MemSlot
+		if s.Address && inMemory && in.isTagged(s.At) && s.Word&1 == 1 && !in.isObject(in.full(s)) {
+			// The code has gone through it and has met something, by accident.
+			set(in.pointerAt(v, s.At, pointer))
+			continue
+		}
 		switch f {
 		case double:
 			set(assignment{at: s.At, trust: number, isKind: inMemory, kind: mem.SlotDouble, word: doubles[h%uint64(len(doubles))]})

@@ -1,0 +1,10 @@
+# The code goes to an element only through a pointer to a list. That the index is no Smi is
+# what an odd one shows.
+sample: dart-2.15.0-arm64 dart-2.18.0-x64 dart-3.2.5-x64 dart-3.5.0-x64
+function: bwListSet
+verdict: equal
+---
+dynamic bwListSet(dynamic arg0, dynamic arg1, dynamic arg2) {
+  arg0.f15[arg1] = arg2;
+  return null;
+}

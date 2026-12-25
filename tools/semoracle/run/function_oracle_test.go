@@ -286,6 +286,36 @@ func TestNumbersThatHaveToBeSmis(t *testing.T) {
 	}
 }
 
+// bwNEqNullable goes on only with a _Mint. That the object is one is known then. The class
+// that the vector gives it otherwise is one of many.
+func TestProvenClasses(t *testing.T) {
+	all := cases(t)
+	text := all[slices.IndexFunc(all, func(c Case) bool { return c.Name == "equal-nullable" })].Text
+	for _, sample := range []string{arm313, "dart-3.1.0-x64"} {
+		s := searched(t, sample, "bwNEqNullable", text)
+		found := map[bool]int{}
+		for n, j := range s.seen {
+			m := s.memory(j.v)
+			for object := range j.v.classes {
+				if m.KnowsClass(object) {
+					t.Errorf("%s: vector %d knows the class of %#x before the run", sample, n+1, object)
+				}
+			}
+			s.prove(j.v, j.tr, m)
+			for object, class := range j.v.classes {
+				known := m.KnowsClass(object)
+				if known && class != int32(s.ct.Mint) {
+					t.Errorf("%s: vector %d knows that %#x is of class %d", sample, n+1, object, class)
+				}
+				found[known]++
+			}
+		}
+		if found[true] == 0 || found[false] == 0 {
+			t.Errorf("%s: classes %v", sample, found)
+		}
+	}
+}
+
 // The code of bwNEqNullable takes its first argument tagged and the second one as an integer.
 // It tests both tags at once, so that it goes through the first one only if the second is no
 // Smi, and until then only the comparison with the Smi of the second shows what the first is.
