@@ -111,6 +111,9 @@ type Effect struct {
 	// that of the Call before plus one where the text leaves out type tests, and lies
 	// behind the machine's last call where the text goes on calling.
 	Call int
+	// Unsure marks a Call that an operator stands for, where another operator of the text
+	// can be that call instead. If it is, everything behind the first has gone wrong.
+	Unsure bool
 }
 
 // Outcome is what the text does in one run.
@@ -121,8 +124,9 @@ type Outcome struct {
 	// return without a value gives null.
 	Ret, Ret2 Value
 	Pair      bool
-	Reason    string // of Unmodelled; of Threw the stub, "" for a throw statement
-	At        int    // the line of the statement where it ended, like Effect.At
+	Operands  []Value // what is printed as the operands of a stub that throws
+	Reason    string  // of Unmodelled; of Threw the stub, "" for a throw statement
+	At        int     // the line of the statement where it ended, like Effect.At
 	// RawFrom is the number of effects in front of the first branch or address that
 	// depends on parameters being raw words, -1 when there is none.
 	RawFrom int
@@ -140,12 +144,13 @@ type Outcome struct {
 type halt struct{}
 
 type replayer struct {
-	fn  *text.Func
-	tr  *machine.Trace
-	m   *mem.Memory
-	img *facts.Image
-	in  machine.Input
-	out Outcome
+	fn     *text.Func
+	syntax syntax
+	tr     *machine.Trace
+	m      *mem.Memory
+	img    *facts.Image
+	in     machine.Input
+	out    Outcome
 
 	ct         *snapshot.CIDTable
 	core       sdk.CoreVMLayout
@@ -190,7 +195,7 @@ type replayer struct {
 // maxSteps, whichever is most.
 func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int) Outcome {
 	r := &replayer{
-		fn: fn, tr: tr, m: m, img: img, in: in, out: Outcome{RawFrom: -1, BoxFrom: -1},
+		fn: fn, syntax: syntaxOf(fn), tr: tr, m: m, img: img, in: in, out: Outcome{RawFrom: -1, BoxFrom: -1},
 		loads: map[uint64][]mem.Access{}, storeWidth: map[uint64]int{}, pool: map[string][]uint64{},
 		cells: map[uint64]cell{}, sites: map[any]uint64{}, vars: map[string]Value{},
 		labels: map[text.Stmt]map[string]int{}, tested: map[uint64]bool{},

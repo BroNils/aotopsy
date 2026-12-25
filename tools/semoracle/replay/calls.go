@@ -101,6 +101,18 @@ func (r *replayer) fits(name string, operands ...Value) answer {
 	return no
 }
 
+// namesNextCallee reports whether the text prints calls of the function that the machine
+// calls next by its name. The printer writes operators for calls through the dispatch
+// table and those that the VM looks up.
+func (r *replayer) namesNextCallee() bool {
+	e := r.callAt(r.untested())
+	if e == nil || e.Target.VA == 0 || e.Target.Stub != "" {
+		return false
+	}
+	f, _ := r.img.Func(e.Target.VA)
+	return r.syntax.names(f)
+}
+
 // passes reports whether e has all operands where a call takes them: on the stack, the
 // last one lowest, or in the argument registers, a double in one of either class.
 // Which of the two the callee expects is not known.
@@ -339,12 +351,15 @@ func (r *replayer) stub(name string, x *text.Call) (v Value, ok bool) {
 		r.end(machine.Unmodelled, "suspend", tainted(name))
 	}
 	if strings.HasPrefix(name, "Allocate") && name != "Allocate" || name == "CloneContext" {
-		r.taken(x.Args)
+		class := r.stubClass(name)
+		if args := r.taken(x.Args); len(args) > 0 && class >= 0 && (int(class) == r.ct.Mint || int(class) == r.ct.Double) {
+			return tainted("operand of " + name), true // a box is no effect that could have one
+		}
 		opaque := ""
 		if name == "CloneContext" {
 			opaque = "copied context"
 		}
-		return r.allocate(name, r.stubClass(name), opaque), true
+		return r.allocate(name, class, opaque), true
 	}
 	model, ok := machine.Model(r.img.Version, r.img.Arch, name)
 	if !ok {
@@ -366,6 +381,9 @@ func (r *replayer) stub(name string, x *text.Call) (v Value, ok bool) {
 		thrown := tainted("argument of " + name)
 		if len(args) > 0 {
 			thrown = args[0]
+		}
+		for _, a := range args {
+			r.out.Operands = append(r.out.Operands, r.give(a))
 		}
 		r.throw(name, thrown)
 	case machine.Omitted, machine.Compares:

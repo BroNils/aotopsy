@@ -962,6 +962,53 @@ func TestSyntaxThatCanBeACall(t *testing.T) {
 	}
 }
 
+// A text that prints the calls of a function by its name does not mean one of them where
+// it has an operator, and an operator that is not the only one of its kind may be the
+// wrong one.
+func TestWhichOperatorIsTheCall(t *testing.T) {
+	run := func(body string) Outcome {
+		w := newWorld(t).arg(0, 12).arg(1, 12)
+		w.calls(0x2900, 12, 12)
+		return w.run("dynamic arg0, dynamic arg1", body)
+	}
+	o := run("if (arg0 < arg1) { return 1; } final t1 = _IntegerImplementation.<(arg0, arg1); return t1;")
+	if len(o.Effects) != 1 || o.Effects[0].Callee != "_IntegerImplementation.<" || o.Effects[0].Unsure {
+		t.Errorf("printed by name: %v", o)
+	}
+	for body, unsure := range map[string]bool{
+		"return arg0 < arg1;": false,
+		"final t1 = arg0 < arg1; if (arg0 > arg1) { return 1; } return t1;":               false,
+		"final t1 = arg0 < arg1; while (arg0 < arg1) { return 1; } return t1;":            true,
+		"final t1 = arg0 < arg1; for (;;) { switch (arg1 < arg0) { default: return 1; }}": true,
+		"final t1 = arg0 < arg1; return t1 ? [arg1 < 5] : 1;":                             true,
+	} {
+		if o := run(body); len(o.Effects) == 0 || o.Effects[0].Callee != "<" || o.Effects[0].Unsure != unsure {
+			t.Errorf("%s: %+v", body, o.Effects)
+		}
+	}
+	// Two different literals are two different calls.
+	w := newWorld(t)
+	w.arg(0, w.m.Pointer(6))
+	w.calls(0x2600, w.m.Pointer(6), w.img.PoolWord(1))
+	o = w.run("dynamic arg0", `final t1 = arg0 == "alpha"; final t2 = arg0 != "backward"; return t1;`)
+	if len(o.Effects) != 1 || o.Effects[0].Unsure {
+		t.Errorf("another literal: %+v", o.Effects)
+	}
+}
+
+// What a stub gets as an operand counts, even if the machine's operands are not known.
+func TestOperandsOfStubsThatThrowOrBox(t *testing.T) {
+	o := newWorld(t).run("", "ArgumentErrorUnboxedInt64(99);")
+	if o.Exit != machine.Threw || len(o.Operands) != 1 || o.Operands[0].Bits != 99 {
+		t.Errorf("%+v", o)
+	}
+	if o = newWorld(t).run("", "ArgumentErrorUnboxedInt64();"); len(o.Operands) != 0 {
+		t.Errorf("%+v", o)
+	}
+	want(t, newWorld(t).run("", "return AllocateDouble(77);"), "returned tainted operand of AllocateDouble")
+	want(t, newWorld(t).run("", "return AllocateDouble()..f7 = 2.5;"), "returned 2.5")
+}
+
 func TestInterpolation(t *testing.T) {
 	w := newWorld(t).arg(0, 7)
 	w.allocates(int32(cids("3.13.0").Array), 2)
