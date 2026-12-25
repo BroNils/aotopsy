@@ -89,13 +89,14 @@ jobs:
       - name: Test
         run: go test ./cmd/... ./internal/... ./tools/... -count=1 -shuffle=on -timeout 20m
 
-  # tools/semoracle's Unicorn binding is behind the `semoracle` build tag (cgo +
-  # libunicorn), so no other job compiles it and it can rot silently when the
-  # decompiler/analysis APIs it calls change. Pinned to ubuntu-24.04 because
-  # its archive ships libunicorn-dev 2.0.1 (Unicorn 2.x, which the binding
-  # targets); ubuntu-latest may move to a release with a different package.
-  # The corpus tests skip (no samples/); the sentinel greps make sure the
-  # sample-free differential patterns actually ran instead of all skipping.
+  # tools/semoracle's Unicorn binding and everything that runs it are behind the
+  # `semoracle` build tag (cgo + libunicorn), so no other job compiles them and
+  # they can rot silently when the decompiler/analysis APIs they call change.
+  # Pinned to ubuntu-24.04 because its archive ships libunicorn-dev 2.0.1
+  # (Unicorn 2.x, which the binding targets); ubuntu-latest may move to a release
+  # with a different package. No runner has binaries, so the tests that need them
+  # skip; the sentinel greps make sure that the rest has run instead of all
+  # skipping.
   semoracle:
     name: semoracle (Unicorn differential oracle)
     runs-on: ubuntu-24.04
@@ -120,9 +121,18 @@ jobs:
           set -euo pipefail
           log="$(mktemp)"
           go test -tags semoracle -v -count=1 ./tools/semoracle/... | tee "$log"
-          grep -q -- '--- PASS: TestSemanticOracleARM64Patterns' "$log"
-          grep -q -- '--- PASS: TestSemanticOracleX64Patterns' "$log"
-          grep -q -- '--- PASS: TestEmulateBounds' "$log"
+          grep -q -- '--- PASS: TestARM64PatternsAgree ' "$log"
+          grep -q -- '--- PASS: TestX64PatternsAgree ' "$log"
+          grep -q -- '--- PASS: TestRunRejectsBadArguments ' "$log"
+          # The self-test has run its cases that bring their own code, and has
+          # skipped the others for a missing binary and for nothing else.
+          grep -q -- '--- PASS: TestSelfTest/.*/synthetic ' "$log"
+          skipped=$(grep -c -- '--- SKIP: TestSelfTest[ /]' "$log" || true)
+          absent=$(grep -c 'selftest_test.go:[0-9]*: sample [^ ]* is absent' "$log" || true)
+          if [ "$skipped" -ne "$absent" ]; then
+            echo "TestSelfTest has skipped $skipped times, $absent of them for a missing binary"
+            exit 1
+          fi
 
   # SDK-derived tables need an external ground truth. The ordinary test matrix
   # intentionally runs without network-dependent gates, so give those gates a
