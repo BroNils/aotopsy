@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"aotopsy/tools/semoracle/run"
 )
 
 const smallBaseline = `{"population":"bw","counts":{"equal":1},"samples":{"dart-1-x64":{"sha256":"%s","counts":{"equal":1},"functions":{"0x1000 bwFib":"equal"}}}}`
@@ -43,7 +45,7 @@ func TestCommandLine(t *testing.T) {
 	empty := t.TempDir()
 	for _, args := range []string{
 		"", "judge", "run", "run wide", "run bw bw", "record", "check wide", "check --colour red", "check --baseline", "self-test bw",
-		"explain", "explain a.so", "run bw --binaries x",
+		"explain", "explain a.so", "run bw --binaries x", "explain " + dir + "/bin/dart-1-x64.so 0xzz",
 	} {
 		if err := command(strings.Fields(args)); !errors.Is(err, errUsage) {
 			t.Errorf("%q: %v", args, err)
@@ -95,6 +97,48 @@ func TestCheckFailsOnBinaries(t *testing.T) {
 				t.Errorf("results of another run are still there: %v", err)
 			}
 		})
+	}
+}
+
+// Nor do results stay that have nothing to do with a baseline that cannot be used.
+func TestCheckWithABadBaselineLeavesNoResults(t *testing.T) {
+	for _, content := range []string{"", "{}", `{"population":"wide"}`} {
+		dir := root(t)
+		baseline := filepath.Join(dir, "bad.json")
+		if err := os.WriteFile(baseline, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := command([]string{"check", "--baseline", baseline}); !errors.Is(err, errNeeds) {
+			t.Errorf("%q: %v", content, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".tmp/oracle/bw.jsonl")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%q: results of another run are still there: %v", content, err)
+		}
+	}
+}
+
+// What is printed says that nothing has changed only if that is so.
+func TestPrint(t *testing.T) {
+	const nothing = "no verdict and no reason has changed"
+	for name, c := range map[string]struct {
+		report run.Report
+		want   []string
+		silent bool
+	}{
+		"nothing": {run.Report{}, []string{nothing}, true},
+		"a note":  {run.Report{Notes: []string{"other reason: f"}}, []string{"note other reason: f"}, false},
+		"a fault": {run.Report{Failures: []string{"left equal: f"}}, []string{"FAIL left equal: f"}, false},
+	} {
+		var out strings.Builder
+		print(&out, c.report)
+		for _, want := range c.want {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("%s: no %q in %q", name, want, out.String())
+			}
+		}
+		if strings.Contains(out.String(), nothing) != c.silent {
+			t.Errorf("%s: %q", name, out.String())
+		}
 	}
 }
 
