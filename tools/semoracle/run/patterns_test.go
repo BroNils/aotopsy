@@ -2,26 +2,32 @@
 
 package run
 
-// Hand-written machine code, run by package machine and replayed by package replay with the
-// same registers and memory: the text has to return what the code returns, for inputs that
-// are chosen here rather than by the search of Function. There is no binary for such code,
-// so the text comes from the decompiler's own entry points, which this file imports for
-// nothing else.
+// Hand-written machine code and a few getters of real binaries, each run by package machine
+// and replayed by package replay with the same registers and memory: the text has to return
+// what the code returns, for inputs that are chosen here rather than by the search of
+// Function. There is no binary for the hand-written code, so its text comes from the
+// decompiler's own entry points. This file imports the decompiler and the analysis only to
+// print that text and to choose the getters.
 
 import (
 	encbin "encoding/binary"
 	"math"
+	"strings"
 	"testing"
 
+	"aotopsy/internal/analysis"
 	"aotopsy/internal/binfmt"
+	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
 	"aotopsy/internal/disasm"
+	"aotopsy/internal/samplecorpus"
 	"aotopsy/internal/sdk"
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
 	"aotopsy/tools/semoracle/replay"
 	"aotopsy/tools/semoracle/text"
+	"aotopsy/tools/semoracle/text/source"
 )
 
 const (
@@ -338,6 +344,177 @@ func TestX64PatternsAgree(t *testing.T) {
 			p.agrees(t, tc[0], tc[1])
 		}
 	})
+}
+
+// Leaf getters of compiled 3.12.2 samples, run on an object whose every 4 bytes are different.
+// Each returns the slot of its field, or what lies there.
+func TestRealLeafGettersAgree(t *testing.T) {
+	for _, file := range []string{"dart-3.12.2-arm64.so", "dart-3.12.2-x64.so"} {
+		t.Run(file, func(t *testing.T) {
+			path := samplecorpus.RequireSampleForTest(t, file)
+			ctx, err := analysis.LoadContext(path)
+			if err != nil {
+				t.Fatalf("LoadContext(%s): %v", file, err)
+			}
+			defer func() { _ = ctx.Close() }()
+			img, err := facts.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release(img)
+			texts, err := source.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = texts.Close() }()
+
+			profile := ctx.Info.Version
+			var wordSize uint64 = 8
+			if profile.CompressedPointers {
+				wordSize = 4
+			}
+			const receiverBytes = 0x400
+
+			// Untagged byte offset of each instance field, by Field reference.
+			offsets := map[int]uint64{}
+			for _, fi := range ctx.Result.Fields {
+				if fi.HostOffset < 0 {
+					continue
+				}
+				if w, ok := ctx.Result.MintValues[int(fi.HostOffset)]; ok && w > 0 {
+					offsets[fi.RefID] = uint64(w) * wordSize
+				}
+			}
+			ranges := map[int]cluster.CodeRange{}
+			for _, r := range ctx.Ranges {
+				if r.RefID >= 0 && r.Index >= 0 && r.Size > 0 {
+					ranges[r.Index] = r
+				}
+			}
+
+			verified := 0
+			seen := map[uint64]bool{}
+			for i := range ctx.Result.Named {
+				if verified >= 8 {
+					break
+				}
+				no := &ctx.Result.Named[i]
+				if no.CID != profile.CIDs.Function || !no.HasKindTag || no.FuncKind != cluster.FunctionKindImplicitGetter || no.IsStatic {
+					continue
+				}
+				off, ok := offsets[no.DataRefID]
+				if !ok || off == 0 || off+8 > receiverBytes {
+					continue
+				}
+				if ctx.InstrTable == nil || no.CodeIndex <= 0 {
+					continue
+				}
+				r, ok := ranges[no.CodeIndex-1-int(ctx.InstrTable.FirstEntryWithCode)]
+				if !ok || r.Size > 64 {
+					continue // only clean leaf getters without slow-path calls
+				}
+				fs, ok := ctx.Slice(r)
+				if !ok || len(fs.Code) == 0 || seen[fs.VA] {
+					continue
+				}
+				seen[fs.VA] = true
+
+				ir, err := ctx.FuncIRFor(r)
+				if err != nil || ir == nil || len(ir.Blocks) != 1 {
+					continue
+				}
+				hasCall, hasFieldLoad, returnsFPU, is64BitLoad := false, false, false, false
+				for _, ins := range ir.Blocks[0].Instrs {
+					if ins.Op == decompiler.OpCall {
+						hasCall = true
+						break
+					}
+					if ins.Op == decompiler.OpOther && strings.Contains(ins.Src, "[") {
+						hasFieldLoad = true
+						s := strings.ToLower(ins.Src)
+						if strings.Contains(s, " d0,") || strings.Contains(s, " v0,") || strings.Contains(s, " xmm0,") {
+							returnsFPU, is64BitLoad = true, true
+						} else if strings.HasPrefix(s, "ldur x0,") || strings.HasPrefix(s, "ldr x0,") || strings.HasPrefix(s, "mov rax,") {
+							is64BitLoad = true
+						}
+					}
+				}
+				if hasCall || !hasFieldLoad {
+					continue
+				}
+				// Only ranges whose canonical symbol is itself a getter that is no closure.
+				symbol := ctx.SymbolNames[fs.VA]
+				_, member, isGetter := strings.Cut(symbol, ".get:")
+				if !isGetter || strings.Contains(symbol, "closure") {
+					continue
+				}
+
+				fn, ok := img.Func(fs.VA)
+				if !ok {
+					t.Fatalf("facts has no function at 0x%x", fs.VA)
+				}
+				// Every even word is a Smi, so no pointer or heap base gets into a load.
+				m := emptyMemory(img)
+				receiver := m.Pointer(1)
+				for at := uint64(0); at < receiverBytes; at += 4 {
+					m.Set(receiver-sdk.HeapObjectTag+at, 4, 0x10000+at<<1)
+				}
+				// A field name in the text says something only about an object of a class that
+				// has the field.
+				field, _, _ := strings.Cut(nameSuffix.ReplaceAllString(member, ""), "@")
+				for id := int32(1); id < 1<<16; id++ {
+					if c, ok := img.Class(id); ok && c.Fields[int(off)] == field {
+						m.SetClass(receiver, uint32(id))
+						break
+					}
+				}
+				// The result register starts with a value that is not the receiver, so that a
+				// getter that does not write it is caught.
+				const poison = uint64(0xDEADBEEF)
+				cc, _ := sdk.DartRegisterCallingConvention(img.Version, img.Arch == binfmt.ArchARM64)
+				in := machine.Input{Regs: map[int]uint64{0: poison, cc.GPR[0]: receiver}, Stack: []uint64{receiver, receiver}}
+				tr, err := machine.Run(img, fn, m, in, patternSteps)
+				if err != nil {
+					t.Fatalf("Unicorn: 0x%x: %v", fs.VA, err)
+				}
+				if tr.Exit != machine.Returned {
+					continue // a getter that relies on the pool or a type check
+				}
+
+				src, err := texts.Emit(fs.VA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ast, err := text.Parse(src)
+				if err != nil {
+					t.Fatalf("%v\n%s", err, src)
+				}
+				out := replay.Run(ast, tr, m, img, in, 0)
+				if out.Exit != machine.Returned || out.Ret.Kind == replay.Tainted {
+					t.Fatalf("real getter %s @ 0x%x failed replay: %v %s %+v\nsource:\n%s", symbol, fs.VA, out.Exit, out.Reason, out.Ret, src)
+				}
+				gotCPU, gotAST := tr.X0, out.Ret.Bits
+				if returnsFPU {
+					gotCPU = tr.D0
+				} else if profile.CompressedPointers && !is64BitLoad {
+					// A compressed tagged slot: the low 32 bits are the slot, the upper ones carry
+					// the heap base for pointers.
+					gotCPU &= 0xFFFFFFFF
+					gotAST &= 0xFFFFFFFF
+				}
+				if gotCPU != gotAST {
+					t.Fatalf("DIVERGENCE on real corpus getter %s @ 0x%x (off=0x%x, fpu=%v, w64=%v): Unicorn=0x%x != DecompilerAST=0x%x\nsource:\n%s",
+						symbol, fs.VA, off, returnsFPU, is64BitLoad, gotCPU, gotAST, src)
+				}
+				verified++
+				t.Logf("verified real leaf getter #%d: %s @ 0x%x (off=0x%x, fpu=%v) CPU=0x%x AST=0x%x",
+					verified, symbol, fs.VA, off, returnsFPU, gotCPU, gotAST)
+			}
+			if verified == 0 {
+				t.Fatalf("%s: verified 0 real corpus leaf getters, expected at least 1", file)
+			}
+		})
+	}
 }
 
 func TestRunRejectsBadArguments(t *testing.T) {
