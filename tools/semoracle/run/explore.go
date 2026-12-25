@@ -223,7 +223,7 @@ func (in *inputs) flipped(u use, v *vector, n int, d machine.Decision) []uint64 
 	s := u.tr.Sources[n]
 	mask := d.Right.Bits
 	switch {
-	case mask == tagMask && (u.tested>>n&1 == 1 && in.isTagged(s.At) || in.testsTags(u.tr, d)>>n&1 == 1 && !in.computed[place{d.PC, s.At}]):
+	case mask == tagMask && (u.tested>>n&1 == 1 && in.isTagged(s.At) || in.testsTags(u.tr, d)>>n&1 == 1 && !in.computed[tagTest{d.PC, s.At}]):
 		if s.Word&1 == 1 {
 			return []uint64{hashOf(v.seed, s.At) % 64 << 1}
 		}

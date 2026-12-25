@@ -80,7 +80,7 @@ type inputs struct {
 	// computed are the sources of tests of tags out of which the code has computed the word
 	// that it tests, together the pcs of these tests. A box that the code has made has no
 	// source, and leaves the other word as the only one.
-	computed map[place]bool
+	computed map[tagTest]bool
 	together map[uint64]bool
 	// params are the parameters, by their first place, printed how many the text has, and
 	// receiver the class of the first argument, 0 if that is not known or one of numbers,
@@ -102,7 +102,7 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[place]bool{}, together: map[uint64]bool{}, plain: plainClass(img),
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, plain: plainClass(img),
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
@@ -377,8 +377,8 @@ func (in *inputs) learn(tr *machine.Trace) bool {
 	return changed
 }
 
-// place is a source of a test of tags at a pc.
-type place struct {
+// tagTest is a source of a test of tags at a pc.
+type tagTest struct {
 	pc uint64
 	at mem.Loc
 }
@@ -418,7 +418,7 @@ func (in *inputs) learnComputed(tr *machine.Trace) bool {
 		tests := in.testsTags(tr, d)
 		unused := 64 - 8*d.Width
 		for n, s := range tr.Sources {
-			at := place{d.PC, s.At}
+			at := tagTest{d.PC, s.At}
 			if tests>>n&1 == 0 || in.computed[at] {
 				continue
 			}
@@ -448,7 +448,7 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 		// Of several words whose tags are tested at once, those that the code has not computed
 		// are tagged.
 		for n, s := range tr.Sources {
-			if in.testsTags(tr, d)>>n&1 == 1 && !in.computed[place{d.PC, s.At}] && !in.fits(smi, s.Word, 8) && !in.isObject(s.Word) {
+			if in.testsTags(tr, d)>>n&1 == 1 && !in.computed[tagTest{d.PC, s.At}] && !in.fits(smi, s.Word, 8) && !in.isObject(s.Word) {
 				return false
 			}
 		}

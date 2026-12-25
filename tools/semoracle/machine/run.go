@@ -47,6 +47,10 @@ const (
 // The error is for what is wrong with the arguments or with Unicorn. What the code
 // does is in the trace, and so is what the oracle does not know about it.
 func Run(img *facts.Image, fn facts.Func, m *mem.Memory, in Input, maxSteps int) (*Trace, error) {
+	// The code is mapped where it lies, and would take the place of the heap's contents.
+	if fn.VA+uint64(len(fn.Code)) > mem.HeapBase {
+		return nil, fmt.Errorf("the code of %s at %#x reaches into the heap window", fn.Name, fn.VA)
+	}
 	c, err := decode(img, fn)
 	if err != nil {
 		return nil, err

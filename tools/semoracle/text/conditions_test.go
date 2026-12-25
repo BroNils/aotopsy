@@ -56,4 +56,16 @@ func TestConditions(t *testing.T) {
 			t.Errorf("%s: %q, want %q", body, got, want)
 		}
 	}
+
+	fn, err := Parse("int f(int a, int b) {\n  if (a < 3) {\n    return b > 1 ? 2 : 3;\n  }\n  while (b < 9) {\n    b = b + 1;\n  }\n}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []int
+	for _, c := range Conditions(fn) {
+		lines = append(lines, c.Line)
+	}
+	if want := []int{2, 2, 3, 3, 5, 5}; !slices.Equal(lines, want) {
+		t.Errorf("the lines are %d, want %d", lines, want)
+	}
 }

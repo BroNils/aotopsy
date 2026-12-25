@@ -273,9 +273,13 @@ func (m *Memory) Given(at Loc) (v uint64, ok bool) {
 	return v, ok
 }
 
-// Set fixes width bytes of content at addr, for both sides and every epoch.
+// Set fixes width bytes of content at addr, for both sides and every epoch. It panics
+// below the heap window, where the machine has no memory.
 func (m *Memory) Set(addr uint64, width int, v uint64) {
 	checkWidth(width)
+	if addr < HeapBase {
+		panic(fmt.Sprintf("mem: content at %#x, below the heap window", addr))
+	}
 	for unit, end := addr&^(unitBytes-1), addr+uint64(width); unit < end; unit += unitBytes {
 		c := m.fixed[unit]
 		for n := range uint64(unitBytes) {

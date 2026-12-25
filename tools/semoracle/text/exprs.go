@@ -46,26 +46,31 @@ func each(fn *Func, visit func(node any)) {
 // Condition is one of the two things that can come out where the text goes one way or
 // another. X is what is asked: an operand of `&&`, `||` and `!` if those are there; a value
 // of a case, about which Held says that it is the one; or an expression with `??`, `??=` or
-// `?.`, about which Held says that the operand is null.
+// `?.`, about which Held says that the operand is null. Line is that of the statement.
 type Condition struct {
 	X    Expr
 	Held bool
+	Line int
 }
 
 // Conditions lists what can come out in a function and its helpers. A literal is no question,
 // and in a row of operands of `||`, or of `&&`, one that was there before is none either.
 func Conditions(fn *Func) []Condition {
 	var out []Condition
+	line := 0
 	seen := map[Expr]bool{}
 	ask := func(x Expr) {
 		for _, x := range operands(x) {
 			if _, isLiteral := x.(*Bool); !isLiteral && !seen[x] {
 				seen[x] = true
-				out = append(out, Condition{x, false}, Condition{x, true})
+				out = append(out, Condition{x, false, line}, Condition{x, true, line})
 			}
 		}
 	}
 	each(fn, func(node any) {
+		if s, ok := node.(Stmt); ok && s.Base().Line != 0 {
+			line = s.Base().Line
+		}
 		switch s := node.(type) {
 		case *If:
 			ask(s.Cond)
@@ -99,7 +104,7 @@ func Conditions(fn *Func) []Condition {
 			reached := true
 			for _, c := range s.Cases {
 				for _, v := range c.Values {
-					out = append(out, Condition{v, true})
+					out = append(out, Condition{v, true, line})
 					last = v
 				}
 				if len(c.Body) > 0 && c.Default {
@@ -108,7 +113,7 @@ func Conditions(fn *Func) []Condition {
 				}
 			}
 			if last != nil && reached {
-				out = append(out, Condition{last, false})
+				out = append(out, Condition{last, false, line})
 			}
 		}
 	})

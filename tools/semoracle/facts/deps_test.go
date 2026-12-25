@@ -1,7 +1,6 @@
 package facts
 
 import (
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -41,15 +40,8 @@ func goList(t *testing.T, args ...string) []string {
 }
 
 func TestImports(t *testing.T) {
-	// Task 8 of the M1 plan removes this skip: by then every package exists.
-	exists := func(t *testing.T, name string) {
-		if _, err := os.Stat(filepath.Join("..", filepath.FromSlash(name))); os.IsNotExist(err) {
-			t.Skipf("package %s does not exist yet", name)
-		}
-	}
 	for _, name := range []string{"mem", "facts", "machine", "text", "replay", "judge"} {
 		t.Run(name, func(t *testing.T) {
-			exists(t, name)
 			if bad := forbidden(goList(t, "-deps", oracle+name)); len(bad) > 0 {
 				t.Errorf("%s depends on %v", name, bad)
 			}
@@ -58,7 +50,6 @@ func TestImports(t *testing.T) {
 	// These reach the decompiler through text/source, which fetches the text.
 	for _, name := range []string{"run", "cmd/oracle"} {
 		t.Run(name, func(t *testing.T) {
-			exists(t, name)
 			if bad := forbidden(goList(t, "-f", `{{join .Imports "\n"}}`, oracle+name)); len(bad) > 0 {
 				t.Errorf("%s imports %v", name, bad)
 			}
