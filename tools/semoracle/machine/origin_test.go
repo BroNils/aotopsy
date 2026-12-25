@@ -142,6 +142,13 @@ func TestSources(t *testing.T) {
 		if len(tr.Sources) != 1 || !tr.Sources[0].Number || tr.Sources[0].Address || tr.Sources[0].Word != 77 {
 			t.Errorf("bwBits: %+v", tr.Sources)
 		}
+		// One is computed with, the other only compared.
+		for name, computed := range map[string]bool{"bwBits": true, "bwPickConst": false} {
+			tr = runTo(t, Returned, img, name, memory(img, 1), ints(img, 77))
+			if s := tr.Sources[0]; !s.Number || s.Computed != computed {
+				t.Errorf("%s: %+v", name, tr.Sources)
+			}
+		}
 		// The tag of a bool is tested, and the others are passed on.
 		tr = runTo(t, Returned, img, "bwPick", memory(img, 1), Input{Regs: map[int]uint64{arg(img, 0): img.Bool(true)}})
 		for _, s := range tr.Sources {

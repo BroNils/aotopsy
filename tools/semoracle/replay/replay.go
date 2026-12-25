@@ -25,6 +25,10 @@
 // Every other slot starts as null, or as zero in a typed list, without an effect.
 // Boxes are no objects: a value in a box is the number (R2).
 //
+// Meaning (R22). An expression means what it does in Dart, unless it is one of the printer's
+// notations: `s[i]` is a String, and what a narrow list gives back has been cut. Where a class
+// decides that and is not known, the value is tainted ("string-element", "object-equality").
+//
 // Classes. The name of a field, the place of an element and the number behind a pointer
 // depend on the class of the object: the printed one, that of a constant, or one that is
 // known (mem.Memory.KnowsClass). Without it the value is tainted ("field length"), even
@@ -200,7 +204,9 @@ type replayer struct {
 	tested map[uint64]bool // objects whose class the text has tested, by tagged address
 
 	vars     map[string]Value
-	receiver Value // of a cascade
+	declared []declaration // in the blocks that are open
+	receiver Value         // of a cascade
+	short    bool          // see target
 	labels   map[text.Stmt]map[string]int
 	current  text.Stmt
 	tries    int
@@ -610,8 +616,27 @@ func (r *replayer) find(list []text.Stmt, label string) int {
 	return found
 }
 
+// declaration is a variable with what its name stood for in front of it, the zero Value if for
+// nothing.
+type declaration struct {
+	name  string
+	outer Value
+}
+
+// leave ends the scope of all variables but the first n that are declared.
+func (r *replayer) leave(n int) {
+	for _, d := range slices.Backward(r.declared[n:]) {
+		if d.outer.Kind == 0 {
+			d.outer = tainted("out of scope")
+		}
+		r.vars[d.name] = d.outer
+	}
+	r.declared = r.declared[:n]
+}
+
 // block runs list, from its start or from the label enter inside it.
 func (r *replayer) block(list []text.Stmt, enter string) signal {
+	defer r.leave(len(r.declared))
 	n := 0
 	if enter != "" {
 		n = r.find(list, enter)
@@ -641,11 +666,12 @@ func (r *replayer) statement(s text.Stmt, enter string) signal {
 	r.current = s
 	switch s := s.(type) {
 	case *text.Decl:
-		if s.Value == nil {
-			r.vars[s.Name] = tainted("unassigned")
-			break
+		v := tainted("unassigned")
+		if s.Value != nil {
+			v = r.eval(s.Value)
 		}
-		r.vars[s.Name] = r.eval(s.Value)
+		r.declared = append(r.declared, declaration{s.Name, r.vars[s.Name]})
+		r.vars[s.Name] = v
 	case *text.Assign:
 		r.eval(s)
 	case *text.ExprStmt:
@@ -666,6 +692,7 @@ func (r *replayer) statement(s text.Stmt, enter string) signal {
 	case *text.DoWhile:
 		return r.loopFrom(s, s.Label, s.Cond, nil, s.Body, enter, false)
 	case *text.For:
+		defer r.leave(len(r.declared))
 		if enter == "" && s.Init != nil {
 			if out := r.statement(s.Init, ""); out.flow != onward {
 				return out

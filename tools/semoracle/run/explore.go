@@ -32,7 +32,10 @@ type goal struct {
 	// comparison is unsigned. With the order -1 or farthest it is one certain such number, which
 	// is no point. Of a comparison of doubles it is the point of signOf.
 	negative bool
-	order    int // of the operands: left minus right, see orderOf
+	// objects says that two different objects are compared, which `==` in the text can call
+	// equal. It is no point of coverage.
+	objects bool
+	order   int // of the operands: left minus right, see orderOf
 	// way tells apart the runs in which operands get an order. That a comparison is wrong
 	// for equal ones shows only in a run whose result depends on it.
 	way uint64
@@ -221,6 +224,39 @@ func (in *inputs) signsAsDoubles(u use, d machine.Decision) []signOf {
 	return out
 }
 
+// pair are the two sources that d asks whether they are the same, if at least one of them is
+// an argument or the result of a call and neither is a number for all that is known. In memory a
+// seed makes objects of itself. reached says that they are two objects.
+func (in *inputs) pair(tr *machine.Trace, d machine.Decision) (l, r machine.Source, reached, ok bool) {
+	if d.Kind != machine.Integers || !d.Equality || d.Left.From&(d.Left.From-1)|d.Right.From&(d.Right.From-1) != 0 ||
+		d.Left.From == 0 || d.Right.From == 0 || d.Left.From == d.Right.From {
+		return l, r, false, false
+	}
+	l, r = tr.Sources[index(d.Left.From)], tr.Sources[index(d.Right.From)]
+	canBeObject := func(s machine.Source, x machine.Operand) bool {
+		return !s.FP && !isHeader(s.At) && isDirect(s, x, d.Width) && !in.numbers[s.At] && (in.isGiven(s.At) || s.At.Kind == mem.MemSlot && in.isTagged(s.At))
+	}
+	ok = canBeObject(l, d.Left) && canBeObject(r, d.Right) && (in.isGiven(l.At) || in.isGiven(r.At))
+	isObject := func(w uint64) bool { return in.isObject(w) && w != in.img.Null() && !in.isBool(w) }
+	return l, r, isObject(in.full(l)) && isObject(in.full(r)) && in.full(l) != in.full(r), ok
+}
+
+// proposePair makes objects of what d compares.
+func (in *inputs) proposePair(v *vector, tr *machine.Trace, d machine.Decision) []proposal {
+	l, r, reached, ok := in.pair(tr, d)
+	if !ok || reached {
+		return nil
+	}
+	v = v.clone()
+	for _, s := range []machine.Source{l, r} {
+		if in.isGiven(s.At) {
+			v.objects = append(v.objects, s.At)
+		}
+	}
+	in.assign(v, in.pointerAt(v, l.At, chosen))
+	return []proposal{{goal: goal{pc: d.PC, objects: true}, from: v, at: r.At, word: in.pointerAt(v, r.At, chosen).word}}
+}
+
 func (g goal) ordered(order int) goal {
 	g.order = order
 	return g
@@ -322,6 +358,7 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answe
 	}
 	for _, d := range tr.Decisions {
 		out = append(out, in.proposeNegatives(u, v, d)...)
+		out = append(out, in.proposePair(v, tr, d)...)
 		for _, sign := range in.signsAsDoubles(u, d) {
 			for _, w := range sign.words {
 				out = append(out, proposal{goal: sign.point, from: v, at: tr.Sources[sign.n].At, word: w})

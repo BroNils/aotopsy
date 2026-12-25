@@ -46,11 +46,12 @@ type vector struct {
 	limitHit, inline bool
 	assigned         []assignment
 	classes          map[uint64]int32 // by the tagged address of the object
+	objects          []mem.Loc        // that have been given an object only because two are compared
 }
 
 func (v *vector) clone() *vector {
 	out := *v
-	out.assigned = slices.Clone(v.assigned)
+	out.assigned, out.objects = slices.Clone(v.assigned), slices.Clone(v.objects)
 	out.classes = make(map[uint64]int32, len(v.classes))
 	for at, class := range v.classes {
 		out.classes[at] = class
@@ -85,6 +86,9 @@ type inputs struct {
 	computed map[tagTest]bool
 	together map[uint64]bool
 	lengths  map[lengthLoad]certainty
+	// numbers are the places that a call or a caller gives a number: the text declares a
+	// parameter as one, or some run has used the word so.
+	numbers map[mem.Loc]bool
 	// params are the parameters, by their first place, printed how many the text has, and
 	// receiver the class of the first argument, 0 if that is not known or one of numbers,
 	// null or bools.
@@ -107,7 +111,7 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, plain: plainClass(img), concrete: map[int32]int32{},
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, numbers: map[mem.Loc]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
@@ -129,6 +133,7 @@ func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text
 		}
 		for _, place := range at {
 			in.places[place] = at
+			in.numbers[place] = slices.Contains([]string{"int", "double", "num", "bool"}, ast.Params[n].Type)
 		}
 		if len(at) > 0 {
 			in.params = append(in.params, parameter{n, at[0], ast.Params[n].Type == "double"})
@@ -357,9 +362,14 @@ func (in *inputs) learn(v *vector, tr *machine.Trace) bool {
 	changed := in.learnComputed(tr)
 	changed = in.learnLengths(v, tr) || changed
 	var found []mem.Loc
-	for _, s := range tr.Sources {
+	u := in.uses(v, tr)
+	for n, s := range tr.Sources {
 		if s.Address {
 			found = append(found, s.At)
+		}
+		if (s.Computed || u.ordered>>n&1 == 1) && in.isGiven(s.At) && !in.numbers[s.At] {
+			changed = true
+			in.numbers[s.At] = true
 		}
 	}
 	if tr.BadBase != nil {
@@ -535,7 +545,7 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 			return false
 		}
 	}
-	if in.negativeLength(v, tr) == isLength {
+	if in.negativeLength(v, tr) == isLength || slices.ContainsFunc(v.objects, func(at mem.Loc) bool { return in.numbers[at] }) {
 		return false
 	}
 	// An object ends with its page. What the code finds behind that is another one.

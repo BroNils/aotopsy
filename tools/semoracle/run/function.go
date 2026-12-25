@@ -450,7 +450,7 @@ func (s *search) try(v *vector) {
 func (s *search) propose(v *vector, tr *machine.Trace, answers []replay.Answer) {
 	way := s.wayOf(tr)
 	for _, p := range s.proposals(v, tr, answers) {
-		if p.outcome || p.block || p.negative || p.odd != (mem.Loc{}) {
+		if p.outcome || p.block || p.negative || p.objects || p.odd != (mem.Loc{}) {
 			if _, counts := s.points[p.goal]; !counts {
 				p.via = 0
 			}
@@ -625,6 +625,9 @@ func (s *search) record(j judged) {
 		if point, reached, ok := s.negatives(u, d); ok && counts(d, point.held) {
 			add(point)
 			outcomes = append(outcomes, reached...)
+		}
+		if _, _, reached, ok := s.pair(j.tr, d); ok && reached {
+			outcomes = append(outcomes, goal{pc: d.PC, objects: true})
 		}
 		for _, sign := range s.signsAsDoubles(u, d) {
 			if !counts(d, true) && !counts(d, false) {

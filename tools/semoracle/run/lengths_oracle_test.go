@@ -15,7 +15,7 @@ import (
 
 // assembled is a function made of hexadecimal bytes, with a caller that adds 1 to what it
 // returns, so that the result is known to be in X0 or RAX.
-func assembled(t *testing.T, arch binfmt.Arch, code string) (*facts.Image, facts.Func) {
+func assembled(t *testing.T, arch binfmt.Arch, code string, pool ...facts.PoolSlot) (*facts.Image, facts.Func) {
 	t.Helper()
 	caller := "fd79bfa9fff7ff9700040091fd79c1a8c0035fd6"
 	if arch == binfmt.ArchX86_64 {
@@ -29,7 +29,7 @@ func assembled(t *testing.T, arch binfmt.Arch, code string) (*facts.Image, facts
 		}
 		funcs = append(funcs, facts.Func{VA: uint64(0x1000 + n*0x2000), Size: len(bytes), Name: []string{"f", "caller"}[n], Code: bytes})
 	}
-	return facts.Synthetic("3.13.0", arch, true, funcs, nil, nil), funcs[0]
+	return facts.Synthetic("3.13.0", arch, true, funcs, nil, pool), funcs[0]
 }
 
 // verdictsBySeed are the verdicts on a text with the seeds 1 to 30.

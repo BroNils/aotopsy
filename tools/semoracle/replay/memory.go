@@ -68,10 +68,11 @@ const (
 // tagged word, sign how a narrow number is extended; at is the place of the text.
 func (r *replayer) load(addr uint64, tagged bool, sign signedness, at any) Value {
 	if v, ok := r.stored(addr, r.epoch); ok {
-		if width := r.cells[addr].width; tagged && (width == r.slot || addr >= r.img.StaticBase()) {
+		width := r.cells[addr].width
+		if tagged && (width == r.slot || addr >= r.img.StaticBase()) {
 			return r.reread(v, at)
 		}
-		return v
+		return r.narrowed(v, width, sign, at)
 	}
 	width, fp, why := r.access(addr)
 	if why != "" {
@@ -104,6 +105,42 @@ func (r *replayer) reread(v Value, at any) Value {
 		rs = append(rs, reading{x.bits << 1, x.known | bit, x.dart | bit})
 	}
 	return r.withReadings(Int, rs).as(v.Origin)
+}
+
+// narrowed is a number that comes back from width bytes in which the text has put it: only
+// its lower bits are left, or a double of 32 bits.
+func (r *replayer) narrowed(v Value, width int, sign signedness, at any) Value {
+	if v.Kind == Double && width == 4 {
+		if x := double(float64(float32(v.float()))).as(Loaded); x.Bits != v.Bits {
+			return x
+		}
+	}
+	if v.Kind != Int || width >= 8 {
+		return v
+	}
+	unused := 64 - 8*width
+	var rs []reading
+	changed := false
+	for _, x := range v.all() {
+		low, extended := x.bits<<unused>>unused, uint64(int64(x.bits<<unused)>>unused)
+		changed = changed || low != x.bits || extended != x.bits
+		switch {
+		case low == extended || sign == unsigned:
+			rs = append(rs, reading{low, x.known, x.dart})
+		case sign == signed:
+			rs = append(rs, reading{extended, x.known, x.dart})
+		default:
+			bit := r.site(at)
+			if bit == 0 {
+				return tainted("sign")
+			}
+			rs = append(rs, reading{low, x.known | bit, x.dart}, reading{extended, x.known | bit, x.dart | bit})
+		}
+	}
+	if !changed {
+		return v
+	}
+	return r.withReadings(Int, rs).as(Loaded)
 }
 
 // replaced reports whether nothing of c is left once its bytes are not the mark any
@@ -225,7 +262,11 @@ func (r *replayer) loadFresh(base Value, off int64, width int, at any) Value {
 // rereadFresh is reread for a slot of a new object, which can also be a raw one.
 func (r *replayer) rereadFresh(o *object, off int64, v Value, at any) Value {
 	c, _ := r.img.Class(o.class)
-	if _, isTyped := r.img.TypedDataOf(o.class); o.box || isTyped || c.Unboxed[int(off)+1] {
+	_, isTyped := r.img.TypedDataOf(o.class)
+	switch e, hasElements := r.elementsOf(o.class); {
+	case hasElements && !e.tagged && off+1 >= e.data:
+		return r.narrowed(v, int(min(e.size, 8)), e.sign, at)
+	case o.box, isTyped, c.Unboxed[int(off)+1]:
 		return v
 	}
 	return r.reread(v, at)
@@ -448,16 +489,29 @@ func (r *replayer) fieldsNamed(class int32, name string) int {
 	return n
 }
 
-// class is the class id of an object, or -1 and why it is not known. An integer is a
-// Smi: the class id of a word that is no pointer.
+// integerClass is the class of an integer. The code boxes one that it has as it is, which
+// gives a Mint where it is no Smi. A tagged word is a Smi.
+func (r *replayer) integerClass(x reading) int32 {
+	if x.dart != 0 || r.isSmi(int64(x.bits)) {
+		// kSmiCid comes right in front of kMintCid (SDK @2.10.0
+		// runtime/vm/class_id.h:69-70, @3.13.0 runtime/vm/class_id.h:87-88).
+		return int32(r.ct.Mint - 1)
+	}
+	return int32(r.ct.Mint)
+}
+
+// class is the class id of an object, or -1 and why it is not known.
 func (r *replayer) class(v Value) (int32, string) {
 	switch v.Kind {
 	case Tainted:
 		return -1, v.Why
 	case Int:
-		// kSmiCid comes right in front of kMintCid (SDK @2.10.0
-		// runtime/vm/class_id.h:69-70, @3.13.0 runtime/vm/class_id.h:87-88).
-		return int32(r.ct.Mint - 1), ""
+		rs := r.live(v)
+		class := r.integerClass(rs[0])
+		if slices.ContainsFunc(rs, func(x reading) bool { return r.integerClass(x) != class }) {
+			return -1, "smi-notation"
+		}
+		return class, ""
 	case Double:
 		return int32(r.ct.Double), ""
 	case Str:
@@ -536,6 +590,8 @@ type elements struct {
 	fields     map[int64]int // the fields in front of them, with their widths
 	tagged     bool
 	sign       signedness
+	isString   bool // they are code units
+	clamped    bool // see facts.TypedData
 }
 
 func (e elements) at(i uint64) int64 { return e.data + int64(i)*e.size }
@@ -554,12 +610,13 @@ func (r *replayer) elementsOf(class int32) (elements, bool) {
 	case r.ct.Array, r.ct.ImmutableArray:
 		return r.arrayElements(), true
 	case r.ct.OneByteString:
-		return elements{data: r.core.OneByteStringData, size: 1, fields: header, sign: unsigned}, true
+		return elements{data: r.core.OneByteStringData, size: 1, fields: header, sign: unsigned, isString: true}, true
 	case r.ct.TwoByteString:
-		return elements{data: r.core.TwoByteStringData, size: 2, fields: header, sign: unsigned}, true
+		return elements{data: r.core.TwoByteStringData, size: 2, fields: header, sign: unsigned, isString: true}, true
 	}
 	t, ok := r.img.TypedDataOf(class)
 	out := r.typedElements(int64(t.Size))
+	out.clamped = t.Clamped
 	switch {
 	case t.Size > 8:
 	case t.Signed:
@@ -673,6 +730,7 @@ func (r *replayer) element(base, i Value) (int64, elements, string) {
 		}
 		// A list of 8-byte numbers and one of pointers look the same.
 		possible[0].tagged = possible[0].tagged || e.tagged
+		possible[0].isString = possible[0].isString && e.isString
 	}
 	e := possible[0]
 	for _, s := range seen {
@@ -691,19 +749,19 @@ func (r *replayer) element(base, i Value) (int64, elements, string) {
 	return e.at(n) - 1, e, ""
 }
 
-// index reads base[i] as an element.
-func (r *replayer) index(base, i Value, at any) Value {
+// index reads element i of base, of a string its code unit.
+func (r *replayer) index(base, i Value, at any) (Value, elements) {
 	off, e, why := r.element(base, i)
 	if why != "" {
-		return tainted(why)
+		return tainted(why), e
 	}
 	if base.Kind == Fresh {
-		return r.loadFresh(base, off, int(min(e.size, 8)), at)
+		return r.loadFresh(base, off, int(min(e.size, 8)), at), e
 	}
 	start, _ := r.address(base)
 	addr := start + uint64(off)
 	if width, _, why := r.access(addr); why == "" && int64(width) != e.size {
-		return tainted("load-width")
+		return tainted("load-width"), e
 	}
-	return r.load(addr, e.tagged, e.sign, at)
+	return r.load(addr, e.tagged, e.sign, at), e
 }

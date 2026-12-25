@@ -1313,6 +1313,33 @@ func TestDoublesAreRead(t *testing.T) {
 	}
 }
 
+// The Thread points at a table of the strings of one character. A constant of the pool is the
+// same object.
+func TestOneCharacterStrings(t *testing.T) {
+	for _, version := range []string{"2.10.0", "3.13.0"} {
+		for _, arch := range []binfmt.Arch{binfmt.ArchARM64, binfmt.ArchX86_64} {
+			img := Synthetic(version, arch, version == "3.13.0", nil, nil, []PoolSlot{{IsStr: true, Str: "b", Ref: 40, Class: -1}})
+			profile := *snapshot.ProfileForVersion(version)
+			profile.CompressedPointers, profile.BuildMode = img.Compressed, snapshot.BuildProduct
+			target, _ := vmtables.TargetProfileFromVersion(&profile, arch == binfmt.ArchARM64)
+			m, table := populated(img, 3), uint64(0)
+			for off, field := range vmtables.THRFields(target) {
+				if field == "predefined_symbols_address" {
+					table = read(m, img.ThrBase()+uint64(off), 8)
+				}
+			}
+			if at := read(m, table+8*'b', 8); at != img.PoolWord(0) {
+				t.Errorf("%s %s: the string b is at %#x, the constant at %#x", version, arch, at, img.PoolWord(0))
+			}
+			for c := range uint64(256) {
+				if s, ok := img.ObjectAt(read(m, table+8*c, 8)); !ok || !s.IsStr || s.Str != string(rune(c)) {
+					t.Fatalf("%s %s: string %#x is %+v", version, arch, c, s)
+				}
+			}
+		}
+	}
+}
+
 func TestSynthetic(t *testing.T) {
 	desc := &ArgsDescriptor{Count: 3, Size: 3, Positional: 1, Names: []string{"x", "y"}}
 	pool := []PoolSlot{

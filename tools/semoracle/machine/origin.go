@@ -287,6 +287,7 @@ func (r *runner) retire(i *insn) {
 		for n := range r.tr.Sources {
 			if from>>n&1 == 1 {
 				r.tr.Sources[n].Number = true
+				r.tr.Sources[n].Computed = r.tr.Sources[n].Computed || o.compare == nil || i.writes != 0
 			}
 		}
 	}
