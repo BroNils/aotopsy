@@ -5,10 +5,12 @@ package run
 import (
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"aotopsy/internal/snapshot"
 	"aotopsy/tools/semoracle/facts"
@@ -152,7 +154,7 @@ func TestVectorsReachEverything(t *testing.T) {
 // out from the descriptor that the caller passes.
 func TestOptionalArguments(t *testing.T) {
 	for _, sample := range []string{arm313, x64313, arm210, x64210} {
-		s := searched(t, sample, "bwWithOpt", "int f(int arg0) {\n  return arg0;\n}\n")
+		s := searched(t, sample, "bwWithOpt", "int f(int arg0) {\n  goto nowhere;\n}\n")
 		counts := map[int]bool{}
 		for _, w := range s.descriptors {
 			d, _ := s.img.ObjectAt(w)
@@ -162,11 +164,30 @@ func TestOptionalArguments(t *testing.T) {
 			t.Errorf("%s: descriptors for %v arguments", sample, counts)
 		}
 		for va := range s.blocks {
-			if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Blocks[va] }) && len(s.seen) > 8 {
+			if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Blocks[va] }) {
 				t.Errorf("%s: no vector runs the block at %#x", sample, va)
 			}
 		}
 	}
+}
+
+// What is known about the callers in an image goes when the image does.
+func TestImagesAreNotKept(t *testing.T) {
+	gone := make(chan bool, 1)
+	func() {
+		img, fn := Case{Func: "f", Code: []uint32{0xD65F03C0}}.image()
+		descriptorsFor(img, fn, 1)
+		runtime.SetFinalizer(img, func(*facts.Image) { gone <- true })
+	}()
+	for range 50 {
+		runtime.GC()
+		select {
+		case <-gone:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Error("the image is still there")
 }
 
 // What a function is called with decides nothing about other functions, and the order and

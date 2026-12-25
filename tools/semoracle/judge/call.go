@@ -280,7 +280,9 @@ func (c *comparer) signatureOf(e *machine.Event) signature {
 		sig.targets = c.img.DispatchTargets(int(t.Slot))
 	default:
 		sig.targets = []uint64{t.VA}
-		sig.passing = passingOf(c.img)[t.VA]
+		if f, _ := c.img.Func(t.VA); !f.Shared { // see callers.go
+			sig.passing = passingOf(c.img)[t.VA]
+		}
 	}
 	sig.in, sig.known = c.inputsOf(sig.targets, 0)
 	// The targets of a selector can include functions that are none of it.
@@ -489,7 +491,7 @@ var inLostRegister = different("argument-extra", "in a register that the code ha
 func (c *comparer) argument(e *machine.Event, sig signature, v replay.Value, at location) opinion {
 	w := word{width: 8, epoch: e.Epoch, hasPlace: true, place: place{kind: argument, pc: e.PC, n: int(at.kind)<<8 | at.n}}
 	if sig.passing.lost.has(at) && !sig.reads(at) {
-		return different("argument-extra", "in a register that another caller has lost in a call and not set since")
+		return different("argument-extra", "in a register that a caller, this one or another, has lost in a call and not set since")
 	}
 	switch at.kind {
 	case inFP:

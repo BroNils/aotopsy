@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
@@ -497,16 +496,15 @@ func (s *search) takesDescriptor() bool {
 	return s.tagged[s.descriptorAt()]
 }
 
-// callers are, for each image, the descriptors that direct calls pass, by callee. An Image
-// never changes.
-var callers sync.Map // *facts.Image to func() map[uint64][]int
+// descriptorsKey is the key of the table that descriptorsFor keeps with an image: the
+// descriptors that direct calls pass, by callee.
+type descriptorsKey struct{}
 
 // descriptorsFor are the addresses of the descriptors that callers of fn pass. If no direct
 // call shows one, they are the smallest of the pool that have an argument for every printed
 // parameter.
 func descriptorsFor(img *facts.Image, fn facts.Func, params int) []uint64 {
-	once, _ := callers.LoadOrStore(img, sync.OnceValue(func() map[uint64][]int { return descriptorsByCallee(img) }))
-	found := once.(func() map[uint64][]int)()[fn.VA]
+	found := img.Derived(descriptorsKey{}, func() any { return descriptorsByCallee(img) }).(map[uint64][]int)[fn.VA]
 	if len(found) == 0 {
 		byCount := map[int]int{}
 		for n := 0; ; n++ {

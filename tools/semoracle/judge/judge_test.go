@@ -84,6 +84,9 @@ var functions = map[uint64]struct {
 	0x2b00: {"_Mint.twice", words(takeX1, ret)},
 }
 
+// shared are those of them whose code is that of several functions.
+var shared = map[uint64]bool{}
+
 // world is a hand-made run of the machine, for a function whose text is replayed.
 type world struct {
 	t   *testing.T
@@ -99,7 +102,7 @@ func image(name string, code []byte) *facts.Image {
 	ct := snapshot.ProfileForVersion("3.13.0").CIDs
 	funcs := []facts.Func{{VA: underTest, Offset: underTest - codeStart, Size: len(code), Name: name, Code: code}}
 	for va, f := range functions {
-		funcs = append(funcs, facts.Func{VA: va, Offset: va - codeStart, Size: len(f.code), Name: f.name, Code: f.code})
+		funcs = append(funcs, facts.Func{VA: va, Offset: va - codeStart, Size: len(f.code), Name: f.name, Code: f.code, Shared: shared[va]})
 	}
 	classes := []facts.Class{
 		{ID: classObject, Name: "Object", Super: -1}, {ID: classNum, Name: "num", Super: classObject}, {ID: classInt, Name: "int", Super: classNum},
@@ -426,6 +429,11 @@ func TestWhatCallersPass(t *testing.T) {
 		[]uint32{bl(other, 0x2000), oneInX1, bl(other+8, 0x2100)}), "differs argument-extra")
 	want(t, "lost on one of two paths", run("one(5, 7);", []uint32{moveX2, 0xb4000041, bl(caller+8, 0x2000), oneInX1, bl(caller+16, 0x2100)}), "differs argument-extra")
 	want(t, "an argument that the callee reads", run("one(5);", lost), "equal")
+	// Those who call the same code can mean another function, which takes other arguments.
+	shared[0x2100] = true
+	want(t, "a caller of shared code has lost it", run("one(5, 7);", lost), "honest args")
+	want(t, "shared code, set just for the call", run("one(5);", []uint32{oneInX1, moveX2, bl(caller+8, 0x2100)}), "equal")
+	delete(shared, 0x2100)
 
 	// Left out of the text.
 	want(t, "set just for the call", run("one(5);", []uint32{oneInX1, moveX2, bl(caller+8, 0x2100)}), "honest args")
@@ -721,6 +729,10 @@ func TestNewObjects(t *testing.T) {
 	want(t, "interpolation", list(2, `final s = "alpha$arg0";`), "equal")
 	want(t, "wrong part", list(2, `final s = "beta$arg0";`), "differs object-slot")
 	want(t, "a part too many", list(2, `final s = "alpha${arg0}x";`), "differs object-length")
+	want(t, "unknown part", list(2, `final s = "alpha${x9}";`), "honest object-open")
+	want(t, "unknown part next to a wrong one", list(2, `final s = "beta${x9}";`), "differs object-slot")
+	// The machine has a constant string at that place, which joins the one in front of it.
+	want(t, "unknown part that is a literal", list(1, `final s = "al${x9}";`), "honest object-open")
 }
 
 func TestExits(t *testing.T) {

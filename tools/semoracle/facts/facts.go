@@ -66,6 +66,13 @@ type Func struct {
 	Name        string
 	Code        []byte
 	HasHandlers bool // exception handlers
+	// Shared says that several functions have this code, so that a call of it does not say
+	// which one is meant, nor what arguments that one takes.
+	Shared bool
+	// Receiver is the class of the first argument: the one that declares an instance member
+	// or a generative constructor, whose subclasses it can be of too, or that of a closure.
+	// It is 0 for a function without such an argument, and when nobody knows.
+	Receiver int32
 }
 
 // PoolSlot is one object pool entry as the VM leaves it after loading: an entry
@@ -477,7 +484,7 @@ func (l *loader) addCode(data []byte, header *snapshot.Header, text snapshot.Reg
 			if rg.RefID >= 0 && same.Entry != f.Entry {
 				return nil, fmt.Errorf("two entries, %d and %d, for the code at %#x", same.Entry, f.Entry, va)
 			}
-			same.HasHandlers = same.HasHandlers || f.HasHandlers
+			same.HasHandlers, same.Shared = same.HasHandlers || f.HasHandlers, true
 			continue
 		}
 		l.img.funcs = append(l.img.funcs, f)
@@ -678,15 +685,40 @@ func (l *loader) nameFuncs() {
 	}
 	for n := range l.img.funcs {
 		f := &l.img.funcs[n]
-		names := map[string]bool{}
+		names, receivers := map[string]bool{}, map[int32]bool{}
 		for _, owner := range l.owners[f.VA] {
 			names[l.funcName(owner)] = true
+			receivers[l.receiver(owner)] = true
 		}
+		f.Shared = f.Shared || len(l.owners[f.VA]) > 1
 		if len(names) == 1 {
 			for f.Name = range names {
 			}
 		}
+		if len(receivers) == 1 {
+			for f.Receiver = range receivers {
+			}
+		}
 	}
+}
+
+// receiver is the class of a function's first argument, see Func.Receiver and
+// Function::HasThisParameter (SDK @3.13.0 runtime/vm/object.h:3363-3399; @2.10.0
+// Function::IsDynamicFunction, runtime/vm/object.h:2888-2915). A tear-off is a closure too.
+func (l *loader) receiver(f *cluster.NamedObject) int32 {
+	if !f.HasKindTag {
+		return 0
+	}
+	switch f.FuncKind {
+	case cluster.FunctionKindClosure, cluster.FunctionKindImplicitClosure:
+		return int32(l.ct.Closure)
+	case cluster.FunctionKindRegular, cluster.FunctionKindGetter, cluster.FunctionKindSetter, cluster.FunctionKindConstructor,
+		cluster.FunctionKindImplicitGetter, cluster.FunctionKindImplicitSetter, cluster.FunctionKindDynamicInvocationForwarder:
+		if class := l.ownerClass(f.OwnerRefID); !f.IsStatic && class > 0 {
+			return class
+		}
+	}
+	return 0
 }
 
 func (l *loader) addDispatchTable(data []byte) error {
