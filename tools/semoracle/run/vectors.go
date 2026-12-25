@@ -244,8 +244,9 @@ func (in *inputs) pointerAt(v *vector, at mem.Loc, why trust) assignment {
 
 const latentObjects = (1<<32 - mem.ImageSize) / mem.PageSize
 
-// use is what a run says about its sources, by number.
+// use is what the run tr of a vector says about its sources, by number.
 type use struct {
+	v  *vector
 	tr *machine.Trace
 	// tested are the sources whose tag the code has tested, bools those that it has
 	// compared with true or false, limits those that bound an index.
@@ -257,8 +258,8 @@ const (
 	boolMask = 16 // see facts.Image.Bool
 )
 
-func (in *inputs) uses(tr *machine.Trace) use {
-	u := use{tr: tr}
+func (in *inputs) uses(v *vector, tr *machine.Trace) use {
+	u := use{v: v, tr: tr}
 	for _, d := range tr.Decisions {
 		for _, side := range [][2]machine.Operand{{d.Left, d.Right}, {d.Right, d.Left}} {
 			from, other := side[0].From, side[1]
@@ -362,12 +363,28 @@ func (in *inputs) learn(tr *machine.Trace) bool {
 }
 
 // isPlausible reports whether a program can have made the run tr of v: every place that is
-// known to hold a tagged word has had one, and the objects that have passed a type test are
-// of a class that passes. A stub that asserts a type always does, in package machine.
+// known to hold a tagged word has had one, a number that the compiler has known to be a Smi
+// is one, and the objects that have passed a type test are of a class that passes. A stub
+// that asserts a type always does, in package machine.
 func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 	for _, s := range tr.Sources {
 		if at := s.At; at.Kind != mem.MemSlot && in.tagged[at] && !in.fits(smi, s.Word, 8) && !in.isObject(s.Word) {
 			return false
+		}
+	}
+	for _, d := range tr.Decisions {
+		if d.Kind != machine.Integers || d.Width != 4 || !in.img.Compressed {
+			continue
+		}
+		for _, side := range []machine.Operand{d.Left, d.Right} {
+			if side.From == 0 || side.From&(side.From-1) != 0 {
+				continue
+			}
+			// Only the comparison of compressed Smis is one of 32 bits of a doubled number.
+			s := tr.Sources[index(side.From)]
+			if s.At.Kind != mem.MemSlot && uint32(side.Bits) == uint32(s.Word<<1) && s.Word != 0 && !in.isSmi(int64(s.Word)) {
+				return false
+			}
 		}
 	}
 	for _, e := range tr.Events {
@@ -403,6 +420,8 @@ func (in *inputs) formOf(u use, n int) form {
 		return double
 	case s.FP || s.Address || !isNumber || u.bools>>n&1 == 1 || isHeader(s.At):
 		return noNumber
+	case in.isMintValue(u, s.At):
+		return inMint
 	case in.isTagged(s.At):
 		return smi
 	case s.At.Kind != mem.MemSlot:
@@ -410,14 +429,27 @@ func (in *inputs) formOf(u use, n int) form {
 	case s.At.Width < in.slot:
 		return noNumber // bytes and the like are numbers whatever they are
 	}
-	if at := latentObject(s.At.Addr); at != 0 && s.At.Addr == at-1+uint64(in.core.MintValueOff) {
-		for i, box := range u.tr.Sources {
-			if u.tested>>i&1 == 1 && in.full(box) == at {
-				return inMint
-			}
-		}
-	}
 	return anyNumber
+}
+
+// isMintValue reports whether a location holds the number of a _Mint: 8 bytes at its place,
+// in an object that is one, or that has no class yet and has shown only that it is no Smi.
+func (in *inputs) isMintValue(u use, at mem.Loc) bool {
+	object := latentObject(at.Addr)
+	if at.Kind != mem.MemSlot || at.Width != 8 || object == 0 || at.Addr != object-1+uint64(in.core.MintValueOff) {
+		return false
+	}
+	if class, known := u.v.classes[object]; known {
+		return class == int32(in.ct.Mint)
+	}
+	tested := false
+	for n, s := range u.tr.Sources {
+		if isHeader(s.At) && latentObject(s.At.Addr) == object {
+			return false
+		}
+		tested = tested || u.tested>>n&1 == 1 && in.full(s) == object
+	}
+	return tested
 }
 
 // isSmi reports whether an integer fits a Smi.
@@ -453,7 +485,7 @@ func (in *inputs) fits(f form, w uint64, width int) bool {
 // repairNumbers gives every source that the code uses as a number, a double or a bool, and
 // that is something else, a word of that sort.
 func (in *inputs) repairNumbers(v *vector, tr *machine.Trace) bool {
-	u := in.uses(tr)
+	u := in.uses(v, tr)
 	changed := false
 	set := func(a assignment) {
 		if v.trusts(a.at) < a.trust {
@@ -547,7 +579,7 @@ func (in *inputs) boundary(f form, width int, h uint64, notNegative bool) uint64
 // changed is false if the code uses none as a number.
 func (in *inputs) variation(v *vector, tr *machine.Trace, n int) (out *vector, changed bool) {
 	out = v.clone()
-	u := in.uses(tr)
+	u := in.uses(v, tr)
 	for i, s := range tr.Sources {
 		f, h := in.formOf(u, i), hash(hashOf(uint64(n), s.At), in.seed)
 		if f == noNumber || h>>60 < 4 || f == smi && s.Word&1 == 1 {

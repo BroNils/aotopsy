@@ -1,3 +1,75 @@
+// Package run judges one function as a whole: it makes input vectors for its machine code,
+// runs code and text on each (packages machine and replay), compares them (package judge) and
+// combines the findings (docs/rsi/SPEC.md 1a, ORACLE.md R4 and R5). It also holds the
+// self-test, which shows that the oracle tells right texts from wrong ones. Function needs
+// the build tag semoracle.
+//
+// # Vectors
+//
+// A vector is a seed, which decides every word that nothing else does, and words, kinds of
+// words and classes for some places. A parameter has the same word in every place where a
+// calling convention can have it (R9). The first vectors have only a seed. Between them they
+// have both states of the stack limit and of the allocation area, and, if the code looks
+// into the arguments descriptor, each descriptor that a direct caller passes.
+//
+// What a place holds follows from how the code uses it, which machine.Trace says. A word
+// that the code goes through is a pointer; one that it compares with a bool is a bool; one
+// that it computes with is a number, in the form that the place has: a double, any integer,
+// a Smi in a tagged field, or what does not fit a Smi in a _Mint. An integer is never an
+// address of the oracle. An object gets a class if the code decides something on its header,
+// or if the replay says that it needs one, and never one that the program could contradict:
+// a box where the code reads the number in it, a list with the elements that the code reads,
+// a closure, a class with the field that the text names. An object that the text takes for a
+// number gets no other class than that of a box. For another class, right text would be
+// wrong as well: only a wrong program has one there.
+//
+// A vector is repaired until this holds, and is judged only then. A repair changes a word
+// only to one of a more certain sort (seeded, number, pointer, chosen) or gives an object its
+// first class, so that no repair undoes another, and there are at most eight of pointers and
+// eight of all others. A vector that still faults says nothing. If a later run shows that
+// some place holds a tagged word, the vectors that had something else there are dropped.
+//
+// From there, each comparison that a run has made is taken as a lead. The words that had a
+// part in it are changed so that the comparison goes the other way, or so that its operands
+// become equal or one apart, or a double is NaN. That uses the constants of the code without
+// looking for them. Outcomes that no run has had come first. The others are tried in up to
+// six different ways through the function, the rarest first, because equal operands show a
+// wrong comparison only where the result depends on it. In turn with these, numbers are set
+// to the boundaries of SPEC.md 1a.
+//
+// The search ends with a difference; when the text is equal, after sixteen vectors at least;
+// or when the vectors of the Config are used up.
+//
+// # Coverage
+//
+// A function is equal only if vectors have reached every point of its code, and thin
+// otherwise. The points are
+//
+//   - the basic blocks that a path from the entry leads to (machine.Blocks), and
+//   - both outcomes of every instruction with a condition in them (machine.Outcomes):
+//     conditional branches, selects, sets and comparisons, and the minimum and maximum of
+//     doubles, whose outcome is the operand that they take.
+//
+// A point counts only when the vector's comparison was complete and agrees
+// (judge.Finding.Covers). Blocks that only call a stub which the text leaves out by design
+// are no points, nor are the outcomes that lead to them (R4, R21). But if the text prints an
+// implicit check, by a call of its stub or by an operator that divides, the blocks that
+// throw for it are points. An outcome behind which the code goes through its own null, such
+// as the default of a switch over a sealed class, is none: no program gets there.
+//
+// Some outcomes are impossible for reasons that the search does not know, as in `if (a < b)
+// ... if (a <= b) ... if (a > b) ... if (a >= b)`. Such a function stays thin.
+//
+// # Results
+//
+// A Result depends on the arguments of Function only, not on other functions, on the order of
+// calls or on what runs at the same time. Beyond the reasons of package judge a Finding here
+// can have
+//
+//	unreadable  syntax         package text refuses the text
+//	unmodelled  indirect-jump  a jump whose targets nobody knows
+//	            code           code that nobody can decode
+//	            engine         Unicorn has failed
 package run
 
 import "aotopsy/tools/semoracle/judge"

@@ -323,7 +323,8 @@ func (s *search) try(v *vector) {
 		}
 		others++
 		mayRepair := others <= maxRepairs
-		if mayRepair && (s.repairNumbers(v, tr) || s.repairTested(v, tr)) {
+		// The class comes first, since it says what the fields of an object can hold.
+		if mayRepair && (s.repairTested(v, tr) || s.repairNumbers(v, tr)) {
 			continue
 		}
 		if tr.Exit == machine.Steps || len(tr.Events) > longRun {

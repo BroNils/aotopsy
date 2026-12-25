@@ -78,6 +78,10 @@ func (in *inputs) apply(p proposal) *vector {
 	v := p.from.clone()
 	if p.object != 0 {
 		v.classes[p.object] = p.class
+		if p.class == int32(in.ct.Mint) {
+			at := mem.Loc{Kind: mem.MemSlot, Addr: p.object - 1 + uint64(in.core.MintValueOff), Width: 8}
+			in.assign(v, assignment{at: at, trust: chosen, word: in.boundary(inMint, 8, hashOf(v.seed, at), false)})
+		}
 		return v
 	}
 	in.assign(v, assignment{at: p.at, trust: chosen, word: p.word})
@@ -89,7 +93,7 @@ func (in *inputs) apply(p proposal) *vector {
 // a difference to a constant, a shift by the tag bit, or nothing in nearly all code, so
 // these are tried, and the run shows what has become of it.
 func (in *inputs) proposals(v *vector, tr *machine.Trace) []proposal {
-	u := in.uses(tr)
+	u := in.uses(v, tr)
 	var out []proposal
 	for _, d := range tr.Decisions {
 		flip := goal{pc: d.PC, outcome: true, held: !d.Held}

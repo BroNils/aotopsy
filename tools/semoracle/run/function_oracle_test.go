@@ -210,6 +210,34 @@ func TestSameResultInAnyOrder(t *testing.T) {
 	}
 }
 
+// The code doubles arg0 and compares 32 bits of that with constants. The compiler does so
+// only for a number that it knows to be a Smi, so 0x8000000000000001 is no input, for which
+// the code would return 20.
+func TestNumbersThatHaveToBeSmis(t *testing.T) {
+	const src = `int bwSwitchSparse(int arg0) {
+  switch (arg0) {
+    case 1:
+      return 10;
+    case 10:
+      return 20;
+    case 100:
+      return 30;
+    case 1000:
+      return 40;
+    case 10000:
+      return 50;
+    default:
+      return -1;
+  }
+}
+`
+	img, fn := function(t, "dart-2.17.6-x64", "bwSwitchSparse")
+	// It is not equal, because no caller shows whether the result is a Smi.
+	if r := Function(img, src, fn, Config{}); r.Finding.Verdict == judge.Differs || r.Covered != r.Reachable {
+		t.Errorf("%+v", r)
+	}
+}
+
 // Integers for the code are never addresses of the oracle, an object never has the class of
 // a Smi, and what a place holds follows from how the code uses it.
 func TestVectorsAreInputsOfAProgram(t *testing.T) {
@@ -221,7 +249,17 @@ func TestVectorsAreInputsOfAProgram(t *testing.T) {
 		for _, name := range names {
 			s := searched(t, sample, name, "int f(dynamic arg0, dynamic arg1) {\n  goto nowhere;\n}\n")
 			smiClass := int32(snapshot.ProfileForVersion(s.img.Version).CIDs.Mint - 1)
+			if limit := runsFor*s.cfg.Vectors + 2*maxRepairs; s.runs > limit {
+				t.Errorf("%s: %d runs", name, s.runs)
+			}
 			for _, j := range s.seen {
+				trusts := map[mem.Loc]trust{}
+				for _, a := range j.v.assigned {
+					if before, again := trusts[a.at]; again && a.trust <= before && a.trust != chosen {
+						t.Errorf("%s: a repair of %+v has undone another", name, a.at)
+					}
+					trusts[a.at] = a.trust
+				}
 				for object, class := range j.v.classes {
 					if class == smiClass {
 						t.Errorf("%s: the object at %#x is a Smi", name, object)
@@ -233,8 +271,12 @@ func TestVectorsAreInputsOfAProgram(t *testing.T) {
 						t.Errorf("%s: an object of class %d has passed a test for int", name, class)
 					}
 				}
-				u := s.uses(j.tr)
+				u := s.uses(j.v, j.tr)
 				for n, src := range j.tr.Sources {
+					if object := latentObject(src.At.Addr); src.At.Kind == mem.MemSlot && j.v.classes[object] == smiClass+1 &&
+						src.At.Addr == object-1+uint64(s.core.MintValueOff) && s.isSmi(int64(src.Word)) {
+						t.Errorf("%s: a _Mint with %d, which is a Smi", name, int64(src.Word))
+					}
 					if f := s.formOf(u, n); f == anyNumber && src.Word >= mem.HeapBase && src.Word < machine.StackTop {
 						t.Errorf("%s: the number %#x in %+v", name, src.Word, src.At)
 					} else if f == smi && src.Word&1 == 1 && !s.isObject(s.full(src)) {

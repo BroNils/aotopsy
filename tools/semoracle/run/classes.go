@@ -23,7 +23,7 @@ import (
 // whose tag was tested before 8 bytes were read at the place of an integer is a _Mint.
 func (in *inputs) repairTested(v *vector, tr *machine.Trace) bool {
 	changed := false
-	u := in.uses(tr)
+	u := in.uses(v, tr)
 	for n, s := range tr.Sources {
 		if in.formOf(u, n) == inMint {
 			if object := latentObject(s.At.Addr); v.classes[object] == 0 {
