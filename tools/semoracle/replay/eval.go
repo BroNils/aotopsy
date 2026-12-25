@@ -18,15 +18,6 @@ import (
 
 // eval is the value of x. A nil x is the receiver of the cascade around it.
 func (r *replayer) eval(x text.Expr) Value {
-	outer := r.assumes
-	r.assumes = false
-	v := r.evaluate(x)
-	v.assumed = v.assumed || r.assumes
-	r.assumes = outer || v.assumed
-	return v
-}
-
-func (r *replayer) evaluate(x text.Expr) Value {
 	switch x := x.(type) {
 	case nil:
 		return r.receiver
@@ -162,7 +153,6 @@ func (r *replayer) place(x text.Expr) place {
 		base := r.eval(x.X)
 		i := r.eval(x.Index)
 		off, _, why := r.element(base, i)
-		base.assumed = r.assumes
 		return place{base: base, off: off, why: why, method: "[]=", index: []Value{i}}
 	case *text.Field:
 		if of, ok := x.X.(*text.Ident); ok && of.Name == "THR" {
@@ -199,14 +189,12 @@ func (r *replayer) pointer(x text.Expr) Value {
 	word := func(x text.Expr) Value {
 		v := r.pointer(x)
 		if v.Kind == Ref {
-			v = Value{Kind: Int, Bits: v.Bits, Origin: Computed, assumed: v.assumed}
+			v = Value{Kind: Int, Bits: v.Bits, Origin: Computed}
 		}
 		return v
 	}
 	left := word(b.L)
-	v := r.binary(b.Op, left, word(b.R))
-	v.assumed = r.assumes
-	return v
+	return r.binary(b.Op, left, word(b.R))
 }
 
 func (r *replayer) assign(x *text.Assign) Value {
@@ -255,10 +243,7 @@ func (r *replayer) assign(x *text.Assign) Value {
 		v = r.eval(x.Value)
 	default:
 		left := old()
-		right := r.eval(x.Value)
-		r.assumes = r.assumes || left.assumed
-		v = r.binary(strings.TrimSuffix(x.Op, "="), left, right)
-		v.assumed = r.assumes
+		v = r.binary(strings.TrimSuffix(x.Op, "="), left, r.eval(x.Value))
 	}
 	set(v)
 	return v
@@ -387,7 +372,8 @@ func (r *replayer) operator(x *text.Binary) Value {
 		isNull, why := r.truth(r.binary("==", a, r.object(r.img.Null(), Literal)))
 		switch {
 		case why != "":
-			r.unlessPure(x.R, why)
+			_, _, undo := r.unlessPure(x.R, why)
+			undo()
 			return tainted(why)
 		case isNull:
 			return r.eval(x.R)
@@ -463,10 +449,13 @@ func (r *replayer) shortCircuit(x *text.Binary) Value {
 		}
 		return r.eval(x.R)
 	}
-	// Whether the right side runs is not known.
-	if b, bad := r.truth(r.unlessPure(x.R, why)); bad == "" && b == stop {
+	// Whether the right side runs is not known. If it decides, the result rests on what
+	// it assumes.
+	b, bad, undo := r.unlessPure(x.R, why)
+	if bad == "" && b == stop {
 		return r.boolean(stop)
 	}
+	undo()
 	return tainted(why)
 }
 
@@ -474,8 +463,10 @@ func (r *replayer) conditional(x *text.Cond) Value {
 	c, why := r.truth(r.eval(x.If))
 	switch {
 	case why != "":
-		r.unlessPure(x.Then, why)
-		r.unlessPure(x.Else, why)
+		for _, arm := range []text.Expr{x.Then, x.Else} {
+			_, _, undo := r.unlessPure(arm, why)
+			undo()
+		}
 		return tainted(why)
 	case c:
 		return r.eval(x.Then)
@@ -484,15 +475,16 @@ func (r *replayer) conditional(x *text.Cond) Value {
 }
 
 // unlessPure evaluates an expression that runs only if a tainted condition holds.
-// When it does anything but compute, the replay ends at that condition.
-func (r *replayer) unlessPure(x text.Expr, why string) (v Value) {
+// When it does anything but compute, the replay ends at that condition. The results are
+// those of truth; undo takes back what the evaluation has assumed, for a caller that
+// does not use them. A type test in x proves nothing, as it may never run.
+func (r *replayer) unlessPure(x text.Expr, why string) (b bool, bad string, undo func()) {
 	if !computes(x) {
 		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
 	}
-	assumed, tested, out := r.assumed, maps.Clone(r.tested), r.out
+	raw, tested, out := r.raw, maps.Clone(r.tested), r.out
 	defer func() {
-		r.assumed, r.tested = assumed, tested
-		r.out.RawFrom, r.out.BoxFrom = out.RawFrom, out.BoxFrom
+		r.tested = tested
 		if e := recover(); e != nil {
 			if _, ok := e.(halt); !ok {
 				panic(e)
@@ -502,12 +494,12 @@ func (r *replayer) unlessPure(x text.Expr, why string) (v Value) {
 		}
 	}()
 	calls, effects := r.next, len(r.out.Effects)
-	v = r.eval(x)
+	b, bad = r.truth(r.eval(x))
 	if r.next != calls || len(r.out.Effects) != effects {
 		r.out = out
 		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
 	}
-	return v
+	return b, bad, func() { r.raw, r.out.RawFrom, r.out.BoxFrom = raw, out.RawFrom, out.BoxFrom }
 }
 
 // computes reports whether x can be evaluated without calling, allocating or

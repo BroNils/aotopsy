@@ -1146,21 +1146,24 @@ func TestNumbersInAssumedBoxesPassedOn(t *testing.T) {
 	}
 }
 
-// The mark is on the first effect that rests on the number, or on the exit.
+// The mark is on the first effect behind the place where the text reads the number, or on
+// the exit, whether or not the effect uses it.
 func TestWhereABoxIsAssumed(t *testing.T) {
 	ct := cids("3.13.0")
 	for body, from := range map[string]int{
 		"return 1;": -1, "h(arg1); return arg1;": -1,
 		"h(1); return arg0 * 2;":                              1,
-		"h(1); final t1 = arg0 * 2; h(2); return 5;":          -1,
-		"h(1); final t1 = arg0 * 2; h(2); return t1;":         2,
-		"h(1); final t1 = arg0 * 2; h(2); h(t1); return 5;":   2,
+		"h(1); final t1 = arg0 * 2; h(2); return 5;":          1,
+		"h(1); final t1 = arg0 * 2; h(2); return t1;":         1,
+		"h(1); h(2); final t1 = arg0 * 2; h(t1); return 5;":   2,
 		"h(1); if (arg0 < 12) { h(2); } return 5;":            1,
 		"h(1); return arg0 < 12 ? 3 : 4;":                     1,
 		"h(1); arg1.f15 = arg0 * 2; return 5;":                1,
 		"arg1.f15 = 3; arg1.f15 = arg0 * 2; h(1); return 5;":  1,
-		"var x = arg0 * 2; x = 3; h(x); return 5;":            -1,
-		"arg0 * 2; h(1); return 5;":                           -1,
+		"var x = arg0 * 2; x = 3; h(x); return 5;":            0,
+		"arg0 * 2; h(1); return 5;":                           0,
+		"h(1); return nobody || arg0 * 2 > 5;":                1,
+		"h(1); return nobody && arg0 * 2 > 5;":                -1,
 		"final t1 = AllocateMint(); t1.f7 = arg0; return t1;": 0,
 		"h(1); throw arg0 * 2;":                               1,
 		"h(1); switch (arg0 * 2) { case 22: h(2); }":          1,
@@ -1186,6 +1189,92 @@ func TestWhereABoxIsAssumed(t *testing.T) {
 	w, _ := boxed(t, 0, 11, false)
 	want(t, w.run("dynamic arg0", "return *(arg0 + 7);"), "returned 11")
 	want(t, w.run("dynamic arg0", "return (arg0 >> 0 & 1) != 0;"), "returned bool true")
+}
+
+// The mark survives whatever the text does with the number: boxing it, storing the box
+// into an object, throwing because of it.
+func TestAssumedBoxIsNotForgotten(t *testing.T) {
+	ct := cids("3.13.0")
+	const boxes = "h(1); final t1 = AllocateDouble(); t1.f7 = arg0 * 2.0; "
+	const mints = "h(1); final t1 = AllocateMint(); t1.f7 = arg0 * 2; "
+	for body, s := range map[string]string{
+		boxes + "return t1 * 2.0;": "returned 10", boxes + "return t1 > 3.0;": "returned bool true",
+		boxes + "return t1 == 5.0;": "returned bool true", boxes + "return sqrt(t1 * 5.0);": "returned 5",
+		boxes + "return t1.isNaN;": "returned bool false", boxes + "return -t1;": "returned -5", boxes + "return t1;": "returned 5",
+		boxes + "return min(t1, 7.0);": "returned 5", boxes + "return identical(t1, 5.0);": "returned bool true",
+		boxes + "throw t1 * 2.0;": "threw 10",
+	} {
+		w, _ := boxed(t, ct.Double, math.Float64bits(2.5), true)
+		if o := w.run("dynamic arg0", body); o.BoxFrom != 1 || o.String() != "h[1]; "+s {
+			t.Errorf("%s: %v, BoxFrom %d, want %s and 1", body, o, o.BoxFrom, s)
+		}
+	}
+	for body, s := range map[string]string{
+		mints + "return t1 + 1;": "returned 23", mints + "return t1 * 2;": "returned 44", mints + "return -t1;": "returned -22",
+		mints + "return t1 > 3;": "returned bool true", mints + "return t1 == 22;": "returned bool true", mints + "return t1.abs();": "returned 22",
+		mints + "return 100 ~/ t1;": "returned 4", mints + "throw t1;": "threw 22",
+	} {
+		w, _ := boxed(t, ct.Mint, 11, false)
+		if o := w.run("dynamic arg0", body); o.BoxFrom != 1 || o.String() != "h[1]; "+s {
+			t.Errorf("%s: %v, BoxFrom %d, want %s and 1", body, o, o.BoxFrom, s)
+		}
+	}
+	// Into an object and out of it again.
+	w, _ := boxed(t, ct.Double, math.Float64bits(2.5), true)
+	o := w.run("dynamic arg0", "final t2 = AllocateArray(); "+boxes+"t2[0] = t1; final t3 = t2[0]; return t3 * 2.0;")
+	want(t, o, "new 1 = AllocateArray; h[1]; (new 1)+15 = 5; returned 10")
+	if o.BoxFrom != 2 {
+		t.Errorf("through an object: BoxFrom %d, want 2", o.BoxFrom)
+	}
+
+	for body, stub := range map[string]string{
+		"10 ~/ arg0": divisionByZero, "10 % arg0": divisionByZero, "(10).remainder(arg0)": divisionByZero,
+		"1 << arg0": negativeShift, "1 >> arg0": negativeShift, "1 >>> arg0": negativeShift,
+	} {
+		number := uint64(0)
+		if stub == negativeShift {
+			number = math.MaxUint64
+		}
+		w, _ := boxed(t, ct.Mint, number, false)
+		o := w.run("dynamic arg0", "h(1); return "+body+";")
+		// As an address arg0 would not make >> throw, so nobody knows whether it does.
+		if body == "1 >> arg0" {
+			if o.Ret.Why != "smi-notation" {
+				t.Errorf("%s: %v", body, o)
+			}
+			continue
+		}
+		if o.Exit != machine.Threw || o.Reason != stub || o.BoxFrom != 1 {
+			t.Errorf("%s: %v, BoxFrom %d, want a throw of %s and 1", body, o, o.BoxFrom, stub)
+		}
+	}
+}
+
+// The right side of a condition whose left side is unknown counts only if it decides
+// the result, but then with all that it assumes. A test that perhaps never runs proves
+// nothing.
+func TestMarksOfASideThatDecides(t *testing.T) {
+	run := func(word uint64, body string) int {
+		return newWorld(t).arg(0, word).run("dynamic arg0", body).RawFrom
+	}
+	for body, from := range map[string]int{
+		"h(1); return nobody || (arg0 >= 10 ? true : false);": 1, // 12 or, as a Smi, 6
+		"h(1); return nobody && (arg0 >= 10 ? true : false);": -1,
+		"h(1); return nobody && (arg0 < 10 ? true : false);":  1,
+	} {
+		if got := run(12, body); got != from {
+			t.Errorf("%s: RawFrom %d, want %d", body, got, from)
+		}
+	}
+	ct := cids("3.13.0")
+	for _, op := range []string{"&&", "||"} {
+		w, p := boxed(t, ct.Double, math.Float64bits(2.5), true)
+		w.reads(p-1, 8, false)
+		o := w.run("dynamic arg0", "final t1 = nobody "+op+" arg0 is double; return arg0 * 2.0;")
+		if o.BoxFrom != 0 {
+			t.Errorf("a test behind %s: %v, BoxFrom %d", op, o, o.BoxFrom)
+		}
+	}
 }
 
 // What the snapshot, an allocation or a test of the text says is no assumption.

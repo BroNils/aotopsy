@@ -238,8 +238,19 @@ func TestLostFieldIsNoticed(t *testing.T) {
 						}
 						return agree, o
 					}
-					if agree, o := run(strings.ReplaceAll(whole, ".f7", "")); agree && o.BoxFrom != 0 {
+					lost := strings.ReplaceAll(whole, ".f7", "")
+					if agree, o := run(lost); agree && o.BoxFrom != 0 {
 						t.Errorf("%s %s seed %d class %q: %v agrees, BoxFrom %d", sample, name, seed, class, o, o.BoxFrom)
+					}
+					// The same through a box of the text.
+					box, one := "AllocateMint", "1"
+					if name == "bwDot" {
+						box, one = "AllocateDouble", "1.0"
+					}
+					inBox := strings.Replace(lost, "return ", "final t1 = "+box+"(); t1.f7 = ", 1)
+					inBox = strings.Replace(inBox, ";\n}", "; return t1 * "+one+";\n}", 1)
+					if agree, o := run(inBox); agree && o.BoxFrom != 0 {
+						t.Errorf("%s %s seed %d class %q in a box: %v agrees, BoxFrom %d\n%s", sample, name, seed, class, o, o.BoxFrom, inBox)
 					}
 					if agree, o := run(whole); !agree || o.BoxFrom != -1 {
 						t.Errorf("%s %s seed %d class %q, the whole text: %v, BoxFrom %d", sample, name, seed, class, o, o.BoxFrom)

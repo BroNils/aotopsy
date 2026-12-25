@@ -33,11 +33,12 @@
 // A text that uses a pointer as a number, in an operation or where the machine passes
 // or stores the number, reads through a box without saying so. Of an object of another
 // class the pointer stays a pointer. If only the vector says that the object is a
-// _Double or a _Mint, everything from Outcome.BoxFrom on rests on that: a text that has
-// lost `.f7` agrees there too. It is a fact, without the mark, for a constant, for a box
-// that the text or the machine has allocated, and behind a test of the text that only
-// this class passes (`is double`, `classId(x) == 61`). A printed field and an address
-// in `*(x + 7)` are what they are.
+// _Double or a _Mint, everything from Outcome.BoxFrom on counts as resting on that,
+// whether it uses the number or not: a text that has lost `.f7` agrees too. The mark
+// belongs to the evaluation, not to the number. The class is a fact, without the mark,
+// for a constant, for a box that the text or the machine has allocated, and behind a
+// test of the text that only this class passes (`is double`, `classId(x) == 61`). A
+// printed field and an address in `*(x + 7)` are what they are.
 //
 // Integers (R1). A machine word that can be tagged stands for itself or for the
 // Dart integer in it, and the text does not say for which. The replay follows both
@@ -118,8 +119,9 @@ type Outcome struct {
 	// RawFrom is the number of effects in front of the first branch or address that
 	// depends on parameters being raw words, -1 when there is none.
 	RawFrom int
-	// BoxFrom is the first effect that rests on the number in a box which is one only
-	// because the vector says so, len(Effects) for the exit, -1 when nothing does.
+	// BoxFrom is the number of effects in front of the first number that the text reads
+	// in a box which is one only because the vector says so, -1 when there is none. All
+	// that follows counts as resting on it.
 	BoxFrom int
 }
 
@@ -156,12 +158,11 @@ type replayer struct {
 	cells   map[uint64]cell // the text's stores, by address
 	marks   uint32
 
-	sites   map[any]uint64
-	params  uint64 // sites of parameters
-	assumed uint64 // sites that are read raw from now on
+	sites  map[any]uint64
+	params uint64 // sites of parameters
+	raw    uint64 // sites that are read raw from now on
 
-	assumes bool            // the expression being evaluated rests on an assumed box
-	tested  map[uint64]bool // objects whose class the text has tested, by tagged address
+	tested map[uint64]bool // objects whose class the text has tested, by tagged address
 
 	vars     map[string]Value
 	receiver Value // of a cascade
@@ -230,9 +231,6 @@ func (r *replayer) replay() {
 // end stops the replay.
 func (r *replayer) end(exit machine.ExitKind, reason string, ret Value) {
 	r.out.Exit, r.out.Reason, r.out.Ret = exit, reason, r.give(ret)
-	if r.out.Ret.assumed {
-		r.mark()
-	}
 	panic(halt{})
 }
 
@@ -244,21 +242,16 @@ func (r *replayer) returned(v Value) {
 		r.out.Pair = true
 		r.out.Ret = r.hand(p[0], counterpart{[]uint64{r.tr.X0}, d0, epoch})
 		r.out.Ret2 = r.hand(p[1], counterpart{[]uint64{r.tr.X1}, d0, epoch})
-	} else {
-		r.out.Ret = r.hand(v, counterpart{[]uint64{r.tr.X0}, d0, epoch})
+		return
 	}
-	if r.out.Ret.assumed || r.out.Ret2.assumed {
-		r.mark()
-	}
+	r.out.Ret = r.hand(v, counterpart{[]uint64{r.tr.X0}, d0, epoch})
 }
 
 func (r *replayer) effect(e Effect) {
-	assumed := e.Base.assumed
 	switch to := (counterpart{}); e.Kind {
 	case machine.Call:
 		for n := range e.Args {
 			e.Args[n] = r.hand(e.Args[n], r.argument(n, len(e.Args)))
-			assumed = assumed || e.Args[n].assumed
 		}
 	case machine.Store:
 		if addr, ok := r.slotOf(e.Base, e.Offset); ok {
@@ -269,10 +262,6 @@ func (r *replayer) effect(e Effect) {
 			}
 		}
 		e.Val = r.hand(e.Val, to)
-		assumed = assumed || e.Val.assumed
-	}
-	if assumed {
-		r.mark()
 	}
 	e.Base = r.give(e.Base)
 	e.At = r.current.Base().Line
@@ -570,7 +559,7 @@ func (r *replayer) block(list []text.Stmt, enter string) signal {
 // statement runs one statement, from its start or from the label enter inside it.
 func (r *replayer) statement(s text.Stmt, enter string) signal {
 	r.step()
-	r.current, r.assumes = s, false
+	r.current = s
 	switch s := s.(type) {
 	case *text.Decl:
 		if s.Value == nil {
@@ -692,9 +681,7 @@ func (r *replayer) selected(s *text.Switch) []text.Stmt {
 	var other []text.Stmt
 	for _, c := range s.Cases {
 		for _, v := range c.Values {
-			equal := r.binary("==", x, r.eval(v))
-			equal.assumed = r.assumes
-			if r.decided(equal) {
+			if r.decided(r.binary("==", x, r.eval(v))) {
 				return c.Body
 			}
 		}
@@ -735,9 +722,6 @@ func (r *replayer) decided(v Value) bool {
 func (r *replayer) truth(v Value) (bool, string) {
 	if v.Kind == Tainted {
 		return false, v.Why
-	}
-	if v.assumed {
-		r.mark()
 	}
 	if v.provesOf != 0 {
 		r.tested[v.provesOf] = true

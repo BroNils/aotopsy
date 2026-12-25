@@ -56,7 +56,6 @@ type Value struct {
 	bare     bool  // a word that nothing has been done with
 	off      int64 // of Fresh: how far the address lies behind the object's own
 
-	assumed  bool   // it rests on a number in a box that only the vector calls one
 	classOf  uint64 // of a class id, plus or minus a printed number: the object's address
 	provesOf uint64 // of a bool: an object that has the class it has whenever the bool is this one
 }
@@ -123,13 +122,13 @@ func (r *replayer) withReadings(k Kind, rs []reading) Value {
 	return v
 }
 
-// live leaves out the readings that contradict what the replay has assumed.
+// live leaves out the readings of words that are read raw from now on.
 func (r *replayer) live(v Value) []reading {
 	rs := v.all()
-	if r.assumed == 0 || v.readings == nil {
+	if r.raw == 0 || v.readings == nil {
 		return rs
 	}
-	return slices.DeleteFunc(slices.Clone(rs), func(x reading) bool { return x.dart&r.assumed != 0 })
+	return slices.DeleteFunc(slices.Clone(rs), func(x reading) bool { return x.dart&r.raw != 0 })
 }
 
 // settle is the one value that v has under every reading. Where only the reading of
@@ -148,7 +147,7 @@ func (r *replayer) settle(v Value) (uint64, bool) {
 	if params == 0 || !same(kept) {
 		return 0, false
 	}
-	r.assumed |= params
+	r.raw |= params
 	if r.out.RawFrom < 0 {
 		r.out.RawFrom = len(r.out.Effects)
 	}
@@ -283,23 +282,18 @@ func (r *replayer) isFact(tagged uint64) bool {
 	return constant || r.tested[tagged] || isAllocated(tagged)
 }
 
-// openBox notes that the value being evaluated rests on the number in the box at a
-// tagged address.
+// openBox says that the text reads the number in the box at a tagged address. Unless its
+// class is a fact, all that the text does from here on counts as resting on the vector.
 func (r *replayer) openBox(tagged uint64) {
-	r.assumes = r.assumes || !r.isFact(tagged)
+	if r.out.BoxFrom < 0 && !r.isFact(tagged) {
+		r.out.BoxFrom = len(r.out.Effects)
+	}
 }
 
 // isAllocated reports whether the machine has allocated the object at a tagged address
 // in this run.
 func isAllocated(tagged uint64) bool {
 	return tagged >= facts.FreshBase && tagged < mem.HeapBase+mem.ImageSize
-}
-
-// mark says that what the text does from here on rests on an assumed box.
-func (r *replayer) mark() {
-	if r.out.BoxFrom < 0 {
-		r.out.BoxFrom = len(r.out.Effects)
-	}
 }
 
 // counterpart are the words the machine has where the text hands a value on, in
@@ -347,7 +341,7 @@ func (r *replayer) hand(v Value, to counterpart) Value {
 	case len(doubles) > 1:
 		return tainted("box with two values")
 	default:
-		v.assumed = v.assumed || !r.isFact(v.Bits)
+		r.openBox(v.Bits)
 		if len(doubles) == 1 {
 			v.Kind, v.Bits = Double, doubles[0]
 			break
@@ -387,7 +381,5 @@ func (r *replayer) unbox(v Value) Value {
 	if v.Kind != Fresh || v.off != 0 || !r.fresh(v).box {
 		return v
 	}
-	n := r.loadFresh(v, r.core.DoubleValueOff-1, 8, nil)
-	n.assumed = n.assumed || v.assumed
-	return n
+	return r.loadFresh(v, r.core.DoubleValueOff-1, 8, nil)
 }

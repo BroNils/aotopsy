@@ -430,11 +430,11 @@ func (r *replayer) asDouble(v Value) (float64, string) {
 		return 0, unknownBox
 	}
 	if r.isDouble(v) {
-		r.openBox(v.Bits)
 		switch found := r.payloads(v.Bits, true); len(found) {
 		case 0:
 			return 0, "unread"
 		case 1:
+			r.openBox(v.Bits)
 			return math.Float64frombits(found[0]), ""
 		default:
 			return 0, "box with two values"
