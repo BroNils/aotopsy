@@ -67,6 +67,16 @@ func TestWordLayoutsMatchSDK(t *testing.T) {
 				}
 			}
 
+			// Class: the state bits that are read.
+			class := sh.classBody(file("runtime/vm/object.h"), "Class")
+			for name, bit := range map[string]int{
+				"ImplementedBit": classImplementedBit, "AbstractBit": classAbstractBit, "IsAllocatedBit": classAllocatedBit(tag),
+			} {
+				if want := classStateBit(t, class, name); bit != want {
+					t.Errorf("Class::%s = %d, SDK has it at %d", name, bit, want)
+				}
+			}
+
 			// Class: ids at or above this offset have no unboxed-field bitmap.
 			offset := regexp.MustCompile(`kTopLevelCidOffset = ([^;]+);`).FindStringSubmatch(file("runtime/vm/class_table.h"))
 			if offset == nil {
@@ -107,6 +117,41 @@ func typeStateBits(t *testing.T, class string) int {
 		t.Fatal("enum TypeState not found")
 	}
 	return bits.Len(uint(len(regexp.MustCompile(`\bk\w+`).FindAllString(m[1], -1)) - 1))
+}
+
+// classStateBit is the position of a bit of Class::state_bits_: up to 3.5.0 a constant of
+// enum StateBits, then one of a chain of bit fields.
+func classStateBit(t *testing.T, class, name string) int {
+	t.Helper()
+	enum := regexp.MustCompile(`(?s)enum StateBits \{(.*?)\};`).FindStringSubmatch(class)
+	if enum == nil {
+		return int(newBitFields(t, class).field(name).shift)
+	}
+	known, next := map[string]int{}, 0
+	for item := range strings.SplitSeq(enum[1], ",") {
+		constant, value, given := strings.Cut(strings.TrimSpace(item), "=")
+		if given {
+			next = 0
+			for term := range strings.SplitSeq(value, "+") {
+				term = strings.TrimSpace(term)
+				v, ok := known[term]
+				if !ok {
+					var err error
+					if v, err = strconv.Atoi(term); err != nil {
+						t.Fatalf("cannot evaluate %q", item)
+					}
+				}
+				next += v
+			}
+		}
+		known[strings.TrimSpace(constant)] = next
+		next++
+	}
+	bit, ok := known["k"+name]
+	if !ok {
+		t.Fatalf("Class::k%s not found", name)
+	}
+	return bit
 }
 
 type bitField struct{ shift, width uint }

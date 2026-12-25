@@ -643,15 +643,7 @@ func parseHexVA(target string) (uint64, bool) {
 
 func markSuspendableStubRole(fir *FuncIR, role sdk.StubRole) bool {
 	if fir.SuspendModifierKnown {
-		switch role {
-		case sdk.StubRoleAsyncInit, sdk.StubRoleAsyncAwait, sdk.StubRoleAsyncReturn,
-			sdk.StubRoleAsyncStarInit, sdk.StubRoleAsyncStarYield, sdk.StubRoleAsyncStarReturn,
-			sdk.StubRoleSyncStarInit, sdk.StubRoleSyncStarSuspend, sdk.StubRoleSyncStarReturn,
-			sdk.StubRoleSuspendResume:
-			return true
-		default:
-			return false
-		}
+		return role.IsSuspend()
 	}
 	switch role {
 	case sdk.StubRoleAsyncInit, sdk.StubRoleAsyncAwait, sdk.StubRoleAsyncReturn:

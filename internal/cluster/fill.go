@@ -1496,6 +1496,22 @@ const (
 	classAbstractBit    = 6
 )
 
+// classAllocatedBit is the position of IsAllocatedBit, which moved when the bits of mixin
+// aliases went (object.h:1671-1685 at 2.10.0, :2020-2034 at 3.5.0, :2063-2081 at 3.6.2,
+// :2021-2039 at 3.13.0; TestWordLayoutsMatchSDK derives it for every version).
+func classAllocatedBit(dartVersion string) int {
+	if snapshot.VersionAtLeast(dartVersion, "3.6.2") {
+		return 11
+	}
+	return 13
+}
+
+// IsAllocated reports whether the precompiler has seen an allocation of the class or of a
+// subclass (Class::is_allocated).
+func (c ClassInfo) IsAllocated(dartVersion string) bool {
+	return c.StateBits>>classAllocatedBit(dartVersion)&1 == 1
+}
+
 // IsImplemented reports whether another class implements this class as an
 // interface (Class::is_implemented, SDK runtime/vm/object.h). When true, an
 // `as C` check does NOT prove that the runtime instance shares C's field layout.

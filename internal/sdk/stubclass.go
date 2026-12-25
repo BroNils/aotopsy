@@ -368,6 +368,20 @@ func classifyMundanePattern(name string) StubRole {
 	return StubRoleNone
 }
 
+// IsSuspend reports whether a stub belongs to the machinery of async, async* and sync*
+// functions.
+func (r StubRole) IsSuspend() bool {
+	switch r {
+	case StubRoleAsyncInit, StubRoleAsyncAwait, StubRoleAsyncReturn,
+		StubRoleAsyncStarInit, StubRoleAsyncStarYield, StubRoleAsyncStarReturn,
+		StubRoleSyncStarInit, StubRoleSyncStarSuspend, StubRoleSyncStarReturn,
+		StubRoleSuspendResume:
+		return true
+	default:
+		return false
+	}
+}
+
 // IsAsyncStubName reports whether a call to this name proves the caller is an
 // async or async* function. sync* and the kind-neutral Resume stub deliberately
 // return false: both use the same suspension machinery but are not async Dart
