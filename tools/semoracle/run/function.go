@@ -4,6 +4,7 @@ package run
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 
@@ -81,6 +82,7 @@ type search struct {
 	// cover its run has reached them.
 	blocks map[uint64]bool
 	points map[goal]bool
+	free   map[goal]bool // conditions with a way, see isFixed
 
 	// done is what any run has done, had what one has done whose text went to its end, and
 	// covered what one has done that covers.
@@ -98,9 +100,10 @@ type search struct {
 
 // judged is a vector as it was in the end, with its run.
 type judged struct {
-	v  *vector
-	tr *machine.Trace
-	f  judge.Finding
+	v       *vector
+	tr      *machine.Trace
+	answers []replay.Answer
+	f       judge.Finding
 	// whole says that the replay did not have to give up, so that everything in the run has
 	// been compared, or left open.
 	whole bool
@@ -137,13 +140,25 @@ func newSearch(img *facts.Image, src string, fn facts.Func, cfg Config) (*search
 	}
 	s := &search{
 		inputs: newInputs(img, fn, code, ast, cfg.Seed), fn: fn, ast: ast, cfg: cfg, loc: judge.ReturnOf(img, fn),
-		points: map[goal]bool{}, blocks: map[uint64]bool{}, done: map[goal]bool{}, had: map[goal]bool{}, covered: map[goal]bool{}, tries: map[goal]int{}, ways: map[goal][]uint64{}, gone: map[uint64]int{},
+		blocks: map[uint64]bool{}, points: map[goal]bool{}, free: map[goal]bool{},
+		done: map[goal]bool{}, had: map[goal]bool{}, covered: map[goal]bool{}, tries: map[goal]int{}, ways: map[goal][]uint64{}, gone: map[uint64]int{},
 	}
 	for _, va := range blocks {
 		s.blocks[va] = false
 	}
+	ways, err := machine.Ways(img, fn)
+	if err != nil {
+		return unmodelled(err)
+	}
 	for _, o := range outcomes {
-		s.points[goal{pc: o.PC, outcome: true, held: o.Held}] = false
+		g := goal{pc: o.PC, outcome: true, held: o.Held}
+		s.points[g] = false
+		for _, g.via = range ways[o.PC] {
+			s.points[g] = false
+		}
+	}
+	for _, c := range text.Conditions(ast) {
+		s.points[goal{asked: c.X, outcome: true, held: c.Held}] = false
 	}
 	return s, judge.Finding{}
 }
@@ -197,7 +212,15 @@ func checkIn(img *facts.Image, code *machine.Decoded, va uint64) string {
 }
 
 // reachable is the number of points that count as coverage.
-func (s *search) reachable() int { return len(s.blocks) + len(s.points) }
+func (s *search) reachable() int {
+	n := len(s.blocks)
+	for g, covered := range s.points {
+		if covered || !s.isFixed(g) {
+			n++
+		}
+	}
+	return n
+}
 
 func (s *search) reached() int {
 	n := 0
@@ -212,6 +235,13 @@ func (s *search) reached() int {
 		}
 	}
 	return n
+}
+
+// isFixed reports whether an outcome is wanted for a way on which nothing from outside had a
+// part in what was compared: the code comes with constants there.
+func (s *search) isFixed(g goal) bool {
+	free, seen := s.free[goal{pc: g.pc, via: g.via}]
+	return g.via != 0 && seen && !free
 }
 
 func (s *search) run() {
@@ -287,9 +317,18 @@ func (s *search) next(turn int) (proposal, bool) {
 		return p, true
 	}
 	if s.hard = open(s.hard, hardTries); len(s.hard) > 0 {
-		return take(&s.hard, max(0, slices.IndexFunc(s.hard, func(p proposal) bool { return !s.done[p.goal] })))
+		for _, isNew := range []func(g goal) bool{
+			func(g goal) bool { return g.via == 0 && !s.done[g] || g.via != 0 && !s.done[g.anyWay()] },
+			func(g goal) bool { return !s.done[g] },
+		} {
+			if n := slices.IndexFunc(s.hard, func(p proposal) bool { return isNew(p.goal) }); n >= 0 {
+				return take(&s.hard, n)
+			}
+		}
+		return take(&s.hard, 0)
 	}
-	if turn%2 == 1 {
+	// Other numbers are also the last resort for what nothing else has reached.
+	if turn%2 == 1 && (turn%4 == 1 || s.reached() < s.reachable()) {
 		return proposal{}, false
 	}
 	if s.soft = open(s.soft, softTries); len(s.soft) == 0 {
@@ -313,7 +352,7 @@ func (s *search) met(g goal) bool {
 	if _, counts := s.points[g]; g.outcome && !counts {
 		return true // it leads to a slow path only
 	}
-	return s.covered[g] || s.hopeless && s.had[g]
+	return s.covered[g] || s.hopeless && s.had[g] || s.isFixed(g)
 }
 
 // try runs and judges a vector, after the repairs that it needs. A vector that no program
@@ -337,8 +376,15 @@ func (s *search) try(v *vector) {
 			if faults <= maxRepairs && s.repairTested(v, tr) {
 				continue
 			}
-			if s.excuse(tr.BadBase); len(s.seen) == 0 {
-				s.propose(v, tr) // another class, or another outcome, may lead out of here
+			if s.excuse(tr.BadBase) {
+				// The last thing that the text has asked there is no question for an input either.
+				if a := asDecisions(replay.Run(s.ast, tr, m, s.img, in, 0).Answers); len(a) > 0 {
+					last := a[len(a)-1]
+					delete(s.points, goal{asked: last.goal.asked, outcome: true, held: last.Held})
+				}
+			}
+			if len(s.seen) == 0 {
+				s.propose(v, tr, nil) // another class, or another outcome, may lead out of here
 			}
 			return
 		}
@@ -368,16 +414,19 @@ func (s *search) try(v *vector) {
 			clear(s.tries)
 			clear(s.ways)
 		}
-		s.record(judged{v, tr, judge.Compare(s.img, s.fn, m, tr, out, s.loc), out.Exit != machine.Unmodelled})
-		s.propose(v, tr)
+		s.record(judged{v: v, tr: tr, answers: out.Answers, f: judge.Compare(s.img, s.fn, m, tr, out, s.loc), whole: out.Exit != machine.Unmodelled})
+		s.propose(v, tr, out.Answers)
 		return
 	}
 }
 
-func (s *search) propose(v *vector, tr *machine.Trace) {
+func (s *search) propose(v *vector, tr *machine.Trace, answers []replay.Answer) {
 	way := s.wayOf(tr)
-	for _, p := range s.proposals(v, tr) {
+	for _, p := range s.proposals(v, tr, answers) {
 		if p.outcome || p.block {
+			if _, counts := s.points[p.goal]; !counts {
+				p.via = 0
+			}
 			if !s.met(p.goal) {
 				s.hard = append(s.hard, p)
 			}
@@ -404,23 +453,43 @@ func (s *search) reach(p proposal) {
 	if p.way == 0 || len(s.seen) <= before {
 		return
 	}
-	for _, d := range s.seen[len(s.seen)-1].tr.Decisions {
-		if order, ok := orderOf(d); ok && d.PC == p.pc && order == p.order {
-			s.covered[p.goal] = true
+	wanted := p.goal
+	wanted.way = 0
+	if _, orders := s.seen[len(s.seen)-1].reaches(); slices.Contains(orders, wanted) {
+		s.covered[p.goal] = true
+	}
+}
+
+// reaches lists the outcomes that a vector has had, of the code and of the text, and the
+// orders of operands.
+func (j judged) reaches() (outcomes, orders []goal) {
+	for _, d := range slices.Concat(ofCode(j.tr), asDecisions(j.answers)) {
+		g := d.goal
+		if order, ok := orderOf(d.Decision); ok {
+			g.order = order
+			orders = append(orders, g)
+			g.order = 0
+		}
+		g.outcome, g.held = true, d.Held
+		if outcomes = append(outcomes, g); d.Via != 0 {
+			g.via = d.Via
+			outcomes = append(outcomes, g)
 		}
 	}
+	return outcomes, orders
 }
 
 // excuse takes an outcome out of what has to be covered if every run that has it ends in the
 // fault b: the straight line of code behind it puts null into a register and goes through
-// that. So ends a switch over a sealed class for an object of no class in it.
-func (s *search) excuse(b *machine.BadBase) {
+// that. So ends a switch over a sealed class for an object of no class in it. It reports
+// whether that is so.
+func (s *search) excuse(b *machine.BadBase) bool {
 	if b.Base != mem.Null || len(b.From) > 0 {
-		return
+		return false
 	}
 	at, ok := s.code.At(b.After.PC)
 	if !ok || len(at.Next) != 2 {
-		return
+		return false
 	}
 	dead := at.Next[0]
 	if b.After.Held {
@@ -435,7 +504,7 @@ func (s *search) excuse(b *machine.BadBase) {
 	for n := 0; va != b.PC; n++ {
 		i, _ := s.code.At(va)
 		if len(i.Next) != 1 || i.Call || n > 32 {
-			return
+			return false
 		}
 		if made &^= i.Writes; i.Reads&^(reserved|made) == 0 {
 			made |= i.Writes
@@ -443,9 +512,9 @@ func (s *search) excuse(b *machine.BadBase) {
 		va = i.Next[0]
 	}
 	if i, _ := s.code.At(b.PC); i.Reads&made == 0 {
-		return
+		return false
 	}
-	delete(s.points, goal{pc: b.After.PC, outcome: true, held: b.After.Held})
+	maps.DeleteFunc(s.points, func(g goal, _ bool) bool { return g.pc == b.After.PC && g.held == b.After.Held })
 	entries := 0
 	for _, from := range s.code.All() {
 		if i, _ := s.code.At(from); slices.Contains(i.Next, dead) {
@@ -454,7 +523,9 @@ func (s *search) excuse(b *machine.BadBase) {
 	}
 	if entries == 1 {
 		delete(s.blocks, dead)
+		maps.DeleteFunc(s.points, func(g goal, _ bool) bool { return g.via == dead })
 	}
+	return true
 }
 
 // recount judges by the vectors that are still plausible, after something has been learned
@@ -462,7 +533,7 @@ func (s *search) excuse(b *machine.BadBase) {
 func (s *search) recount() {
 	all := s.seen
 	s.seen, s.findings, s.hopeless = nil, nil, false
-	s.done, s.had, s.covered = map[goal]bool{}, map[goal]bool{}, map[goal]bool{}
+	s.done, s.had, s.covered, s.free = map[goal]bool{}, map[goal]bool{}, map[goal]bool{}, map[goal]bool{}
 	for va := range s.blocks {
 		s.blocks[va] = false
 	}
@@ -490,17 +561,17 @@ func (s *search) record(j judged) {
 		}
 	}
 	for _, d := range j.tr.Decisions {
-		reached := []goal{{pc: d.PC, outcome: true, held: d.Held}}
-		if order, ok := orderOf(d); ok {
-			reached = append(reached, goal{pc: d.PC, order: order})
+		if at := (goal{pc: d.PC, via: d.Via}); d.Via != 0 {
+			s.free[at] = s.free[at] || d.Left.From|d.Right.From != 0
 		}
-		for _, g := range reached {
-			s.done[g], s.had[g] = true, s.had[g] || j.whole
-			if covers {
-				s.covered[g] = true
-				if _, counts := s.points[g]; counts {
-					s.points[g] = true
-				}
+	}
+	outcomes, orders := j.reaches()
+	for _, g := range slices.Concat(outcomes, orders) {
+		s.done[g], s.had[g] = true, s.had[g] || j.whole
+		if covers {
+			s.covered[g] = true
+			if _, counts := s.points[g]; counts {
+				s.points[g] = true
 			}
 		}
 	}

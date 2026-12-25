@@ -29,10 +29,10 @@
 // eight of all others. A vector that still faults says nothing. If a later run shows that
 // some place holds a tagged word, the vectors that had something else there are dropped.
 //
-// From there, each comparison that a run has made is taken as a lead. The words that had a
-// part in it are changed so that the comparison goes the other way, or so that its operands
-// become equal or one apart, or a double is NaN. That uses the constants of the code without
-// looking for them. Outcomes that no run has had come first. The others are tried in up to
+// From there, each comparison that a run or the text has made is taken as a lead. The words
+// that had a part in it are changed so that the comparison goes the other way, or so that its operands
+// become equal or one apart, or a double is NaN. That uses the constants of code and text
+// without looking for them. Outcomes that no run has had come first. The others are tried in up to
 // six different ways through the function, the rarest first, because equal operands show a
 // wrong comparison only where the result depends on it. In turn with these, numbers are set
 // to the boundaries of SPEC.md 1a.
@@ -45,20 +45,25 @@
 //
 // # Coverage
 //
-// A function is equal only if vectors have reached every point of its code, and thin
-// otherwise. The points are
+// A function is equal only if vectors have reached every point of its code and its text, and
+// thin otherwise. The points are
 //
-//   - the basic blocks that a path from the entry leads to (machine.Blocks), and
+//   - the basic blocks that a path from the entry leads to (machine.Blocks);
 //   - both outcomes of every instruction with a condition in them (machine.Outcomes):
 //     conditional branches, selects, sets and comparisons, and the minimum and maximum of
-//     doubles, whose outcome is the operand that they take.
+//     doubles, whose outcome is the operand that they take;
+//   - the same outcomes for each way into the block, if there are several (machine.Ways):
+//     what is compared can come from another place on each of them; and
+//   - both answers to every question of the text (text.Conditions), so that nothing is
+//     printed that no vector has replayed.
 //
 // A point counts only when the vector's comparison was complete and agrees
 // (judge.Finding.Covers). Blocks that only call a stub which the text leaves out by design
 // are no points, nor are the outcomes that lead to them (R4, R21). But if the text prints an
 // implicit check, by a call of its stub or by an operator that divides, the blocks that
 // throw for it are points. An outcome behind which the code goes through its own null, such
-// as the default of a switch over a sealed class, is none: no program gets there.
+// as the default of a switch over a sealed class, is none: no program gets there. Nor is one
+// for a way on which the code compares only constants with each other.
 //
 // Some outcomes are impossible for reasons that the search does not know, as in `if (a < b)
 // ... if (a <= b) ... if (a > b) ... if (a >= b)`. Such a function stays thin.
@@ -92,7 +97,7 @@ type Result struct {
 	VA           uint64
 	Finding      judge.Finding
 	Vectors      int // that were judged
-	// Covered of Reachable are the points of the code that vectors with a complete
+	// Covered of Reachable are the points of code and text that vectors with a complete
 	// comparison have reached, see the package comment.
 	Covered, Reachable int
 	NamesUnverified    bool

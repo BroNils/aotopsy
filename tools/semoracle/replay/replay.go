@@ -127,8 +127,10 @@ type Outcome struct {
 	Pair      bool
 	Operands  []Value // what is printed as the operands of a stub that throws
 	Reason    string  // of Unmodelled; of Threw the stub, "" for a throw statement
-	Checks    int     // of Threw: how many places of the whole text end in that stub
-	At        int     // the line of the statement where it ended, like Effect.At
+	// Checks is how many places of the whole text end in the stub that the machine has thrown
+	// through or, if it has not, that the text has.
+	Checks int
+	At     int // the line of the statement where it ended, like Effect.At
 	// RawFrom is the number of effects in front of the first branch or address that
 	// depends on parameters being raw words, -1 when there is none.
 	RawFrom int
@@ -140,6 +142,9 @@ type Outcome struct {
 	// in a box which is one only because the vector says so, -1 when there is none. All
 	// that follows counts as resting on it.
 	BoxFrom int
+	// Answers are what has come out of the conditions that the text has asked, see
+	// text.Conditions. The operands are a hint for a search for inputs.
+	Answers []Answer
 }
 
 // halt unwinds a replay that has ended.
@@ -149,6 +154,7 @@ type replayer struct {
 	fn        *text.Func
 	syntax    syntax
 	operators operators
+	asking    asking
 	tr        *machine.Trace
 	m         *mem.Memory
 	img       *facts.Image
@@ -202,8 +208,8 @@ func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in m
 		loads: map[uint64][]mem.Access{}, storeWidth: map[uint64]int{}, pool: map[string][]uint64{},
 		cells: map[uint64]cell{}, sites: map[any]uint64{}, vars: map[string]Value{},
 		labels: map[text.Stmt]map[string]int{}, tested: map[uint64]bool{},
-		operators: operators{taken: map[int]*text.Binary{}, inline: map[*text.Binary]bool{}},
-		budget:    max(maxSteps, 4*tr.Instructions, 1000),
+		operators: operators{taken: map[int]*text.Binary{}, inline: map[*text.Binary]bool{}}, asking: newAsking(),
+		budget: max(maxSteps, 4*tr.Instructions, 1000),
 	}
 	r.ct = snapshot.ProfileForVersion(img.Version).CIDs
 	r.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
@@ -231,7 +237,10 @@ func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in m
 		r.out.At = r.current.Base().Line
 	}
 	r.out.RawParams = r.paramsOf(r.raw)
-	if r.out.Exit == machine.Threw && r.out.Reason != "" {
+	switch {
+	case tr.Exit == machine.Threw && tr.ExitStub != "":
+		r.out.Checks = r.syntax.checks(tr.ExitStub)
+	case r.out.Exit == machine.Threw && r.out.Reason != "":
 		r.out.Checks = r.syntax.checks(r.out.Reason)
 	}
 	for n, x := range r.operators.taken {
@@ -726,7 +735,10 @@ func (r *replayer) selected(s *text.Switch) []text.Stmt {
 	var other []text.Stmt
 	for _, c := range s.Cases {
 		for _, v := range c.Values {
-			if r.decided(r.binary("==", x, r.eval(v))) {
+			value := r.eval(v)
+			is := r.decided(r.binary("==", x, value))
+			r.asking.operands[v] = [2]Value{x, value}
+			if r.answer(v, is); is {
 				return c.Body
 			}
 		}
@@ -753,7 +765,11 @@ func (r *replayer) try(s *text.Try, enter string) signal {
 }
 
 // condition evaluates x where control flow depends on it.
-func (r *replayer) condition(x text.Expr) bool { return r.decided(r.eval(x)) }
+func (r *replayer) condition(x text.Expr) bool {
+	b := r.decided(r.eval(x))
+	r.answer(x, b)
+	return b
+}
 
 func (r *replayer) decided(v Value) bool {
 	b, why := r.truth(v)

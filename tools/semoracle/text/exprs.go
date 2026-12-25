@@ -1,11 +1,24 @@
 package text
 
-import "reflect"
+import (
+	"reflect"
+	"slices"
+)
 
 // Exprs lists every expression of a function and of its helpers, each in front of those
 // inside it.
 func Exprs(fn *Func) []Expr {
 	var out []Expr
+	each(fn, func(node any) {
+		if x, ok := node.(Expr); ok {
+			out = append(out, x)
+		}
+	})
+	return out
+}
+
+// each visits every expression and statement of a function and of its helpers.
+func each(fn *Func, visit func(node any)) {
 	var walk func(v reflect.Value)
 	walk = func(v reflect.Value) {
 		switch v.Kind() {
@@ -13,8 +26,8 @@ func Exprs(fn *Func) []Expr {
 			if v.IsNil() {
 				return
 			}
-			if x, ok := v.Interface().(Expr); ok && v.Kind() == reflect.Pointer {
-				out = append(out, x)
+			if v.Kind() == reflect.Pointer {
+				visit(v.Interface())
 			}
 			walk(v.Elem())
 		case reflect.Slice:
@@ -28,5 +41,110 @@ func Exprs(fn *Func) []Expr {
 		}
 	}
 	walk(reflect.ValueOf(fn))
+}
+
+// Condition is one of the two things that can come out where the text goes one way or
+// another. X is what is asked: an operand of `&&`, `||` and `!` if those are there; a value
+// of a case, about which Held says that it is the one; or an expression with `??`, `??=` or
+// `?.`, about which Held says that the operand is null.
+type Condition struct {
+	X    Expr
+	Held bool
+}
+
+// Conditions lists what can come out in a function and its helpers. A literal is no question,
+// and in a row of operands of `||`, or of `&&`, one that was there before is none either.
+func Conditions(fn *Func) []Condition {
+	var out []Condition
+	seen := map[Expr]bool{}
+	ask := func(x Expr) {
+		for _, x := range operands(x) {
+			if _, isLiteral := x.(*Bool); !isLiteral && !seen[x] {
+				seen[x] = true
+				out = append(out, Condition{x, false}, Condition{x, true})
+			}
+		}
+	}
+	each(fn, func(node any) {
+		switch s := node.(type) {
+		case *If:
+			ask(s.Cond)
+		case *While:
+			ask(s.Cond)
+		case *DoWhile:
+			ask(s.Cond)
+		case *For:
+			if s.Cond != nil {
+				ask(s.Cond)
+			}
+		case *Cond:
+			ask(s.If)
+		case *Binary:
+			switch s.Op {
+			case "&&", "||":
+				ask(s.L)
+			case "??":
+				ask(s)
+			}
+		case *Assign:
+			if s.Op == "??=" {
+				ask(s)
+			}
+		case *Field:
+			if s.NullAware {
+				ask(s)
+			}
+		case *Switch:
+			var last Expr
+			reached := true
+			for _, c := range s.Cases {
+				for _, v := range c.Values {
+					out = append(out, Condition{v, true})
+					last = v
+				}
+				if len(c.Body) > 0 && c.Default {
+					m, isMarker := c.Body[0].(*Marker)
+					reached = !isMarker || m.Form != UnreachableDefault
+				}
+			}
+			if last != nil && reached {
+				out = append(out, Condition{last, false})
+			}
+		}
+	})
 	return out
+}
+
+// operands are what x asks, one after the other.
+func operands(x Expr) []Expr {
+	switch b := x.(type) {
+	case *Unary:
+		if b.Op == "!" {
+			return operands(b.X)
+		}
+	case *Binary:
+		if b.Op == "||" || b.Op == "&&" {
+			var out []Expr
+			for _, o := range append(operands(b.L), operands(b.R)...) {
+				if !isRow(x, b.Op) || !slices.ContainsFunc(out, func(y Expr) bool { return reflect.DeepEqual(o, y) }) {
+					out = append(out, o)
+				}
+			}
+			return out
+		}
+	}
+	return []Expr{x}
+}
+
+// isRow reports whether x has no other logical operator than op.
+func isRow(x Expr, op string) bool {
+	switch b := x.(type) {
+	case *Unary:
+		return b.Op != "!" || len(operands(b.X)) == 1 && isRow(b.X, op)
+	case *Binary:
+		if b.Op == "||" || b.Op == "&&" {
+			return b.Op == op && isRow(b.L, op) && isRow(b.R, op)
+		}
+	}
+	return true
 }

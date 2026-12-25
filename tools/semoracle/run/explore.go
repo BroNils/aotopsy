@@ -9,6 +9,8 @@ import (
 
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
+	"aotopsy/tools/semoracle/replay"
+	"aotopsy/tools/semoracle/text"
 )
 
 // goal is something that a run can do at a condition: have an outcome, or compare operands
@@ -17,13 +19,21 @@ import (
 // `<=`. With integers two below as well, an index that has to be less than something is an
 // odd number in one of two vectors, which shows that it is no Smi.
 type goal struct {
-	pc             uint64
+	pc             uint64    // of a condition of the code, or
+	asked          text.Expr // one of the text, see text.Conditions
 	outcome, block bool
-	held           bool // of an outcome
-	order          int  // of the operands: left minus right, see orderOf
+	held           bool   // of an outcome
+	via            uint64 // of an outcome that is wanted for one way into the block, see machine.Ways
+	order          int    // of the operands: left minus right, see orderOf
 	// way tells apart the runs in which operands get an order. That a comparison is wrong
 	// for equal ones shows only in a run whose result depends on it.
 	way uint64
+}
+
+// anyWay is the same outcome, whichever way the code has come.
+func (g goal) anyWay() goal {
+	g.via = 0
+	return g
 }
 
 // wayOf is the way that a run has gone: the blocks that it has executed, and which of null
@@ -92,11 +102,12 @@ func (in *inputs) apply(p proposal) *vector {
 // other operands. Which operation lies between a source and an operand is not known. It is
 // a difference to a constant, a shift by the tag bit, or nothing in nearly all code, so
 // these are tried, and the run shows what has become of it.
-func (in *inputs) proposals(v *vector, tr *machine.Trace) []proposal {
+func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answer) []proposal {
 	u := in.uses(v, tr)
 	var out []proposal
-	for _, d := range tr.Decisions {
-		flip := goal{pc: d.PC, outcome: true, held: !d.Held}
+	for _, d := range slices.Concat(ofCode(tr), in.ofText(tr, answers)) {
+		at := d.goal
+		flip := goal{pc: at.pc, asked: at.asked, outcome: true, held: !d.Held, via: d.Via}
 		for n, s := range tr.Sources {
 			add := func(g goal, words ...uint64) {
 				for _, w := range words {
@@ -114,8 +125,9 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace) []proposal {
 			case in.holdsClass(s.At):
 				object := latentObject(s.At.Addr)
 				for _, distance := range []int64{0, 1, -1} {
-					if class, ok := in.classAt(in.classOf(v, object), d, distance); ok {
-						g := goal{pc: d.PC, order: int(distance)}
+					if class, ok := in.classAt(in.classOf(v, object), d.Decision, distance); ok {
+						g := at
+						g.order = int(distance)
 						out = append(out, proposal{goal: g, from: v, object: object, class: class}, proposal{goal: flip, from: v, object: object, class: class})
 					}
 				}
@@ -132,18 +144,76 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace) []proposal {
 					add(goal{pc: target, block: true}, w)
 				}
 			case d.Kind == machine.Bits:
-				add(flip, in.flipped(u, v, n, d)...)
+				add(flip, in.flipped(u, v, n, d.Decision)...)
 			case d.Kind == machine.Doubles && s.FP:
-				in.proposeDoubles(d, s, flip, inLeft, add)
+				in.proposeDoubles(d.Decision, s, at, flip, inLeft, add)
 			case d.Kind == machine.Integers && inLeft && inRight:
 				// The code asks whether the word has 32 bits, or fits a Smi.
 				if in.formOf(u, n) == anyNumber {
 					add(flip, 5, 1<<40+5, 1<<63+5)
 				}
 			case d.Kind == machine.Integers:
-				in.proposeIntegers(u, v, n, d, flip, inLeft, add)
+				in.proposeIntegers(u, v, n, d.Decision, at, flip, inLeft, add)
 			}
 		}
+	}
+	return out
+}
+
+// decision is one of the code, or an answer of the text that is written like one, with the
+// condition that it is about.
+type decision struct {
+	machine.Decision
+	goal goal
+}
+
+func ofCode(tr *machine.Trace) []decision {
+	var out []decision
+	for _, d := range tr.Decisions {
+		out = append(out, decision{d, goal{pc: d.PC}})
+	}
+	return out
+}
+
+// ofText are the answers of the text. An operand comes from the sources that hold it, as a
+// word or as a Smi. If none does, it has been computed, and any number can have a part in it.
+func (in *inputs) ofText(tr *machine.Trace, answers []replay.Answer) []decision {
+	from := func(kind machine.Comparison, bits uint64) (mask uint64) {
+		for n, s := range tr.Sources {
+			switch {
+			case s.FP != (kind == machine.Doubles) || isHeader(s.At):
+			case s.Word == bits, kind == machine.Integers && (in.full(s) == bits || uint64(signed(s.Word, max(s.At.Width, 4))>>1) == bits):
+				mask |= 1 << n
+			}
+		}
+		return mask
+	}
+	out := asDecisions(answers)
+	for i := range out {
+		d := &out[i]
+		if d.Kind == machine.Other {
+			continue
+		}
+		d.Left.From = from(d.Kind, d.Left.Bits)
+		d.Right.From = from(d.Kind, d.Right.Bits) &^ d.Left.From
+		if d.Left.From|d.Right.From == 0 {
+			for n, s := range tr.Sources {
+				if s.FP == (d.Kind == machine.Doubles) && (s.FP || s.Number) {
+					d.Left.From |= 1 << n
+				}
+			}
+		}
+	}
+	return out
+}
+
+func asDecisions(answers []replay.Answer) []decision {
+	var out []decision
+	for _, a := range answers {
+		out = append(out, decision{machine.Decision{
+			Outcome: machine.Outcome{Held: a.Held}, Kind: a.Kind, Width: 8,
+			Left: machine.Operand{Bits: a.Left}, Right: machine.Operand{Bits: a.Right},
+		}, goal{asked: a.X}})
 	}
 	return out
 }
@@ -196,7 +266,7 @@ func (in *inputs) object(d machine.Decision, bits uint64) uint64 {
 
 // proposeIntegers looks for words with which the source s of d makes the operands equal, or
 // one apart in either direction.
-func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, flip goal, inLeft bool, add func(goal, ...uint64)) {
+func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, at, flip goal, inLeft bool, add func(goal, ...uint64)) {
 	s := u.tr.Sources[n]
 	mine, other := d.Left, d.Right
 	if !inLeft {
@@ -234,7 +304,8 @@ func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, f
 		same, untagged = true, true
 	}
 	for _, apart := range []int64{0, 1, -1, -2} {
-		g := goal{pc: d.PC, order: int(apart)}
+		g := at
+		g.order = int(apart)
 		delta := distance + apart
 		if !inLeft {
 			delta = distance - apart
@@ -263,7 +334,7 @@ func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, f
 }
 
 // proposeDoubles does the same for doubles: equal, less, greater, and not ordered.
-func (in *inputs) proposeDoubles(d machine.Decision, s machine.Source, flip goal, inLeft bool, add func(goal, ...uint64)) {
+func (in *inputs) proposeDoubles(d machine.Decision, s machine.Source, at, flip goal, inLeft bool, add func(goal, ...uint64)) {
 	mine, other := math.Float64frombits(d.Left.Bits), math.Float64frombits(d.Right.Bits)
 	if !inLeft {
 		mine, other = other, mine
@@ -289,7 +360,8 @@ func (in *inputs) proposeDoubles(d machine.Decision, s machine.Source, flip goal
 		if scaled := word * (target / mine); mine != word && !math.IsNaN(scaled) && !math.IsInf(scaled, 0) {
 			words = append(words, math.Float64bits(scaled))
 		}
-		add(goal{pc: d.PC, order: order}, words...)
+		at.order = order
+		add(at, words...)
 		add(flip, words[0])
 	}
 }

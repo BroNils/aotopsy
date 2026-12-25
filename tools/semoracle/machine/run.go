@@ -444,12 +444,13 @@ func (r *runner) onCode(va uint64) {
 		r.end(Unmodelled, r.clobberer, "clobbered-register")
 		return
 	}
+	if r.leaders[va] {
+		r.tr.Blocks[va] = true
+		r.entered(va)
+	}
 	r.follow(i)
 	r.tr.Instructions++
 	r.tr.Steps++
-	if r.leaders[va] {
-		r.tr.Blocks[va] = true
-	}
 	r.cur, r.hasBase, r.halves = i, false, nil
 	for reads := i.reads; reads != 0; reads &= reads - 1 {
 		if h := r.holder[bits.TrailingZeros32(reads)]; h > 0 {
@@ -493,6 +494,22 @@ func (r *runner) onCode(va uint64) {
 	case trap:
 		// Behind a call that does not return.
 		r.end(Threw, "", "")
+	}
+}
+
+// entered notes the way into the block at va.
+func (r *runner) entered(va uint64) {
+	b, known := r.org.blocks[va]
+	if !known {
+		b = blockFacts{isSlow: r.isSlowPath(va), severalWays: len(r.waysInto(va)) > 1}
+		r.org.blocks[va] = b
+	}
+	if !r.org.block.isSlow {
+		r.org.came = max(r.org.at, FromOutside)
+	}
+	r.org.at, r.org.block, r.org.via = va, b, 0
+	if b.severalWays {
+		r.org.via = r.org.came
 	}
 }
 

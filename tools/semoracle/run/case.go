@@ -22,6 +22,9 @@ import (
 //	reason     the reason and
 //	line       the line of the text, from 1
 //	undamaged  the case with the right text that this one is made from
+//	damage     `old => new`, what to replace, once, in the text of undamaged. The file has
+//	           no text and no function then, and each such line is a case, with the name of
+//	           the file and a number
 //	code       ARM64 words, in hexadecimal, of the function f at 0x1000, which can call the
 //	           function g at 0x2000
 type Case struct {
@@ -39,35 +42,50 @@ const synthetic = "synthetic"
 // IsSynthetic reports whether the case brings its own code.
 func (c Case) IsSynthetic() bool { return c.Sample == synthetic }
 
+// caseFile is a file of cases.
+type caseFile struct {
+	Case             // without a Sample
+	samples, damages []string
+}
+
 // ReadCases reads all *.txt files of a directory, in order.
 func ReadCases(dir fs.FS) ([]Case, error) {
 	names, err := fs.Glob(dir, "*.txt")
 	if err != nil {
 		return nil, err
 	}
-	var out []Case
+	files := map[string]caseFile{}
 	for _, name := range names {
 		content, err := fs.ReadFile(dir, name)
 		if err != nil {
 			return nil, err
 		}
-		found, err := readCase(strings.TrimSuffix(name, ".txt"), string(content))
+		f, err := readCase(string(content))
 		if err != nil {
 			return nil, fmt.Errorf("self-test case %s: %w", name, err)
 		}
-		out = append(out, found...)
+		f.Name = strings.TrimSuffix(name, ".txt")
+		files[f.Name] = f
+	}
+	var out []Case
+	for _, name := range names {
+		f := files[strings.TrimSuffix(name, ".txt")]
+		cases, err := f.cases(files)
+		if err != nil {
+			return nil, fmt.Errorf("self-test case %s: %w", name, err)
+		}
+		out = append(out, cases...)
 	}
 	return out, nil
 }
 
-func readCase(name, content string) ([]Case, error) {
-	c := Case{Name: name}
+func readCase(content string) (caseFile, error) {
+	var c caseFile
 	header, body, ok := strings.Cut(content, "\n---\n")
 	if !ok {
-		return nil, fmt.Errorf("no line --- between header and text")
+		return c, fmt.Errorf("no line --- between header and text")
 	}
 	c.Text = body
-	var samples []string
 	for line := range strings.Lines(header) {
 		line = strings.TrimSpace(line)
 		if line == "" || line[0] == '#' {
@@ -78,7 +96,7 @@ func readCase(name, content string) ([]Case, error) {
 		var err error
 		switch key {
 		case "sample":
-			samples = strings.Fields(value)
+			c.samples = strings.Fields(value)
 		case "function":
 			c.Func = value
 		case "verdict":
@@ -89,6 +107,10 @@ func readCase(name, content string) ([]Case, error) {
 			c.Line, err = strconv.Atoi(value)
 		case "undamaged":
 			c.Undamaged = value
+		case "damage":
+			if c.damages = append(c.damages, value); !strings.Contains(value, " => ") {
+				err = fmt.Errorf("no => in %q", value)
+			}
 		case "code":
 			for _, word := range strings.Fields(value) {
 				var w uint64
@@ -98,26 +120,56 @@ func readCase(name, content string) ([]Case, error) {
 				c.Code = append(c.Code, uint32(w))
 			}
 		default:
-			return nil, fmt.Errorf("unknown key %s", key)
+			return c, fmt.Errorf("unknown key %s", key)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", key, err)
+			return c, fmt.Errorf("%s: %w", key, err)
 		}
 	}
 	switch {
-	case len(samples) == 0:
-		return nil, fmt.Errorf("no sample")
-	case c.Func == "":
-		return nil, fmt.Errorf("no function")
+	case len(c.samples) == 0:
+		return c, fmt.Errorf("no sample")
+	case len(c.damages) > 0 && c.Undamaged == "":
+		return c, fmt.Errorf("damage, and no undamaged text")
+	case c.Func == "" && len(c.damages) == 0:
+		return c, fmt.Errorf("no function")
+	case (strings.TrimSpace(c.Text) == "") != (len(c.damages) > 0):
+		return c, fmt.Errorf("there has to be either a text or damage")
 	case !slices.Contains([]judge.Verdict{judge.Differs, judge.Unmodelled, judge.Unreadable, judge.Honest, judge.Thin, judge.Equal}, c.Verdict):
-		return nil, fmt.Errorf("verdict %q is none", c.Verdict)
-	case slices.Contains(samples, synthetic) != (len(c.Code) > 0):
-		return nil, fmt.Errorf("code belongs to the sample %s", synthetic)
+		return c, fmt.Errorf("verdict %q is none", c.Verdict)
+	case slices.Contains(c.samples, synthetic) != (len(c.Code) > 0):
+		return c, fmt.Errorf("code belongs to the sample %s", synthetic)
 	}
+	return c, nil
+}
+
+// cases are those of a file, which may be made from another one.
+func (c caseFile) cases(files map[string]caseFile) ([]Case, error) {
 	var out []Case
-	for _, sample := range samples {
-		c.Sample = sample
-		out = append(out, c)
+	add := func(x Case) {
+		for _, x.Sample = range c.samples {
+			out = append(out, x)
+		}
+	}
+	if len(c.damages) == 0 {
+		add(c.Case)
+		return out, nil
+	}
+	right, ok := files[c.Undamaged]
+	switch {
+	case !ok:
+		return nil, fmt.Errorf("no case %s", c.Undamaged)
+	case len(right.damages) > 0:
+		return nil, fmt.Errorf("%s is made of damages of itself", c.Undamaged)
+	}
+	for n, d := range c.damages {
+		from, to, _ := strings.Cut(d, " => ")
+		x := c.Case
+		x.Name, x.Func, x.Text = fmt.Sprintf("%s-%d", c.Name, n+1), right.Func, strings.Replace(right.Text, from, to, 1)
+		if x.Text == right.Text {
+			return nil, fmt.Errorf("%q is not in the text of %s", from, c.Undamaged)
+		}
+		add(x)
 	}
 	return out, nil
 }

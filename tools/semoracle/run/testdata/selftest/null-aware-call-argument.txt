@@ -1,0 +1,8 @@
+# Only a call that returns null shows it.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: null-aware-call
+verdict: differs
+reason: result
+line: 9
+damage: phi != null => arg0 != null
+---

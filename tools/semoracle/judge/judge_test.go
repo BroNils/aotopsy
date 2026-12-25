@@ -326,6 +326,15 @@ func TestMarks(t *testing.T) {
 		return newWorldFor(t, name).arg(0, 13).text(1, "dynamic arg0", body)
 	}
 	want(t, "with an odd vector", Combine([]Finding{even("f"), odd("f")}, 1, 1), "equal")
+	// So a difference for an even one is a difference if an odd one proves the reading.
+	wrong := newWorld(t).arg(0, 12).text(5, "dynamic arg0", body)
+	want(t, "a difference on its own", Combine([]Finding{wrong}, 1, 1), "honest smi-notation")
+	want(t, "a difference with an odd vector", Combine([]Finding{odd("f"), wrong}, 1, 1), "differs result")
+	if wrong.Covers() {
+		t.Error("a difference covers something")
+	}
+	member := newWorldFor(t, "_Mint.f").arg(0, 12).text(5, "dynamic arg0", body)
+	want(t, "a difference in a member of a number", Combine([]Finding{odd("_Mint.f"), member}, 1, 1), "honest smi-notation")
 	want(t, "member of a number", Combine([]Finding{even("_Mint.f"), odd("_Mint.f")}, 1, 1), "honest smi-notation")
 	want(t, "differs for an odd one", newWorld(t).arg(0, 13).text(5, "dynamic arg0", body), "differs result")
 
@@ -847,7 +856,18 @@ func TestImplicitChecks(t *testing.T) {
 		t.Errorf("next to a vector that is equal: %+v", f)
 	}
 
+	// Printed, but the text does not end there.
+	const elsewhere = "if (arg1 > 7) { IntegerDivisionByZeroException(); } "
+	want(t, "under a wrong condition", run(elsewhere, false), "differs throw-missing")
+	want(t, "under a wrong condition, a call behind it", run(elsewhere+"none(); ", false), "differs throw-missing")
+	want(t, "one of two places, and not reached", run(elsewhere, false, twice...), "honest implicit-check")
+	want(t, "one of two places, and not reached in front of a call", run(elsewhere+"none(); ", false, twice...), "honest implicit-check")
+	want(t, "both places, and none reached", run(elsewhere+elsewhere, false, twice...), "differs throw-missing")
+	want(t, "under an unknown condition", run("if (x9) { IntegerDivisionByZeroException(); } ", false), "honest tainted-branch")
+	want(t, "another check instead", run(elsewhere+"RangeErrorSharedWithoutFPURegs(); ", false), "differs thrown")
+
 	// Not printed.
+	want(t, "another check, printed", run("RangeErrorSharedWithoutFPURegs(); ", false), "thin implicit-check")
 	want(t, "not printed", run(object("3")+"arg0.side = 5; ", true), "thin implicit-check")
 	want(t, "not printed, another content", run(object("4"), true), "differs object-slot")
 	want(t, "not printed, content missing", run("final a = Shape(); arg0.next = a; ", true), "differs object-slot")

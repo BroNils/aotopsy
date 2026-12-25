@@ -99,8 +99,9 @@ type code struct {
 	// the stub or runtime entry that a call leads to, where the code shows it.
 	jumps       map[uint64][]uint64
 	stubCalls   map[uint64]string
-	unresolved  uint64 // an indirect jump without a table
-	undecodable uint64 // bytes that are no known instruction
+	unresolved  uint64              // an indirect jump without a table
+	undecodable uint64              // bytes that are no known instruction
+	before      map[uint64][]uint64 // the blocks in front of each block, see waysInto
 }
 
 // decode follows the code from the entry. A path ends at an unresolved jump and at

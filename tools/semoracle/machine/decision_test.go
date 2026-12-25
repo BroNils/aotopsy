@@ -188,4 +188,52 @@ func TestOutcomes(t *testing.T) {
 	})
 }
 
+// The ways into a block with a condition are the blocks in front of it. A slow path in
+// between is none.
+func TestWays(t *testing.T) {
+	const (
+		cbzX1   = 0xB4000061 // cbz x1, +12
+		setX2   = 0xD2800022 // mov x2, #1
+		jump    = 0x14000002 // b +8
+		clearX2 = 0xD2800002 // mov x2, #0
+		cbzX2   = 0xB4000042 // cbz x2, +8
+		nop     = 0xAA0103E0 // mov x0, x1
+		ret     = 0xD65F03C0
+	)
+	code := words(cbzX1, setX2, jump, clearX2, cbzX2, nop, ret)
+	fn := facts.Func{VA: 0x1000, Name: "f", Code: code, Size: len(code)}
+	img := facts.Synthetic("3.13.0", binfmt.ArchARM64, true, []facts.Func{fn}, nil, nil)
+	got, err := Ways(img, fn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !slices.Equal(got[0x1010], []uint64{0x1004, 0x100C}) {
+		t.Errorf("%#x", got)
+	}
+
+	// bwFib enters its loop from the front and from its end. The check for a stack overflow at
+	// the start of the loop calls its stub and comes back.
+	each(t, both, func(t *testing.T, img *facts.Image) {
+		fn, reachable, slow := blocks(t, img, "bwFib")
+		ways, err := Ways(img, fn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		several := 0
+		for pc, from := range ways {
+			for _, va := range from {
+				if !slices.Contains(reachable, va) || slices.Contains(slow, va) {
+					t.Errorf("a way to %#x from %#x", pc, va)
+				}
+			}
+			if len(from) == 2 {
+				several++
+			}
+		}
+		if several == 0 || len(ways) != several {
+			t.Errorf("ways %#x", ways)
+		}
+	})
+}
+
 var both = []string{arm313, x64313}

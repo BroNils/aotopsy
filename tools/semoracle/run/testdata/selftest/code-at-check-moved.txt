@@ -1,0 +1,11 @@
+# The check under another condition: the code throws where the text goes on.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: code-at-checked
+verdict: differs
+reason: throw-missing
+line: 5
+damage: arg0 < 0 || arg0 >= 8 => arg0 == 9
+damage: arg0 < 0 || arg0 >= 8 => arg0 < 0 || arg0 > 8
+damage: arg0 < 0 || arg0 >= 8 => arg0 < -1 || arg0 >= 8
+damage: arg0 < 0 || arg0 >= 8 => arg0 < 0
+---

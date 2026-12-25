@@ -49,7 +49,15 @@ type origins struct {
 	goesTo  uint64    // where cur, a branch, says that it goes, 0 when it is none
 	decided map[relation]bool
 	last    Outcome
+
+	// at is the start of the current block and block what is known about it, came the last
+	// block in front of it that is no slow path, and via the way in, see Decision.Via.
+	at, came, via uint64
+	block         blockFacts
+	blocks        map[uint64]blockFacts
 }
+
+type blockFacts struct{ isSlow, severalWays bool }
 
 // evaluated is a comparison with its operands.
 type evaluated struct {
@@ -60,13 +68,14 @@ type evaluated struct {
 // relation tells apart the ways to an outcome that Trace.Decisions lists.
 type relation struct {
 	Outcome
+	via   uint64
 	order int
 }
 
 func newOrigins() origins {
 	return origins{
 		cells: map[uint64]uint64{}, index: map[Source]int{}, decided: map[relation]bool{}, touched: map[*insn][2]uint32{},
-		spilled: map[uint64]int{},
+		spilled: map[uint64]int{}, blocks: map[uint64]blockFacts{},
 	}
 }
 
@@ -456,9 +465,9 @@ func (r *runner) goTo(i *insn, held bool) {
 
 // decide notes an outcome, unless there is one with operands in the same relation.
 func (r *runner) decide(i *insn, held bool, c evaluated, unsigned bool) {
-	d := Decision{Outcome: Outcome{i.va, held}, Kind: c.kind, Width: c.width, Unsigned: unsigned, Left: c.l, Right: c.r}
+	d := Decision{Outcome: Outcome{i.va, held}, Kind: c.kind, Width: c.width, Unsigned: unsigned, Left: c.l, Right: c.r, Via: r.org.via}
 	r.org.last = d.Outcome
-	key := relation{d.Outcome, 0}
+	key := relation{d.Outcome, d.Via, 0}
 	switch c.kind {
 	case Table:
 		key.order = int(c.l.Bits)

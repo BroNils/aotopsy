@@ -236,9 +236,16 @@ func TestDecisionsFitTheFlow(t *testing.T) {
 		decisions := 0
 		for _, fn := range bwFuncs(img) {
 			all := outcomes(t, img, fn)
+			ways, err := Ways(img, fn)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for seed := range uint64(4) {
-				tr := relearn(t, img, fn, memory(img, seed), Input{Seed: seed, InlineAlloc: seed&2 == 0})
+				tr := relearn(t, img, fn, memory(img, seed), Input{Seed: seed, InlineAlloc: seed&2 == 0, StackLimitHit: seed&1 == 1})
 				for _, d := range tr.Decisions {
+					if from := ways[d.PC]; (d.Via == 0) != (len(from) == 0) || d.Via != 0 && !slices.Contains(from, d.Via) {
+						t.Errorf("%s: %+v has come from none of %#x", fn.Name, d, from)
+					}
 					if d.Kind == Table {
 						continue
 					}

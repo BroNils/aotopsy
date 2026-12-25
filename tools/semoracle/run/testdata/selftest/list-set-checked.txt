@@ -1,0 +1,12 @@
+# The length is that of the growable list, whose elements are in the object in .f15.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: bwListSet
+verdict: equal
+---
+dynamic bwListSet(dynamic arg0, int arg1, dynamic arg2) {
+  if (arg1 < 0 || arg1 >= arg0.f11.toSigned(32) >> 1) {
+    RangeErrorSharedWithoutFPURegs();
+  }
+  arg0.f15[arg1] = arg2;
+  return null;
+}
