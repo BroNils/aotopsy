@@ -133,7 +133,9 @@ func TestVectorsReachEverything(t *testing.T) {
 			// The text gives up at once, so no vector ends the search by showing it to be wrong.
 			s := searched(t, sample, name, "int f(dynamic arg0, dynamic arg1) {\n  goto nowhere;\n}\n")
 			for g, counts := range s.points {
-				if !counts && !s.had[g] {
+				if !counts && !slices.ContainsFunc(s.seen, func(j judged) bool {
+					return slices.ContainsFunc(j.tr.Decisions, func(d machine.Decision) bool { return d.PC == g.pc && d.Held == g.held })
+				}) {
 					t.Errorf("%s %s: no vector with %#x %v, %d tried", sample, name, g.pc, g.held, len(s.seen))
 				}
 			}
@@ -217,12 +219,18 @@ func TestVectorsAreInputsOfAProgram(t *testing.T) {
 		arm210: {"bwFib", "bwListGet", "BwBox.scale", "bwModVar"},
 	} {
 		for _, name := range names {
-			s := searched(t, sample, name, "int f(dynamic arg0, dynamic arg1) {\n  return arg0;\n}\n")
+			s := searched(t, sample, name, "int f(dynamic arg0, dynamic arg1) {\n  goto nowhere;\n}\n")
 			smiClass := int32(snapshot.ProfileForVersion(s.img.Version).CIDs.Mint - 1)
 			for _, j := range s.seen {
 				for object, class := range j.v.classes {
 					if class == smiClass {
 						t.Errorf("%s: the object at %#x is a Smi", name, object)
+					}
+				}
+				for _, e := range j.tr.Events {
+					// The type is int. Nobody can see that the test passes for another class.
+					if class, known := j.v.classes[e.Regs[0]]; known && e.Target.Stub == "assert type is ?" && class != smiClass+1 {
+						t.Errorf("%s: an object of class %d has passed a test for int", name, class)
 					}
 				}
 				u := s.uses(j.tr)

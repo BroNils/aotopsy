@@ -384,10 +384,14 @@ func (r *runner) loadedFrom(addr uint64, size int) {
 
 // storedFrom notes a store of cur.
 func (r *runner) storedFrom(addr uint64, size int) {
-	for unit := addr &^ 3; unit < addr+uint64(size); unit += 4 {
-		r.org.cells[unit] = r.org.inputs
+	reg, from := r.storedRegister(r.org.accesses), r.org.inputs
+	if reg >= 0 && reg < len(r.e.gprs) {
+		from = r.gprFrom(reg) // not that of the other one of a pair
 	}
-	r.org.spilled[addr] = r.pointerIn(r.storedRegister(r.org.accesses))
+	for unit := addr &^ 3; unit < addr+uint64(size); unit += 4 {
+		r.org.cells[unit] = from
+	}
+	r.org.spilled[addr] = r.pointerIn(reg)
 	r.org.accesses++
 	r.wentThrough(addr)
 }

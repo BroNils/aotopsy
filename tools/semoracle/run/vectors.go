@@ -5,6 +5,7 @@ package run
 import (
 	"math"
 	"slices"
+	"strings"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/sdk"
@@ -360,11 +361,26 @@ func (in *inputs) learn(tr *machine.Trace) bool {
 	return changed
 }
 
-// isPlausible reports whether every place that is known to hold a tagged word has had one in
-// the run tr.
-func (in *inputs) isPlausible(tr *machine.Trace) bool {
+// isPlausible reports whether a program can have made the run tr of v: every place that is
+// known to hold a tagged word has had one, and the objects that have passed a type test are
+// of a class that passes. A stub that asserts a type always does, in package machine.
+func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 	for _, s := range tr.Sources {
 		if at := s.At; at.Kind != mem.MemSlot && in.tagged[at] && !in.fits(smi, s.Word, 8) && !in.isObject(s.Word) {
+			return false
+		}
+	}
+	for _, e := range tr.Events {
+		name, asserts := strings.CutPrefix(e.Target.Stub, "assert type is ")
+		// The instance is in R0 or RAX (SDK @3.13.0 runtime/vm/constants_arm64.h:237-238,
+		// constants_x64.h, TypeTestABI::kInstanceReg).
+		class, known := v.classes[e.Regs[0]]
+		if !asserts || !known {
+			continue
+		}
+		types := in.img.ClassesNamed(strings.TrimSuffix(name, "?"))
+		if len(types) == 0 && class != int32(in.ct.Mint) || len(types) > 0 &&
+			!slices.ContainsFunc(types, func(of int32) bool { return in.img.IsSubclass(class, of) }) {
 			return false
 		}
 	}
@@ -527,9 +543,10 @@ func (in *inputs) boundary(f form, width int, h uint64, notNegative bool) uint64
 	return 0
 }
 
-// variation is vector n with other numbers in all sources of the run tr of v.
-func (in *inputs) variation(v *vector, tr *machine.Trace, n int) *vector {
-	out := v.clone()
+// variation is v, whose run was tr, with other numbers in most of its sources; n picks them.
+// changed is false if the code uses none as a number.
+func (in *inputs) variation(v *vector, tr *machine.Trace, n int) (out *vector, changed bool) {
+	out = v.clone()
 	u := in.uses(tr)
 	for i, s := range tr.Sources {
 		f, h := in.formOf(u, i), hash(hashOf(uint64(n), s.At), in.seed)
@@ -538,6 +555,7 @@ func (in *inputs) variation(v *vector, tr *machine.Trace, n int) *vector {
 		}
 		w := in.boundary(f, s.At.Width, h, u.limits>>i&1 == 1 || s.At.Kind == mem.MemSlot && f == smi)
 		in.assign(out, assignment{at: s.At, trust: chosen, word: w})
+		changed = true
 	}
-	return out
+	return out, changed
 }

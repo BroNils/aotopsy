@@ -93,7 +93,7 @@ func TestDecisions(t *testing.T) {
 		m = memory(img, 1)
 		in := Input{Regs: map[int]uint64{arg(img, 0): m.Pointer(1), arg(img, 1): m.Pointer(2)}}
 		tr = runTo(t, Returned, img, "bwSame", m, in)
-		if len(tr.Decisions) != 1 || tr.Decisions[0].Kind != Integers || tr.Decisions[0].Left.From|tr.Decisions[0].Right.From != 3 || len(tr.Sources) != 2 {
+		if len(tr.Decisions) != 1 || tr.Decisions[0].Kind != Integers || tr.Decisions[0].Left.From+tr.Decisions[0].Right.From != 3 || len(tr.Sources) != 2 {
 			t.Errorf("bwSame: %+v from %+v", tr.Decisions, tr.Sources)
 		}
 	})

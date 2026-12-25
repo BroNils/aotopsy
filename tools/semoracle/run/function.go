@@ -77,14 +77,16 @@ type search struct {
 	blocks map[uint64]bool
 	points map[goal]bool
 
-	had, covered map[goal]bool // by any vector, by one that covers
-	tries        map[goal]int
-	hard, soft   []proposal // for points of coverage, and for the other goals
-	seen         []judged   // to vary
-	findings     []judge.Finding
-	runs, long   int
-	hopeless     bool // the verdict can no longer be equal
-	err          error
+	// done is what any run has done, had what one has done whose text went to its end, and
+	// covered what one has done that covers.
+	done, had, covered map[goal]bool
+	tries              map[goal]int
+	hard, soft         []proposal // for points of coverage, and for the other goals
+	seen               []judged   // to vary
+	findings           []judge.Finding
+	runs, long         int
+	hopeless           bool // the verdict can no longer be equal
+	err                error
 }
 
 // judged is a vector as it was in the end, with its run.
@@ -92,6 +94,9 @@ type judged struct {
 	v  *vector
 	tr *machine.Trace
 	f  judge.Finding
+	// whole says that the replay did not have to give up, so that everything in the run has
+	// been compared, or left open.
+	whole bool
 }
 
 // newSearch reads the text and the code. Without a search the finding says why there is none.
@@ -125,7 +130,7 @@ func newSearch(img *facts.Image, src string, fn facts.Func, cfg Config) (*search
 	}
 	s := &search{
 		inputs: newInputs(img, fn, code, ast, cfg.Seed), fn: fn, ast: ast, cfg: cfg, loc: judge.ReturnOf(img, fn),
-		points: map[goal]bool{}, blocks: map[uint64]bool{}, had: map[goal]bool{}, covered: map[goal]bool{}, tries: map[goal]int{},
+		points: map[goal]bool{}, blocks: map[uint64]bool{}, done: map[goal]bool{}, had: map[goal]bool{}, covered: map[goal]bool{}, tries: map[goal]int{},
 	}
 	for _, va := range blocks {
 		s.blocks[va] = false
@@ -217,11 +222,23 @@ func (s *search) run() {
 			s.try(s.apply(p))
 			continue
 		}
-		if len(s.seen) == 0 || len(s.findings) >= enough && judge.Combine(s.findings, s.reached(), s.reachable()).Verdict == judge.Equal {
+		first := bases * max(1, len(s.descriptors))
+		switch {
+		case len(s.seen) == 0 && n >= first:
 			return
+		case len(s.seen) < bases && n < first:
+			// The first ones have faulted, or have turned out to be no inputs.
+			s.try(s.base(first + n))
+		case len(s.findings) >= enough && judge.Combine(s.findings, s.reached(), s.reachable()).Verdict == judge.Equal:
+			return
+		default:
+			from := s.seen[n%min(len(s.seen), first)]
+			v, changed := s.variation(from.v, from.tr, n)
+			if !changed {
+				v = s.base(2*first + n) // no number to vary
+			}
+			s.try(v)
 		}
-		from := s.seen[n%min(len(s.seen), bases*max(1, len(s.descriptors)))]
-		s.try(s.variation(from.v, from.tr, n))
 	}
 }
 
@@ -232,8 +249,15 @@ func (s *search) over() bool {
 		slices.ContainsFunc(s.findings, func(f judge.Finding) bool { return f.Verdict == judge.Differs || f.Verdict == judge.Unmodelled })
 }
 
-// next is the next proposal for a goal that is still open.
+// next is the next proposal for a goal that is still open. What no run has done comes first.
 func (s *search) next() (proposal, bool) {
+	n := slices.IndexFunc(s.hard, func(p proposal) bool { return !s.done[p.goal] && s.tries[p.goal] < hardTries && !s.met(p.goal) })
+	if n >= 0 {
+		p := s.hard[n]
+		s.hard = slices.Delete(s.hard, n, n+1)
+		s.tries[p.goal]++
+		return p, true
+	}
 	for _, q := range []struct {
 		queue *[]proposal
 		tries int
@@ -304,10 +328,10 @@ func (s *search) try(v *vector) {
 		if mayRepair && s.repairUnknown(v, tr, out) {
 			continue
 		}
-		if !s.isPlausible(tr) {
+		if !s.isPlausible(v, tr) {
 			return
 		}
-		s.record(judged{v, tr, judge.Compare(s.img, s.fn, m, tr, out, s.loc)})
+		s.record(judged{v, tr, judge.Compare(s.img, s.fn, m, tr, out, s.loc), out.Exit != machine.Unmodelled})
 		s.propose(v, tr)
 		return
 	}
@@ -376,7 +400,7 @@ func (s *search) excuse(b *machine.BadBase) {
 func (s *search) recount() {
 	all := s.seen
 	s.seen, s.findings, s.hopeless = nil, nil, false
-	s.had, s.covered = map[goal]bool{}, map[goal]bool{}
+	s.done, s.had, s.covered = map[goal]bool{}, map[goal]bool{}, map[goal]bool{}
 	for va := range s.blocks {
 		s.blocks[va] = false
 	}
@@ -384,7 +408,7 @@ func (s *search) recount() {
 		s.points[g] = false
 	}
 	for _, j := range all {
-		if s.isPlausible(j.tr) {
+		if s.isPlausible(j.v, j.tr) {
 			s.record(j)
 		}
 	}
@@ -408,7 +432,7 @@ func (s *search) record(j judged) {
 			reached = append(reached, goal{pc: d.PC, order: order})
 		}
 		for _, g := range reached {
-			s.had[g] = true
+			s.done[g], s.had[g] = true, s.had[g] || j.whole
 			if covers {
 				s.covered[g] = true
 				if _, counts := s.points[g]; counts {

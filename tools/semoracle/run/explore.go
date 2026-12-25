@@ -112,7 +112,7 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace) []proposal {
 			case d.Kind == machine.Bits:
 				add(flip, in.flipped(u, v, n, d)...)
 			case d.Kind == machine.Doubles && s.FP:
-				in.proposeDoubles(d, s, inLeft, add)
+				in.proposeDoubles(d, s, flip, inLeft, add)
 			case d.Kind == machine.Integers && inLeft && inRight:
 				// The code asks whether the word has 32 bits, or fits a Smi.
 				if in.formOf(u, n) == anyNumber {
@@ -224,8 +224,9 @@ func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, f
 		if untagged {
 			words = append(words, s.Word+uint64(2*delta))
 		}
-		if tagged && delta&1 == 0 {
-			words = append(words, s.Word+uint64(delta/2))
+		if tagged {
+			// Numbers that are one apart have Smis that are two apart.
+			words = append(words, s.Word+uint64((distance+2*(delta-distance))/2))
 		}
 		for _, w := range words {
 			if s.At.Kind != mem.MemSlot && in.img.Compressed && f == smi {
@@ -240,7 +241,7 @@ func (in *inputs) proposeIntegers(u use, v *vector, n int, d machine.Decision, f
 }
 
 // proposeDoubles does the same for doubles: equal, less, greater, and not ordered.
-func (in *inputs) proposeDoubles(d machine.Decision, s machine.Source, inLeft bool, add func(goal, ...uint64)) {
+func (in *inputs) proposeDoubles(d machine.Decision, s machine.Source, flip goal, inLeft bool, add func(goal, ...uint64)) {
 	mine, other := math.Float64frombits(d.Left.Bits), math.Float64frombits(d.Right.Bits)
 	if !inLeft {
 		mine, other = other, mine
@@ -267,5 +268,6 @@ func (in *inputs) proposeDoubles(d machine.Decision, s machine.Source, inLeft bo
 			words = append(words, math.Float64bits(scaled))
 		}
 		add(goal{pc: d.PC, order: order}, words...)
+		add(flip, words[0])
 	}
 }
