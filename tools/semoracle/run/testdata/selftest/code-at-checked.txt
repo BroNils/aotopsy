@@ -7,5 +7,5 @@ int bwCodeAt(int arg0) {
   if (arg0 < 0 || arg0 >= 8) {
     RangeErrorSharedWithoutFPURegs();
   }
-  return "backward"[arg0];
+  return "backward".codeUnitAt(arg0);
 }
