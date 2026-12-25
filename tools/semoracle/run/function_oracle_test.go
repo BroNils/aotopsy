@@ -14,11 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/snapshot"
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/judge"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
+	"aotopsy/tools/semoracle/replay"
 )
 
 const (
@@ -113,6 +115,45 @@ func TestDivisionByZeroCounts(t *testing.T) {
 		if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Exit == machine.Threw }) || s.reached() != s.reachable() {
 			t.Errorf("%s: %d of %d covered in %d vectors", sample, s.reached(), s.reachable(), len(s.seen))
 		}
+		// So does the method, but none of them if the divisor is a number that is not zero.
+		points := func(body string) int {
+			img, fn := function(t, sample, "bwDivVar")
+			s, _ := newSearch(img, "int f(int arg0, int arg1) {\n  "+body+"\n}\n", fn, Config{}.withDefaults())
+			return s.reachable()
+		}
+		without := points("return arg0;")
+		for body, throws := range map[string]bool{
+			"return arg0.remainder(arg1);": true, "arg0 ~/= arg1; return arg0;": true, "arg0 %= arg1; return arg0;": true,
+			"return arg0 ~/ 3;": false, "return arg0.remainder(3);": false,
+		} {
+			if n := points(body); (n > without) != throws {
+				t.Errorf("%s: %s: %d points, %d without", sample, body, n, without)
+			}
+		}
+	}
+}
+
+// The code turns an integer into a double and compares it. x86-64 does that without sign, but
+// the integer is no index.
+func TestComparedAsADouble(t *testing.T) {
+	code := []byte{
+		0xf2, 0x48, 0x0f, 0x2a, 0xc7, // cvtsi2sd xmm0, rdi
+		0xb8, 0x08, 0, 0, 0, // mov eax, 8
+		0xf2, 0x0f, 0x2a, 0xc8, // cvtsi2sd xmm1, eax
+		0x66, 0x0f, 0x2f, 0xc1, // comisd xmm0, xmm1
+		0x73, 0x05, // jae .+5
+		0xb8, 0x28, 0, 0, 0, // mov eax, 40
+		0xc3, // ret
+	}
+	fn := facts.Func{VA: 0x1000, Size: len(code), Name: "f", Code: code}
+	img := facts.Synthetic("3.13.0", binfmt.ArchX86_64, true, []facts.Func{fn}, nil, nil)
+	for seed := uint64(1); seed <= 8; seed++ {
+		s, _ := newSearch(img, "int f(int arg0) {\n  goto nowhere;\n}\n", fn, Config{Seed: seed}.withDefaults())
+		s.run()
+		// The base vectors have small numbers.
+		if !slices.ContainsFunc(s.seen, func(j judged) bool { return int64(s.memory(j.v).Value(s.params[0].at)) < -100 }) {
+			t.Errorf("seed %d: no large negative number in %d vectors", seed, len(s.seen))
+		}
 	}
 }
 
@@ -171,6 +212,111 @@ func TestOptionalArguments(t *testing.T) {
 		for va := range s.blocks {
 			if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Blocks[va] }) {
 				t.Errorf("%s: no vector runs the block at %#x", sample, va)
+			}
+		}
+	}
+}
+
+// Whether the stack limit is hit has nothing to do with the descriptor, so there is a vector
+// for each combination.
+func TestBasesCombineAllStates(t *testing.T) {
+	s := searched(t, arm313, "bwWithOpt", "int f(int arg0) {\n  goto nowhere;\n}\n")
+	for count := 1; count <= 3; count++ {
+		s.descriptors = make([]uint64, count)
+		for n := range s.descriptors {
+			s.descriptors[n] = uint64(n + 1)
+		}
+		type state struct {
+			limitHit, inline bool
+			descriptor       uint64
+		}
+		states := map[state]bool{}
+		for n := range bases * count {
+			v := s.base(n)
+			states[state{v.limitHit, v.inline, s.memory(v).Value(s.descriptorAt())}] = true
+		}
+		if len(states) != 4*count {
+			t.Errorf("%d descriptors: %d combinations", count, len(states))
+		}
+	}
+}
+
+// The printer numbers doubles by their registers, and leaves out one that the code does not
+// read. A vector sets the register that the replay reads.
+func TestDoublesByTheirRegister(t *testing.T) {
+	fn := facts.Func{VA: 0x1000, Size: 8, Name: "f", Code: []byte{0x20, 0x40, 0x60, 0x1e, 0xc0, 0x03, 0x5f, 0xd6}} // FMOV D0, D1; RET
+	img := facts.Synthetic("3.13.0", binfmt.ArchARM64, true, []facts.Func{fn}, nil, nil)
+	const src = "double f(int arg0, double farg1) {\n  return farg1;\n}\n"
+	s, _ := newSearch(img, src, fn, Config{}.withDefaults())
+	if s.run(); s.params[1].at != (mem.Loc{Kind: mem.FPReg, N: 1}) || s.params[0].at.Kind != mem.Reg {
+		t.Errorf("parameters %+v", s.params)
+	}
+	if v := s.verdict(); v != judge.Equal {
+		t.Errorf("%s %+v", v, s.findings)
+	}
+}
+
+// The loops compare an index with the length of a list, with sign. No program has a list of -1
+// elements. That the word is a length shows only in a run that goes to an element.
+func TestNoNegativeLength(t *testing.T) {
+	for _, sample := range []string{arm313, x64313, arm210, x64210} {
+		for _, name := range []string{"bwSumBytes", "bwFillFloats"} {
+			s := searched(t, sample, name, "int f(dynamic arg0) {\n  goto nowhere;\n}\n")
+			lengths := map[uint64]bool{}
+			for n, j := range s.seen {
+				for _, x := range j.tr.Sources {
+					if object := latentObject(x.At.Addr); object == 0 || x.At.Addr != object-1+uint64(s.core.TypedDataBaseLengthOff) {
+						continue
+					}
+					if lengths[x.Word] = true; signed(x.Word, x.At.Width) < 0 {
+						t.Errorf("%s %s: vector %d has a list of length %#x", sample, name, n+1, x.Word)
+					}
+				}
+			}
+			if !lengths[0] || len(lengths) < 4 {
+				t.Errorf("%s %s: only the lengths %v", sample, name, lengths)
+			}
+		}
+	}
+}
+
+// The first six doubles are passed in registers. A text can print any number of arguments.
+func TestExplainsManyDoubles(t *testing.T) {
+	for arch, code := range map[binfmt.Arch]string{binfmt.ArchARM64: "c0035fd6", binfmt.ArchX86_64: "c3"} {
+		img, fn := assembled(t, arch, code)
+		s, _ := newSearch(img, "dynamic f() {\n  return null;\n}\n", fn, Config{}.withDefaults())
+		e := &explained{search: s, out: &strings.Builder{}}
+		printed := make([]replay.Value, 20)
+		for n := range printed {
+			printed[n].Kind = replay.Double
+		}
+		register := map[binfmt.Arch]string{binfmt.ArchARM64: "D", binfmt.ArchX86_64: "XMM"}[arch]
+		if got := e.event(&machine.Event{Kind: machine.Call}, printed); strings.Count(got, register) != 6 {
+			t.Errorf("%s: %s", arch, got)
+		}
+	}
+}
+
+// An object that has passed a test for an abstract class is of a class that extends or
+// implements it, whatever its id is. If the program has none, nothing is known.
+func TestClassOfAnAbstractOne(t *testing.T) {
+	const base, lonely, far = 9000, 9001, 14000
+	fn := facts.Func{VA: 0x1000, Size: 4, Name: "f", Code: []byte{0xc0, 0x03, 0x5f, 0xd6}}
+	classes := []facts.Class{
+		{ID: base, Name: "Base", Super: -1, Abstract: true, SizeBytes: 16}, {ID: lonely, Name: "Lonely", Super: -1, Abstract: true, SizeBytes: 16},
+	}
+	for want, more := range map[int32]facts.Class{
+		8000: {ID: 8000, Name: "Low", Super: base, SizeBytes: 16},
+		far:  {ID: far, Name: "Far", Super: base, SizeBytes: 16},
+	} {
+		img := facts.Synthetic("3.13.0", binfmt.ArchARM64, true, []facts.Func{fn}, append(slices.Clone(classes), more), nil)
+		s, _ := newSearch(img, "dynamic f() {\n  return null;\n}\n", fn, Config{}.withDefaults())
+		v := s.base(0)
+		for name, class := range map[string]int32{"Base": want, "Lonely": 0} {
+			tr := &machine.Trace{Events: []machine.Event{{Kind: machine.Call, Target: machine.Target{Stub: "assert type is " + name}}}}
+			tr.Events[0].Regs[0] = s.memory(v).Pointer(1)
+			if got := s.ordinary(v, tr, tr.Events[0].Regs[0]); got != class {
+				t.Errorf("%s: class %d, want %d", name, got, class)
 			}
 		}
 	}

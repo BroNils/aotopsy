@@ -311,10 +311,7 @@ func (r *reader) inputsFrom(d *machine.Decoded, depth int) (in inputs, ok bool) 
 	for _, n := range r.cc.GPR {
 		gprs |= 1 << n
 	}
-	fprs := uint32(1)<<len(r.cc.FPUName) - 1
-	if !r.arm {
-		fprs <<= 1 // XMM1 is the first
-	}
+	fprs := (uint32(1)<<len(r.cc.FPUName) - 1) << r.cc.FirstFPU
 
 	type state struct {
 		gprs, fprs uint32 // not yet written

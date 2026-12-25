@@ -10,6 +10,7 @@ import (
 
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
+	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
 )
@@ -224,7 +225,7 @@ func (r *replayer) loadFresh(base Value, off int64, width int, at any) Value {
 // rereadFresh is reread for a slot of a new object, which can also be a raw one.
 func (r *replayer) rereadFresh(o *object, off int64, v Value, at any) Value {
 	c, _ := r.img.Class(o.class)
-	if _, _, _, isTyped := r.typedData(o.class); o.box || isTyped || c.Unboxed[int(off)+1] {
+	if _, isTyped := r.img.TypedDataOf(o.class); o.box || isTyped || c.Unboxed[int(off)+1] {
 		return v
 	}
 	return r.reread(v, at)
@@ -236,7 +237,7 @@ func (r *replayer) untouched(o *object, off int64) Value {
 	class := o.class
 	c, _ := r.img.Class(class)
 	e, hasElements := r.elementsOf(class)
-	_, _, fp, isTyped := r.typedData(class)
+	typed, isTyped := r.img.TypedDataOf(class)
 	context, _ := sdk.ContextObjectLayout(r.img.Version, r.img.Compressed)
 	switch at := off + 1; {
 	case o.opaque != "":
@@ -247,7 +248,7 @@ func (r *replayer) untouched(o *object, off int64) Value {
 		int(class) == r.ct.Context && at == context.NumVarsOff,
 		c.TypeArgs > 0 && at == int64(c.TypeArgs), c.Unboxed[int(at)]:
 		return tainted("operand of an allocation")
-	case isTyped && fp:
+	case isTyped && typed.FP:
 		return double(0)
 	case isTyped:
 		return number(0)
@@ -529,33 +530,6 @@ func (r *replayer) knownClassAt(tagged uint64) int32 {
 	return -1
 }
 
-// typedDataPayload is where the elements of a typed list start (SDK @2.10.0
-// runtime/vm/compiler/runtime_offsets_extracted.h:5384, 5606; @3.13.0
-// runtime/vm/raw_object.h:3353, 3408).
-const typedDataPayload = 24
-
-// typedData is what the elements of an internal typed list class are: their size
-// and class of number, in the order of CLASS_LIST_TYPED_DATA (SDK @2.10.0
-// runtime/vm/class_id.h:107-121, @3.13.0 runtime/vm/class_id.h:138-152).
-func (r *replayer) typedData(class int32) (size int64, sign signedness, fp, ok bool) {
-	n := int(class) - r.ct.TypedDataInt8ArrayCid
-	if class < 0 || n < 0 || n%r.ct.TypedDataCidStride != 0 || n/r.ct.TypedDataCidStride >= len(typedElements) {
-		return 0, unknownSign, false, false
-	}
-	e := typedElements[n/r.ct.TypedDataCidStride]
-	return e.size, e.sign, e.fp, true
-}
-
-var typedElements = [...]struct {
-	size int64
-	sign signedness
-	fp   bool
-}{
-	{1, signed, false}, {1, unsigned, false}, {1, unsigned, false}, {2, signed, false}, {2, unsigned, false},
-	{4, signed, false}, {4, unsigned, false}, {8, signed, false}, {8, unsigned, false}, {4, signed, true},
-	{8, signed, true}, {16, unknownSign, true}, {16, unknownSign, false}, {16, unknownSign, true},
-}
-
 // elements is how the elements of a list or a string lie in it.
 type elements struct {
 	data, size int64
@@ -584,12 +558,24 @@ func (r *replayer) elementsOf(class int32) (elements, bool) {
 	case r.ct.TwoByteString:
 		return elements{data: r.core.TwoByteStringData, size: 2, fields: header, sign: unsigned}, true
 	}
-	size, sign, _, ok := r.typedData(class)
-	return elements{data: typedDataPayload, size: size, fields: r.typedDataFields(), sign: sign}, ok
+	t, ok := r.img.TypedDataOf(class)
+	out := r.typedElements(int64(t.Size))
+	switch {
+	case t.Size > 8:
+	case t.Signed:
+		out.sign = signed
+	default:
+		out.sign = unsigned
+	}
+	return out, ok
 }
 
-func (r *replayer) typedDataFields() map[int64]int {
-	return map[int64]int{8: 8, r.core.TypedDataBaseLengthOff: r.slot}
+// typedElements are elements of a size in a typed list.
+func (r *replayer) typedElements(size int64) elements {
+	return elements{
+		data: r.img.TypedDataPayload(), size: size,
+		fields: map[int64]int{facts.TypedDataPointerOff: 8, r.core.TypedDataBaseLengthOff: r.slot},
+	}
 }
 
 // layouts are all ways in which elements can lie in an object.
@@ -599,7 +585,7 @@ func (r *replayer) layouts() []elements {
 	two, _ := r.elementsOf(int32(r.ct.TwoByteString))
 	out := []elements{array, one, two}
 	for _, size := range []int64{1, 2, 4, 8, 16} {
-		out = append(out, elements{data: typedDataPayload, size: size, fields: r.typedDataFields()})
+		out = append(out, r.typedElements(size))
 	}
 	return out
 }

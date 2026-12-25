@@ -279,7 +279,7 @@ func (r *reader) signARM64(raw, n uint32) signs {
 		if mem, ok := arm64.Store64Immediate(raw); ok && r.small && uint32(mem.Reg) == n && mem.ByteOffset&1 == 1 && !isFrame(mem.BaseReg) {
 			return signRaw // an unboxed field or a box
 		}
-		if base, rt, off, ok := arm64.STUR32(raw); ok && r.small && uint32(rt) == n && isTaggedField(off) && !isFrame(base) {
+		if base, rt, off, ok := arm64.STUR32(raw); ok && r.small && uint32(rt) == n && r.isTaggedField(off) && !isFrame(base) {
 			return signTagged
 		}
 		return 0
@@ -311,9 +311,10 @@ func (r *reader) signARM64(raw, n uint32) signs {
 }
 
 // isTaggedField reports whether a 4-byte store at an offset from a tagged pointer goes to
-// a tagged field, and not to an element of a list of 32-bit numbers, which start at 24
-// bytes (SDK @3.13.0 runtime/vm/raw_object.h:3353, 3408).
-func isTaggedField(off int) bool { return off >= 7 && off < 23 && off&1 == 1 }
+// a tagged field, and not to an element of a list of 32-bit numbers.
+func (r *reader) isTaggedField(off int) bool {
+	return off >= 7 && off+sdk.HeapObjectTag < int(r.img.TypedDataPayload()) && off&1 == 1
+}
 
 func isFrame(reg int) bool {
 	return reg == sdk.ARM64SPReg || reg == sdk.ARM64FrameReg || reg == sdk.ARM64THR
@@ -346,7 +347,7 @@ func (r *reader) signX64(d *machine.Decoded, x x86asm.Inst, reg int) signs {
 			return signTagged
 		case x.Op == x86asm.MOV && x.Args[0] == a && is(x.Args[1]) && r.small && !isFrameX64(base):
 			switch g := x.Args[1].(x86asm.Reg); {
-			case g >= x86asm.EAX && g <= x86asm.R15L && isTaggedField(int(m.Disp)) && m.Index == 0:
+			case g >= x86asm.EAX && g <= x86asm.R15L && r.isTaggedField(int(m.Disp)) && m.Index == 0:
 				return signTagged
 			case g >= x86asm.RAX && g <= x86asm.R15 && m.Disp&1 == 1 && m.Index == 0:
 				return signRaw

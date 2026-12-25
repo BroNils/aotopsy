@@ -33,7 +33,7 @@ const (
 var functions = map[uint64]string{
 	0x1000: "f", 0x2000: "g", 0x2100: "h", 0x2200: "_StringBase._interpolate", 0x2300: "_StringBase._interpolateSingle",
 	0x2400: "_StringBase.[]", 0x2500: "BwList.get:length", 0x2600: "_OneByteString.==", 0x2700: "new Shape", 0x2800: "BwList.[]=",
-	0x2900: "_IntegerImplementation.<", 0x2a00: "_Double.get:isNaN", 0x2b00: "_Double.toInt",
+	0x2900: "_IntegerImplementation.<", 0x2940: "_IntegerImplementation.-", 0x2a00: "_Double.get:isNaN", 0x2b00: "_Double.toInt",
 }
 
 func cids(version string) *snapshot.CIDTable { return snapshot.ProfileForVersion(version).CIDs }
@@ -54,7 +54,7 @@ func newWorldFor(t *testing.T, version string, compressed bool) *world {
 	ct := cids(version)
 	var funcs []facts.Func
 	for va, name := range functions {
-		funcs = append(funcs, facts.Func{VA: va, Size: 0x40, Name: name, Code: make([]byte, 0x40)})
+		funcs = append(funcs, facts.Func{VA: va, Offset: va - 0x2880, Size: 0x40, Name: name, Code: make([]byte, 0x40)})
 	}
 	classes := []facts.Class{
 		{ID: classObject, Name: "Object", Super: -1}, {ID: classInt, Name: "int", Super: classObject},
@@ -1040,6 +1040,15 @@ func TestWhichOperatorIsTheCall(t *testing.T) {
 	if len(o.Effects) != 1 || o.Effects[0].Callee != "_IntegerImplementation.<" || o.Effects[0].Unsure {
 		t.Errorf("printed by name: %v", o)
 	}
+	// The printer puts the offset behind a name that several functions have.
+	for callee, isIt := range map[string]bool{"_IntegerImplementation.-_c0": true, "_IntegerImplementation.-_d0": false} {
+		w := newWorld(t).arg(0, 12).arg(1, 12)
+		w.calls(0x2940, 12, 12)
+		o := w.run("dynamic arg0, dynamic arg1", "if (arg0 - arg1 != 0) { return 1; } final t1 = "+callee+"(arg0, arg1); return t1;")
+		if byName := len(o.Effects) == 1 && o.Effects[0].Callee == callee; byName != isIt {
+			t.Errorf("%s: %v", callee, o)
+		}
+	}
 	for body, unsure := range map[string]bool{
 		"return arg0 < arg1;": false,
 		"final t1 = arg0 < arg1; if (arg0 > arg1) { return 1; } return t1;":               false,
@@ -1092,6 +1101,7 @@ func TestOperandsOfStubsThatThrowOrBox(t *testing.T) {
 		"return arg0 ~/ arg1 + arg0 ~/ arg1;":                                      1,
 		"return arg0 ~/ arg1 + arg0 % 3 + arg0 ~/ 7;":                              1,
 		"return arg0 % arg1 + arg1 ~/ arg0 + arg0.remainder(arg1);":                3,
+		"final t1 = arg0; t1 ~/= arg1; t1 %= arg1; t1 ~/= 3; return t1;":           2,
 		"if (arg1 == 0) { IntegerDivisionByZeroException(); } return arg0 ~/ 3;":   1,
 		"if (arg1 == 0) { IntegerDivisionByZeroException(); } return arg1 % arg0;": 2,
 	} {
@@ -1451,7 +1461,7 @@ func TestAssumedBoxIsNotForgotten(t *testing.T) {
 	}
 
 	for body, stub := range map[string]string{
-		"10 ~/ arg0": divisionByZero, "10 % arg0": divisionByZero, "(10).remainder(arg0)": divisionByZero,
+		"10 ~/ arg0": machine.DivisionByZero, "10 % arg0": machine.DivisionByZero, "(10).remainder(arg0)": machine.DivisionByZero,
 		"1 << arg0": negativeShift, "1 >> arg0": negativeShift, "1 >>> arg0": negativeShift,
 	} {
 		number := uint64(0)
@@ -1481,8 +1491,8 @@ func TestOperationsThatMayThrow(t *testing.T) {
 		"return 9 << 32 - arg0;":              {negativeShift},
 		"return nobody >>> -1;":               {negativeShift},
 		"return 9 >> nobody;":                 {negativeShift},
-		"return 9 ~/ nobody + 1 % nobody;":    {divisionByZero},
-		"return 9 ~/ nobody + (1 >> nobody);": {negativeShift, divisionByZero},
+		"return 9 ~/ nobody + 1 % nobody;":    {machine.DivisionByZero},
+		"return 9 ~/ nobody + (1 >> nobody);": {negativeShift, machine.DivisionByZero},
 		"return nobody >> 3;":                 nil,
 		"return nobody ~/ 3;":                 nil,
 		"return nobody + 1;":                  nil,
@@ -1596,7 +1606,7 @@ func TestMaskOfAStoredObject(t *testing.T) {
 // The machine allocates an object and then calls its constructor on it: `C()` is the
 // allocation, whether or not the text writes `new`.
 func TestAllocationBeforeItsConstructor(t *testing.T) {
-	for _, form := range []string{"Shape()", "new Shape()"} {
+	for _, form := range []string{"Shape()", "new Shape()", "Shape_b4()", "new Shape_1b4()"} {
 		w := newWorld(t)
 		w.allocates(classShape, -1)
 		w.calls(0x2700)
@@ -2079,6 +2089,58 @@ dynamic _block_2(a, b) {
 	}
 	want(t, Run(fn, w.tr, w.m, w.img, w.in, 0), "returned 4")
 	want(t, w.run("int arg0", "return _block_9(arg0);"), "unmodelled goto-target tainted _block_9")
+
+	// Helpers that call each other are a loop. One that runs for longer than maxDepth is given
+	// up, before the stack of the oracle itself is full.
+	loop := func(turns int) Outcome {
+		fn, err := text.Parse(fmt.Sprintf("dynamic f() {\n  return _block_2(0);\n}\ndynamic _block_2(a) {\n  if (a == %d) {\n    return a;\n  }\n  return _block_2(a + 1);\n}\n", turns))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Run(fn, w.tr, w.m, w.img, w.in, 100*maxDepth)
+	}
+	want(t, loop(maxDepth-1), fmt.Sprintf("returned %d", maxDepth-1))
+	if o := loop(maxDepth); o.Exit != machine.Steps {
+		t.Errorf("%d helpers in each other: %v", maxDepth+1, o)
+	}
+}
+
+// A field lies in a superclass where it lies in the class. A cycle, which a damaged file can
+// have, comes to an end, and so does a chain that is longer than any of a program.
+func TestFieldsOfSuperclasses(t *testing.T) {
+	const first = 5000
+	for _, c := range []struct {
+		name  string
+		super func(n int) int32 // of class first+n
+		found bool
+	}{
+		{"the last one within the limit", func(n int) int32 { return int32(first + n + 1) }, true},
+		{"one beyond it", func(n int) int32 { return int32(first + max(n+1, 1)) }, false},
+		{"a cycle", func(int) int32 { return first }, false},
+	} {
+		at := maxSupers - 1 // number of the class that has the field
+		if !c.found {
+			at = maxSupers
+		}
+		var classes []facts.Class
+		for n := range maxSupers + 2 {
+			class := facts.Class{ID: int32(first + n), Name: fmt.Sprintf("C%d", n), Super: c.super(n), SizeBytes: 16, Fields: map[int]string{}}
+			if n == at {
+				class.Fields[8] = "side"
+			}
+			classes = append(classes, class)
+		}
+		w := newWorld(t)
+		w.img = facts.Synthetic("3.13.0", binfmt.ArchARM64, true, nil, classes, nil)
+		p := w.m.Pointer(5)
+		w.m.SetClass(p, first)
+		w.m.Set(p+7, 4, 42)
+		w.reads(p+7, 4, false)
+		o := w.arg(0, p).run("dynamic arg0", "return arg0.side;")
+		if found := o.Ret.Kind != Tainted; found != c.found {
+			t.Errorf("%s: %v", c.name, o)
+		}
+	}
 }
 
 // The blocks behind the marker are printed, but nothing falls into them, and what a

@@ -11,9 +11,6 @@ import (
 	"aotopsy/tools/semoracle/judge"
 )
 
-// verdicts are all there are, in the order of tools/semoracle/RULES.md.
-var verdicts = []judge.Verdict{judge.Differs, judge.Unmodelled, judge.Unreadable, judge.Honest, judge.Thin, judge.Equal}
-
 func sorted(results []Result) []Result {
 	return slices.SortedStableFunc(slices.Values(results), func(a, b Result) int {
 		return cmp.Or(cmp.Compare(a.Sample, b.Sample), cmp.Compare(a.VA, b.VA))
@@ -57,7 +54,7 @@ func Summary(results []Result) string {
 
 	var out strings.Builder
 	fmt.Fprintf(&out, "%-8s", "")
-	for _, v := range verdicts {
+	for _, v := range judge.Verdicts {
 		fmt.Fprintf(&out, "%12s", v)
 	}
 	fmt.Fprintf(&out, "%12s\n", "all")
@@ -71,7 +68,7 @@ func Summary(results []Result) string {
 	for _, arch := range append(archs, total) {
 		fmt.Fprintf(&out, "%-8s", arch)
 		all := 0
-		for _, v := range verdicts {
+		for _, v := range judge.Verdicts {
 			all += counts[arch][v]
 			fmt.Fprintf(&out, "%12d", counts[arch][v])
 		}

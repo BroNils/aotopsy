@@ -70,6 +70,18 @@ const (
 	frameBytes = 1 << 13 // of the caller, above the stack pointer at entry
 )
 
+// Reasons of Unmodelled that a replay gives too, and that make the verdict unmodelled then.
+const (
+	Handlers = "handlers"
+	Suspend  = "suspend"
+)
+
+const poison = 0xdead
+
+// IsPoison reports whether a register holds what a run puts into those that a call may have
+// changed: a word that is no address and no small number.
+func IsPoison(w uint64) bool { return w>>48 == poison }
+
 // StackArguments is the address of incoming stack argument 0: where the stack
 // pointer is at entry, behind the return address on x86-64.
 func StackArguments(arch binfmt.Arch) uint64 {

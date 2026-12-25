@@ -105,6 +105,67 @@ func populated(img *Image, seed uint64) *mem.Memory {
 
 func read(m *mem.Memory, addr uint64, width int) uint64 { return m.Load(addr, width, 0, mem.Machine) }
 
+func TestSplitName(t *testing.T) {
+	for printed, want := range map[string]struct {
+		name   string
+		offset uint64
+		ok     bool
+	}{
+		"Duration.*_32c":     {"Duration.*", 0x32c, true},
+		"C_b4":               {"C", 0xb4, true},
+		"_f_0_deadbeef":      {"_f_0", 0xdeadbeef, true},
+		"f_1":                {"f_1", 0, false},
+		"f_xyz":              {"f_xyz", 0, false},
+		"_Future._complete":  {"_Future._complete", 0, false},
+		"f_1123456789abcdef": {"f_1123456789abcdef", 0, false},
+		"f_1ad65c_e39b38470a4c357ff7fecd09dbe4e88f": {"f", 0x1ad65c, true},
+	} {
+		if name, offset, ok := SplitName(printed); name != want.name || offset != want.offset || ok != want.ok {
+			t.Errorf("%s: %s, %#x, %v", printed, name, offset, ok)
+		}
+	}
+}
+
+// Whoever explains a function of a malicious file has to get an error, not a crash.
+func TestClosureInsideItself(t *testing.T) {
+	file, err := os.ReadFile(samplePath(t, arm313))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The parent_function of a ClosureData, which becomes the closure itself.
+	const at = 0xa6499
+	if parent := []byte{0x01, 0x54, 0xff}; !bytes.Equal(file[at:at+len(parent)], parent) {
+		t.Fatalf("%x at %#x: not the binary that this test knows", file[at:at+len(parent)], at)
+	}
+	copy(file[at:], []byte{0x01, 0x55, 0x81})
+	path := filepath.Join(t.TempDir(), "cycle-arm64.so")
+	if err := os.WriteFile(path, file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "closure") {
+		t.Errorf("error %v", err)
+	}
+}
+
+func TestArraysInArrays(t *testing.T) {
+	for depth, fits := range map[int]bool{10: true, maxNesting + 10: false} {
+		profile := *snapshot.ProfileForVersion("3.13.0")
+		profile.CompressedPointers, profile.BuildMode = true, snapshot.BuildProduct
+		l := &loader{
+			img: newImage(&profile, binfmt.ArchARM64), profile: &profile, ct: profile.CIDs,
+			iso:    &cluster.Result{Pool: []cluster.PoolEntry{{Kind: cluster.PoolTagged, RefID: 1000}}},
+			arrays: map[int]cluster.ArrayInfo{}, cids: map[int]int{}, ints: map[int]int64{},
+		}
+		for n := range depth {
+			l.arrays[1000+n] = cluster.ArrayInfo{RefID: 1000 + n, TypeArgsRefID: cluster.RefNull, ElementRefIDs: []int{1001 + n}}
+			l.cids[1000+n] = l.ct.Array
+		}
+		if err := l.addPool(); (err == nil) != fits || err != nil && !strings.Contains(err.Error(), "array") {
+			t.Errorf("%d arrays: %v", depth, err)
+		}
+	}
+}
+
 func TestEntriesMatchSymtab(t *testing.T) {
 	eachBinary(t, []string{arm313, x64313}, func(t *testing.T, img *Image) {
 		sizes := symbolSizes(t, img)

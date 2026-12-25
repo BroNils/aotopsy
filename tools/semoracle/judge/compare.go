@@ -201,15 +201,10 @@ func (c *comparer) untagged(params []int) (claims []claim, ok bool) {
 
 // parameterTag is what the function does with parameter n, wherever it gets it.
 func (c *comparer) parameterTag(n int) uint8 {
-	general := 0
-	for _, v := range c.out.Params[:n] {
-		if v.Kind != replay.Double {
-			general++
-		}
-	}
-	s := c.param(c.fn.VA, param{stack: true, n: len(c.out.Params) - 1 - n}, maxDepth)
-	if general < len(c.cc.GPR) {
-		s |= c.param(c.fn.VA, param{reg: c.cc.GPR[general]}, maxDepth)
+	at := c.out.Places[n]
+	s := c.param(c.fn.VA, param{stack: true, n: at.Slot}, maxDepth)
+	if at.InRegister && at.Reg.Kind == mem.Reg {
+		s |= c.param(c.fn.VA, param{reg: at.Reg.N}, maxDepth)
 	}
 	return s.tag()
 }
@@ -401,7 +396,7 @@ func (c *comparer) throwMissing(s spot) {
 func (c *comparer) textEnd(s spot) {
 	switch c.out.Exit {
 	case machine.Unmodelled:
-		if slices.Contains([]string{"handlers", "suspend", "inlined-continuation"}, c.out.Reason) {
+		if slices.Contains([]string{machine.Handlers, machine.Suspend, replay.InlinedContinuation}, c.out.Reason) {
 			c.final = Finding{Verdict: Unmodelled, Reason: c.out.Reason, Detail: c.out.Ret.Why}
 			panic(decided{})
 		}
@@ -459,11 +454,7 @@ func (c *comparer) operandsOfError(s spot) {
 // sameError reports whether a printed error is the one that a stub throws: a throw
 // statement has no name, and the shared stubs come with and without FP registers.
 func sameError(stub, printed string) bool {
-	kind := func(s string) string {
-		s, _, _ = strings.Cut(s, "SharedWith")
-		return s
-	}
-	return kind(stub) == kind(cmp.Or(printed, "Throw"))
+	return machine.CheckName(stub) == machine.CheckName(cmp.Or(printed, "Throw"))
 }
 
 // result compares what the function returns.
@@ -643,7 +634,7 @@ func (c *comparer) stored(e *machine.Event) word {
 			class = c.header(start+1, 0)
 		}
 		off := int64(e.Addr - start)
-		if w.tag = c.slotTag(class, off, e.Width); w.tag != Unknown || c.core.ArrayDataOff == typedDataPayload {
+		if w.tag = c.slotTag(class, off, e.Width); w.tag != Unknown || c.core.ArrayDataOff == c.img.TypedDataPayload() {
 			break
 		}
 		for _, x := range c.tr.Elements[start+1] {
@@ -654,7 +645,7 @@ func (c *comparer) stored(e *machine.Event) word {
 			switch x.Start {
 			case c.core.ArrayDataOff:
 				w.tag = Yes
-			case typedDataPayload:
+			case c.img.TypedDataPayload():
 				w.tag = No
 			}
 		}

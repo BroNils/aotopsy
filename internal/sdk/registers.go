@@ -260,6 +260,7 @@ type RegisterCallingConvention struct {
 	GPR      []int
 	GPRNames []string
 	FPUName  []string
+	FirstFPU int // number of the first register of FPUName; the others follow it
 }
 
 // DartRegisterCallingConvention returns the SDK register layout for versions
@@ -280,6 +281,7 @@ func DartRegisterCallingConvention(dartVersion string, isARM64 bool) (cc Registe
 		GPR:      []int{7, 6, 2, 3, 8, 9},
 		GPRNames: []string{"rdi", "rsi", "rdx", "rbx", "r8", "r9"},
 		FPUName:  []string{"xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6"},
+		FirstFPU: 1,
 	}, true
 }
 

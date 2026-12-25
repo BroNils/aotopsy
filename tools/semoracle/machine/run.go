@@ -63,7 +63,7 @@ func Run(img *facts.Image, fn facts.Func, m *mem.Memory, in Input, maxSteps int)
 	}
 	r.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	if fn.HasHandlers {
-		r.tr.Exit, r.tr.Reason = Unmodelled, "handlers"
+		r.tr.Exit, r.tr.Reason = Unmodelled, Handlers
 		return r.tr, nil
 	}
 	m.Reset()
@@ -137,6 +137,8 @@ type runner struct {
 	objects  []*object
 	outgoing map[uint64]bool // stack slots that were last written through the stack pointer
 	org      origins
+
+	allocated uint64 // bytes, see maxAllocated
 }
 
 // held is a value from outside the function that was put into a register.
@@ -389,9 +391,9 @@ func (r *runner) poison(regs []int, fp bool, by string) {
 	r.check(r.e.setFlags(false))
 }
 
-// garbage is a word that is no address and no small number.
+// garbage is a word for which IsPoison holds.
 func (r *runner) garbage(n int) uint64 {
-	return 0xdead<<48 | scramble(r.in.Seed+uint64(n))>>16
+	return poison<<48 | scramble(r.in.Seed+uint64(n))>>16
 }
 
 // scramble is the finalizer of splitmix64.
@@ -874,7 +876,7 @@ func (r *runner) enter(c callee) {
 		return
 	}
 	if c.Stub = s.Name; s.Name == "" { // the testing stub of a type that facts cannot spell
-		c.Stub = "assert type is ?"
+		c.Stub = facts.AnyTypeTest
 	}
 	if c.Stub == "CallToRuntime" {
 		entry := sdk.X86ICData
@@ -884,11 +886,8 @@ func (r *runner) enter(c callee) {
 		field, _ := r.unknownField(r.e.reg(entry))
 		c.Stub = strings.TrimSuffix(field, "_entry_point")
 	}
-	switch sdk.ClassifyStubRole(r.img.Version, c.Stub) {
-	case sdk.StubRoleAsyncInit, sdk.StubRoleAsyncAwait, sdk.StubRoleAsyncReturn,
-		sdk.StubRoleAsyncStarInit, sdk.StubRoleAsyncStarYield, sdk.StubRoleAsyncStarReturn,
-		sdk.StubRoleSyncStarInit, sdk.StubRoleSyncStarSuspend, sdk.StubRoleSyncStarReturn, sdk.StubRoleSuspendResume:
-		r.end(Unmodelled, c.Stub, "suspend")
+	if sdk.ClassifyStubRole(r.img.Version, c.Stub).IsSuspend() {
+		r.end(Unmodelled, c.Stub, Suspend)
 		return
 	}
 	model, ok := Model(r.img.Version, r.img.Arch, c.Stub)
@@ -907,7 +906,10 @@ func (r *runner) enter(c callee) {
 		if c.Stub == "AllocateDouble" {
 			class = r.ct.Double
 		}
-		o := r.allocate(int32(class), 16)
+		o := r.allocate(int32(class), 16, -1, c.Stub)
+		if r.ended {
+			return
+		}
 		r.poison(model.Clobbers, model.ClobbersFP, c.Stub)
 		r.set(model.Result, o.tagged())
 	case Allocates:

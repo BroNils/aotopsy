@@ -29,10 +29,6 @@ type word struct {
 // isPointer reports whether a full word is a tagged address in the heap.
 func isPointer(w uint64) bool { return w&1 == 1 && w-mem.HeapBase < 1<<32 }
 
-// isGarbage reports whether a word is what the machine puts into a register that a call
-// has clobbered (package machine). It can still lie where a call takes no argument.
-func isGarbage(w uint64) bool { return w>>48 == 0xdead }
-
 // isNew reports whether an address belongs to an object that the machine has allocated.
 func isNew(addr uint64) bool { return addr >= facts.FreshBase && addr < mem.HeapBase+mem.ImageSize }
 
@@ -167,7 +163,7 @@ func (c *comparer) resting(v replay.Value, o opinion) opinion {
 // integer is the integer rule (R1), see the package comment.
 func (c *comparer) integer(v replay.Value, w word) opinion {
 	full, tag := c.full(w), w.tag
-	known := w.hasPlace && !isGarbage(w.bits)
+	known := w.hasPlace && !machine.IsPoison(w.bits)
 	if tag == Unknown && w.width == 8 && w.bits&1 == 1 {
 		tag = No
 		if isPointer(full) {
@@ -347,11 +343,9 @@ func (c *comparer) slotTag(class int32, off int64, width int) uint8 {
 	if c.small {
 		slot = 4
 	}
-	typed := int(class) - c.ct.TypedDataInt8ArrayCid
+	_, isTyped := c.img.TypedDataOf(class)
 	switch known, ok := c.img.Class(class); {
-	case width < slot:
-		return No
-	case typed >= 0 && typed%c.ct.TypedDataCidStride == 0 && typed/c.ct.TypedDataCidStride < typedDataClasses:
+	case width < slot, isTyped:
 		return No
 	case int(class) == c.ct.Array, int(class) == c.ct.ImmutableArray, int(class) == c.ct.Context:
 		return Yes
@@ -361,20 +355,11 @@ func (c *comparer) slotTag(class int32, off int64, width int) uint8 {
 		return Yes
 	case c.small && width == 8:
 		return No // two slots at once, or an unboxed number
-	case c.small && width == 4 && off < typedDataPayload:
+	case c.small && width == 4 && off < c.img.TypedDataPayload():
 		return Yes
 	}
 	return Unknown // an element of a list, whose class nobody knows
 }
-
-// typedDataPayload is where the elements of a typed list start (SDK @2.10.0
-// runtime/vm/compiler/runtime_offsets_extracted.h:5384, 5606; @3.13.0
-// runtime/vm/raw_object.h:3353, 3408), and typedDataClasses the length of
-// CLASS_LIST_TYPED_DATA (SDK @2.10.0 runtime/vm/class_id.h:107-121, @3.13.0 :138-152).
-const (
-	typedDataPayload = 24
-	typedDataClasses = 14
-)
 
 // describe spells a value for a Finding.
 func describe(v replay.Value) string {

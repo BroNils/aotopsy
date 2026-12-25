@@ -1,6 +1,9 @@
 package sdk
 
-import "testing"
+import (
+	"strconv"
+	"testing"
+)
 
 // TestFpuCallingConvention verifies the FPU argument and return register
 // names against the Dart SDK's DartCallingConvention.
@@ -44,6 +47,14 @@ func TestFpuCallingConvention(t *testing.T) {
 	for i, w := range wantX64 {
 		if x64Fpu[i] != w {
 			t.Errorf("x86_64 FPU arg[%d] = %s, want %s", i, x64Fpu[i], w)
+		}
+	}
+
+	for prefix, cc := range map[string]RegisterCallingConvention{"v": armCC, "xmm": x64CC} {
+		for i, name := range cc.FPUName {
+			if want := prefix + strconv.Itoa(cc.FirstFPU+i); name != want {
+				t.Errorf("FPU arg[%d] = %s, its number says %s", i, name, want)
+			}
 		}
 	}
 

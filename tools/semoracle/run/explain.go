@@ -179,7 +179,7 @@ func (e *explained) vector(j judged) error {
 	}
 	e.prove(v, tr, e.m)
 	text := replay.Run(e.ast, tr, e.m, e.img, in, 0)
-	again := judge.Compare(e.img, e.fn, e.m, tr, text, e.loc)
+	again := e.doubted(judge.Compare(e.img, e.fn, e.m, tr, text, e.loc), v, tr)
 	// The finding on this vector alone: judge.Combine can make more of it.
 	alone := e.findings[e.finding.Vector-1]
 	if again.Verdict != alone.Verdict || again.Reason != alone.Reason || again.PC != alone.PC || again.Line != alone.Line {
@@ -252,13 +252,13 @@ func (e *explained) printRows(rows []row) {
 func (e *explained) printInputs(v *vector, tr *machine.Trace) {
 	fmt.Fprintf(e.out, "\ninputs of vector %d\n", e.finding.Vector)
 	shown := map[mem.Loc]bool{}
-	for n, p := range e.params {
+	for _, p := range e.params {
 		var at []string
 		for _, place := range e.places[p.at] {
 			at = append(at, e.location(place))
 			shown[place] = true
 		}
-		fmt.Fprintf(e.out, "  %s in %s = %s\n", e.ast.Params[n].Name, strings.Join(at, " or "), e.word(e.m.Value(p.at), p.fp))
+		fmt.Fprintf(e.out, "  %s in %s = %s\n", e.ast.Params[p.n].Name, strings.Join(at, " or "), e.word(e.m.Value(p.at), p.fp))
 	}
 	for n, s := range tr.Sources {
 		if n == maxWords {
@@ -362,12 +362,9 @@ func (e *explained) event(ev *machine.Event, printed []replay.Value) string {
 	}
 	var args []string
 	cc, _ := sdk.DartRegisterCallingConvention(e.img.Version, e.isARM64())
-	general, fp := cc.GPR, 0
-	if !e.isARM64() {
-		fp = 1 // XMM1 is the first
-	}
+	general, fp := cc.GPR, cc.FirstFPU
 	for _, v := range printed {
-		if v.Kind == replay.Double && len(cc.FPUName) > 0 {
+		if v.Kind == replay.Double && fp < cc.FirstFPU+len(cc.FPUName) {
 			args = append(args, fmt.Sprintf("%s=%s", e.location(mem.Loc{Kind: mem.FPReg, N: fp}), e.word(ev.FP[fp], true)))
 			fp++
 		}
@@ -509,7 +506,7 @@ func (e *explained) word(w uint64, fp bool) string {
 			return fmt.Sprintf("M%d", n+1)
 		}
 		return fmt.Sprintf("%#x (a new box)", full)
-	case w>>48 == 0xdead:
+	case machine.IsPoison(w):
 		return "what a call has left behind"
 	case full == e.img.Null():
 		return "null"

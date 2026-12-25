@@ -7,6 +7,7 @@ import (
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
+	"aotopsy/tools/semoracle/facts"
 )
 
 // Effect is what a stub does as far as the oracle is concerned.
@@ -76,14 +77,16 @@ func Model(version string, arch binfmt.Arch, stub string) (m StubModel, ok bool)
 		return StubModel{Effect: Throws, Args: args, Result: sdk.AbsentRegister, Implicit: implicit, Cite: cite}, true
 	}
 
+	_, isTypeTest := facts.TypeTested(stub)
+	_, isTypedData := facts.TypedDataAllocatedBy(stub)
 	switch {
 	case strings.HasPrefix(stub, "new "):
 		// Args: the type arguments, of a generic class. Every field becomes null.
 		return call(Allocates, regs([]int{1}, []int{2}),
 			"SDK @3.13.0 runtime/vm/compiler/stub_code_compiler_arm64.cc:2204-2427, backend/il_arm64.cc:6282-6299; @2.10.0 stub_code_compiler_arm64.cc:2088, 2232")
-	case strings.HasPrefix(stub, "assert type is "):
+	case isTypeTest:
 		stub = "DefaultTypeTest" // all type testing stubs have one calling convention
-	case slices.Contains(typedDataStubs, stub) && atLeast("2.12.0"):
+	case isTypedData && atLeast("2.12.0"):
 		// Args: the length as a Smi. The elements are zero.
 		return call(Allocates, regs([]int{4}, []int{0}),
 			"SDK @3.13.0 runtime/vm/compiler/stub_code_compiler_arm64.cc:3815-3930, backend/il.cc:998-1015; @2.12.0 stub_code_compiler_x64.cc:3505, constants_x64.h:273-276")
@@ -202,14 +205,14 @@ func Model(version string, arch binfmt.Arch, stub string) (m StubModel, ok bool)
 			Effect: Compares, Clobbers: all, ClobbersFP: true, Result: sdk.AbsentRegister,
 			Cite: "SDK @3.13.0 runtime/vm/compiler/stub_code_compiler_arm64.cc:3486-3576, _x64.cc:3452-3531, backend/flow_graph_compiler_arm64.cc:636-693, backend/il_arm64.cc:6175-6186; @2.10.0 stub_code_compiler_arm64.cc:3647",
 		}, true
-	case "IntegerDivisionByZeroException":
+	case DivisionByZero:
 		return throws(true, nil, "SDK @3.13.0 runtime/vm/runtime_entry.cc:483-486")
 	case "ArgumentErrorUnboxedInt64":
 		// A negative shift count, which the Dart operators reject too.
 		return throws(false, nil, "SDK @3.13.0 runtime/vm/runtime_entry.cc:457-462")
 	}
 
-	name, variant, shared := strings.Cut(stub, "SharedWith")
+	name, variant, shared := strings.Cut(stub, sharedWith)
 	if !shared {
 		return StubModel{}, false
 	}
@@ -232,6 +235,18 @@ func Model(version string, arch binfmt.Arch, stub string) (m StubModel, ok bool)
 	return StubModel{}, false
 }
 
+// DivisionByZero is the runtime entry behind the check of a divisor.
+const DivisionByZero = "IntegerDivisionByZeroException"
+
+const sharedWith = "SharedWith"
+
+// CheckName is the name of a stub without what it does with FP registers: the shared ones
+// come with and without them.
+func CheckName(stub string) string {
+	name, _, _ := strings.Cut(stub, sharedWith)
+	return name
+}
+
 // callClobbers are the registers an ordinary Dart call may change (R11): the ones
 // the register allocator hands out, and the assembler's scratch registers.
 func callClobbers(version string, arch binfmt.Arch) ([]int, bool) {
@@ -247,12 +262,4 @@ func callClobbers(version string, arch binfmt.Arch) ([]int, bool) {
 		return append(regs, sdk.ARM64TMP, sdk.ARM64TMP2), true
 	}
 	return append(regs, x64TMP), true
-}
-
-// typedDataStubs are the allocation stubs of CLASS_LIST_TYPED_DATA, in the order of
-// the class ids (SDK @2.10.0 runtime/vm/class_id.h:107-121, @3.13.0 :138-152).
-var typedDataStubs = []string{
-	"AllocateInt8Array", "AllocateUint8Array", "AllocateUint8ClampedArray", "AllocateInt16Array", "AllocateUint16Array",
-	"AllocateInt32Array", "AllocateUint32Array", "AllocateInt64Array", "AllocateUint64Array", "AllocateFloat32Array",
-	"AllocateFloat64Array", "AllocateFloat32x4Array", "AllocateInt32x4Array", "AllocateFloat64x2Array",
 }

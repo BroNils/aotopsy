@@ -9,7 +9,9 @@ import (
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
+	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/mem"
 	"aotopsy/tools/semoracle/text"
 )
 
@@ -66,7 +68,7 @@ func (r *replayer) eval(x text.Expr) Value {
 		return tainted("collection literal")
 	case *text.Await:
 		r.eval(x.X)
-		r.end(machine.Unmodelled, "suspend", Value{})
+		r.end(machine.Unmodelled, machine.Suspend, Value{})
 	case *text.Marker:
 		return tainted(x.Form)
 	}
@@ -96,7 +98,7 @@ func (r *replayer) ident(x *text.Ident) Value {
 		if r.isARM64() {
 			reg = sdk.ARM64ArgsDesc
 		}
-		return r.object(r.register(reg), Param)
+		return r.object(r.register(mem.Loc{Kind: mem.Reg, N: reg}), Param)
 	case "sentinel", "transition_sentinel":
 		// One of the VM's objects, by its place among them.
 		ref := slices.Index(snapshot.BaseObjectNames(r.img.Version), x.Name) + 1
@@ -594,7 +596,7 @@ var oneClass = map[string]bool{"double": true, "_Double": true, "int": true, "_M
 func (r *replayer) cast(x *text.As) Value {
 	v := r.eval(x.X)
 	if e := r.upcoming(); e != nil && r.isTypeTest(e) && e.Target.Stub != "InstanceOf" {
-		tested, named := strings.CutPrefix(e.Target.Stub, "assert type is ")
+		tested, named := facts.TypeTested(e.Target.Stub)
 		if !named || tested == "?" || tested == libraryKey.ReplaceAllString(x.Type, "") {
 			r.invoke("as "+x.Type, []Value{v}, x)
 			return v

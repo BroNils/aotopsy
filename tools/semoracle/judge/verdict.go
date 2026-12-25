@@ -148,9 +148,9 @@ const (
 	Equal      Verdict = "equal"
 )
 
-// order is that of the table in tools/semoracle/RULES.md: an earlier verdict of one vector
-// decides.
-var order = []Verdict{Differs, Unmodelled, Unreadable, Honest, Thin, Equal}
+// Verdicts are all there are, in the order of the table in tools/semoracle/RULES.md: an earlier
+// verdict of one vector decides.
+var Verdicts = []Verdict{Differs, Unmodelled, Unreadable, Honest, Thin, Equal}
 
 // Finding is a verdict with its reason. Vector is the caller's number of the vector,
 // Line the line in the source given to text.Parse and PC the address in the code where
@@ -180,6 +180,22 @@ func (f Finding) Covers() bool {
 	return f.Verdict == Equal || f.Verdict == Honest && len(f.rests) > 0 && f.early == "" && f.wrong == nil
 }
 
+// Doubted is f for a caller that does not know whether a program can make the vector: a
+// difference, also one that rests on claims, leaves the verdict open then, for that reason.
+func (f Finding) Doubted(reason, detail string) Finding {
+	of := &f
+	if f.wrong != nil {
+		of = f.wrong
+	}
+	if of.Verdict != Differs {
+		return f
+	}
+	return Finding{
+		Verdict: Honest, Reason: reason, Detail: "differs " + detail + ": " + strings.TrimSpace(of.Reason+" "+of.Detail),
+		Vector: f.Vector, Line: of.Line, PC: of.PC, NamesUnverified: f.NamesUnverified,
+	}
+}
+
 // claim says that a place holds tagged, or untagged, integers.
 type claim struct {
 	place  place
@@ -203,7 +219,7 @@ const (
 )
 
 // Combine gives the verdict of a function from the findings of its vectors, in the order
-// of order. covered of reachable are the blocks that the vectors which Covers reports
+// of Verdicts. covered of reachable are the blocks that the vectors which Covers reports
 // have executed: in a run that ended in an implicit check or out of steps nobody has
 // compared what the last blocks computed. Findings without a verdict count for nothing.
 func Combine(perVector []Finding, covered, reachable int) Finding {
@@ -225,7 +241,7 @@ func Combine(perVector []Finding, covered, reachable int) Finding {
 	settle(decided)
 	best := decided[0]
 	for _, f := range decided[1:] {
-		if slices.Index(order, f.Verdict) < slices.Index(order, best.Verdict) {
+		if slices.Index(Verdicts, f.Verdict) < slices.Index(Verdicts, best.Verdict) {
 			best = f
 		}
 	}

@@ -8,11 +8,8 @@ import (
 	"aotopsy/tools/semoracle/machine"
 )
 
-// The errors of integer operations: the runtime entries that throw them.
-const (
-	divisionByZero = "IntegerDivisionByZeroException"
-	negativeShift  = "ArgumentErrorUnboxedInt64"
-)
+// negativeShift is the runtime entry that throws for a shift by a negative number.
+const negativeShift = "ArgumentErrorUnboxedInt64"
 
 // intOps are the integer operators as the Dart VM computes them, wrapping at 64
 // bits (SDK @3.13.0 runtime/vm/object.cc:23786-23926). The second result names the
@@ -26,13 +23,13 @@ var intOps = map[string]func(x, y int64) (int64, string){
 	"^": func(x, y int64) (int64, string) { return x ^ y, "" },
 	"~/": func(x, y int64) (int64, string) {
 		if y == 0 {
-			return 0, divisionByZero
+			return 0, machine.DivisionByZero
 		}
 		return x / y, "" // Go wraps MinInt64 / -1 too
 	},
 	"%": func(x, y int64) (int64, string) {
 		if y == 0 {
-			return 0, divisionByZero
+			return 0, machine.DivisionByZero
 		}
 		m := x % y
 		switch {
@@ -45,7 +42,7 @@ var intOps = map[string]func(x, y int64) (int64, string){
 	},
 	"remainder": func(x, y int64) (int64, string) {
 		if y == 0 {
-			return 0, divisionByZero
+			return 0, machine.DivisionByZero
 		}
 		return x % y, ""
 	},
@@ -145,7 +142,7 @@ func (r *replayer) integer(v Value, op string) (Value, string) {
 		return v, ""
 	case Ref, Null:
 		if r.unknownBox(v) {
-			return v, unknownBox
+			return v, UnknownBox
 		}
 		if in := r.inMint(v); len(in) > 0 {
 			r.openBox(v.Bits)
@@ -387,8 +384,9 @@ func (r *replayer) interior(op string, a, b Value) Value {
 	return tainted("address of a new object")
 }
 
-// unknownBox is why a pointer is not taken for a number, see replayer.unknownBox.
-const unknownBox = "class of a box"
+// UnknownBox is why a pointer is not taken for a number, see replayer.unknownBox. A class for
+// the object can settle that.
+const UnknownBox = "class of a box"
 
 // isDouble reports whether v is a double, or the address of an object whose class is
 // _Double. What the code reads behind another pointer is a field, which the text has
@@ -405,7 +403,7 @@ func (r *replayer) extreme(op string, a, b Value) Value {
 			return r.asDouble(v)
 		}
 		if r.unknownBox(v) {
-			return 0, unknownBox
+			return 0, UnknownBox
 		}
 		n, ok := r.settle(v)
 		switch {
@@ -461,7 +459,7 @@ func (r *replayer) asDouble(v Value) (float64, string) {
 		return float64(int64(v.Bits)), ""
 	}
 	if r.unknownBox(v) {
-		return 0, unknownBox
+		return 0, UnknownBox
 	}
 	if r.isDouble(v) {
 		switch found := r.payloads(v.Bits, true); len(found) {
@@ -574,7 +572,7 @@ func (r *replayer) equal(a, b Value) Value {
 					*v = v.raw()
 				}
 			case r.unknownBox(*v):
-				return tainted(unknownBox)
+				return tainted(UnknownBox)
 			case len(in) > 0:
 				r.openBox(v.Bits)
 				if v.readings == nil {
@@ -604,7 +602,7 @@ func (r *replayer) identical(a, b Value) Value {
 	case b.Kind == Tainted:
 		return b
 	case a.Bits != b.Bits && (r.unknownBox(a) && canBeNumber(b) || r.unknownBox(b) && canBeNumber(a)):
-		return tainted(unknownBox)
+		return tainted(UnknownBox)
 	case !r.isDouble(a) && !r.isDouble(b):
 		return r.equal(a, b)
 	case !r.isDouble(a) || !r.isDouble(b):
@@ -792,7 +790,7 @@ func (r *replayer) sqrt(v Value) Value {
 // pointer is never the number in the box behind it.
 func (r *replayer) throw(stub string, thrown Value) {
 	if r.tries > 0 {
-		r.end(machine.Unmodelled, "handlers", Value{})
+		r.end(machine.Unmodelled, machine.Handlers, Value{})
 	}
 	if thrown.Kind == Ref {
 		thrown = thrown.raw()

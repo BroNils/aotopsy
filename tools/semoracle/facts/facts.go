@@ -36,6 +36,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -73,6 +74,21 @@ type Func struct {
 	// or a generative constructor, whose subclasses it can be of too, or that of a closure.
 	// It is 0 for a function without such an argument, and when nobody knows.
 	Receiver int32
+}
+
+var nameSuffix = regexp.MustCompile(`_([0-9a-f]{2,8})(?:_[0-9a-f]{32})?$`)
+
+// SplitName takes a printed name apart. The printer puts the Offset of a function behind a
+// name that several have, and in the header of a text a hash behind that. ok is false for a
+// name without. A name of the program can end like that too, so one that is known as it
+// stands is not to be split.
+func SplitName(printed string) (name string, offset uint64, ok bool) {
+	at := nameSuffix.FindStringSubmatchIndex(printed)
+	if at == nil {
+		return printed, 0, false
+	}
+	offset, err := strconv.ParseUint(printed[at[2]:at[3]], 16, 64)
+	return printed[:at[0]], offset, err == nil
 }
 
 // PoolSlot is one object pool entry as the VM leaves it after loading: an entry
@@ -119,6 +135,8 @@ type Image struct {
 	Compressed bool
 	WordSize   int
 
+	ct        *snapshot.CIDTable
+	payload   int64 // see TypedDataPayload
 	file      *elfx.File
 	funcs     []Func // by address
 	stubs     map[uint64]Stub
@@ -195,8 +213,10 @@ func Synthetic(version string, arch binfmt.Arch, compressed bool, funcs []Func, 
 }
 
 func newImage(p *snapshot.VersionProfile, arch binfmt.Arch) *Image {
+	indexed, _ := sdk.IndexedObjectLayout(p.DartVersion, p.CompressedPointers)
 	return &Image{
 		Version: p.DartVersion, Arch: arch, Compressed: p.CompressedPointers, WordSize: arch.WordSize(),
+		ct: p.CIDs, payload: indexed.TypedDataPayloadOff,
 		stubs: map[uint64]Stub{}, classes: map[int32]Class{}, statics: map[int]string{},
 		objects: map[uint64]PoolSlot{}, vmStubs: map[string]uint64{}, typeTests: map[int]uint64{},
 		idle: map[int32]bool{},
@@ -248,6 +268,18 @@ func (i *Image) Class(id int32) (Class, bool) {
 // IsSubclass reports whether id extends or implements of, or is of.
 func (i *Image) IsSubclass(id, of int32) bool {
 	return i.hierarchy.IsSubclassOrImplementor(int(id), int(of))
+}
+
+// Subclasses are the ids of the classes that extend or implement of, and its own, in order.
+func (i *Image) Subclasses(of int32) []int32 {
+	var out []int32
+	for id := range i.classes {
+		if i.IsSubclass(id, of) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // StaticNamed are the slots of the isolate's static field table that hold the static
@@ -372,7 +404,9 @@ func load(f *elfx.File) (*Image, error) {
 		}
 	}
 	l.addClasses()
-	l.nameFuncs()
+	if err := l.nameFuncs(); err != nil {
+		return nil, err
+	}
 	l.nameStubs(vmStubs)
 	if err := l.addDispatchTable(data); err != nil {
 		return nil, err
@@ -518,7 +552,7 @@ func (l *loader) addClasses() {
 		for _, c := range r.Classes {
 			l.classByRef[c.RefID] = c.ClassID
 			l.generic[c.ClassID] = c.TypeParamsRefID != cluster.RefNull
-			l.img.idle[c.ClassID] = c.StateBits>>allocatedBit(l.profile.DartVersion)&1 == 0
+			l.img.idle[c.ClassID] = !c.IsAllocated(l.profile.DartVersion)
 			super := int32(-1)
 			if id, ok := superOf[c.SuperTypeRefID]; ok {
 				super = id
@@ -552,16 +586,6 @@ func (l *loader) addClasses() {
 			}
 		}
 	}
-}
-
-// allocatedBit is the position of Class::IsAllocatedBit in the state bits, which
-// the precompiler sets for a class it has seen allocated, and for its
-// superclasses.
-func allocatedBit(version string) int {
-	if snapshot.VersionAtLeast(version, "3.6.2") {
-		return 11 // SDK @3.6.2 runtime/vm/object.h:2063-2081, @3.13.0 :2021-2039
-	}
-	return 13 // SDK @2.10.0 runtime/vm/object.h:1671-1685, @3.5.0 :2020-2034
 }
 
 // slotSize is kCompressedWordSize, the unit of instance sizes and field offsets
@@ -628,34 +652,43 @@ func (l *loader) str(ref int) string {
 // funcName follows FunctionPrintNameHelper (SDK @3.13.0
 // runtime/vm/object.cc:11309-11368) with internal instead of user-visible names:
 // accessor prefixes stay, a mixin application goes by its own name and not by the
-// mixin's, and the classes behind int, double, String and List by theirs.
-func (l *loader) funcName(f *cluster.NamedObject) string {
+// mixin's, and the classes behind int, double, String and List by theirs. depth is how many
+// closures f encloses.
+func (l *loader) funcName(f *cluster.NamedObject, depth int) (string, error) {
 	name := l.str(f.NameRefID)
 	switch {
+	case depth > maxNesting:
+		return "", fmt.Errorf("more than %d closures in each other", maxNesting)
 	case name == "":
-		return ""
+		return "", nil
 	case f.FuncKind == cluster.FunctionKindClosure:
 		parent := l.named[l.closureData[f.DataRefID].ParentFunctionRef]
 		if parent == nil {
-			return ""
+			return "", nil
 		}
-		if enclosing := l.funcName(parent); enclosing != "" {
-			return enclosing + "." + name
+		enclosing, err := l.funcName(parent, depth+1)
+		if err != nil || enclosing == "" {
+			return "", err
 		}
-		return ""
+		return enclosing + "." + name, nil
 	case f.IsConstructor():
-		return "new " + strings.TrimSuffix(name, ".") // the unnamed one is "C."
+		return "new " + strings.TrimSuffix(name, "."), nil // the unnamed one is "C."
 	}
 	if class := l.className(f.OwnerRefID); class != "" {
-		return class + "." + name
+		return class + "." + name, nil
 	}
-	return name
+	return name, nil
 }
+
+// maxNesting bounds what the objects of a snapshot can hold of their own sort: closures in
+// closures, and arrays in arrays. A damaged file can have a cycle, or a chain that no stack
+// has room for.
+const maxNesting = 1000
 
 // nameFuncs names code from the Functions that point at it and from the owner of
 // its Code. Functions with equal code share one payload, and a payload whose
 // functions do not agree on a name gets none.
-func (l *loader) nameFuncs() {
+func (l *loader) nameFuncs() error {
 	add := func(va uint64, f *cluster.NamedObject) {
 		if !slices.Contains(l.owners[va], f) {
 			l.owners[va] = append(l.owners[va], f)
@@ -683,8 +716,11 @@ func (l *loader) nameFuncs() {
 		f := &l.img.funcs[n]
 		names, receivers := map[string]bool{}, map[int32]bool{}
 		for _, owner := range l.owners[f.VA] {
-			names[l.funcName(owner)] = true
-			receivers[l.receiver(owner)] = true
+			name, err := l.funcName(owner, 0)
+			if err != nil {
+				return err
+			}
+			names[name], receivers[l.receiver(owner)] = true, true
 		}
 		f.Shared = f.Shared || len(l.owners[f.VA]) > 1
 		if len(names) == 1 {
@@ -696,6 +732,7 @@ func (l *loader) nameFuncs() {
 			}
 		}
 	}
+	return nil
 }
 
 // receiver is the class of a function's first argument, see Func.Receiver and
@@ -773,10 +810,14 @@ func (l *loader) addPool() error {
 		return entry, unchecked, c.PayloadInfo&1 == 1
 	}
 	placed := map[int]uint64{}
-	var place func(ref int) uint64
-	place = func(ref int) uint64 {
+	var place func(ref, depth int) uint64
+	place = func(ref, depth int) uint64 {
 		if w, ok := placed[ref]; ok {
 			return w
+		}
+		if depth > maxNesting {
+			lay.err = fmt.Errorf("more than %d arrays in each other", maxNesting)
+			return 0
 		}
 		s := l.slot(ref)
 		a, isArray := l.arrays[ref]
@@ -789,9 +830,9 @@ func (l *loader) addPool() error {
 		l.img.objects[at+1] = s
 		elems := make([]uint64, len(a.ElementRefIDs))
 		for n, e := range a.ElementRefIDs {
-			elems[n] = place(e)
+			elems[n] = place(e, depth+1)
 		}
-		lay.array(at, s.Class, place(a.TypeArgsRefID), elems)
+		lay.array(at, s.Class, place(a.TypeArgsRefID, depth+1), elems)
 		return placed[ref]
 	}
 	// Before 2.15 the loader replaces the two stubs of switchable calls by their
@@ -821,7 +862,7 @@ func (l *loader) addPool() error {
 		l.img.pool = append(l.img.pool, s)
 		l.img.words = append(l.img.words, lay.poolWord(s, len(l.img.words), func() uint64 {
 			if e.Kind == cluster.PoolTagged {
-				return place(e.RefID)
+				return place(e.RefID, 0)
 			}
 			return lay.object(s)
 		}))

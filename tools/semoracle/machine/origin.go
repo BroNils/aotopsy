@@ -146,6 +146,9 @@ func (r *runner) source(at mem.Loc, word uint64, fp bool) uint64 {
 			return 0
 		}
 		r.org.index[key] = n
+		if at.Kind == mem.MemSlot {
+			key.PC = r.cur.va
+		}
 		r.tr.Sources = append(r.tr.Sources, key)
 	}
 	return 1 << n

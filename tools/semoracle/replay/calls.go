@@ -1,12 +1,12 @@
 package replay
 
 import (
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"aotopsy/internal/sdk"
+	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
 	"aotopsy/tools/semoracle/text"
@@ -126,10 +126,7 @@ func (r *replayer) passes(e *machine.Event, operands []Value) bool {
 		return true
 	}
 	cc, _ := sdk.DartRegisterCallingConvention(r.img.Version, r.isARM64())
-	general, fp := cc.GPR, 0
-	if !r.isARM64() {
-		fp = 1 // XMM1 is the first
-	}
+	general, fp := cc.GPR, cc.FirstFPU
 	for _, v := range operands {
 		switch {
 		case v.Kind == Double && fp < len(e.FP) && len(cc.GPR) > 0 && e.FP[fp] == v.Bits:
@@ -344,11 +341,8 @@ func (r *replayer) taken(args []text.Arg) []Value {
 // stub is a call of one of the VM's stubs, by its name. ok is false when name is
 // none.
 func (r *replayer) stub(name string, x *text.Call) (v Value, ok bool) {
-	switch sdk.ClassifyStubRole(r.img.Version, name) {
-	case sdk.StubRoleAsyncInit, sdk.StubRoleAsyncAwait, sdk.StubRoleAsyncReturn,
-		sdk.StubRoleAsyncStarInit, sdk.StubRoleAsyncStarYield, sdk.StubRoleAsyncStarReturn,
-		sdk.StubRoleSyncStarInit, sdk.StubRoleSyncStarSuspend, sdk.StubRoleSyncStarReturn, sdk.StubRoleSuspendResume:
-		r.end(machine.Unmodelled, "suspend", tainted(name))
+	if sdk.ClassifyStubRole(r.img.Version, name).IsSuspend() {
+		r.end(machine.Unmodelled, machine.Suspend, tainted(name))
 	}
 	if strings.HasPrefix(name, "Allocate") && name != "Allocate" || name == "CloneContext" {
 		class := r.stubClass(name)
@@ -506,17 +500,6 @@ const maxDepth = 10000
 
 // Allocations.
 
-var (
-	allocateArray = regexp.MustCompile(`^Allocate(\w+)Array$`)
-	addressSuffix = regexp.MustCompile(`_[0-9a-f]{3,}$`)
-)
-
-// typedLists are the lists that have an allocation stub, in the order of typedElements.
-var typedLists = []string{
-	"Int8", "Uint8", "Uint8Clamped", "Int16", "Uint16", "Int32", "Uint32", "Int64", "Uint64",
-	"Float32", "Float64", "Float32x4", "Int32x4", "Float64x2",
-}
-
 // stubClass is the class of what an allocation stub makes, -1 when its name does
 // not say it.
 func (r *replayer) stubClass(name string) int32 {
@@ -534,10 +517,8 @@ func (r *replayer) stubClass(name string) int32 {
 	case name == "AllocateDouble":
 		return int32(r.ct.Double)
 	}
-	if m := allocateArray.FindStringSubmatch(name); m != nil {
-		if n := slices.Index(typedLists, m[1]); n >= 0 {
-			return int32(r.ct.TypedDataInt8ArrayCid + n*r.ct.TypedDataCidStride)
-		}
+	if t, ok := facts.TypedDataAllocatedBy(name); ok {
+		return r.img.TypedDataClass(t)
 	}
 	return -1
 }
@@ -547,8 +528,8 @@ func (r *replayer) stubClass(name string) int32 {
 func (r *replayer) classIDOf(name string) int32 {
 	name = libraryKey.ReplaceAllString(name, "")
 	ids := r.img.ClassesNamed(name)
-	if len(ids) == 0 {
-		ids = r.img.ClassesNamed(addressSuffix.ReplaceAllString(name, ""))
+	if short, _, ok := facts.SplitName(name); ok && len(ids) == 0 {
+		ids = r.img.ClassesNamed(short)
 	}
 	if len(ids) != 1 {
 		return -1
@@ -562,7 +543,7 @@ func (r *replayer) classIDOf(name string) int32 {
 // the constructor comes next.
 func (r *replayer) allocates(name string) bool {
 	name = libraryKey.ReplaceAllString(name, "")
-	short := addressSuffix.ReplaceAllString(name, "")
+	short, _, _ := facts.SplitName(name)
 	classes := slices.Concat(r.img.ClassesNamed(name), r.img.ClassesNamed(short))
 	if len(classes) == 0 {
 		return false

@@ -135,7 +135,7 @@ func readCase(content string) (caseFile, error) {
 		return c, fmt.Errorf("no function")
 	case (strings.TrimSpace(c.Text) == "") != (len(c.damages) > 0):
 		return c, fmt.Errorf("there has to be either a text or damage")
-	case !slices.Contains([]judge.Verdict{judge.Differs, judge.Unmodelled, judge.Unreadable, judge.Honest, judge.Thin, judge.Equal}, c.Verdict):
+	case !slices.Contains(judge.Verdicts, c.Verdict):
 		return c, fmt.Errorf("verdict %q is none", c.Verdict)
 	case slices.Contains(c.samples, synthetic) != (len(c.Code) > 0):
 		return c, fmt.Errorf("code belongs to the sample %s", synthetic)

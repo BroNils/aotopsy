@@ -11,12 +11,15 @@ import (
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 	"aotopsy/tools/semoracle/facts"
-	"aotopsy/tools/semoracle/mem"
 )
 
 // maxElements bounds a new array. A length beyond it comes from a seeded value
 // that is no length.
 const maxElements = 1 << 16
+
+// maxAllocated bounds the bytes of all new objects of a run, of which the oracle keeps every
+// one with its history. The largest list alone has 1 MiB.
+const maxAllocated = 2 << 20
 
 // object is something the run has allocated, in [start, stop).
 type object struct {
@@ -29,12 +32,6 @@ type object struct {
 	// that it allocated by itself.
 	initialized map[uint64]bool
 }
-
-// typedDataPayload is where the elements of a typed list start: behind the header,
-// the pointer to them, and the length (SDK @2.10.0
-// runtime/vm/compiler/runtime_offsets_extracted.h:5384, 5606; @3.13.0
-// runtime/vm/raw_object.h:3353, 3408).
-const typedDataPayload = 24
 
 func (o *object) tagged() uint64 { return o.start + sdk.HeapObjectTag }
 
@@ -64,12 +61,34 @@ func (r *runner) fresh(start, stop uint64, class int32) *object {
 	return o
 }
 
+// hasRoom reports whether the run may allocate size more bytes, and ends it if not. The size
+// follows from the register reg, or is a constant if that is -1. If the register holds
+// something from outside, the vector has asked for more than a program would.
+func (r *runner) hasRoom(size uint64, reg int, stub string) bool {
+	if r.allocated += size; r.allocated <= maxAllocated {
+		return true
+	}
+	if reg >= 0 && r.gprFrom(reg) != 0 {
+		r.impossibleSize(stub)
+	} else {
+		r.end(Unmodelled, stub, "allocation-size")
+	}
+	return false
+}
+
+// impossibleSize ends the run at an allocation for which the real stub throws, or for which
+// no program asks. The length is a seeded value that no list has.
+func (r *runner) impossibleSize(stub string) {
+	r.tr.BadBase = &BadBase{PC: r.cur.va}
+	r.end(Fault, stub, "allocation-size")
+}
+
 // allocate is an allocation by a stub, with a header that asks for no write
-// barrier (see facts).
-func (r *runner) allocate(class int32, size int) *object {
+// barrier (see facts). reg is that of the length, see hasRoom. If there is no room, the run
+// has ended.
+func (r *runner) allocate(class int32, size, reg int, stub string) *object {
 	size = (size + 15) &^ 15
-	if r.next+uint64(size) > mem.HeapBase+mem.ImageSize {
-		r.end(Unmodelled, "", "allocation-size")
+	if !r.hasRoom(uint64(size), reg, stub) {
 		return &object{}
 	}
 	o := r.fresh(r.next, r.next+uint64(size), class)
@@ -78,6 +97,8 @@ func (r *runner) allocate(class int32, size int) *object {
 	r.store(o.start, 8, uint64(class)<<pos)
 	return o
 }
+
+const noLength = -1 // see Event.AllocLen
 
 // alloc records the allocation of o.
 func (r *runner) alloc(o *object, t Target, length int64) {
@@ -93,10 +114,12 @@ func (r *runner) allocateFor(t Target, s facts.Stub, model StubModel) {
 	operand := func(n int) uint64 { return r.e.reg(model.Args[n]) }
 	slot := r.slotSize()
 	field := func(o *object, off int64, v uint64) { r.store(o.start+uint64(off), slot, v) }
-	class, size, length := s.Class, 0, int64(-1)
+	class, size := s.Class, 0
+	length, lengthReg := int64(noLength), -1
+	measured := func(n int, l int64) { length, lengthReg = l, model.Args[n] }
 	var fill func(o *object)
 
-	switch elements := slices.Index(typedDataStubs, t.Stub); {
+	switch typed, isTyped := facts.TypedDataAllocatedBy(t.Stub); {
 	case s.Class >= 0:
 		c, _ := r.img.Class(s.Class)
 		size = c.SizeBytes
@@ -106,24 +129,22 @@ func (r *runner) allocateFor(t Target, s facts.Stub, model StubModel) {
 				field(o, int64(c.TypeArgs), typeArgs)
 			}
 		}
-	case elements >= 0:
-		// The sizes of the elements are in the order of CLASS_LIST_TYPED_DATA.
-		sizes := [...]int{1, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8, 16, 16, 16}
-		class = int32(r.ct.TypedDataInt8ArrayCid + elements*r.ct.TypedDataCidStride)
-		tagged := operand(0)
-		length = r.length(tagged)
-		size = typedDataPayload + int(length)*sizes[elements]
+	case isTyped:
+		class = r.img.TypedDataClass(typed)
+		payload, tagged := r.img.TypedDataPayload(), operand(0)
+		measured(0, r.length(tagged))
+		size = int(payload) + int(length)*typed.Size
 		fill = func(o *object) {
-			for at := o.start + typedDataPayload; at < o.stop; at += 8 {
+			for at := o.start + uint64(payload); at < o.stop; at += 8 {
 				r.store(at, 8, 0)
 			}
-			r.store(o.start+8, 8, o.start+typedDataPayload)
+			r.store(o.start+facts.TypedDataPointerOff, 8, o.start+uint64(payload))
 			field(o, r.core.TypedDataBaseLengthOff, tagged)
 		}
 	case t.Stub == "AllocateArray":
 		class = int32(r.ct.Array)
 		typeArgs, tagged := operand(0), operand(1)
-		length = r.length(tagged)
+		measured(1, r.length(tagged))
 		size = int(r.core.ArrayDataOff) + int(length)*slot
 		fill = func(o *object) {
 			field(o, r.core.ArrayTypeArgsOff, typeArgs)
@@ -132,17 +153,17 @@ func (r *runner) allocateFor(t Target, s facts.Stub, model StubModel) {
 	case t.Stub == "AllocateContext", t.Stub == "CloneContext":
 		class = int32(r.ct.Context)
 		layout, _ := sdk.ContextObjectLayout(r.img.Version, r.img.Compressed)
-		from := operand(0)
-		length = int64(from)
+		old := operand(0)
+		measured(0, int64(old))
 		if t.Stub == "CloneContext" {
-			length = int64(r.load(from-sdk.HeapObjectTag+uint64(layout.NumVarsOff), 4))
+			length = int64(r.load(old-sdk.HeapObjectTag+uint64(layout.NumVarsOff), 4))
 		}
 		size = int(layout.HeaderSize + length*layout.ElementSize)
 		fill = func(o *object) {
 			r.store(o.start+uint64(layout.NumVarsOff), 4, uint64(length))
 			if t.Stub == "CloneContext" {
 				for off := layout.ParentOff; off < int64(size); off += layout.ElementSize {
-					r.store(o.start+uint64(off), int(layout.ElementSize), r.load(from-sdk.HeapObjectTag+uint64(off), int(layout.ElementSize)))
+					r.store(o.start+uint64(off), int(layout.ElementSize), r.load(old-sdk.HeapObjectTag+uint64(off), int(layout.ElementSize)))
 				}
 			}
 		}
@@ -183,16 +204,14 @@ func (r *runner) allocateFor(t Target, s facts.Stub, model StubModel) {
 		}
 	}
 	switch {
-	case length > maxElements || length < -1:
-		// The real stub throws. The length is a seeded value that no list has.
-		r.tr.BadBase = &BadBase{PC: r.cur.va}
-		r.end(Fault, t.Stub, "allocation-size")
+	case lengthReg >= 0 && (length < 0 || length > maxElements):
+		r.impossibleSize(t.Stub)
 		return
 	case size < 16: // a class whose instances vary in size
 		r.end(Unmodelled, t.Stub, "allocation-size")
 		return
 	}
-	o := r.allocate(class, size)
+	o := r.allocate(class, size, lengthReg, t.Stub)
 	if r.ended {
 		return
 	}
@@ -222,8 +241,21 @@ func (r *runner) allocatedInline(top uint64) {
 		r.end(Unmodelled, "", "inline-allocation")
 		return
 	}
+	if !r.hasRoom(top-r.top, r.storedRegister(0), "") {
+		return
+	}
 	r.fresh(r.top, top, -1).initialized = map[uint64]bool{}
 	r.top = top
+}
+
+// sized notes the length that the code gives an object which it has allocated by itself, if
+// the object has room for so many elements.
+func (r *runner) sized(o *object, length, first, size int64) {
+	if length < 0 || length > int64(o.stop-o.start)/size || first+length*size > int64(o.stop-o.start) {
+		r.end(Unmodelled, "", "inline-allocation")
+		return
+	}
+	r.tr.Events[o.event].AllocLen = length
 }
 
 // initializes reports whether a store only gives a new object what an allocation
@@ -237,7 +269,7 @@ func (r *runner) initializes(o *object, off uint64, size int, value uint64) bool
 		pos, width, _ := snapshot.ClassIdTagLayout(r.img.Version)
 		o.class = int32(value >> pos & (1<<width - 1))
 		if o.box = int(o.class) == r.ct.Mint || int(o.class) == r.ct.Double; !o.box {
-			r.alloc(o, Target{Slot: -1}, -1)
+			r.alloc(o, Target{Slot: -1}, noLength)
 		}
 		return true
 	}
@@ -248,16 +280,15 @@ func (r *runner) initializes(o *object, off uint64, size int, value uint64) bool
 		return false
 	}
 	o.initialized[off] = true
-	e := &r.tr.Events[o.event]
 	context, _ := sdk.ContextObjectLayout(r.img.Version, r.img.Compressed)
 	switch class := int(o.class); {
 	case class == r.ct.Array && off == uint64(r.core.ArrayTypeArgsOff):
 		return true
 	case class == r.ct.Array && off == uint64(r.core.ArrayLengthOff):
-		e.AllocLen = r.length(value)
+		r.sized(o, r.length(value), r.core.ArrayDataOff, int64(r.slotSize()))
 		return true
 	case class == r.ct.Context && off == uint64(context.NumVarsOff):
-		e.AllocLen = int64(uint32(value))
+		r.sized(o, int64(uint32(value)), context.HeaderSize, context.ElementSize)
 		return true
 	}
 	return r.isNull(value, size)
@@ -300,13 +331,14 @@ func (r *runner) escape(tagged uint64) {
 	}
 	o.escaped = true
 	from := uint64(8)
+	_, isTyped := r.img.TypedDataOf(o.class)
 	switch class := int(o.class); {
 	case o.box, class == r.ct.Closure:
 		from = o.stop - o.start
 	case class == r.ct.Array:
 		from = uint64(r.core.ArrayDataOff)
-	case class >= r.ct.TypedDataInt8ArrayCid && class < r.ct.TypedDataInt8ArrayCid+len(typedDataStubs)*r.ct.TypedDataCidStride:
-		from = typedDataPayload
+	case isTyped:
+		from = uint64(r.img.TypedDataPayload())
 	case class == r.ct.Context:
 		layout, _ := sdk.ContextObjectLayout(r.img.Version, r.img.Compressed)
 		from = uint64(layout.HeaderSize)

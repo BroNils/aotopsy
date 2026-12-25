@@ -88,7 +88,7 @@ func unusable(r Result, seen map[place]bool) error {
 		return fmt.Errorf("two results for %s", describe(r))
 	}
 	seen[at] = true
-	if !slices.Contains(verdicts, r.Finding.Verdict) {
+	if !slices.Contains(judge.Verdicts, r.Finding.Verdict) {
 		return fmt.Errorf("%s: %q is no verdict", describe(r), r.Finding.Verdict)
 	}
 	return nil
@@ -149,7 +149,7 @@ func (s sampleState) byAddress() (map[uint64]state, error) {
 			return nil, fmt.Errorf("%q does not begin with an address", key)
 		}
 		verdict, reason, _ := strings.Cut(line, " ")
-		if !slices.Contains(verdicts, judge.Verdict(verdict)) {
+		if !slices.Contains(judge.Verdicts, judge.Verdict(verdict)) {
 			return nil, fmt.Errorf("%s: %q is no verdict", key, line)
 		}
 		if _, twice := out[va]; twice {
@@ -216,7 +216,7 @@ func (b *Baseline) Compare(bins []Binary, results []Result) Report {
 		}
 		was, known := functions[r.VA]
 		now := r.Finding.Verdict
-		rank := func(v judge.Verdict) int { return slices.Index(verdicts, v) }
+		rank := func(v judge.Verdict) int { return slices.Index(judge.Verdicts, v) }
 		explain := fmt.Sprintf("\n  scripts/oracle.sh explain %s %#x", paths[r.Sample], r.VA)
 		switch {
 		case !known:

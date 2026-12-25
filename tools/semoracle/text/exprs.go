@@ -17,6 +17,31 @@ func Exprs(fn *Func) []Expr {
 	return out
 }
 
+// Divisor is what x divides an integer by, so that it throws if that is zero: the right side of
+// `~/`, `%` and their assignments, and the argument of remainder. It is nil if x does not
+// divide, or by a number that is not zero.
+func Divisor(x Expr) Expr {
+	var by Expr
+	switch x := x.(type) {
+	case *Binary:
+		if x.Op == "~/" || x.Op == "%" {
+			by = x.R
+		}
+	case *Assign:
+		if x.Op == "~/=" || x.Op == "%=" {
+			by = x.Value
+		}
+	case *Call:
+		if f, ok := x.Fn.(*Field); ok && f.Name == "remainder" && len(x.Args) == 1 {
+			by = x.Args[0].Value
+		}
+	}
+	if n, ok := by.(*Int); ok && n.Value != 0 {
+		return nil
+	}
+	return by
+}
+
 // Yields reports whether a function has a yield.
 func Yields(fn *Func) bool {
 	found := false
