@@ -356,9 +356,10 @@ func TestBudget(t *testing.T) {
 		t.Errorf("with every point reached: %+v", r)
 	}
 
-	// This one goes through so many objects that no vector is an input by then.
-	img, fn = function(t, arm210, "RenderObjectElement.updateChildren")
-	r = Function(img, src, fn, Config{MaxSteps: 3000})
+	// This one turns a loop 100 times, goes through six objects, and then leaves the last one, so
+	// that no vector is an input: ldur x1, [x1, #7] and ldrb w3, [x1, #4096].
+	img, fn = assembled(t, binfmt.ArchARM64, "820c80d2420400d1e2ffffb5217040f8217040f8217040f8217040f8217040f8217040f82204409143004039600080d2c0035fd6")
+	r = Function(img, "int f(dynamic arg0) {\n  return 3;\n}\n", fn, Config{MaxSteps: 220})
 	if r.Vectors != 0 || r.Finding.Verdict != judge.Unmodelled || r.Finding.Reason != "no-input" {
 		t.Errorf("without a vector: %+v", r)
 	}
