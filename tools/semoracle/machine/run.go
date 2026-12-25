@@ -41,7 +41,7 @@ const (
 )
 
 // Run executes fn from its normal entry until it returns, throws or cannot go on,
-// for at most maxSteps instructions. It starts a new run on m (Reset), which the
+// for at most maxSteps steps (Trace.Steps). It starts a new run on m (Reset), which the
 // caller has filled with Populate, and puts the vector's Thread fields there.
 //
 // The error is for what is wrong with the arguments or with Unicorn. What the code
@@ -436,7 +436,7 @@ func (r *runner) onCode(va uint64) {
 		r.left(va)
 		return
 	}
-	if r.tr.Instructions == r.maxSteps {
+	if r.tr.Steps >= r.maxSteps {
 		r.end(Steps, "", "")
 		return
 	}
@@ -446,6 +446,7 @@ func (r *runner) onCode(va uint64) {
 	}
 	r.follow(i)
 	r.tr.Instructions++
+	r.tr.Steps++
 	if r.leaders[va] {
 		r.tr.Blocks[va] = true
 	}
@@ -960,6 +961,7 @@ func (r *runner) call(t Target) int {
 		}
 	}
 	r.tr.Events = append(r.tr.Events, e)
+	r.tr.Steps += CallSteps
 	r.calls++
 	return r.calls - 1
 }

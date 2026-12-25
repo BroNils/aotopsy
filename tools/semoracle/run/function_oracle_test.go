@@ -171,6 +171,33 @@ func TestOptionalArguments(t *testing.T) {
 	}
 }
 
+// The work on a function is bounded by what its runs have done, not by the clock.
+func TestBudget(t *testing.T) {
+	// A loop with calls, whose length nearly every vector makes a long one.
+	const src = "int f(dynamic arg0, dynamic arg1, dynamic arg2) {\n  goto nowhere;\n}\n"
+	s := searched(t, arm210, "_Utf8Decoder._makeUint8List", src)
+	if most := budget*s.cfg.MaxSteps + s.cfg.MaxSteps; s.steps == 0 || s.steps > most {
+		t.Errorf("%d steps, at most %d are allowed", s.steps, most)
+	}
+	if len(s.seen) == 0 {
+		t.Error("no vector")
+	}
+
+	// With so few steps nearly no run of the loop comes to its end.
+	img, fn := function(t, arm313, "bwFib")
+	const fib = "int f(int arg0) {\n  a = 0; n = 0; b = 1;\n  while (n < arg0) {\n    n = n + 1;\n    final t = a;\n    a = b;\n    b = t + b;\n  }\n  return a;\n}\n"
+	if r := Function(img, fib, fn, Config{}); r.Finding.Verdict != judge.Equal {
+		t.Errorf("within the budget: %+v", r)
+	}
+	r := Function(img, fib, fn, Config{MaxSteps: 12, Vectors: 48})
+	if r.Finding.Verdict != judge.Thin || r.Finding.Reason != "budget" {
+		t.Errorf("behind the budget: %+v", r)
+	}
+	if again := Function(img, fib, fn, Config{MaxSteps: 12, Vectors: 48}); !reflect.DeepEqual(r, again) {
+		t.Errorf("%+v\n%+v", r, again)
+	}
+}
+
 // What is known about the callers in an image goes when the image does.
 func TestImagesAreNotKept(t *testing.T) {
 	gone := make(chan bool, 1)

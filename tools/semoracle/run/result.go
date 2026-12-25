@@ -38,7 +38,10 @@
 // to the boundaries of SPEC.md 1a.
 //
 // The search ends with a difference; when the text is equal, after sixteen vectors at least;
-// or when the vectors of the Config are used up.
+// or when it has used up the vectors of the Config, or its budget: as many steps
+// (machine.Trace.Steps) as fifteen runs of the longest sort take. Of the runs with more than
+// 300 events, or without an end, two are judged, and later runs are stopped after a tenth of
+// the steps. All of this is counted, not timed.
 //
 // # Coverage
 //
@@ -67,6 +70,7 @@
 // can have
 //
 //	unreadable  syntax         package text refuses the text
+//	thin        budget         the steps were used up before the text was equal
 //	unmodelled  indirect-jump  a jump whose targets nobody knows
 //	            code           code that nobody can decode
 //	            engine         Unicorn has failed
@@ -77,7 +81,7 @@ import "aotopsy/tools/semoracle/judge"
 // Config bounds the work on one function. A zero field has its default.
 type Config struct {
 	Vectors  int    // that are judged, 48
-	MaxSteps int    // instructions of one run, 20000
+	MaxSteps int    // of one run, 20000, see machine.Trace.Steps
 	Seed     uint64 // 1
 }
 

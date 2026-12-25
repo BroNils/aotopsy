@@ -63,6 +63,9 @@ const (
 	// mem.Memory.SetValue puts one there.
 	FPResult = 1 << 21
 
+	// CallSteps is what a call counts, see Trace.Steps.
+	CallSteps = 50
+
 	stackSize  = 1 << 16
 	frameBytes = 1 << 13 // of the caller, above the stack pointer at entry
 )
@@ -177,7 +180,10 @@ type Trace struct {
 	Loads        []mem.Access
 	Blocks       map[uint64]bool // starts of the executed blocks, as Blocks counts them
 	Instructions int
-	BadBase      *BadBase // of Fault
+	// Steps is what has counted towards the limit of the run: the instructions, and
+	// CallSteps more for each call, behind which half of the memory is new.
+	Steps   int
+	BadBase *BadBase // of Fault
 	// Sources are the words that the run has got from outside of the function and has
 	// used, as far as they fit an Operand's From. Decisions are what it has decided, in
 	// order. They are for the search for inputs, except that every Outcome is one that

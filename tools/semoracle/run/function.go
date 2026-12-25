@@ -28,6 +28,8 @@ const (
 	waysTried  = 6
 	longRun    = 300 // events
 	longRuns   = 2   // that are judged
+	shortRun   = 10  // part of the steps that a run gets when no more long ones are judged
+	budget     = 15  // steps of all runs together, in runs of the longest sort
 )
 
 func (c Config) withDefaults() Config {
@@ -57,8 +59,11 @@ func Function(img *facts.Image, src string, fn facts.Func, cfg Config) Result {
 
 	r.Vectors, r.Covered, r.Reachable = len(s.findings), s.reached(), s.reachable()
 	r.Finding = judge.Combine(s.findings, r.Covered, r.Reachable)
-	if s.err != nil {
+	switch v := r.Finding.Verdict; {
+	case s.err != nil:
 		r.Finding = judge.Finding{Verdict: judge.Unmodelled, Reason: "engine", Detail: s.err.Error()}
+	case s.isSpent() && (v == judge.Thin || v == judge.Equal && len(s.findings) < enough || len(s.findings) == 0):
+		r.Finding = judge.Finding{Verdict: judge.Thin, Reason: "budget", NamesUnverified: r.Finding.NamesUnverified}
 	}
 	r.NamesUnverified = r.Finding.NamesUnverified
 	return r
@@ -86,7 +91,7 @@ type search struct {
 	gone               map[uint64]int    // vectors by way
 	seen               []judged          // to vary
 	findings           []judge.Finding
-	runs, long         int
+	runs, steps, long  int
 	hopeless           bool // the verdict can no longer be equal
 	err                error
 }
@@ -245,10 +250,28 @@ func (s *search) run() {
 }
 
 // over reports whether the search has come to its end: at a difference, which decides the
-// verdict, or when it has used up its vectors or runs.
+// verdict, or when it has used up its vectors, runs or steps.
 func (s *search) over() bool {
-	return s.err != nil || len(s.findings) >= s.cfg.Vectors || s.runs >= runsFor*s.cfg.Vectors ||
+	return s.err != nil || len(s.findings) >= s.cfg.Vectors || s.runs >= runsFor*s.cfg.Vectors || s.isSpent() ||
 		slices.ContainsFunc(s.findings, func(f judge.Finding) bool { return f.Verdict == judge.Differs || f.Verdict == judge.Unmodelled })
+}
+
+// isSpent reports whether the runs have taken all the steps that a function gets.
+func (s *search) isSpent() bool { return s.steps >= budget*s.cfg.MaxSteps }
+
+// machine runs a vector. When enough long runs have been judged, the others are stopped
+// early.
+func (s *search) machine(m *mem.Memory, in machine.Input) (*machine.Trace, error) {
+	limit := s.cfg.MaxSteps
+	if s.long >= longRuns {
+		limit = max(1, limit/shortRun)
+	}
+	tr, err := machine.Run(s.img, s.fn, m, in, limit)
+	if s.runs++; err != nil {
+		return nil, err
+	}
+	s.steps += tr.Steps
+	return tr, nil
 }
 
 // next is the next proposal for a goal that is still open. What no run has done comes first,
@@ -297,10 +320,9 @@ func (s *search) met(g goal) bool {
 // could have made says nothing.
 func (s *search) try(v *vector) {
 	faults, others := 0, 0
-	for {
+	for !s.isSpent() {
 		m, in := s.memory(v), s.input(v)
-		tr, err := machine.Run(s.img, s.fn, m, in, s.cfg.MaxSteps)
-		s.runs++
+		tr, err := s.machine(m, in)
 		if err != nil {
 			s.err = err
 			return
@@ -487,7 +509,7 @@ func (s *search) record(j judged) {
 // takesDescriptor reports whether the code looks into the arguments descriptor. It does so
 // before anything else, so a run whose descriptor is some other word shows it.
 func (s *search) takesDescriptor() bool {
-	tr, err := machine.Run(s.img, s.fn, s.memory(s.base(0)), s.input(s.base(0)), s.cfg.MaxSteps)
+	tr, err := s.machine(s.memory(s.base(0)), s.input(s.base(0)))
 	if err != nil {
 		s.err = err
 		return false
