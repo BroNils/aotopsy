@@ -344,7 +344,9 @@ const (
 	PCRelative       = "pc-relative"
 	UnknownCondition = "unknown-condition"
 	FlagCondition    = "flag-condition"
+	UnknownArguments = "unknown-arguments"
 
+	OrphanSection      = "orphan-section"
 	GotoNotEmitted     = "goto-not-emitted"
 	IndirectJump       = "indirect-jump"
 	UnresolvedJump     = "unresolved-jump"
@@ -384,7 +386,10 @@ var Markers = []MarkerForm{
 	{PCRelative, ".+0x4", "an address relative to the instruction"},
 	{UnknownCondition, "/* cond */", "a branch condition that was not recovered"},
 	{FlagCondition, "/* eq */", "a condition on flags whose comparison was not recovered"},
+	{UnknownArguments, "f(/* arguments */)", "the arguments of a call, or the elements of a list, printed as a comment only"},
 
+	{OrphanSection, "// --- code omitted by the structured walk, shown verbatim ---",
+		"what runs next: the blocks printed after it are reached only by a goto"},
 	{GotoNotEmitted, "/* goto block_3: block not emitted */", "a jump to a block that is not printed"},
 	{IndirectJump, "// indirect jump via x3 (target computed at runtime)", "where an indirect jump goes"},
 	{UnresolvedJump, "// unresolved jump target", "where a jump goes"},

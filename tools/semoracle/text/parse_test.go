@@ -101,74 +101,91 @@ func TestParseEverythingBwPrints(t *testing.T) {
 }
 
 // Nothing printed is skipped: written out again from the AST, every function has
-// the tokens it was read from, comments and parentheses aside.
+// the characters it was read from, white space, parentheses, braces and
+// comments aside.
 func TestNothingIsLost(t *testing.T) {
 	for _, s := range sections(t) {
 		f, err := Parse(s.src)
 		if err != nil {
 			continue // TestParseEverythingBwPrints reports it
 		}
-		want, got := words(t, signatureRe.ReplaceAllString(s.src, "${1}(")), words(t, showFunc(f))
-		if i := firstDifference(want, got); i >= 0 {
-			t.Errorf("%s %s: token %d\nread:    %q\nwritten: %q", s.file, s.va, i,
-				want[max(0, i-8):min(len(want), i+8)], got[max(0, i-8):min(len(got), i+8)])
+		read := signatureRe.ReplaceAllString(s.src, "${1}(")
+		// The AST does not say whether a loop variable is declared.
+		read = strings.ReplaceAll(read, "for (final ", "for (")
+		want, got := characters(read), characters(showFunc(f))
+		if want != got {
+			i := 0
+			for i < min(len(want), len(got)) && want[i] == got[i] {
+				i++
+			}
+			t.Errorf("%s %s: character %d\nread:    %q\nwritten: %q", s.file, s.va, i,
+				want[max(0, i-40):min(len(want), i+40)], got[max(0, i-40):min(len(got), i+40)])
 		}
 	}
-}
-
-func firstDifference(a, b []string) int {
-	for i := range min(len(a), len(b)) {
-		if a[i] != b[i] {
-			return i
-		}
-	}
-	if len(a) != len(b) {
-		return min(len(a), len(b))
-	}
-	return -1
 }
 
 // signatureRe matches a signature line up to its parameters. The AST holds
 // neither the return type nor the type parameters.
 var signatureRe = regexp.MustCompile(`(?m)^[^ /}\n].*?\b([A-Za-z_$][A-Za-z0-9_$]*)(?:<[^()\n]*>)?\(`)
 
-// words is the token sequence of src without comments and parentheses, with
-// literals in one spelling.
-func words(t *testing.T, src string) []string {
-	t.Helper()
-	var out []string
-	l := lexer{src: src, line: 1}
-	for {
-		tok := l.next()
-		switch tok.kind {
-		case tEOF:
-			return joinElseIf(out)
-		case tComment:
-			continue
-		case tNumber:
-			if v, err := strconv.ParseUint(tok.text, 0, 64); err == nil {
-				out = append(out, strconv.FormatUint(v, 10))
+var hexRe = regexp.MustCompile(`\b0x[0-9a-f]+\b`)
+
+// characters is src without white space, parentheses, braces and comments, and
+// with hexadecimal numbers in decimal. It does not use the lexer under test.
+func characters(src string) string {
+	src = hexRe.ReplaceAllStringFunc(src, func(h string) string {
+		v, err := strconv.ParseUint(h[2:], 16, 64)
+		if err != nil {
+			return h
+		}
+		return strconv.FormatUint(v, 10)
+	})
+	var b strings.Builder
+	var open []byte // the quotes and `${` braces around src[i], innermost last
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		top := byte(0)
+		if len(open) > 0 {
+			top = open[len(open)-1]
+		}
+		switch {
+		case top == '"' || top == '\'':
+			switch {
+			case c == '\\':
+				b.WriteString(src[i:min(i+2, len(src))])
+				i++
+				continue
+			case strings.HasPrefix(src[i:], "${"):
+				open = append(open, '{')
+			case c == top:
+				open = open[:len(open)-1]
+			}
+		case c == '"' || c == '\'':
+			open = append(open, c)
+		case c == '{' && top != 0:
+			// The brace of `${` is already open.
+			if src[i-1] != '$' {
+				open = append(open, c)
+			}
+		case c == '}' && top == '{':
+			open = open[:len(open)-1]
+		case strings.HasPrefix(src[i:], "//"):
+			if n := strings.IndexByte(src[i:], '\n'); n >= 0 {
+				i += n
 				continue
 			}
-			v, err := strconv.ParseFloat(tok.text, 64)
-			if err != nil {
-				t.Fatalf("number %q: %v", tok.text, err)
+			return b.String()
+		case strings.HasPrefix(src[i:], "/*"):
+			if n := strings.Index(src[i:], "*/"); n >= 0 {
+				i += n + 1
+				continue
 			}
-			out = append(out, showDouble(v))
-			continue
-		case tString:
-			e, err := expr(t, tok.text)
-			if err != nil {
-				t.Fatalf("string %q: %v", tok.text, err)
-			}
-			out = append(out, show(e))
-			continue
 		}
-		loopVar := tok.text == "final" && len(out) > 0 && out[len(out)-1] == "for"
-		if tok.text != "(" && tok.text != ")" && !loopVar {
-			out = append(out, tok.text)
+		if strings.IndexByte(" \t\r\n(){}", c) < 0 {
+			b.WriteByte(c)
 		}
 	}
+	return b.String()
 }
 
 func showDouble(v float64) string {
@@ -185,32 +202,6 @@ func showDouble(v float64) string {
 		s += ".0"
 	}
 	return s
-}
-
-// joinElseIf drops the braces of `else { if ... }`: the AST reads it and
-// `else if ...` alike.
-func joinElseIf(words []string) []string {
-	drop := map[int]bool{}
-	var open []int
-	for i, w := range words {
-		switch w {
-		case "{":
-			open = append(open, i)
-		case "}":
-			from := open[len(open)-1]
-			open = open[:len(open)-1]
-			if from > 0 && words[from-1] == "else" && words[from+1] == "if" && words[i-1] == "}" {
-				drop[from], drop[i] = true, true
-			}
-		}
-	}
-	var out []string
-	for i, w := range words {
-		if !drop[i] {
-			out = append(out, w)
-		}
-	}
-	return out
 }
 
 // show writes an expression with every operation parenthesised.
@@ -616,11 +607,10 @@ func TestOmittedControlFlowIsMarked(t *testing.T) {
 		switch {
 		case strings.HasPrefix(m.Example, "//"), m.Form == GotoNotEmitted:
 			src = "  " + m.Example
+		case m.Form == UnknownCondition, m.Form == FlagCondition:
+			src = "  if (" + m.Example + ") {\n  }"
 		default:
 			src = "  x = " + m.Example + ";"
-		}
-		if m.Form == UnknownCondition || m.Form == FlagCondition {
-			src = "  x = (" + m.Example + ");"
 		}
 		got := body(t, src)
 		if len(got) != 1 {
@@ -628,11 +618,117 @@ func TestOmittedControlFlowIsMarked(t *testing.T) {
 			continue
 		}
 		var marker any = got[0]
-		if a, ok := got[0].(*Assign); ok {
-			marker = a.Value
+		switch s := got[0].(type) {
+		case *Assign:
+			marker = s.Value
+			if c, ok := s.Value.(*Call); ok && len(c.Args) == 1 {
+				marker = c.Args[0].Value
+			}
+		case *If:
+			marker = s.Cond
 		}
 		if x, ok := marker.(*Marker); !ok || x.Form != m.Form {
 			t.Errorf("%q is read as %s", src, showStmt(got[0]))
+		}
+	}
+}
+
+// The blocks the walk left out are printed after the function's own code, and are
+// reached only by a goto.
+func TestOrphanSectionIsMarked(t *testing.T) {
+	got := body(t, `  return 1;
+  // --- code omitted by the structured walk, shown verbatim ---
+  // orphan block 3 @ 0x10
+  block_3:;
+  return 2;
+  // orphan block 4 @ 0x20
+  block_4:;`)
+	var read []string
+	for _, s := range got {
+		if m, ok := s.(*Marker); ok {
+			read = append(read, m.Form)
+			continue
+		}
+		read = append(read, showStmt(s))
+	}
+	want := []string{"return 1;", OrphanSection, "block_3:;", "return 2;", "block_4:;"}
+	if !slices.Equal(read, want) {
+		t.Errorf("read %q, want %q", read, want)
+	}
+}
+
+// What the printer never writes is refused, not read as something else: the token
+// is where the reading stops.
+func TestRefused(t *testing.T) {
+	for _, c := range []struct{ stmt, token string }{
+		// A decimal above MaxInt64 is not Dart, and unsigned constants are
+		// printed in hexadecimal.
+		{"x = 9223372036854775808;", "9223372036854775808"},
+		{"x = -9223372036854775809;", "9223372036854775809"},
+		{"x = 18446744073709551615;", "18446744073709551615"},
+		{"x = a - 9223372036854775808;", "9223372036854775808"},
+		{"x = -(9223372036854775808);", "9223372036854775808"},
+		{"x = -9223372036854775808.abs();", "9223372036854775808"},
+		// A class is not an operand of `&` or `|`: these are names broken apart.
+		{"x = Foo & Bar(a);", "&"},
+		{"x = new Foo & Bar(a);", "&"},
+		{"x = T1 & T2.f7;", "&"},
+		{"x = Ext | get#last;", "|"},
+		{"x = Flags & Mask;", "&"},
+		{"x = Flags | Mask;", "|"},
+		{"x = a & Mask;", "&"},
+		// A missing condition stands only where a condition does.
+		{"x = /* eq */;", "/* eq */"},
+		{"return /* ne */;", "/* ne */"},
+		{"x = (/* cond */);", "/* cond */"},
+		{"x = f(a, /* eq */);", "/* eq */"},
+		{"x = /* cond */ + 1;", "/* cond */"},
+		{"x = /* foo */ ? 1 : 2;", "?"},
+		{"if (/* dynamic */) {\n}", ")"},
+		{`x = "${/* eq */}";`, "/* eq */"},
+		// Keywords are not values or names.
+		{"x = default;", "default"},
+		{"x = this;", "this"},
+		{"var new;", "new"},
+		{"final class = 1;", "class"},
+		{"f(default: 1);", "default"},
+		{"break default;", "default"},
+		{"for (final in in a) {\n}", "in"},
+		{"try {\n} catch (if) {\n}", "if"},
+		// Types that are not types.
+		{"final 1 x = y;", "1"},
+		{"final a + b x = y;", "a + b"},
+		{"var int x = 1;", "int"},
+		{"try {\n} on 1 catch (e) {\n}", "1"},
+		{"try {\n} on a b catch (e) {\n}", "a b"},
+		// Only `var` declares without a value.
+		{"const x;", ";"},
+		{"final x;", ";"},
+		// Operators have a space on both sides.
+		{"x = a&b;", "&"},
+		{"x = a|b(c);", "|"},
+		{"x = a#b;", "#"},
+		{"x = a +b;", "+"},
+		{"x = a? b : c;", "?"},
+		{"x = a ? b: c;", ":"},
+		{"x=1;", "="},
+		{"x = Foo.a&b;", "&"},
+		{"x = Foo.Ext|m(a);", "|"},
+		{"x = A&b;", "&"},
+		{"x = a?;", "?"},
+		{"f(a?);", "?"},
+	} {
+		_, err := Parse("dynamic f() {\n" + c.stmt + "\n}\n")
+		var se *SyntaxError
+		if !errors.As(err, &se) {
+			t.Errorf("%q: %v, want a syntax error", c.stmt, err)
+		} else if se.Token != c.token {
+			t.Errorf("%q: token %q, want %q", c.stmt, se.Token, c.token)
+		}
+	}
+	for _, signature := range []string{"dynamic f(dynamic class) {", "dynamic while() {"} {
+		if _, err := Parse(signature + "\n}\n"); err == nil {
+			t.Errorf("%q parses", signature)
 		}
 	}
 }
@@ -686,6 +782,8 @@ func TestStrings(t *testing.T) {
 func TestNumbers(t *testing.T) {
 	for _, c := range [][2]string{
 		{"0xffffffffffffffff", "18446744073709551615"},
+		{"9223372036854775807", "9223372036854775807"},
+		{"a - 9223372036854775807", "(a - 9223372036854775807)"},
 		{"-9223372036854775808", "(-9223372036854775808)"},
 		{"-1.5", "(-1.5)"},
 		{"3.0", "3.0"},
@@ -725,7 +823,16 @@ func TestNames(t *testing.T) {
 		{"__Map & ….[]=(a, b); __Set&….add(c);", "__Map & ….[]=(a, b);\n__Set&….add(c);"},
 		{"x = _App98 & State & TickerMixin@18353248.register.listener;", "x = _App98 & State & TickerMixin@18353248.register.listener;"},
 		{"x = A&B&C@12.m(d);", "x = A&B&C@12.m(d);"},
-		{"x = Flags & Mask; y = arg0 & THR.mask;", "x = (Flags & Mask);\ny = (arg0 & THR.mask);"},
+		{"x = arg0 & THR.mask; y = t1 & PP;", "x = (arg0 & THR.mask);\ny = (t1 & PP);"},
+		// A construction with its argument list is a value like any call.
+		{"x = new _GrowableList.(null, 0) & 0xffffffff;", "x = (new _GrowableList.(null, 0) & 4294967295);"},
+		// After a `.` no mixin or extension name begins.
+		{"x = Foo.Bold & Bar.Italic;", "x = (Foo.Bold & Bar.Italic);"},
+		{"x = Perm.Read | mask(a);", "x = (Perm.Read | mask(a));"},
+		{"x = arg0.Flags & Mask.all;", "x = (arg0.Flags & Mask.all);"},
+		// The forms of `#` the VM's names have.
+		{"x = Ext|get#isSet(a); y = A.#ffiClosure32; z = D.get:#sizeOf(a);", "x = Ext|get#isSet(a);\ny = A.#ffiClosure32;\nz = D.get:#sizeOf(a);"},
+		{"x = _extension#0|apply(a); y = B|constructor#(a);", "x = _extension#0|apply(a);\ny = B|constructor#(a);"},
 		{"x = arg0._widget@398042623.f39;", "x = arg0._widget@398042623.f39;"},
 		{"x = Ext|getName(a) | b;", "x = (Ext|getName(a) | b);"},
 		{"x = Size|+(a, b) || c;", "x = (Size|+(a, b) || c);"},
@@ -733,7 +840,7 @@ func TestNames(t *testing.T) {
 		// as if it were an operator.
 		{"x = IterableExtensions | get#lastOrNull(a);", "x = IterableExtensions | get#lastOrNull(a);"},
 		{"x = _AxisSize | apply(_AxisSize | constructor#(a));", "x = _AxisSize | apply(_AxisSize | constructor#(a));"},
-		{"x = arg0 | mask(a); y = Flags | Mask;", "x = (arg0 | mask(a));\ny = (Flags | Mask);"},
+		{"x = arg0 | mask(a);", "x = (arg0 | mask(a));"},
 		// So it does the `*` of a legacy type in a stub's name.
 		{"x = TypeTestingStub_Route * (); y = TypeTestingStub_int*(a);", "x = TypeTestingStub_Route *();\ny = TypeTestingStub_int*(a);"},
 		{"x = TypeTestingStub_(Size, Matrix4?)(a);", "x = TypeTestingStub_(Size, Matrix4?)(a);"},
@@ -755,6 +862,7 @@ func TestGenericsAndComparisons(t *testing.T) {
 		{"x = y as List<int>; z = y is! Map<K, V?>;", "x = (y as List<int>);\nz = (y is! Map<K, V?>);"},
 		{"x = InstanceOf(t, String?);", "x = InstanceOf(t, String?);"},
 		{"x = InstanceOf(t, List<int>?); y = f(Foo.Bar?);", "x = InstanceOf(t, List<int>?);\ny = f(Foo.Bar?);"},
+		{"x = InstanceOf(t, int?);", "x = InstanceOf(t, int?);"},
 		{"x = y is int ? a : b;", "x = ((y is int) ? a : b);"},
 	})
 	got := body(t, "x = max<int>(a, b);")[0].(*Assign).Value.(*Call)

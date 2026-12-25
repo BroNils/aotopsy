@@ -31,9 +31,9 @@ func (t token) is(s string) bool {
 }
 
 // lexer cuts the text into tokens. The printer puts a space on both sides of
-// every binary operator, so an operator character that touches a name belongs to
-// the name (`A&B.m`, `x.+(`, `List<int>`). That is what makes the names the
-// binary carries readable.
+// every binary operator, so a character that touches a name belongs to the name
+// (`A&B.m`, `x.+(`, `List<int>`), where a name of that shape exists, and is
+// refused by the parser where none does.
 type lexer struct {
 	src  string
 	pos  int
@@ -75,7 +75,8 @@ func (l *lexer) next() token {
 			t.kind, end = tComment, i+2
 		}
 	case isIdentStart(c):
-		t.kind, end = tIdent, l.nameEnd(l.pos)-l.pos
+		// A `.` and the name after it are read by member, not here.
+		t.kind, end = tIdent, l.nameEnd(l.pos, true)-l.pos
 	case isDigit(c):
 		t.kind, end = tNumber, numberLen(rest)
 		// A number that runs into a word is neither: `1e - 10`.
@@ -124,9 +125,9 @@ func isIdentStart(c byte) bool {
 
 func isIdentByte(c byte) bool { return isIdentStart(c) || isDigit(c) }
 
-// at returns src[i], or 0 past the end.
+// at returns src[i], or 0 outside it.
 func (l *lexer) at(i int) byte {
-	if i < len(l.src) {
+	if i >= 0 && i < len(l.src) {
 		return l.src[i]
 	}
 	return 0
@@ -152,31 +153,36 @@ func (l *lexer) wordEnd(i int) int {
 var prefixedNames = map[string]bool{"get": true, "set": true, "init": true, "dyn": true}
 
 // nameEnd is the end of the name that starts at i: a word, and whatever touches
-// it that only a name can hold.
-func (l *lexer) nameEnd(i int) int {
-	start := i
+// it that only a name can hold. Only a leading name, one that follows no `.`, can
+// be a mixin application or an extension member.
+func (l *lexer) nameEnd(i int, leading bool) int {
+	start := i // of the name, or of what follows its prefix
+	part := i  // of the last piece of it
 	i = l.wordEnd(i)
 	for {
 		c, d := l.at(i), l.at(i+1)
+		class := leading && startsUpper(l.src[part:i])
 		switch {
-		case (c == '#' || c == '|') && isIdentStart(d): // `get#x`, `Ext|method`
+		case c == '#' && hashFollows(l.src[part:i]):
 			i = l.wordEnd(i + 1)
-		case c == '#' && d == '(': // `constructor#`
-			i++
-		case c == '|' && d != '|' && operatorName(l.src[i+1:]) != "": // an extension's operator, `Ext|+`
+		case c == '|' && leading && (class || strings.HasPrefix(l.src[part:i], "_extension#")) && isIdentStart(d):
+			part = i + 1
+			i = l.wordEnd(part)
+		case c == '|' && leading && class && d != '|' && operatorName(l.src[i+1:]) != "": // `Ext|+`
 			return l.operatorEnd(i + 1 + len(operatorName(l.src[i+1:])))
-		case c == '&' && isIdentStart(d): // mixin application `A&B`
-			i = l.wordEnd(i + 1)
-		case c == '&' && strings.HasPrefix(l.src[i+1:], ellipsis): // `A&…`
+		case c == '&' && class && startsUpper(l.src[i+1:]): // mixin application `A&B`
+			part = i + 1
+			i = l.wordEnd(part)
+		case c == '&' && class && strings.HasPrefix(l.src[i+1:], ellipsis): // `A&…`
 			i += 1 + len(ellipsis)
-		case strings.HasPrefix(l.src[i:], " & "+ellipsis): // the same, reprinted as an operator
+		case class && strings.HasPrefix(l.src[i:], " & "+ellipsis): // the same, reprinted as an operator
 			i += 3 + len(ellipsis)
 		case c == ':' && prefixedNames[l.src[start:i]] && d != ' ' && d != '\n' && d != ':' && d != 0:
 			i++
 			if op := operatorName(l.src[i:]); op != "" {
 				return l.operatorEnd(i + len(op))
 			}
-			start = i
+			start, part = i, i
 			i = l.wordEnd(i)
 		case strings.HasPrefix(l.src[start:i], "TypeTestingStub_") && (c == '?' || c == '*'):
 			i++
@@ -195,12 +201,28 @@ func (l *lexer) nameEnd(i int) int {
 				return i
 			}
 			i = l.wordEnd(i + n)
-		case c == ' ':
+		case c == ' ' && leading:
 			return l.reprintedEnd(start, i)
 		default:
 			return i
 		}
 	}
+}
+
+// hashFollows reports whether a `#` can follow the piece s of a name: `get#x`,
+// `constructor#`, `_extension#0` and `get:#sizeOf`.
+func hashFollows(s string) bool {
+	switch s {
+	case "", "get", "set", "constructor", "_extension":
+		return true
+	}
+	return false
+}
+
+// startsUpper reports whether s begins, underscores aside, with a capital.
+func startsUpper(s string) bool {
+	s = strings.TrimLeft(s, "_")
+	return s != "" && s[0] >= 'A' && s[0] <= 'Z'
 }
 
 // operatorEnd is the end of the operator name that ends at i: an address suffix
@@ -226,7 +248,7 @@ func (l *lexer) reprintedEnd(start, i int) int {
 		return i + 2
 	}
 	if strings.HasPrefix(l.src[i:], " | ") && isIdentStart(l.at(i+3)) {
-		if end := l.nameEnd(i + 3); l.at(end) == '(' {
+		if end := l.nameEnd(i+3, false); l.at(end) == '(' {
 			return end
 		}
 		return i
@@ -248,8 +270,7 @@ func (l *lexer) reprintedEnd(start, i int) int {
 // isClassName reports whether s looks like a class: `State`, `_App98`. A local,
 // a register or `THR` does not.
 func isClassName(s string) bool {
-	s = strings.TrimLeft(s, "_")
-	return s != "" && s[0] >= 'A' && s[0] <= 'Z' && strings.ContainsFunc(s, func(r rune) bool { return r >= 'a' && r <= 'z' })
+	return startsUpper(s) && strings.ContainsFunc(s, func(r rune) bool { return r >= 'a' && r <= 'z' })
 }
 
 // operators are the operator method names, longest first.
@@ -280,9 +301,9 @@ func (l *lexer) member() (string, bool) {
 		}
 		i += n
 	case (c == ':' || c == '#') && isIdentStart(l.at(i+1)): // `:async_op`, `#fromPointer`
-		i = l.nameEnd(i + 1)
+		i = l.nameEnd(i+1, false)
 	case isIdentByte(c):
-		i = l.nameEnd(i)
+		i = l.nameEnd(i, false)
 	case c == '(', c == '.' && l.at(i+1) == '<': // the unnamed constructor, `StringBuffer.(`
 	default:
 		op := operatorName(l.src[i:])
@@ -315,9 +336,9 @@ func (l *lexer) typeName() (string, bool) {
 	start, i := l.pos, l.pos
 	switch c := l.at(i); {
 	case isIdentStart(c):
-		i = l.nameEnd(i)
+		i = l.nameEnd(i, true)
 		for l.at(i) == '.' && isIdentStart(l.at(i+1)) {
-			i = l.nameEnd(i + 1)
+			i = l.nameEnd(i+1, false)
 		}
 	case c != '(' && c != '<':
 		return "", false
