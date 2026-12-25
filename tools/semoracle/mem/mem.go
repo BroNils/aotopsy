@@ -44,7 +44,7 @@
 // vector shares them, only Set overrides them.
 //
 // Reset starts another run of the same vector: epoch 0, no stores, no access
-// log, no handed-out pages, no Protect. Set, SetClass, SetKind, SetBools,
+// log, no handed-out pages, no Protect. Set, SetValue, SetClass, SetKind, SetBools,
 // ProtectImage and MapImage stay.
 //
 // With Unicorn. Page is the Machine side's image at the current epoch. After
@@ -182,12 +182,13 @@ type Memory struct {
 	cidPos, cidSize int
 
 	// Stay across Reset.
-	fixed map[uint64]unitContent // Set, by unit
-	slots map[uint64]learnedSlot // learned memory
-	kinds map[Loc]SlotKind       // learned registers, stack slots, call results
-	image []span                 // ProtectImage
-	bytes []mapped               // MapImage
-	bools [2]uint64              // SetBools
+	fixed  map[uint64]unitContent // Set, by unit
+	slots  map[uint64]learnedSlot // learned memory
+	kinds  map[Loc]SlotKind       // learned registers, stack slots, call results
+	values map[Loc]uint64         // SetValue, of the same
+	image  []span                 // ProtectImage
+	bytes  []mapped               // MapImage
+	bools  [2]uint64              // SetBools
 
 	// Of the current run.
 	started  bool // Mutate, Page or Load has been called
@@ -212,7 +213,7 @@ func New(seed uint64, l Layout) *Memory {
 	m := &Memory{
 		seed: seed, layout: l, slot: slot, cidPos: pos, cidSize: size,
 		fixed: map[uint64]unitContent{}, slots: map[uint64]learnedSlot{}, kinds: map[Loc]SlotKind{},
-		pages: map[uint64]bool{},
+		values: map[Loc]uint64{}, pages: map[uint64]bool{},
 	}
 	m.Reset()
 	return m
@@ -249,6 +250,21 @@ func (m *Memory) SetKind(at Loc, k SlotKind) {
 		delete(m.slots, base+4)
 	}
 	m.slots[base] = learnedSlot{width, k}
+}
+
+// SetValue fixes the word at a location, whatever kind it has.
+func (m *Memory) SetValue(at Loc, v uint64) {
+	if at.Kind == MemSlot {
+		m.Set(at.Addr, at.Width, v)
+		return
+	}
+	m.values[Loc{Kind: at.Kind, N: at.N}] = v
+}
+
+// Given is the word that SetValue has put at a location outside memory.
+func (m *Memory) Given(at Loc) (v uint64, ok bool) {
+	v, ok = m.values[Loc{Kind: at.Kind, N: at.N}]
+	return v, ok
 }
 
 // Set fixes width bytes of content at addr, for both sides and every epoch.
@@ -326,6 +342,9 @@ func (m *Memory) Store(addr uint64, width int, v uint64, at int, side Side) {
 func (m *Memory) Value(at Loc) uint64 {
 	if at.Kind == MemSlot {
 		return m.Load(at.Addr, at.Width, m.epoch, Machine)
+	}
+	if v, ok := m.Given(at); ok {
+		return v
 	}
 	kind, learned := m.kinds[Loc{Kind: at.Kind, N: at.N}]
 	if !learned {

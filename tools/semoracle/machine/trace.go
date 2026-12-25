@@ -59,6 +59,10 @@ const (
 	// second result, Event.Result2.
 	SecondResult = 1 << 20
 
+	// FPResult is the same for Event.ResultFP. That location has no seeded word: only
+	// mem.Memory.SetValue puts one there.
+	FPResult = 1 << 21
+
 	stackSize  = 1 << 16
 	frameBytes = 1 << 13 // of the caller, above the stack pointer at entry
 )
@@ -174,6 +178,12 @@ type Trace struct {
 	Blocks       map[uint64]bool // starts of the executed blocks, as Blocks counts them
 	Instructions int
 	BadBase      *BadBase // of Fault
+	// Sources are the words that the run has got from outside of the function and has
+	// used, as far as they fit an Operand's From. Decisions are what it has decided, in
+	// order. They are for the search for inputs, except that every Outcome is one that
+	// the run has had.
+	Sources   []Source
+	Decisions []Decision
 }
 
 // BadBase says which pointer a faulting access went through.
@@ -198,7 +208,7 @@ type Input struct {
 	// InlineAlloc leaves room in the allocation area, so that the code's own
 	// allocation succeeds. Without it, it calls the stub.
 	InlineAlloc bool
-	// Seed picks what no location stands for: poison, FP results of calls, and
-	// whether the write barrier is armed (odd).
+	// Seed picks what no location stands for: poison, FP results of calls that nobody
+	// has set, and whether the write barrier is armed (odd).
 	Seed uint64
 }

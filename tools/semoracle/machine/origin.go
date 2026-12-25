@@ -1,0 +1,385 @@
+//go:build semoracle
+
+package machine
+
+import (
+	"fmt"
+	"math"
+	"math/bits"
+
+	"golang.org/x/arch/x86/x86asm"
+
+	"aotopsy/internal/sdk"
+	"aotopsy/tools/semoracle/mem"
+)
+
+// origins follows the words from outside through registers and memory, to say what a
+// decision was about. A set of sources is a mask over Trace.Sources, which has at most 64;
+// later ones are not followed. All of this is a hint for the search for inputs. Only that
+// an Outcome was had has to be right, and that comes from the CPU's flags.
+type origins struct {
+	gprs, fprs [32]uint64
+	cells      map[uint64]uint64 // what the function has stored, by 4-byte unit
+	index      map[Source]int    // of sources without their uses
+	fpAt       [32]*mem.Loc      // FP registers that still hold a word from outside
+	touched    map[*insn][2]uint32
+
+	// Of the instruction cur, which has been announced but not executed.
+	inputs  uint64 // sources of all that it reads
+	base    uint64 // and of its base register
+	loaded  uint64
+	word    uint64 // what it has loaded last
+	compare *evaluated
+	waits   bool // its own condition depends on memory
+
+	flags   evaluated // the comparison that has left the flags
+	goesTo  uint64    // where cur, a branch, says that it goes, 0 when it is none
+	decided map[relation]bool
+}
+
+// evaluated is a comparison with its operands.
+type evaluated struct {
+	comparison
+	l, r Operand
+}
+
+// relation tells apart the ways to an outcome that Trace.Decisions lists.
+type relation struct {
+	Outcome
+	order int
+}
+
+func newOrigins() origins {
+	return origins{cells: map[uint64]uint64{}, index: map[Source]int{}, decided: map[relation]bool{}, touched: map[*insn][2]uint32{}}
+}
+
+// source is the mask of the word at a location.
+func (r *runner) source(at mem.Loc, word uint64, fp bool) uint64 {
+	key := Source{At: at, Word: word, FP: fp}
+	n, ok := r.org.index[key]
+	if !ok {
+		if n = len(r.tr.Sources); n == 64 {
+			return 0
+		}
+		r.org.index[key] = n
+		r.tr.Sources = append(r.tr.Sources, key)
+	}
+	return 1 << n
+}
+
+// gprFrom are the sources of a general-purpose register.
+func (r *runner) gprFrom(n int) uint64 {
+	if h := r.holder[n]; h > 0 {
+		return r.source(r.held[h-1].at, r.held[h-1].word, false)
+	}
+	return r.org.gprs[n]
+}
+
+func (r *runner) fprFrom(n int) uint64 {
+	if at := r.org.fpAt[n]; at != nil {
+		return r.source(*at, r.e.fpReg(n), true)
+	}
+	return r.org.fprs[n]
+}
+
+// memoryFrom are the sources of what lies in memory: those of what the function has stored
+// there, or the memory itself if it belongs to an object or a static field.
+func (r *runner) memoryFrom(addr uint64, size int, fp bool) uint64 {
+	var from uint64
+	stored := false
+	for unit := addr &^ 3; unit < addr+uint64(size); unit += 4 {
+		if s, ok := r.org.cells[unit]; ok {
+			stored, from = true, from|s
+		}
+	}
+	if stored {
+		return from
+	}
+	if n := (addr - r.args) / 8; addr >= r.args && n < StackSlots {
+		return r.source(mem.Loc{Kind: mem.StackSlot, N: int(n)}, r.slots[n], fp)
+	}
+	latent := addr >= mem.HeapBase+mem.ImageSize && addr < mem.HeapBase+1<<32
+	if static := addr >= r.img.StaticBase() && addr < constants; latent || static {
+		return r.source(mem.Loc{Kind: mem.MemSlot, Addr: addr, Width: size}, r.load(addr, size), fp)
+	}
+	return 0
+}
+
+// follow finishes the instruction before i, which has been executed by now, and looks at
+// what i is about to read.
+func (r *runner) follow(i *insn) {
+	o := &r.org
+	if o.goesTo != 0 && o.goesTo != i.va {
+		r.check(fmt.Errorf("the flags say that the branch at %#x goes to %#x, and it goes to %#x", r.cur.va, o.goesTo, i.va))
+	}
+	if r.cur != nil && r.cur.flow == next {
+		r.retire(r.cur)
+	}
+	o.inputs, o.base, o.loaded, o.compare, o.waits, o.goesTo = 0, 0, 0, nil, false, 0
+	if i.accesses && i.base >= 0 && i.base < len(r.e.gprs) && !r.pinnedBase(i.base) {
+		o.base = r.gprFrom(i.base)
+	}
+	for reads := i.reads; reads != 0; reads &= reads - 1 {
+		if n := bits.TrailingZeros32(reads); !i.accesses || n != i.base {
+			o.inputs |= r.gprFrom(n)
+		}
+	}
+	reads, _ := r.fprsOf(i)
+	for ; reads != 0; reads &= reads - 1 {
+		o.inputs |= r.fprFrom(bits.TrailingZeros32(reads))
+	}
+
+	if c, ok := r.comparisonOf(i); ok {
+		o.compare = &evaluated{comparison: c}
+		o.compare.l, o.compare.r = r.operand(c.left, c.width), r.operand(c.right, c.width)
+		o.waits = c.left.in == inMemory || c.right.in == inMemory
+	}
+	switch cond := r.conditionOf(i); cond.on {
+	case onFlags:
+		held := r.holds(cond.code, r.e.read(r.e.flags))
+		r.decide(i, held, o.flags, r.isUnsigned(cond))
+		if i.flow == branch {
+			r.goTo(i, held)
+		}
+	case onOperands:
+		if !o.waits {
+			r.decideAlone(i, *o.compare)
+		}
+	}
+}
+
+// operand reads one side of a comparison. That of memory comes with the access.
+func (r *runner) operand(at operand, width int) Operand {
+	v := Operand{Bits: at.imm}
+	switch at.in {
+	case inGPR:
+		v = Operand{r.e.reg(at.reg), r.gprFrom(at.reg)}
+	case inFPR:
+		return Operand{r.e.fpReg(at.reg), r.fprFrom(at.reg)}
+	}
+	if at.extend != nil {
+		v.Bits = at.extend(v.Bits)
+	}
+	if width < 8 {
+		v.Bits &= 1<<(8*width) - 1
+	}
+	return v
+}
+
+// retire passes the sources of an executed instruction on.
+func (r *runner) retire(i *insn) {
+	o := &r.org
+	if o.compare != nil {
+		loaded := Operand{o.word, o.loaded}
+		if o.compare.left.in == inMemory {
+			o.compare.l = loaded
+		}
+		if o.compare.right.in == inMemory {
+			o.compare.r = loaded
+		}
+		if o.waits && r.conditionOf(i).on == onOperands {
+			r.decideAlone(i, *o.compare)
+		} else {
+			o.flags = *o.compare
+		}
+	}
+	from := o.inputs | o.loaded
+	if r.isARM64() && i.accesses {
+		from = o.loaded // the index has no part in what is loaded
+	}
+	if r.conditionOf(i).on == onFlags {
+		from |= o.flags.l.From | o.flags.r.From
+	}
+	if r.computes(i) {
+		for n := range r.tr.Sources {
+			if from>>n&1 == 1 {
+				r.tr.Sources[n].Number = true
+			}
+		}
+	}
+	for writes := i.writes; writes != 0; writes &= writes - 1 {
+		n := bits.TrailingZeros32(writes)
+		if o.gprs[n] = from; i.accesses && n == i.base {
+			o.gprs[n] |= o.base
+		}
+	}
+	_, writes := r.fprsOf(i)
+	for ; writes != 0; writes &= writes - 1 {
+		n := bits.TrailingZeros32(writes)
+		o.fprs[n], o.fpAt[n] = from, nil
+	}
+}
+
+// computes reports whether an instruction uses its operands as numbers. A move does not, nor
+// does what the code does with every tagged word: test the tag, add the heap base, compare
+// with null, and test a bool.
+func (r *runner) computes(i *insn) bool {
+	if c := r.org.compare; c != nil {
+		for _, side := range []Operand{c.l, c.r} {
+			if w := side.Bits; c.kind == Integers && (r.isConstant(w) || c.width == 4 && r.isConstant(w|mem.HeapBase)) {
+				return false
+			}
+		}
+		if c.kind == Bits && (c.r.Bits == 1 || c.r.Bits == 1<<boolBit) {
+			return i.x.Op == x86asm.SAR || i.x.Op == x86asm.SHR
+		}
+	}
+	if r.isARM64() {
+		raw := i.raw
+		switch op := raw >> 25 & 15; {
+		case op&14 == 8:
+			kind := raw >> 23 & 7
+			return kind != 0 && kind != 1 && kind != 5
+		case op&7 == 5:
+			rm := int(raw >> 16 & 31)
+			switch {
+			case raw>>24&31 == 0x0A && raw>>5&31 == 31, raw>>21&0xFF == 0xD4: // MOV, CSEL
+				return false
+			case raw>>24&31 == 0x0B && (rm == sdk.ARM64HeapBits || rm == sdk.ARM64HeapBaseLegacy && r.img.Compressed):
+				return false
+			}
+			return true
+		}
+		// Conversions of an integer to a double.
+		return raw&0x5F20FC00 == 0x1E200000 && (raw>>16&7 == 2 || raw>>16&7 == 3)
+	}
+	switch i.x.Op {
+	case x86asm.ADD:
+		m, ok := i.x.Args[1].(x86asm.Mem)
+		return !ok || m.Base != x86asm.R14 // the heap base is in the Thread
+	case x86asm.SUB, x86asm.IMUL, x86asm.MUL, x86asm.IDIV, x86asm.DIV, x86asm.AND, x86asm.OR, x86asm.XOR, x86asm.NEG, x86asm.NOT,
+		x86asm.SHL, x86asm.SHR, x86asm.SAR, x86asm.INC, x86asm.DEC, x86asm.CMP, x86asm.TEST, x86asm.LEA, x86asm.MOVSXD, x86asm.CVTSI2SD:
+		return true
+	}
+	return false
+}
+
+// boolBit is the bit in which the addresses of true and false differ (facts.Image.Bool).
+const boolBit = 4
+
+func (r *runner) isConstant(w uint64) bool {
+	return w == r.img.Null() || w == r.img.Bool(true) || w == r.img.Bool(false)
+}
+
+// fprsOf are the FP registers that an instruction reads and writes.
+func (r *runner) fprsOf(i *insn) (reads, writes uint32) {
+	if touched, ok := r.org.touched[i]; ok {
+		return touched[0], touched[1]
+	}
+	of := Instruction{Raw: i.raw, X: i.x}
+	for n := range r.e.fprs {
+		read, written, known := of.TouchesFP(r.img.Arch, n)
+		switch {
+		case known:
+		case r.isARM64():
+			read, written = int(i.raw>>5&31) == n || int(i.raw>>16&31) == n, int(i.raw&31) == n
+		default:
+			read, written = true, i.x.Args[0] == x86asm.Arg(x86asm.X0+x86asm.Reg(n))
+		}
+		if read {
+			reads |= 1 << n
+		}
+		if written {
+			writes |= 1 << n
+		}
+	}
+	r.org.touched[i] = [2]uint32{reads, writes}
+	return reads, writes
+}
+
+// loadedFrom notes a load of cur.
+func (r *runner) loadedFrom(addr uint64, size int) {
+	r.org.loaded |= r.memoryFrom(addr, size, r.cur.fp)
+	r.org.word = r.load(addr, size)
+	r.wentThrough(addr)
+}
+
+// storedFrom notes a store of cur.
+func (r *runner) storedFrom(addr uint64, size int) {
+	for unit := addr &^ 3; unit < addr+uint64(size); unit += 4 {
+		r.org.cells[unit] = r.org.inputs
+	}
+	r.wentThrough(addr)
+}
+
+// wentThrough marks the sources of cur's address that are pointers to the object there.
+func (r *runner) wentThrough(addr uint64) {
+	from := r.org.base
+	if r.cur.base < 0 {
+		from = r.org.inputs // [2*reg + disp], see fault
+	}
+	for n := range r.tr.Sources {
+		s := &r.tr.Sources[n]
+		width := 8
+		if s.At.Kind == mem.MemSlot {
+			width = s.At.Width
+		}
+		if p := r.pointer(s.Word, width); from>>n&1 == 1 && p&sdk.HeapObjectTag == 1 && addr-(p-1) < mem.PageSize {
+			s.Address = true
+		}
+	}
+}
+
+// decideAlone is a decision of an instruction with a condition of its own.
+func (r *runner) decideAlone(i *insn, c evaluated) {
+	if i.flow == branch { // CBZ, CBNZ, TBZ, TBNZ
+		held := (c.l.Bits == 0) == (i.raw>>24&1 == 0)
+		if c.kind == Bits {
+			held = (c.l.Bits&c.r.Bits == 0) == (i.raw>>24&1 == 0)
+		}
+		r.decide(i, held, c, false)
+		r.goTo(i, held)
+		return
+	}
+	a, b := math.Float64frombits(c.l.Bits), math.Float64frombits(c.r.Bits)
+	if a < b || a > b { // else it is the same whichever it takes
+		r.decide(i, (a < b) == r.isMinimum(i), c, false)
+	}
+}
+
+// goTo says where the branch i has to go on.
+func (r *runner) goTo(i *insn, held bool) {
+	if r.org.goesTo = i.end(); held {
+		r.org.goesTo = i.target
+	}
+}
+
+// decide notes an outcome, unless there is one with operands in the same relation.
+func (r *runner) decide(i *insn, held bool, c evaluated, unsigned bool) {
+	d := Decision{Outcome: Outcome{i.va, held}, Kind: c.kind, Width: c.width, Unsigned: unsigned, Left: c.l, Right: c.r}
+	key := relation{d.Outcome, 0}
+	switch c.kind {
+	case Integers:
+		unused := 64 - 8*c.width
+		key.order = compareNear(int64(c.l.Bits<<unused)>>unused, int64(c.r.Bits<<unused)>>unused)
+	case Doubles:
+		a, b := math.Float64frombits(c.l.Bits), math.Float64frombits(c.r.Bits)
+		switch {
+		case a < b:
+			key.order = -1
+		case a > b:
+			key.order = 1
+		case a != b:
+			key.order = 2
+		}
+	}
+	if !r.org.decided[key] {
+		r.org.decided[key] = true
+		r.tr.Decisions = append(r.tr.Decisions, d)
+	}
+}
+
+// compareNear is a - b if that is -1, 0 or 1, else -2 or 2.
+func compareNear(a, b int64) int {
+	switch {
+	case a == b:
+		return 0
+	case a < b && a+1 == b:
+		return -1
+	case a > b && b+1 == a:
+		return 1
+	case a < b:
+		return -2
+	}
+	return 2
+}

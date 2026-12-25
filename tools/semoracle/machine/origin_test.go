@@ -1,0 +1,205 @@
+//go:build semoracle
+
+package machine
+
+import (
+	"math"
+	"slices"
+	"testing"
+
+	"aotopsy/internal/binfmt"
+	"aotopsy/tools/semoracle/facts"
+	"aotopsy/tools/semoracle/mem"
+)
+
+// from are the sources that had a part in one side of a comparison.
+func from(tr *Trace, o Operand) []Source {
+	var out []Source
+	for n, s := range tr.Sources {
+		if o.From>>n&1 == 1 {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func locations(sources []Source) []mem.Loc {
+	var out []mem.Loc
+	for _, s := range sources {
+		out = append(out, s.At)
+	}
+	return out
+}
+
+func TestDecisions(t *testing.T) {
+	reg := func(img *facts.Image) mem.Loc { return mem.Loc{Kind: mem.Reg, N: arg(img, 0)} }
+	each(t, both, func(t *testing.T, img *facts.Image) {
+		for _, c := range []struct {
+			name        string
+			in          int64
+			left, right uint64
+		}{
+			{"bwPickPow2", 5, 5, 10},
+			{"bwPickConst", 12, 12, 10},
+		} {
+			tr := runTo(t, Returned, img, c.name, memory(img, 1), ints(img, c.in))
+			if len(tr.Decisions) == 0 {
+				t.Fatalf("%s: no decision", c.name)
+			}
+			d := tr.Decisions[0]
+			if d.Left.Bits != c.left || d.Right.Bits != c.right || d.Unsigned || d.Width != 8 ||
+				!slices.Equal(locations(from(tr, d.Left)), []mem.Loc{reg(img)}) || d.Right.From != 0 {
+				t.Errorf("%s(%d): %+v from %+v", c.name, c.in, d, tr.Sources)
+			}
+		}
+
+		// The comparison is behind a loop with a call, so both sides come from the stack.
+		tr := runTo(t, Returned, img, "bwLoopWithCall", memory(img, 1), ints(img, 3))
+		n := slices.IndexFunc(tr.Decisions, func(d Decision) bool { return d.Right.Bits == 3 && d.Left.Bits == 2 })
+		if n < 0 || !slices.Contains(locations(from(tr, tr.Decisions[n].Right)), reg(img)) {
+			t.Errorf("bwLoopWithCall: %+v from %+v", tr.Decisions, tr.Sources)
+		}
+
+		fp := func(v float64) Input { return Input{FP: map[int]uint64{fpArg(img, 0): math.Float64bits(v)}} }
+		tr = runTo(t, Returned, img, "bwDoubleLess", memory(img, 1), fp(1.25))
+		n = slices.IndexFunc(tr.Decisions, func(d Decision) bool {
+			x, y := d.Left, d.Right
+			if y.From != 0 { // the code compares 1.5 with the argument, or the other way round
+				x, y = y, x
+			}
+			return d.Kind == Doubles && x.Bits == math.Float64bits(1.25) && y.Bits == math.Float64bits(1.5) &&
+				slices.Equal(from(tr, x), []Source{{At: mem.Loc{Kind: mem.FPReg, N: fpArg(img, 0)}, Word: math.Float64bits(1.25), FP: true}})
+		})
+		if n < 0 {
+			t.Errorf("bwDoubleLess: %+v from %+v", tr.Decisions, tr.Sources)
+		}
+
+		m := memory(img, 1)
+		m.SetKind(mem.Loc{Kind: mem.CallResult, N: 0}, mem.SlotBool)
+		tr = runTo(t, Returned, img, "bwSwitchStr", m, Input{})
+		n = slices.IndexFunc(tr.Decisions, func(d Decision) bool { return d.Kind == Bits && d.Right.Bits == 16 })
+		if n < 0 || !slices.Contains(locations(from(tr, tr.Decisions[n].Left)), mem.Loc{Kind: mem.CallResult, N: 0}) {
+			t.Errorf("bwSwitchStr: %+v from %+v", tr.Decisions, tr.Sources)
+		}
+
+		// A stub compares, and leaves the answer in the flags.
+		m = memory(img, 1)
+		in := Input{Regs: map[int]uint64{arg(img, 0): m.Pointer(1), arg(img, 1): m.Pointer(2)}}
+		tr = runTo(t, Returned, img, "bwSame", m, in)
+		if len(tr.Decisions) != 1 || tr.Decisions[0].Kind != Integers || tr.Decisions[0].Left.From|tr.Decisions[0].Right.From != 3 || len(tr.Sources) != 2 {
+			t.Errorf("bwSame: %+v from %+v", tr.Decisions, tr.Sources)
+		}
+	})
+}
+
+// What the code does with a word says what it is.
+func TestSources(t *testing.T) {
+	each(t, both, func(t *testing.T, img *facts.Image) {
+		m := memory(img, 1)
+		tr := runTo(t, Returned, img, "bwDot", m, Input{Regs: map[int]uint64{arg(img, 0): m.Pointer(1), arg(img, 1): m.Pointer(2)}})
+		doubles := 0
+		for _, s := range tr.Sources {
+			switch s.At.Kind {
+			case mem.Reg:
+				if !s.Address || s.Number || s.FP {
+					t.Errorf("%+v", s)
+				}
+			case mem.MemSlot:
+				if !s.FP || s.At.Width != 8 {
+					t.Errorf("%+v", s)
+				}
+				doubles++
+			}
+		}
+		if len(tr.Sources) != 6 || doubles != 4 {
+			t.Errorf("%+v", tr.Sources)
+		}
+
+		tr = runTo(t, Returned, img, "bwBits", memory(img, 1), ints(img, 77))
+		if len(tr.Sources) != 1 || !tr.Sources[0].Number || tr.Sources[0].Address || tr.Sources[0].Word != 77 {
+			t.Errorf("bwBits: %+v", tr.Sources)
+		}
+		// The tag of a bool is tested, and the others are passed on.
+		tr = runTo(t, Returned, img, "bwPick", memory(img, 1), Input{Regs: map[int]uint64{arg(img, 0): img.Bool(true)}})
+		for _, s := range tr.Sources {
+			if s.Number || s.Address {
+				t.Errorf("bwPick: %+v", s)
+			}
+		}
+	})
+	each(t, []string{arm210, x64210}, func(t *testing.T, img *facts.Image) {
+		tr := runTo(t, Returned, img, "bwDivVar", memory(img, 1), Input{Stack: []uint64{7, 100}})
+		var got []uint64
+		for _, s := range tr.Sources {
+			if s.At.Kind == mem.StackSlot && s.Number {
+				got = append(got, s.Word)
+			}
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, []uint64{7, 100}) {
+			t.Errorf("bwDivVar: %+v", tr.Sources)
+		}
+	})
+}
+
+// A vector can say what a call returns, in either register.
+func TestResultsOfAVector(t *testing.T) {
+	each(t, both, func(t *testing.T, img *facts.Image) {
+		m := memory(img, 1)
+		m.SetValue(mem.Loc{Kind: mem.CallResult, N: 0}, 41)
+		m.SetValue(mem.Loc{Kind: mem.CallResult, N: FPResult}, math.Float64bits(2.5))
+		tr := runTo(t, Returned, img, "bwLoopWithCall", m, ints(img, 1))
+		if e := tr.Events[0]; e.Result != 41 || e.ResultFP != math.Float64bits(2.5) {
+			t.Errorf("results %#x and %#x", e.Result, e.ResultFP)
+		}
+	})
+}
+
+// Run itself compares every decision of a branch with where the code goes on, and
+// returns an error if they do not fit. Every executed condition has a decision.
+func TestDecisionsFitTheFlow(t *testing.T) {
+	each(t, []string{arm313, x64313, arm210, x64210}, func(t *testing.T, img *facts.Image) {
+		decisions := 0
+		for _, fn := range bwFuncs(img) {
+			all, err := Outcomes(img, fn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for seed := range uint64(4) {
+				tr := relearn(t, img, fn, memory(img, seed), Input{Seed: seed, InlineAlloc: seed&2 == 0})
+				for _, d := range tr.Decisions {
+					decisions++
+					has, other := slices.Contains(all, d.Outcome), slices.Contains(all, Outcome{d.PC, !d.Held})
+					if !has && !other {
+						t.Errorf("%s: %+v is no outcome", fn.Name, d)
+					}
+					// The only operation whose flags matter but whose operands nobody can choose is
+					// the addition that makes a Smi: if it overflows, a slow path makes a box.
+					if d.Kind == Other && has && other {
+						t.Errorf("%s: %+v is about something unknown", fn.Name, d)
+					}
+				}
+			}
+		}
+		if decisions < 500 {
+			t.Errorf("only %d decisions", decisions)
+		}
+	})
+}
+
+func TestMinimumIsADecision(t *testing.T) {
+	img, fn := synthetic(binfmt.ArchARM64, words(0x1E612800, 0x1E625820, retLR)) // FADD D0, D0, D1; FMIN D0, D1, D2
+	for in, want := range map[[2]float64][]bool{{1, 2}: {true}, {2, 1}: {false}, {1, 1}: nil, {math.NaN(), 1}: nil} {
+		tr, err := Run(img, fn, memory(img, 1), Input{FP: map[int]uint64{1: math.Float64bits(in[0]), 2: math.Float64bits(in[1])}}, steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []bool
+		for _, d := range tr.Decisions {
+			got = append(got, d.Held)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("fmin of %v: %+v", in, tr.Decisions)
+		}
+	}
+}

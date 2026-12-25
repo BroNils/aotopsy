@@ -55,7 +55,7 @@ func Run(img *facts.Image, fn facts.Func, m *mem.Memory, in Input, maxSteps int)
 		code: c, m: m, in: in, maxSteps: maxSteps,
 		ct: snapshot.ProfileForVersion(img.Version).CIDs,
 		tr: &Trace{Blocks: map[uint64]bool{}}, smis: map[uint32]bool{},
-		tableCalls: map[int]int64{}, outgoing: map[uint64]bool{},
+		tableCalls: map[int]int64{}, outgoing: map[uint64]bool{}, org: newOrigins(),
 	}
 	r.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	if fn.HasHandlers {
@@ -132,6 +132,7 @@ type runner struct {
 	next     uint64 // where the stubs allocate
 	objects  []*object
 	outgoing map[uint64]bool // stack slots that were last written through the stack pointer
+	org      origins
 }
 
 // held is a value from outside the function that was put into a register.
@@ -254,10 +255,12 @@ func (r *runner) setUp() error {
 		r.hold(n, at, v)
 	}
 	for n := range r.e.fprs {
+		at := mem.Loc{Kind: mem.FPReg, N: n}
 		v, given := r.in.FP[n]
 		if !given {
-			v = r.m.Value(mem.Loc{Kind: mem.FPReg, N: n})
+			v = r.m.Value(at)
 		}
+		r.org.fpAt[n] = &at
 		r.check(r.e.setFPReg(n, v, 0))
 	}
 	for n := range max(StackSlots, len(r.in.Stack)) {
@@ -359,7 +362,7 @@ func (r *runner) hold(reg int, at mem.Loc, v uint64) {
 
 // set puts a value of the oracle's own into a register.
 func (r *runner) set(reg int, v uint64) {
-	r.holder[reg] = 0
+	r.holder[reg], r.org.gprs[reg] = 0, 0
 	r.clobbered &^= 1 << reg
 	delete(r.tableCalls, reg)
 	r.check(r.e.setReg(reg, v))
@@ -373,10 +376,12 @@ func (r *runner) poison(regs []int, fp bool, by string) {
 	}
 	if fp {
 		for n := range r.e.fprs {
+			r.org.fprs[n], r.org.fpAt[n] = 0, nil
 			r.check(r.e.setFPReg(n, r.garbage(32+n), r.garbage(64+n)))
 		}
 	}
 	r.clobberer = by
+	r.org.flags = evaluated{}
 	r.check(r.e.setFlags(false))
 }
 
@@ -439,6 +444,7 @@ func (r *runner) onCode(va uint64) {
 		r.end(Unmodelled, r.clobberer, "clobbered-register")
 		return
 	}
+	r.follow(i)
 	r.tr.Instructions++
 	if r.leaders[va] {
 		r.tr.Blocks[va] = true
@@ -532,6 +538,7 @@ func (r *runner) onMemory(write bool, addr uint64, size int, value uint64) {
 		if size < 8 {
 			value &= 1<<(8*size) - 1
 		}
+		r.storedFrom(addr, size)
 		r.written(addr, size, value)
 		return
 	}
@@ -547,6 +554,7 @@ func (r *runner) onMemory(write bool, addr uint64, size int, value uint64) {
 		return // the dispatch table
 	}
 	r.m.Record(addr, size, r.cur.fp)
+	r.loadedFrom(addr, size)
 	if n := (addr - r.args) / 8; addr >= r.args && n < StackSlots && r.unread>>n&1 == 1 {
 		r.unread &^= 1 << n
 		if r.load(addr&^7, 8) == r.slots[n] {
@@ -878,8 +886,13 @@ func (r *runner) enter(c callee) {
 			r.set(model.Result, e.Result)
 		}
 	case Compares:
-		equal := r.identical(r.e.reg(r.sp()))
+		at := r.e.reg(r.sp())
+		equal := r.identical(at)
+		compared := evaluated{comparison: comparison{kind: Integers, width: 8}}
+		compared.l = Operand{r.load(at, 8), r.memoryFrom(at, 8, false)}
+		compared.r = Operand{r.load(at+8, 8), r.memoryFrom(at+8, 8, false)}
 		r.poison(model.Clobbers, model.ClobbersFP, c.Stub)
+		r.org.flags = compared
 		r.check(r.e.setFlags(equal))
 	case Opaque:
 		r.dartCall(c.Target, c.Stub)
@@ -943,14 +956,18 @@ func (r *runner) dartCall(t Target, name string) {
 	r.escapeArguments(e)
 	first, second := mem.Loc{Kind: mem.CallResult, N: n}, mem.Loc{Kind: mem.CallResult, N: n + SecondResult}
 	e.Result, e.Result2 = r.m.Value(first), r.m.Value(second)
-	// A multiple of 1/16 below 128, positive or negative.
-	e.ResultFP = math.Float64bits(float64(int64(scramble(r.in.Seed^uint64(n)<<32)>>52)-2048) / 16)
+	inFP, given := mem.Loc{Kind: mem.CallResult, N: n + FPResult}, false
+	if e.ResultFP, given = r.m.Given(inFP); !given {
+		// A multiple of 1/16 below 128, positive or negative.
+		e.ResultFP = math.Float64bits(float64(int64(scramble(r.in.Seed^uint64(n)<<32)>>52)-2048) / 16)
+	}
 
 	clobbers, _ := callClobbers(r.img.Version, r.img.Arch)
 	r.poison(clobbers, true, name)
 	r.hold(0, first, e.Result)
 	r.hold(r.second(), second, e.Result2)
 	r.check(r.e.setFPReg(0, e.ResultFP, r.garbage(64)))
+	r.org.fpAt[0] = &inFP
 
 	r.m.Mutate()
 	for _, unit := range r.m.Changed() {

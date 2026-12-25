@@ -805,6 +805,29 @@ func TestValueOfLocationsOutsideMemory(t *testing.T) {
 	}
 }
 
+func TestSetValue(t *testing.T) {
+	m := New(30, compressed)
+	for _, at := range []Loc{{Kind: Reg, N: 2}, {Kind: FPReg, N: 2}, {Kind: StackSlot, N: 2}, {Kind: CallResult, N: 2}, {Kind: MemSlot, Addr: object(m, 15) + 16, Width: 4}} {
+		outside := at.Kind != MemSlot
+		if _, given := m.Given(at); outside && given {
+			t.Errorf("%+v is given before anybody has set it", at)
+		}
+		m.SetKind(at, SlotPointer)
+		m.SetValue(at, 0x1234_5678)
+		m.Reset()
+		m.Mutate()
+		if got := m.Value(at); got != 0x1234_5678 {
+			t.Errorf("%+v holds %#x", at, got)
+		}
+		if got, given := m.Given(at); outside && (!given || got != 0x1234_5678) {
+			t.Errorf("%+v: given %#x, %v", at, got, given)
+		}
+	}
+	if m.Value(Loc{Kind: Reg, N: 3}) == 0x1234_5678 {
+		t.Error("another register has the value too")
+	}
+}
+
 func TestAccessesLogAndReset(t *testing.T) {
 	m := New(31, compressed)
 	addr := object(m, 14) + 16
