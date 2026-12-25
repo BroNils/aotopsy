@@ -81,6 +81,25 @@ numbers come only from builds where an independent ground truth exists.
   here because the failure it catches is silent omission: a block that is in the
   binary and not in the output.
 
+### 7. Agreement with execution — `tools/semoracle`
+- **Computed by:** `scripts/oracle.sh`, which runs the machine code of each
+  function of the reference population in Unicorn and compares its calls,
+  stores, new objects and result with the text of `inspect --decompile`. The
+  rules are in [`tools/semoracle/RULES.md`](tools/semoracle/RULES.md).
+- **What it proves:** `differs` is a statement of the text that the machine code
+  shows to be false for some input. It is the only metric here that judges what
+  the pseudocode says rather than its names, its syntax or its coverage.
+- **What it does not prove:** `equal` means no difference on the inputs tried,
+  with every point of the code reached. It is not a proof for all inputs, and
+  callees are not entered. `honest` means that no difference was found but
+  something is left open, `thin` that part of the code was never reached, and
+  `unmodelled` that the oracle could not judge the function at all. None of the
+  three counts as correct.
+- **Gate:** a function may not leave `equal`, and none may newly differ, against
+  the tracked baseline. The reference binaries are not in the repository, so the
+  gate runs locally.
+- **Reproduce:** `scripts/oracle.sh check`.
+
 ## Gates vs measurement harnesses
 
 **Permanent gates** (must stay green; all run in the normal `go test` suite).
