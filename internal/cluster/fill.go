@@ -911,9 +911,6 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 			result.FfiTrampolines = append(result.FfiTrampolines, refs.FfiTrampolines...)
 
 		case FillDouble:
-			if result.DoubleValues == nil {
-				result.DoubleValues = make(map[int]float64)
-			}
 			if err := readFillDouble(s, cm, profile.PreCanonicalSplit, result.DoubleValues); err != nil {
 				return fmt.Errorf("fill: cluster %d (Double): %w", i, err)
 			}

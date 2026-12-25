@@ -44,6 +44,26 @@ func TestReadFillKeepsDoubles(t *testing.T) {
 	}
 }
 
+// The doubles of a snapshot are read past, and kept only for a caller that asks for them.
+func TestReadFillKeepsNoDoublesThatNobodyAsksFor(t *testing.T) {
+	profile := snapshot.ProfileForVersion("3.12.2")
+	data := slices.Concat([]byte{0}, encodedOneAndAHalf, encodedMinusTwo, []byte{0, 0})
+	result := &Result{
+		FillStart:     1,
+		AllocComplete: true,
+		Clusters:      []ClusterMeta{{CID: profile.CIDs.Double, Count: 2, StartRef: 7, StopRef: 9}},
+	}
+	if err := ReadFill(data, result, profile, false, 0, dartfmt.Options{Mode: dartfmt.ModeStrict}); err != nil {
+		t.Fatal(err)
+	}
+	if result.DoubleValues != nil {
+		t.Errorf("DoubleValues = %v", result.DoubleValues)
+	}
+	if want := len(data) - 2; result.FillEnd != want {
+		t.Errorf("the fill ends at %d, want %d", result.FillEnd, want)
+	}
+}
+
 func TestReadFillCountsDoublesAgainstMaxBytes(t *testing.T) {
 	profile := snapshot.ProfileForVersion("3.12.2")
 	result := &Result{
