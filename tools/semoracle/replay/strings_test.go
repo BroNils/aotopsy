@@ -234,6 +234,19 @@ func TestEqualityOfObjects(t *testing.T) {
 	}
 }
 
+// Nothing of a program is equal to the VM's sentinel, however the text gets at it.
+func TestEqualityWithTheSentinel(t *testing.T) {
+	for _, body := range []string{"return arg0 == THR.object_sentinel;", "final t1 = THR.object_sentinel; return t1 == arg0;"} {
+		w := newWorld(t)
+		off, ok := (&replayer{img: w.img}).threadField("object_sentinel")
+		if !ok {
+			t.Fatal("no field object_sentinel")
+		}
+		w.reads(w.img.ThrBase()+uint64(off), 8, false)
+		want(t, w.arg(0, w.m.Pointer(6)).run("dynamic arg0", body), "returned bool false")
+	}
+}
+
 // A selector behind `?.` is not evaluated if the null-aware one has found null.
 func TestNullAwareChains(t *testing.T) {
 	for body, s := range map[string]string{

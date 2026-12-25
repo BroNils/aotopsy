@@ -233,8 +233,10 @@ func (in *inputs) pair(tr *machine.Trace, d machine.Decision) (l, r machine.Sour
 		return l, r, false, false
 	}
 	l, r = tr.Sources[index(d.Left.From)], tr.Sources[index(d.Right.From)]
+	unused := 64 - 8*d.Width
 	canBeObject := func(s machine.Source, x machine.Operand) bool {
-		return !s.FP && !isHeader(s.At) && isDirect(s, x, d.Width) && !in.numbers[s.At] && (in.isGiven(s.At) || s.At.Kind == mem.MemSlot && in.isTagged(s.At))
+		isWord := x.Bits<<unused == in.full(s)<<unused
+		return isWord && !s.FP && !isHeader(s.At) && !in.numbers[s.At] && (in.isGiven(s.At) || s.At.Kind == mem.MemSlot && in.isTagged(s.At))
 	}
 	ok = canBeObject(l, d.Left) && canBeObject(r, d.Right) && (in.isGiven(l.At) || in.isGiven(r.At))
 	isObject := func(w uint64) bool { return in.isObject(w) && w != in.img.Null() && !in.isBool(w) }
@@ -251,6 +253,7 @@ func (in *inputs) proposePair(v *vector, tr *machine.Trace, d machine.Decision) 
 	for _, s := range []machine.Source{l, r} {
 		if in.isGiven(s.At) {
 			v.objects = append(v.objects, s.At)
+			in.paired[s.At] = true
 		}
 	}
 	in.assign(v, in.pointerAt(v, l.At, chosen))

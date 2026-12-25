@@ -87,8 +87,9 @@ type inputs struct {
 	together map[uint64]bool
 	lengths  map[lengthLoad]certainty
 	// numbers are the places that a call or a caller gives a number: the text declares a
-	// parameter as one, or some run has used the word so.
-	numbers map[mem.Loc]bool
+	// parameter as one, or some run has used the word so. paired are those that a vector has
+	// given an object, see vector.objects.
+	numbers, paired map[mem.Loc]bool
 	// params are the parameters, by their first place, printed how many the text has, and
 	// receiver the class of the first argument, 0 if that is not known or one of numbers,
 	// null or bools.
@@ -111,7 +112,7 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, numbers: map[mem.Loc]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, numbers: map[mem.Loc]bool{}, paired: map[mem.Loc]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
@@ -368,8 +369,8 @@ func (in *inputs) learn(v *vector, tr *machine.Trace) bool {
 			found = append(found, s.At)
 		}
 		if (s.Computed || u.ordered>>n&1 == 1) && in.isGiven(s.At) && !in.numbers[s.At] {
-			changed = true
 			in.numbers[s.At] = true
+			changed = changed || in.paired[s.At] // else no vector is less plausible for it
 		}
 	}
 	if tr.BadBase != nil {
