@@ -84,6 +84,9 @@ var functions = map[uint64]struct {
 	0x2b00: {"_Mint.twice", words(takeX1, ret)},
 }
 
+// shared are those of them whose code is that of several functions.
+var shared = map[uint64]bool{}
+
 // world is a hand-made run of the machine, for a function whose text is replayed.
 type world struct {
 	t   *testing.T
@@ -99,7 +102,7 @@ func image(name string, code []byte) *facts.Image {
 	ct := snapshot.ProfileForVersion("3.13.0").CIDs
 	funcs := []facts.Func{{VA: underTest, Offset: underTest - codeStart, Size: len(code), Name: name, Code: code}}
 	for va, f := range functions {
-		funcs = append(funcs, facts.Func{VA: va, Offset: va - codeStart, Size: len(f.code), Name: f.name, Code: f.code})
+		funcs = append(funcs, facts.Func{VA: va, Offset: va - codeStart, Size: len(f.code), Name: f.name, Code: f.code, Shared: shared[va]})
 	}
 	classes := []facts.Class{
 		{ID: classObject, Name: "Object", Super: -1}, {ID: classNum, Name: "num", Super: classObject}, {ID: classInt, Name: "int", Super: classNum},
@@ -323,6 +326,15 @@ func TestMarks(t *testing.T) {
 		return newWorldFor(t, name).arg(0, 13).text(1, "dynamic arg0", body)
 	}
 	want(t, "with an odd vector", Combine([]Finding{even("f"), odd("f")}, 1, 1), "equal")
+	// So a difference for an even one is a difference if an odd one proves the reading.
+	wrong := newWorld(t).arg(0, 12).text(5, "dynamic arg0", body)
+	want(t, "a difference on its own", Combine([]Finding{wrong}, 1, 1), "honest smi-notation")
+	want(t, "a difference with an odd vector", Combine([]Finding{odd("f"), wrong}, 1, 1), "differs result")
+	if wrong.Covers() {
+		t.Error("a difference covers something")
+	}
+	member := newWorldFor(t, "_Mint.f").arg(0, 12).text(5, "dynamic arg0", body)
+	want(t, "a difference in a member of a number", Combine([]Finding{odd("_Mint.f"), member}, 1, 1), "honest smi-notation")
 	want(t, "member of a number", Combine([]Finding{even("_Mint.f"), odd("_Mint.f")}, 1, 1), "honest smi-notation")
 	want(t, "differs for an odd one", newWorld(t).arg(0, 13).text(5, "dynamic arg0", body), "differs result")
 
@@ -426,6 +438,11 @@ func TestWhatCallersPass(t *testing.T) {
 		[]uint32{bl(other, 0x2000), oneInX1, bl(other+8, 0x2100)}), "differs argument-extra")
 	want(t, "lost on one of two paths", run("one(5, 7);", []uint32{moveX2, 0xb4000041, bl(caller+8, 0x2000), oneInX1, bl(caller+16, 0x2100)}), "differs argument-extra")
 	want(t, "an argument that the callee reads", run("one(5);", lost), "equal")
+	// Those who call the same code can mean another function, which takes other arguments.
+	shared[0x2100] = true
+	want(t, "a caller of shared code has lost it", run("one(5, 7);", lost), "honest args")
+	want(t, "shared code, set just for the call", run("one(5);", []uint32{oneInX1, moveX2, bl(caller+8, 0x2100)}), "equal")
+	delete(shared, 0x2100)
 
 	// Left out of the text.
 	want(t, "set just for the call", run("one(5);", []uint32{oneInX1, moveX2, bl(caller+8, 0x2100)}), "honest args")
@@ -615,6 +632,36 @@ func TestStores(t *testing.T) {
 	want(t, "type test left out", tested("arg0.side = 3;"), "honest type-test")
 	want(t, "type test left out, store wrong", tested("arg0.side = 4;"), "differs store-value")
 
+	// Whether an element is tagged says the place where the elements start, or the class if it
+	// is known, and not one that the vector assumes.
+	array := uint32(snapshot.ProfileForVersion("3.13.0").CIDs.Array)
+	for _, c := range []struct {
+		name         string
+		start        int64
+		class        func(m *mem.Memory, p uint64)
+		dart, asWord string
+	}{
+		{"nothing known", 0, func(*mem.Memory, uint64) {}, "honest smi-notation", "honest smi-notation"},
+		{"elements of a list of objects", 16, func(*mem.Memory, uint64) {}, "equal", "differs smi-literal"},
+		{"elements of typed data", 24, func(*mem.Memory, uint64) {}, "differs smi-literal", "equal"},
+		{"a known class", 0, func(m *mem.Memory, p uint64) { m.SetClass(p, array) }, "equal", "differs smi-literal"},
+		{"an assumed class", 0, func(m *mem.Memory, p uint64) { m.AssumeClass(p, array) }, "honest smi-notation", "honest smi-notation"},
+	} {
+		run := func(value string) Finding {
+			w := newWorld(t)
+			p := w.m.Pointer(3)
+			c.class(w.m, p)
+			w.arg(0, p)
+			w.store(p+23, 4, smi(21))
+			if c.start != 0 {
+				w.tr.Elements = map[uint64][]machine.Elements{p: {{Start: c.start, Width: 4}}}
+			}
+			return Combine([]Finding{w.text(1, "dynamic arg0", "arg0.f23 = "+value+"; return 1;")}, 1, 1)
+		}
+		want(t, c.name+", the integer", run("21"), c.dart)
+		want(t, c.name+", its word", run("42"), c.asWord)
+	}
+
 	// The run ends in a check between two stores.
 	checked := func(body string) Finding {
 		w := newWorld(t)
@@ -721,6 +768,10 @@ func TestNewObjects(t *testing.T) {
 	want(t, "interpolation", list(2, `final s = "alpha$arg0";`), "equal")
 	want(t, "wrong part", list(2, `final s = "beta$arg0";`), "differs object-slot")
 	want(t, "a part too many", list(2, `final s = "alpha${arg0}x";`), "differs object-length")
+	want(t, "unknown part", list(2, `final s = "alpha${x9}";`), "honest object-open")
+	want(t, "unknown part next to a wrong one", list(2, `final s = "beta${x9}";`), "differs object-slot")
+	// The machine has a constant string at that place, which joins the one in front of it.
+	want(t, "unknown part that is a literal", list(1, `final s = "al${x9}";`), "honest object-open")
 }
 
 func TestExits(t *testing.T) {
@@ -835,7 +886,29 @@ func TestImplicitChecks(t *testing.T) {
 		t.Errorf("next to a vector that is equal: %+v", f)
 	}
 
+	// Printed, but the text does not end there.
+	const elsewhere = "if (arg1 > 7) { IntegerDivisionByZeroException(); } "
+	want(t, "under a wrong condition", run(elsewhere, false), "differs throw-missing")
+	want(t, "under a wrong condition, a call behind it", run(elsewhere+"none(); ", false), "differs throw-missing")
+	want(t, "one of two places, and not reached", run(elsewhere, false, twice...), "honest implicit-check")
+	want(t, "one of two places, and not reached in front of a call", run(elsewhere+"none(); ", false, twice...), "honest implicit-check")
+	want(t, "both places, and none reached", run(elsewhere+elsewhere, false, twice...), "differs throw-missing")
+	want(t, "under an unknown condition", run("if (x9) { IntegerDivisionByZeroException(); } ", false), "honest tainted-branch")
+	// It ends there too if the shift throws, which the text does not decide.
+	shift := func(body string) Finding {
+		w := newWorld(t)
+		w.arg(0, 42)
+		w.tr.Exit, w.tr.ExitStub = machine.Threw, "ArgumentErrorUnboxedInt64"
+		return w.text(0, "dynamic arg0", "if (arg0 == 1) { ArgumentErrorUnboxedInt64(); } "+body)
+	}
+	want(t, "a shift by -10 or by 11", shift("return 9 >> 32 - arg0;"), "honest implicit-check")
+	want(t, "a shift by an unknown number", shift("return 9 >> x9;"), "honest implicit-check")
+	want(t, "a shift by 22 or 43", shift("return 9 >> 64 - arg0;"), "differs throw-missing")
+	want(t, "a division", shift("return 9 ~/ x9;"), "differs throw-missing")
+	want(t, "another check instead", run(elsewhere+"RangeErrorSharedWithoutFPURegs(); ", false), "differs thrown")
+
 	// Not printed.
+	want(t, "another check, printed", run("RangeErrorSharedWithoutFPURegs(); ", false), "thin implicit-check")
 	want(t, "not printed", run(object("3")+"arg0.side = 5; ", true), "thin implicit-check")
 	want(t, "not printed, another content", run(object("4"), true), "differs object-slot")
 	want(t, "not printed, content missing", run("final a = Shape(); arg0.next = a; ", true), "differs object-slot")

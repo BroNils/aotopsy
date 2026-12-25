@@ -248,14 +248,8 @@ func openBinary(b Binary) (*binary, error) {
 	return out, nil
 }
 
-// release closes an image and lets go of what Function keeps for it.
-func release(img *facts.Image) {
-	callers.Delete(img)
-	_ = img.Close()
-}
-
 func (b *binary) close() {
-	release(b.img)
+	_ = b.img.Close()
 	if b.texts != nil {
 		_ = b.texts.Close()
 	}
@@ -371,7 +365,7 @@ func (r *Runner) SelfTest(w io.Writer, cases []Case, bins []Binary) (failed int,
 	images := map[string]*facts.Image{}
 	defer func() {
 		for _, img := range images {
-			release(img)
+			_ = img.Close()
 		}
 	}()
 	for _, c := range cases {

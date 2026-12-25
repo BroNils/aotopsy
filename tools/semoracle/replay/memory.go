@@ -346,10 +346,13 @@ var (
 	captured     = regexp.MustCompile(`^captured_(\d+)$`)
 )
 
+// maxSupers bounds the walk to the superclasses.
+const maxSupers = 64
+
 // offsetOf is where the field name lies behind the tagged address base, or why that
 // is not known. `f7` and `m8` are displacements, `captured_N` a variable of a
 // Context. Any other name is a field of the object's class, which the text prints for
-// a new object and the header holds for any other.
+// a new object, and which has to be known for any other.
 func (r *replayer) offsetOf(base Value, name string) (int64, string) {
 	if m := displacement.FindStringSubmatch(name); m != nil {
 		n, err := strconv.ParseInt(m[2], 10, 64)
@@ -375,7 +378,7 @@ func (r *replayer) offsetOf(base Value, name string) (int64, string) {
 
 	class, _ := r.class(base)
 	if base.Kind == Ref {
-		class = r.classAt(base.Bits)
+		class = r.knownClassAt(base.Bits)
 	}
 	// The text prints a private name with the key of its library, facts has it without. A
 	// superclass from another library can have a field of that name too.
@@ -384,12 +387,18 @@ func (r *replayer) offsetOf(base Value, name string) (int64, string) {
 		return 0, "ambiguous field " + name
 	}
 	name = bare
-	c, _ := r.img.Class(class)
 	var found []int64
-	for off, field := range c.Fields {
-		if field == name {
-			found = append(found, int64(off)-1)
+	for of, depth := class, 0; depth < maxSupers; depth++ {
+		c, ok := r.img.Class(of)
+		if !ok {
+			break
 		}
+		for off, field := range c.Fields {
+			if field == name && !slices.Contains(found, int64(off)-1) {
+				found = append(found, int64(off)-1)
+			}
+		}
+		of = c.Super // an inherited field lies where it does in the superclass
 	}
 	for off, f := range r.vmFields[int(class)] {
 		if f.Name == name && !slices.Contains(found, off-1) {
@@ -511,6 +520,15 @@ func (r *replayer) classAt(tagged uint64) int32 {
 	return -1
 }
 
+// knownClassAt is classAt without a class that the vector only assumes. What a name means
+// depends on the class: under a wrong one, wrong text agrees and right text does not.
+func (r *replayer) knownClassAt(tagged uint64) int32 {
+	if r.isFact(tagged) || r.m.KnowsClass(tagged) {
+		return r.classAt(tagged)
+	}
+	return -1
+}
+
 // typedDataPayload is where the elements of a typed list start (SDK @2.10.0
 // runtime/vm/compiler/runtime_offsets_extracted.h:5384, 5606; @3.13.0
 // runtime/vm/raw_object.h:3353, 3408).
@@ -597,23 +615,6 @@ func (e elements) explains(off int64, width int) bool {
 	return (off-e.data)%size == 0 && int64(width) == size
 }
 
-// pairwise reports whether the machine touches both halves of every 16-byte element
-// behind start that it touches at all.
-func (r *replayer) pairwise(e elements, start uint64) bool {
-	halves := map[uint64]bool{}
-	for _, t := range r.touches {
-		if off := t.addr - start - uint64(e.data); off < mem.PageSize {
-			halves[off] = true
-		}
-	}
-	for off := range halves {
-		if !halves[off^8] {
-			return false
-		}
-	}
-	return true
-}
-
 // touch is a load or store of the machine.
 type touch struct {
 	addr  uint64
@@ -621,8 +622,9 @@ type touch struct {
 }
 
 // element is where element i of base lies, counted from the tagged address: in the
-// layout of the object's class, if the text says or the snapshot knows it, else in
-// the only layout that explains the machine's accesses to the object.
+// layout of the object's class, if the text says it or it is known, else in the layout in
+// which the code goes to elements of the object. That the accesses to an object fit those to
+// a list is no evidence of one.
 func (r *replayer) element(base, i Value) (int64, elements, string) {
 	if base.Kind == Tainted {
 		return 0, elements{}, base.Why
@@ -654,25 +656,29 @@ func (r *replayer) element(base, i Value) (int64, elements, string) {
 
 	start := at - 1
 	from, _ := slices.BinarySearchFunc(r.touches, start, func(t touch, at uint64) int { return cmp.Compare(t.addr, at) })
-	possible, seen := r.layouts(), false
+	seen := r.tr.Elements[at]
+	possible := slices.DeleteFunc(r.layouts(), func(e elements) bool {
+		return slices.ContainsFunc(seen, func(s machine.Elements) bool {
+			return s.Start != e.data || int64(s.Width) != e.size || s.FP && e.tagged
+		})
+	})
 	for _, t := range r.touches[from:] {
 		off := int64(t.addr - start)
 		if off >= mem.PageSize {
 			break // latent objects lie one page apart
 		}
-		seen = seen || off >= 8
 		possible = slices.DeleteFunc(possible, func(e elements) bool { return !e.explains(off, t.width) })
 	}
-	possible = slices.DeleteFunc(possible, func(e elements) bool { return e.size == 16 && !r.pairwise(e, start) })
-	// The header decides between layouts that fit, whether the code reads it or not,
-	// and whether the numbers in it are signed.
-	if e, ok := r.elementsOf(r.classAt(at)); ok {
-		fit := slices.IndexFunc(possible, func(p elements) bool { return p.data == e.data && p.size == e.size && p.tagged == e.tagged })
-		if fit >= 0 {
-			possible = []elements{e}
+	if e, ok := r.elementsOf(r.knownClassAt(at)); ok {
+		// The class says it all, also whether the numbers in it are signed.
+		seen, possible = nil, slices.DeleteFunc(possible, func(p elements) bool { return p.data != e.data || p.size != e.size || p.tagged != e.tagged })
+		for n := range possible {
+			possible[n] = e
 		}
+	} else if len(seen) == 0 {
+		return 0, elements{}, "element-layout"
 	}
-	if !seen || len(possible) == 0 {
+	if len(possible) == 0 {
 		return 0, elements{}, "element-layout"
 	}
 	for _, e := range possible[1:] {
@@ -683,6 +689,19 @@ func (r *replayer) element(base, i Value) (int64, elements, string) {
 		possible[0].tagged = possible[0].tagged || e.tagged
 	}
 	e := possible[0]
+	for _, s := range seen {
+		sign := unsigned
+		if s.Signed {
+			sign = signed
+		}
+		switch {
+		case !s.Loaded || e.tagged:
+		case e.sign == unknownSign:
+			e.sign = sign
+		case e.sign != sign:
+			return 0, elements{}, "sign"
+		}
+	}
 	return e.at(n) - 1, e, ""
 }
 

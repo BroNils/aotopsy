@@ -1,0 +1,9 @@
+# The first argument of a getter is an object of its class, and that has a field of this name
+# there. Nothing in the code says so.
+sample: dart-3.13.0-arm64
+function: ButtonStyle.get:padding
+verdict: equal
+---
+dynamic padding(dynamic arg0) {
+  return arg0.padding;
+}

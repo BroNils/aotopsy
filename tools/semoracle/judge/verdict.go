@@ -33,13 +33,17 @@
 // prints. If it does not print as many as the code has, the machine can have ended in one
 // that is not printed, and what only the text does by then proves nothing. The verdict
 // stays open (honest, implicit-check): coverage does not ask for a block that only throws,
-// so no other vector would answer for what the text does in front of it. If the text does
-// not end in a check, the run is as good as its beginning (thin, implicit-check), and what
-// comes behind has to be covered by another vector.
+// so no other vector would answer for what the text does in front of it.
 //
-// What the machine has done counts in any case: its calls and stores,
-// and the last value in each slot of a new object that somebody else can see, which some
-// store of the text to that slot has to have.
+// If the text prints this check and has gone past it to an end, its condition is wrong
+// (throw-missing, or thrown if it ends in another one), again only if it prints as many as
+// the code has. If it has given up, it may have been behind the check or in front of it, and
+// the verdict stays open. If it does not print this kind of check, the run is as good as its
+// beginning (thin, implicit-check), and what comes behind has to be covered by another vector.
+//
+// What the machine has done counts in any case: its calls and stores, and the last value in
+// each slot of a new object that somebody else can see, which some store of the text to that
+// slot has to have.
 //
 // # Integers (R1)
 //
@@ -71,9 +75,9 @@
 // # Marks
 //
 // Behind Outcome.RawFrom a difference is real only if the parameters are untagged. If the
-// code proves that, it counts. Otherwise it leaves the verdict open (smi-notation): if the
-// text is wrong, it is so for odd words too, where the question does not arise and the
-// difference counts. Behind Outcome.BoxFrom agreement leaves the verdict open
+// code proves that, it counts. Otherwise it leaves the verdict open (smi-notation), until
+// Combine finds another vector that proves it: that `<` stands for `<=` can show for one
+// number only, and that one can be even. Behind Outcome.BoxFrom agreement leaves the verdict open
 // (box-assumed), and a difference is one: the vector has made the object a box, and the
 // text is wrong for it. Differences in front of the marks are never touched.
 //
@@ -124,7 +128,7 @@
 // have run into (reason fault).
 //
 // Of the reasons of Combine, no-input says that no vector was left, and coverage that not
-// every block was executed.
+// everything that the caller counts was reached.
 package judge
 
 import (
@@ -165,13 +169,15 @@ type Finding struct {
 	rests []claim // all that the agreement of this vector rests on
 	early string  // with rests: why the run ended in front of the function's end
 	shows []claim // what this vector proves
+	// wrong is what this finding is if the claims in rests are proved: a difference.
+	wrong *Finding
 }
 
 // Covers reports whether the blocks that the vector's run has executed count as covered:
 // everything they compute was compared, and the verdict is equal or, if other vectors prove
 // what it rests on, becomes that in Combine.
 func (f Finding) Covers() bool {
-	return f.Verdict == Equal || f.Verdict == Honest && len(f.rests) > 0 && f.early == ""
+	return f.Verdict == Equal || f.Verdict == Honest && len(f.rests) > 0 && f.early == "" && f.wrong == nil
 }
 
 // claim says that a place holds tagged, or untagged, integers.
@@ -234,12 +240,12 @@ func Combine(perVector []Finding, covered, reachable int) Finding {
 		}
 	}
 	best.NamesUnverified = names
-	best.rests, best.early, best.shows = nil, "", nil
+	best.rests, best.early, best.shows, best.wrong = nil, "", nil, nil
 	return best
 }
 
-// settle turns findings that only rest on claims into equal ones, where another vector
-// has proved the claims and none has proved the opposite (R1).
+// settle turns findings that only rest on claims into equal ones, or into differences, where
+// another vector has proved the claims and none has proved the opposite (R1).
 func settle(findings []Finding) {
 	shown := map[claim]bool{}
 	for _, f := range findings {
@@ -255,9 +261,13 @@ func settle(findings []Finding) {
 		if !slices.ContainsFunc(f.rests, func(c claim) bool {
 			return !shown[c] || shown[claim{c.place, !c.tagged}]
 		}) {
-			f.Verdict, f.Reason, f.Detail = Equal, "", ""
-			if f.early != "" {
-				f.Verdict, f.Reason = Thin, f.early
+			switch {
+			case f.wrong != nil:
+				f.Verdict, f.Reason, f.Detail, f.Line, f.PC = f.wrong.Verdict, f.wrong.Reason, f.wrong.Detail, f.wrong.Line, f.wrong.PC
+			case f.early != "":
+				f.Verdict, f.Reason, f.Detail = Thin, f.early, ""
+			default:
+				f.Verdict, f.Reason, f.Detail = Equal, "", ""
 			}
 		}
 	}

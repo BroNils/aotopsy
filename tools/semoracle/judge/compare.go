@@ -114,14 +114,19 @@ func (c *comparer) judge(o opinion, s spot, reason, openReason string) {
 			c.leave("call-or-load", "differs behind an operator that may not be the call it is taken for: "+cmp.Or(o.reason, reason)+" "+o.detail, s)
 			panic(decided{})
 		}
+		f := Finding{Verdict: Differs, Reason: cmp.Or(o.reason, reason), Detail: o.detail, Line: s.line, PC: s.pc}
 		if c.isBehind(c.out.RawFrom, s) {
 			claims, ok := c.untagged(c.out.RawParams)
 			if !ok || len(claims) > 0 {
-				c.leave("smi-notation", "differs behind a parameter read as a raw word: "+cmp.Or(o.reason, reason)+" "+o.detail, s)
+				c.leave("smi-notation", "differs behind a parameter read as a raw word: "+f.Reason+" "+o.detail, s)
+				if ok {
+					c.final = c.open
+					c.final.rests, c.final.wrong = claims, &f
+				}
 				panic(decided{})
 			}
 		}
-		c.final = Finding{Verdict: Differs, Reason: cmp.Or(o.reason, reason), Detail: o.detail, Line: s.line, PC: s.pc}
+		c.final = f
 		panic(decided{})
 	case leavesOpen:
 		c.leave(cmp.Or(o.reason, openReason), o.detail, s)
@@ -298,8 +303,12 @@ func (c *comparer) complete() bool {
 	if c.tr.Exit != machine.Threw || !c.isImplicit(c.tr.ExitStub) {
 		return c.tr.Exit == machine.Returned || c.tr.Exit == machine.Threw
 	}
-	return c.printsCheck() && c.out.Checks == max(1, c.throwers(c.tr.ExitStub))
+	return c.printsCheck() && c.printsAll()
 }
+
+// printsAll reports whether the text has the check that the machine has ended in: it prints
+// as many of that kind as the code has.
+func (c *comparer) printsAll() bool { return c.out.Checks == max(1, c.throwers(c.tr.ExitStub)) }
 
 // printsCheck reports whether both sides have ended in the same implicit check.
 func (c *comparer) printsCheck() bool {
@@ -352,13 +361,39 @@ func (c *comparer) machineEnd(s spot) {
 	default:
 		c.escaped(s)
 		c.early = "implicit-check"
-		if c.printsCheck() {
-			// The text ends in a check too, but maybe in another one. Nobody will look at what
-			// it does in front of that: the block that throws is not one to be covered.
+		switch {
+		case c.out.Checks == 0 || c.out.Exit == machine.Steps:
+		case c.out.Exit == machine.Unmodelled:
+			c.leave(c.out.Reason, c.out.Ret.Why, s) // maybe behind the check
+		case c.printsAll():
+			c.passedBy(s)
+		default:
+			// The text ends in a check too, but maybe in another one, or it does not get to one
+			// that may be another one. Nobody will look at that: the block that throws is not one
+			// to be covered.
 			c.leave(c.early, "the code has another number of them than the text prints", s)
 		}
 	}
 	panic(decided{})
+}
+
+// passedBy judges a text that has gone past the check that the machine has ended in, though
+// it prints that check.
+func (c *comparer) passedBy(s spot) {
+	if s.line = c.out.At; c.out.Exit == machine.Threw {
+		c.judge(different("thrown", "%s, the text throws %s", c.tr.ExitStub, cmp.Or(c.out.Reason, "a value")), s, "", "")
+	}
+	c.throwMissing(s)
+}
+
+// throwMissing judges a text that goes on where the machine throws. If it has an operation
+// that throws the same, and whose operands are open, nobody knows whether it has thrown.
+func (c *comparer) throwMissing(s spot) {
+	if slices.Contains(c.out.MayThrow, c.tr.ExitStub) {
+		c.leave("implicit-check", "an operation of the text may throw "+c.tr.ExitStub, s)
+		return
+	}
+	c.judge(different("throw-missing", "%s", c.tr.ExitStub), s, "", "")
 }
 
 // textEnd ends the comparison where the text has stopped in the middle, or has not ended
@@ -404,7 +439,7 @@ func (c *comparer) exit(s spot) {
 			c.operandsOfError(s)
 		}
 	case c.tr.Exit == machine.Threw:
-		c.judge(different("throw-missing", "%s", c.tr.ExitStub), s, "", "")
+		c.throwMissing(s)
 	case c.out.Exit == machine.Threw:
 		c.judge(different("throw-extra", "%s", c.out.Reason), s, "", "")
 	default:
@@ -604,10 +639,25 @@ func (c *comparer) stored(e *machine.Event) word {
 		// Latent objects lie one page apart.
 		start := e.Addr &^ (mem.PageSize - 1)
 		class := int32(-1)
-		if c.m.HasClass(start + 1) {
+		if c.m.KnowsClass(start + 1) {
 			class = c.header(start+1, 0)
 		}
-		w.tag = c.slotTag(class, int64(e.Addr-start), e.Width)
+		off := int64(e.Addr - start)
+		if w.tag = c.slotTag(class, off, e.Width); w.tag != Unknown || c.core.ArrayDataOff == typedDataPayload {
+			break
+		}
+		for _, x := range c.tr.Elements[start+1] {
+			if off < x.Start || e.Width != x.Width {
+				continue
+			}
+			// The code says where the elements start, and so whether it is a list of objects.
+			switch x.Start {
+			case c.core.ArrayDataOff:
+				w.tag = Yes
+			case typedDataPayload:
+				w.tag = No
+			}
+		}
 	}
 	return w
 }

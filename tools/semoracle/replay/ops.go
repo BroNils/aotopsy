@@ -214,6 +214,9 @@ func (r *replayer) both(a, b Value, with func(x, y uint64) reading) []reading {
 // binary is a op b for the operators that evaluate both operands.
 func (r *replayer) binary(op string, a, b Value) Value {
 	v := r.compute(op, a, b)
+	if v.Kind == Tainted {
+		r.noteMayThrow(op, b)
+	}
 	if a.classOf != 0 && b.Kind == Int && b.Origin == Literal {
 		switch {
 		case op == "+" || op == "-":
@@ -223,6 +226,37 @@ func (r *replayer) binary(op string, a, b Value) Value {
 		}
 	}
 	return v
+}
+
+// noteMayThrow notes the stub that an operation with an open result can throw through:
+// whether it does depends on its right operand only.
+func (r *replayer) noteMayThrow(op string, b Value) {
+	f, ok := intOps[op]
+	if !ok {
+		return
+	}
+	stub := ""
+	for _, y := range []int64{0, -1} {
+		if _, err := f(1, y); err != "" {
+			stub = err
+		}
+	}
+	if stub == "" || slices.Contains(r.out.MayThrow, stub) {
+		return
+	}
+	if y, why := r.integer(r.unbox(b), op); why == "" && y.Kind == Int {
+		one := Value{Kind: Int, Origin: Literal, Bits: 1}
+		throws := false
+		r.both(one, y, func(x, y uint64) reading {
+			_, err := f(int64(x), int64(y))
+			throws = throws || err != ""
+			return reading{}
+		})
+		if !throws {
+			return
+		}
+	}
+	r.out.MayThrow = append(r.out.MayThrow, stub)
 }
 
 // provesClass reports whether only the class that the object has gives this outcome of

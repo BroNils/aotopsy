@@ -41,7 +41,7 @@ const (
 )
 
 // Run executes fn from its normal entry until it returns, throws or cannot go on,
-// for at most maxSteps instructions. It starts a new run on m (Reset), which the
+// for at most maxSteps steps (Trace.Steps). It starts a new run on m (Reset), which the
 // caller has filled with Populate, and puts the vector's Thread fields there.
 //
 // The error is for what is wrong with the arguments or with Unicorn. What the code
@@ -359,14 +359,14 @@ func (r *runner) unknownField(v uint64) (string, bool) {
 // hold puts a value from outside into a register.
 func (r *runner) hold(reg int, at mem.Loc, v uint64) {
 	r.held = append(r.held, held{at: at, word: v})
-	r.holder[reg] = len(r.held)
+	r.holder[reg], r.org.inner[reg] = len(r.held), inner{}
 	r.clobbered &^= 1 << reg
 	r.check(r.e.setReg(reg, v))
 }
 
 // set puts a value of the oracle's own into a register.
 func (r *runner) set(reg int, v uint64) {
-	r.holder[reg], r.org.gprs[reg], r.org.pointers[reg] = 0, 0, 0
+	r.holder[reg], r.org.gprs[reg], r.org.pointers[reg], r.org.inner[reg] = 0, 0, 0, inner{}
 	r.clobbered &^= 1 << reg
 	delete(r.tableCalls, reg)
 	r.check(r.e.setReg(reg, v))
@@ -440,7 +440,7 @@ func (r *runner) onCode(va uint64) {
 		r.left(va)
 		return
 	}
-	if r.tr.Instructions == r.maxSteps {
+	if r.tr.Steps >= r.maxSteps {
 		r.end(Steps, "", "")
 		return
 	}
@@ -448,11 +448,13 @@ func (r *runner) onCode(va uint64) {
 		r.end(Unmodelled, r.clobberer, "clobbered-register")
 		return
 	}
-	r.follow(i)
-	r.tr.Instructions++
 	if r.leaders[va] {
 		r.tr.Blocks[va] = true
+		r.entered(va)
 	}
+	r.follow(i)
+	r.tr.Instructions++
+	r.tr.Steps++
 	r.cur, r.hasBase, r.halves = i, false, nil
 	for reads := i.reads; reads != 0; reads &= reads - 1 {
 		if h := r.holder[bits.TrailingZeros32(reads)]; h > 0 {
@@ -491,11 +493,27 @@ func (r *runner) onCode(va uint64) {
 			r.tr.BadBase = &BadBase{PC: va, Addr: to, Base: to}
 			r.end(Fault, "", "indirect-jump")
 		default:
-			r.decide(i, true, evaluated{comparison: comparison{kind: Table, width: 8}, l: Operand{to, r.org.inputs}}, false)
+			r.decide(i, true, evaluated{comparison: comparison{kind: Table, width: 8}, l: Operand{to, r.org.inputs}})
 		}
 	case trap:
 		// Behind a call that does not return.
 		r.end(Threw, "", "")
+	}
+}
+
+// entered notes the way into the block at va.
+func (r *runner) entered(va uint64) {
+	b, known := r.org.blocks[va]
+	if !known {
+		b = blockFacts{isSlow: r.isSlowPath(va), severalWays: len(r.waysInto(va)) > 1}
+		r.org.blocks[va] = b
+	}
+	if !r.org.block.isSlow {
+		r.org.came = max(r.org.at, FromOutside)
+	}
+	r.org.at, r.org.block, r.org.via = va, b, 0
+	if b.severalWays {
+		r.org.via = r.org.came
 	}
 }
 
@@ -964,6 +982,7 @@ func (r *runner) call(t Target) int {
 		}
 	}
 	r.tr.Events = append(r.tr.Events, e)
+	r.tr.Steps += CallSteps
 	r.calls++
 	return r.calls - 1
 }

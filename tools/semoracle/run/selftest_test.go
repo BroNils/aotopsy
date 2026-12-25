@@ -3,12 +3,14 @@
 package run
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/judge"
@@ -57,6 +59,42 @@ func TestSelfTest(t *testing.T) {
 	}
 }
 
+// What these texts lack shows for few numbers only. Whether the search finds them must not
+// depend on its seed.
+func TestAnySeed(t *testing.T) {
+	names := []string{"code-at-checked", "code-at-check-", "list-set-checked", "list-set-check-", "is-not-empty"}
+	ran := map[string]bool{}
+	for _, c := range cases(t) {
+		n := slices.IndexFunc(names, func(name string) bool { return strings.HasPrefix(c.Name, name) })
+		if n < 0 {
+			continue
+		}
+		ran[names[n]] = true
+		t.Run(c.Name+"/"+c.Sample, func(t *testing.T) {
+			t.Parallel()
+			if _, err := os.Stat(samplePath(c.Sample)); err != nil {
+				t.Skipf("sample %s is absent", c.Sample)
+			}
+			for seed := uint64(1); seed <= 8; seed++ {
+				r, err := c.Run(openSample, Config{Seed: seed})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Of several reasons for honest the first vector's counts, and which one that is may
+				// depend on the seed.
+				if f := r.Finding; f.Verdict != c.Verdict || c.Verdict == judge.Differs && f.Reason != c.Reason {
+					t.Errorf("seed %d: %s %s: %s, %d vectors, %d of %d covered", seed, f.Verdict, f.Reason, f.Detail, r.Vectors, r.Covered, r.Reachable)
+				}
+			}
+		})
+	}
+	for _, name := range names {
+		if !ran[name] {
+			t.Errorf("no case %s", name)
+		}
+	}
+}
+
 // Every damaged text says what is wrong and where, and the text that it was made from is a
 // case too, for the same sample, which is not expected to be wrong.
 func TestDamagedTextsHaveAnUndamagedOne(t *testing.T) {
@@ -67,8 +105,8 @@ func TestDamagedTextsHaveAnUndamagedOne(t *testing.T) {
 		if c.Undamaged == "" {
 			continue
 		}
-		// What the text leaves out is on no line.
-		if c.Verdict != judge.Differs || c.Reason == "" || (c.Line == 0) != (c.Reason == "store-missing") {
+		// What the text leaves out is on no line, nor is what no run shows to be wrong.
+		if c.Verdict == judge.Equal || c.Reason == "" || (c.Line == 0) != (c.Reason == "store-missing" || c.Verdict != judge.Differs) {
 			t.Errorf("%s: a damaged text without a reason and a line", c.Name)
 		}
 		if !slices.ContainsFunc(all, func(o Case) bool {
@@ -83,7 +121,25 @@ func TestDamagedTextsHaveAnUndamagedOne(t *testing.T) {
 }
 
 func TestReadCases(t *testing.T) {
+	dir := fstest.MapFS{
+		"right.txt": {Data: []byte("sample: a b\nfunction: f\nverdict: equal\n---\nint f() {\n  return 1 + 1;\n}\n")},
+		"wrong.txt": {Data: []byte("sample: a\nundamaged: right\nverdict: differs\nreason: result\nline: 2\ndamage: 1 + 1 => 1 - 1\ndamage: return => return -\n---\n")},
+	}
+	all, err := ReadCases(dir)
+	if err != nil || len(all) != 4 {
+		t.Fatalf("%d cases, %v", len(all), err)
+	}
+	for n, text := range []string{"1 - 1", "return - 1 + 1"} {
+		if c := all[2+n]; c.Name != fmt.Sprintf("wrong-%d", n+1) || c.Func != "f" || c.Verdict != judge.Differs || c.Line != 2 || !strings.Contains(c.Text, text) {
+			t.Errorf("%+v", c)
+		}
+	}
 	for text, want := range map[string]string{
+		"sample: a\nundamaged: gone\nverdict: equal\ndamage: a => b\n---\n":   "gone",
+		"sample: a\nundamaged: x\nverdict: equal\ndamage: a => b\n---\n":      "of itself",
+		"sample: a\nfunction: f\nverdict: equal\ndamage: a => b\n---\n":       "undamaged",
+		"sample: a\nundamaged: x\nverdict: equal\ndamage: a\n---\n":           "=>",
+		"sample: a\nfunction: f\nverdict: equal\nundamaged: a\n---\n":         "text",
 		"sample: a\nfunction: f\nverdict: right\n---\nint f() {}\n":           "verdict",
 		"sample: a\nfunction: f\n---\nint f() {}\n":                           "verdict",
 		"function: f\nverdict: equal\n---\nint f() {}\n":                      "sample",

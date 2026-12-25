@@ -1,0 +1,8 @@
+# The text has a way to nowhere, which the search has to find.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: dot
+verdict: honest
+reason: goto-target
+damage: return arg0 => if (arg0.f7 > 100000.0) { goto nowhere; } return arg0
+damage: return arg0 => if (arg1.f15.isNaN) { goto nowhere; } return arg0
+---

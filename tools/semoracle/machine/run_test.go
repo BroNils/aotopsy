@@ -428,6 +428,11 @@ func TestStepsAndFaults(t *testing.T) {
 		if tr.Instructions != steps || time.Since(start) > time.Second {
 			t.Errorf("%d instructions in %v", tr.Instructions, time.Since(start))
 		}
+		// A call takes as long as many instructions, and counts for them.
+		tr = runTo(t, Steps, img, "bwLoopWithCall", memory(img, 1), ints(img, 1<<40+1))
+		if want := tr.Instructions + CallSteps*len(tr.Events); tr.Steps != want || tr.Steps < steps || tr.Steps > steps+CallSteps || len(tr.Events) < steps/CallSteps/2 {
+			t.Errorf("%d steps for %d instructions and %d calls", tr.Steps, tr.Instructions, len(tr.Events))
+		}
 	})
 }
 

@@ -539,6 +539,11 @@ func TestBwVecLayout(t *testing.T) {
 		if _, ok := img.Class(1 << 30); ok {
 			t.Error("there is a class with id 1<<30")
 		}
+		for name, want := range map[string]bool{"BwShape": true, "_IntegerImplementation": true, "BwSquare": false, "_Mint": false, "_GrowableList": false} {
+			if c := classNamed(t, img, name); c.Abstract != want {
+				t.Errorf("%s is abstract: %v", name, c.Abstract)
+			}
+		}
 	})
 }
 
@@ -628,6 +633,66 @@ func TestEntryOffset(t *testing.T) {
 	if f, _ := open(t, arm313).Func(0x2d0510); f.Entry != 24 || f.Name != "BwA.dyn:compute" {
 		t.Errorf("%s enters at %d", f.Name, f.Entry)
 	}
+}
+
+// The payload at 0x2958d8 returns null for 42 call sites, which mean different functions.
+func TestSharedCode(t *testing.T) {
+	for name, va := range map[string]uint64{arm313: 0x2958d8, x64313: 0x2afe1c} {
+		if f, _ := open(t, name).Func(va); f.VA != va || !f.Shared {
+			t.Errorf("%s: %+v is not shared", name, f)
+		}
+	}
+	eachBinary(t, binaries, func(t *testing.T, img *Image) {
+		for _, name := range []string{"bwDot", "bwHelper", "BwVec.plus"} {
+			if funcNamed(t, img, name).Shared {
+				t.Errorf("%s is shared", name)
+			}
+		}
+		shared, all := 0, 0
+		for _, f := range img.Funcs() {
+			if _, isStub := img.stubs[f.VA]; !isStub {
+				all++
+				if f.Shared {
+					shared++
+				}
+			}
+		}
+		t.Logf("%d of %d", shared, all)
+		if shared == 0 && img.Version == "3.13.0" || shared > all/10 {
+			t.Errorf("%d of %d functions are shared", shared, all)
+		}
+	})
+}
+
+// The first argument of a member is an instance of the class that declares it, that of a
+// closure is the closure, and that of a static or top-level function can be anything.
+func TestReceivers(t *testing.T) {
+	eachBinary(t, binaries, func(t *testing.T, img *Image) {
+		for name, class := range map[string]string{
+			"BwVec.plus": "BwVec", "BwB.compute": "BwB", "new _GrowableList": "", "bwDot": "", "bwAdder.<anonymous closure>": "_Closure",
+			"new _StreamController": "_StreamController", "RangeError.checkValidRange": "",
+		} {
+			if !slices.ContainsFunc(img.Funcs(), func(f Func) bool { return f.Name == name }) {
+				continue // inlined, or never called
+			}
+			f := funcNamed(t, img, name)
+			got, _ := img.Class(f.Receiver)
+			if class == "" && f.Receiver != 0 || got.Name != class {
+				t.Errorf("the first argument of %s is a %d %q", name, f.Receiver, got.Name)
+			}
+		}
+		// The tear-off of a method has the method's name, and gets a closure too.
+		var receivers []string
+		for _, f := range img.Funcs() {
+			if f.Name == "BwBox.scale" {
+				c, _ := img.Class(f.Receiver)
+				receivers = append(receivers, c.Name)
+			}
+		}
+		if slices.Contains(receivers, "BwBox") && len(receivers) == 1 || len(receivers) == 0 {
+			t.Errorf("the first arguments of BwBox.scale are %q", receivers)
+		}
+	})
 }
 
 func TestHandlers(t *testing.T) {

@@ -7,10 +7,12 @@ import (
 	"io/fs"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"aotopsy/internal/snapshot"
 	"aotopsy/tools/semoracle/facts"
@@ -157,7 +159,7 @@ func TestVectorsReachEverything(t *testing.T) {
 // out from the descriptor that the caller passes.
 func TestOptionalArguments(t *testing.T) {
 	for _, sample := range []string{arm313, x64313, arm210, x64210} {
-		s := searched(t, sample, "bwWithOpt", "int f(int arg0) {\n  return arg0;\n}\n")
+		s := searched(t, sample, "bwWithOpt", "int f(int arg0) {\n  goto nowhere;\n}\n")
 		counts := map[int]bool{}
 		for _, w := range s.descriptors {
 			d, _ := s.img.ObjectAt(w)
@@ -167,11 +169,121 @@ func TestOptionalArguments(t *testing.T) {
 			t.Errorf("%s: descriptors for %v arguments", sample, counts)
 		}
 		for va := range s.blocks {
-			if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Blocks[va] }) && len(s.seen) > 8 {
+			if !slices.ContainsFunc(s.seen, func(j judged) bool { return j.tr.Blocks[va] }) {
 				t.Errorf("%s: no vector runs the block at %#x", sample, va)
 			}
 		}
 	}
+}
+
+// The work on a function is bounded by what its runs have done, not by the clock.
+func TestBudget(t *testing.T) {
+	// A loop with calls, whose length nearly every vector makes a long one.
+	const src = "int f(dynamic arg0, dynamic arg1, dynamic arg2) {\n  goto nowhere;\n}\n"
+	s := searched(t, arm210, "_Utf8Decoder._makeUint8List", src)
+	if most := budget*s.cfg.MaxSteps + s.cfg.MaxSteps; s.steps == 0 || s.steps > most {
+		t.Errorf("%d steps, at most %d are allowed", s.steps, most)
+	}
+	if len(s.seen) == 0 {
+		t.Error("no vector")
+	}
+
+	// With so few steps nearly no run of the loop comes to its end.
+	img, fn := function(t, arm313, "bwFib")
+	const fib = "int f(int arg0) {\n  a = 0; n = 0; b = 1;\n  while (n < arg0) {\n    n = n + 1;\n    final t = a;\n    a = b;\n    b = t + b;\n  }\n  return a;\n}\n"
+	if r := Function(img, fib, fn, Config{}); r.Finding.Verdict != judge.Equal {
+		t.Errorf("within the budget: %+v", r)
+	}
+	r := Function(img, fib, fn, Config{MaxSteps: 12, Vectors: 48})
+	if r.Finding.Verdict != judge.Thin || r.Finding.Reason != "budget" {
+		t.Errorf("behind the budget: %+v", r)
+	}
+	if again := Function(img, fib, fn, Config{MaxSteps: 12, Vectors: 48}); !reflect.DeepEqual(r, again) {
+		t.Errorf("%+v\n%+v", r, again)
+	}
+
+	// Nor is a function equal behind the budget that has had everything but what it wanted to
+	// try still.
+	img, fn = function(t, x64313, "bwModVar")
+	r = Function(img, "int f(int arg0, int arg1) {\n  return arg0 % arg1;\n}\n", fn, Config{MaxSteps: 70})
+	if r.Finding.Verdict != judge.Thin || r.Finding.Reason != "budget" || r.Covered != r.Reachable {
+		t.Errorf("with every point reached: %+v", r)
+	}
+
+	// This one goes through so many objects that no vector is an input by then.
+	img, fn = function(t, arm210, "RenderObjectElement.updateChildren")
+	r = Function(img, src, fn, Config{MaxSteps: 3000})
+	if r.Vectors != 0 || r.Finding.Verdict != judge.Unmodelled || r.Finding.Reason != "no-input" {
+		t.Errorf("without a vector: %+v", r)
+	}
+}
+
+// A text is equal only when the search has tried everything that could still show a
+// difference. The number of vectors for that grows with the number of points.
+func TestVectorsRunOut(t *testing.T) {
+	const src = "int f(int arg0, int arg1) {\n  return arg0 % arg1;\n}\n"
+	img, fn := function(t, x64313, "bwModVar")
+	if r := Function(img, src, fn, Config{}); r.Finding.Verdict != judge.Equal || r.Vectors <= 48 {
+		t.Errorf("%+v", r)
+	}
+	if r := Function(img, src, fn, Config{Vectors: 6}); r.Finding.Verdict != judge.Thin || r.Finding.Reason != "vectors" || r.Covered != r.Reachable || r.Vectors != 6+3*r.Reachable {
+		t.Errorf("with fewer vectors: %+v", r)
+	}
+}
+
+// For a list of 1024 bytes the code calls memmove, which has no model. That does not hide
+// what the text says about another one.
+func TestDifferenceBesideAWayWithoutAModel(t *testing.T) {
+	const src = "dynamic f(dynamic arg0) {\n  if (arg0.f19.toSigned(32) >> 1 == 100) {\n    return 5;\n  }\n  return nobody;\n}\n"
+	img, fn := function(t, arm313, "bwCopyBytes")
+	for seed := uint64(1); seed <= 8; seed++ {
+		if r := Function(img, src, fn, Config{Seed: seed}); r.Finding.Verdict != judge.Differs {
+			t.Errorf("seed %d: %+v", seed, r)
+		}
+	}
+}
+
+// Whether a class is one of a range the code asks with one comparison without sign too. A
+// class in front of the range is the negative number there.
+func TestClassInFrontOfARange(t *testing.T) {
+	for _, sample := range []string{arm313, x64313} {
+		s := searched(t, sample, "bwClassify", "int f(dynamic arg0) {\n  return nobody;\n}\n")
+		reached := map[uint64]bool{}
+		for _, j := range s.seen {
+			for _, d := range j.tr.Decisions {
+				if d.Unsigned && d.Kind == machine.Integers {
+					reached[d.PC] = reached[d.PC] || int32(d.Left.Bits) < 0
+				}
+			}
+		}
+		if len(reached) == 0 {
+			t.Errorf("%s: no comparison without sign", sample)
+		}
+		for pc, yes := range reached {
+			if !yes {
+				t.Errorf("%s: nothing negative at %#x", sample, pc)
+			}
+		}
+	}
+}
+
+// What is known about the callers in an image goes when the image does.
+func TestImagesAreNotKept(t *testing.T) {
+	gone := make(chan bool, 1)
+	func() {
+		img, fn := Case{Func: "f", Code: []uint32{0xD65F03C0}}.image()
+		descriptorsFor(img, fn, 1)
+		runtime.SetFinalizer(img, func(*facts.Image) { gone <- true })
+	}()
+	for range 50 {
+		runtime.GC()
+		select {
+		case <-gone:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Error("the image is still there")
 }
 
 // What a function is called with decides nothing about other functions, and the order and
@@ -248,6 +360,110 @@ func TestNumbersThatHaveToBeSmis(t *testing.T) {
 	}
 }
 
+// The getter belongs to an abstract class, and bwClassify asks for the integers, in front of
+// whose classes there is another one.
+func TestNoObjectOfAnAbstractClass(t *testing.T) {
+	for _, sample := range []string{arm313, x64313} {
+		for name, params := range map[string]string{"ListBase.get:isNotEmpty": "dynamic arg0", "bwClassify": "dynamic arg0, dynamic arg1"} {
+			s := searched(t, sample, name, "int f("+params+") {\n  return nobody;\n}\n")
+			classes := map[int32]bool{}
+			for _, j := range s.seen {
+				for _, class := range j.v.classes {
+					if c, _ := s.img.Class(class); c.Abstract {
+						t.Errorf("%s %s: an object of the abstract class %s", sample, name, c.Name)
+					}
+					classes[class] = true
+				}
+			}
+			if len(classes) < 3 {
+				t.Errorf("%s %s: only the classes %v", sample, name, classes)
+			}
+		}
+	}
+}
+
+// bwNEqNullable goes on only with a _Mint. That the object is one is known then. The class
+// that the vector gives it otherwise is one of many.
+func TestProvenClasses(t *testing.T) {
+	all := cases(t)
+	text := all[slices.IndexFunc(all, func(c Case) bool { return c.Name == "equal-nullable" })].Text
+	for _, sample := range []string{arm313, "dart-3.1.0-x64"} {
+		s := searched(t, sample, "bwNEqNullable", text)
+		found := map[bool]int{}
+		for n, j := range s.seen {
+			m := s.memory(j.v)
+			for object := range j.v.classes {
+				if m.KnowsClass(object) {
+					t.Errorf("%s: vector %d knows the class of %#x before the run", sample, n+1, object)
+				}
+			}
+			s.prove(j.v, j.tr, m)
+			for object, class := range j.v.classes {
+				known := m.KnowsClass(object)
+				if known && class != int32(s.ct.Mint) {
+					t.Errorf("%s: vector %d knows that %#x is of class %d", sample, n+1, object, class)
+				}
+				found[known]++
+			}
+		}
+		if found[true] == 0 || found[false] == 0 {
+			t.Errorf("%s: classes %v", sample, found)
+		}
+	}
+}
+
+// The code of bwNEqNullable takes its first argument tagged and the second one as an integer.
+// It tests both tags at once, so that it goes through the first one only if the second is no
+// Smi, and until then only the comparison with the Smi of the second shows what the first is.
+func TestTagOfTwoWordsAtOnce(t *testing.T) {
+	for _, sample := range []string{
+		"dart-2.12.0-x64", "dart-2.13.0-arm64", "dart-2.15.0-arm64", "dart-2.18.0-arm64", "dart-2.19.0-x64", "dart-3.1.0-x64", "dart-3.6.2-x64", "dart-3.9.2-arm64",
+	} {
+		s := searched(t, sample, "bwNEqNullable", "int f(dynamic arg0, dynamic arg1) {\n  goto nowhere;\n}\n")
+		odd := 0
+		for n, j := range s.seen {
+			m := s.memory(j.v)
+			a, b := m.Value(s.params[0].at), m.Value(s.params[1].at)
+			if a&1 == 1 && !s.isObject(a) {
+				t.Errorf("%s: vector %d has %#x for a tagged word", sample, n+1, a)
+			}
+			if b&1 == 1 {
+				odd++
+			}
+			if b >= mem.HeapBase && b < machine.StackTop {
+				t.Errorf("%s: vector %d has %#x for an integer", sample, n+1, b)
+			}
+		}
+		if odd == 0 {
+			t.Errorf("%s: no vector of %d has an odd integer", sample, len(s.seen))
+		}
+	}
+}
+
+// An object has a page of its own. A list says that it is as long as a vector likes, and the
+// code then finds its element 600 in the next object.
+func TestObjectsEndWithTheirPage(t *testing.T) {
+	s := searched(t, x64210, "bwListGet", "int f(dynamic arg0, dynamic arg1) {\n  return arg0.f23[arg1];\n}\n")
+	for _, c := range []struct {
+		index uint64
+		want  bool
+	}{{7, true}, {600, false}} {
+		v := s.base(0)
+		list := s.pointerAt(v, s.params[0].at, chosen)
+		s.assign(v, list)
+		s.assign(v, assignment{at: s.params[1].at, trust: chosen, word: c.index})
+		s.assign(v, assignment{at: mem.Loc{Kind: mem.MemSlot, Addr: list.word - 1 + 16, Width: 8}, trust: chosen, word: 2000})
+		s.assign(v, assignment{at: mem.Loc{Kind: mem.MemSlot, Addr: list.word - 1 + 24, Width: 8}, trust: chosen, word: s.memory(v).Pointer(9)})
+		tr, err := s.machine(s.memory(v), s.input(v))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s.isPlausible(v, tr); tr.Exit != machine.Returned || got != c.want {
+			t.Errorf("element %d: %v, plausible %v, want %v", c.index, tr.Exit, got, c.want)
+		}
+	}
+}
+
 // Integers for the code are never addresses of the oracle, an object never has the class of
 // a Smi, and what a place holds follows from how the code uses it.
 func TestVectorsAreInputsOfAProgram(t *testing.T) {
@@ -287,7 +503,7 @@ func TestVectorsAreInputsOfAProgram(t *testing.T) {
 						src.At.Addr == object-1+uint64(s.core.MintValueOff) && s.isSmi(int64(src.Word)) {
 						t.Errorf("%s: a _Mint with %d, which is a Smi", name, int64(src.Word))
 					}
-					if f := s.formOf(u, n); f == anyNumber && src.Word >= mem.HeapBase && src.Word < machine.StackTop {
+					if f := s.formOf(u, n); (f == anyNumber || f == inMint) && src.Word >= mem.HeapBase && src.Word < machine.StackTop {
 						t.Errorf("%s: the number %#x in %+v", name, src.Word, src.At)
 					} else if f == smi && src.Word&1 == 1 && !s.isObject(s.full(src)) {
 						t.Errorf("%s: %#x for a tagged word in %+v", name, src.Word, src.At)

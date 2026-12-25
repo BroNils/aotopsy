@@ -237,7 +237,7 @@ func (r *replayer) assign(x *text.Assign) Value {
 	case "=":
 		v = r.eval(x.Value)
 	case "??=":
-		if v = old(); !r.decided(r.binary("==", v, r.object(r.img.Null(), Literal))) {
+		if v = old(); !r.isNull(x, v) {
 			return v
 		}
 		v = r.eval(x.Value)
@@ -303,12 +303,11 @@ func (r *replayer) member(x *text.Field) Value {
 		return r.field(p.base, p.off, x)
 	}
 	of := r.unboxFor(x.Name, r.eval(x.X))
-	if x.NullAware {
-		if r.decided(r.binary("==", of, r.object(r.img.Null(), Literal))) {
-			return r.object(r.img.Null(), Computed)
-		}
+	if x.NullAware && r.isNull(x, of) {
+		return r.object(r.img.Null(), Computed)
 	}
 	if _, ok := conversions[x.Name]; ok {
+		r.asking.operands[x] = [2]Value{of, double(0)} // of isNaN
 		return r.converted(x.Name, of, nil, x)
 	}
 	if of.Kind == Pair && (x.Name == "$1" || x.Name == "$2") {
@@ -323,6 +322,15 @@ func (r *replayer) member(x *text.Field) Value {
 		v = r.field(of, off, x)
 	}
 	return r.loadOrCall(r.fits(x.Name, of), v, x.Name, []Value{of}, x)
+}
+
+// isNull decides whether v is null, which is what the operator in x asks.
+func (r *replayer) isNull(x text.Expr, v Value) bool {
+	null := r.object(r.img.Null(), Literal)
+	b := r.decided(r.binary("==", v, null))
+	r.asking.operands[x] = [2]Value{v, null}
+	r.answer(x, b)
+	return b
 }
 
 // loadOrCall is v, the result of a load, or that of the call that the same syntax
@@ -377,12 +385,15 @@ func (r *replayer) operator(x *text.Binary) Value {
 			undo()
 			return tainted(why)
 		case isNull:
+			r.answer(x, true)
 			return r.eval(x.R)
 		}
+		r.answer(x, false)
 		return a
 	}
 	a := r.eval(x.L)
 	b := r.eval(x.R)
+	r.asking.operands[x] = [2]Value{a, b}
 	name := x.Op
 	if name == "!=" {
 		name = "=="
@@ -447,8 +458,10 @@ func (r *replayer) shortCircuit(x *text.Binary) Value {
 	stop := x.Op == "||"
 	left := r.eval(x.L)
 	a, why := r.truth(left)
+	delete(r.asking.left, x)
 	if why == "" {
-		if a == stop {
+		r.asking.left[x] = a
+		if r.answer(x.L, a); a == stop {
 			return r.boolean(stop)
 		}
 		return r.eval(x.R)
@@ -473,8 +486,10 @@ func (r *replayer) conditional(x *text.Cond) Value {
 		}
 		return tainted(why)
 	case c:
+		r.answer(x.If, true)
 		return r.eval(x.Then)
 	}
+	r.answer(x.If, false)
 	return r.eval(x.Else)
 }
 

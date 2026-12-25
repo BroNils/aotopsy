@@ -24,6 +24,7 @@ import (
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
 	"aotopsy/tools/semoracle/replay"
+	"aotopsy/tools/semoracle/text"
 )
 
 // Explain writes how the verdict on one function of the binary at path came about: the text,
@@ -53,7 +54,7 @@ func Explain(w io.Writer, path, name string) error {
 		fmt.Fprintf(&out, "detail    %s\n", f.Detail)
 	}
 	if f.Verdict != judge.Differs { // the search ends there, whatever it has reached
-		fmt.Fprintf(&out, "vectors   %d, which have reached %d of %d points of the code\n", r.Vectors, r.Covered, r.Reachable)
+		fmt.Fprintf(&out, "vectors   %d, which have reached %d of %d points of code and text\n", r.Vectors, r.Covered, r.Reachable)
 	}
 	text, err := b.emit(fn.VA)
 	if err != nil {
@@ -70,7 +71,7 @@ func Explain(w io.Writer, path, name string) error {
 		e := &explained{search: s, out: &out, finding: f}
 		switch {
 		case f.Vector > 0 && f.Vector <= len(s.seen):
-			if err := e.vector(s.seen[f.Vector-1].v); err != nil {
+			if err := e.vector(s.seen[f.Vector-1]); err != nil {
 				return err
 			}
 		case f.Verdict == judge.Thin:
@@ -141,26 +142,47 @@ func (e *explained) unreached() {
 		}
 	}
 	points := slices.SortedFunc(maps.Keys(e.points), func(a, b goal) int {
-		return cmp.Or(cmp.Compare(a.pc, b.pc), strings.Compare(fmt.Sprint(a.held), fmt.Sprint(b.held)))
+		return cmp.Or(cmp.Compare(a.pc, b.pc), strings.Compare(fmt.Sprint(a.held), fmt.Sprint(b.held)), cmp.Compare(a.via, b.via))
 	})
 	for _, p := range points {
-		if !e.points[p] {
-			fmt.Fprintf(e.out, "  condition %v at %#x  %s\n", p.held, p.pc, e.disassemble(p.pc))
+		if e.points[p] || e.isFixed(p) || p.asked != nil {
+			continue
+		}
+		way := ""
+		switch p.via {
+		case 0:
+		case machine.FromOutside:
+			way = ", coming from the start of the function"
+		default:
+			way = fmt.Sprintf(", coming from the block at %#x", p.via)
+		}
+		fmt.Fprintf(e.out, "  condition %v at %#x%s  %s\n", p.held, p.pc, way, e.disassemble(p.pc))
+	}
+	for _, c := range text.Conditions(e.ast) {
+		if reached, counts := e.points[goal{asked: c.X, outcome: true, held: c.Held}]; counts && !reached {
+			fmt.Fprintf(e.out, "  a condition %v in line %d of the text\n", c.Held, c.Line)
 		}
 	}
 }
 
 // vector runs code and text once more on the vector that has decided the verdict.
-func (e *explained) vector(v *vector) error {
+func (e *explained) vector(j judged) error {
+	v, limit := j.v, e.cfg.MaxSteps
+	if j.tr.Exit == machine.Steps {
+		limit = j.tr.Steps // the search has stopped it, perhaps early
+	}
 	e.m = e.memory(v)
 	in := e.input(v)
-	tr, err := machine.Run(e.img, e.fn, e.m, in, e.cfg.MaxSteps)
+	tr, err := machine.Run(e.img, e.fn, e.m, in, limit)
 	if err != nil {
 		return err
 	}
+	e.prove(v, tr, e.m)
 	text := replay.Run(e.ast, tr, e.m, e.img, in, 0)
 	again := judge.Compare(e.img, e.fn, e.m, tr, text, e.loc)
-	if e.finding.Verdict == judge.Differs && (again.Reason != e.finding.Reason || again.PC != e.finding.PC || again.Line != e.finding.Line) {
+	// The finding on this vector alone: judge.Combine can make more of it.
+	alone := e.findings[e.finding.Vector-1]
+	if again.Verdict != alone.Verdict || again.Reason != alone.Reason || again.PC != alone.PC || again.Line != alone.Line {
 		return errors.New("the vector gives another finding when it runs again")
 	}
 

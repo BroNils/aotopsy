@@ -1,0 +1,15 @@
+# The setter only returns null, and shares that code with other functions. One caller of
+# those has lost the register that false is in. The symbol table has one name for all.
+sample: dart-3.13.0-arm64
+function: Opacity.updateRenderObject
+verdict: honest
+reason: callee-open
+---
+dynamic updateRenderObject(dynamic arg0, dynamic arg1, dynamic arg2) {
+  if (arg2 is! RenderOpacity) {
+    final t1 = DefaultTypeTest(arg2);
+  }
+  final t2 = RenderOpacity.set:opacity(arg2, arg0.f15);
+  final t3 = RenderOpacity.set:alwaysIncludeSemantics(arg2, false);
+  return null;
+}

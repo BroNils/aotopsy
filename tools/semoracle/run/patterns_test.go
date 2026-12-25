@@ -361,7 +361,7 @@ func TestRealLeafGettersAgree(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer release(img)
+			defer func() { _ = img.Close() }()
 			texts, err := source.Open(path)
 			if err != nil {
 				t.Fatal(err)

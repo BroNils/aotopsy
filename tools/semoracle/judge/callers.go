@@ -8,7 +8,8 @@ import (
 // What the direct callers of a function do to a register says whether an argument lies in
 // it, also when the function never reads it (R8). A register that some caller has lost in
 // a call, and not set since, is no argument. One that a caller sets and does not use itself
-// is one: the compiler removes instructions whose result nobody needs.
+// is one: the compiler removes instructions whose result nobody needs. Code that several
+// functions share says nothing: its callers mean functions with different arguments.
 
 // registers is a set of general-purpose and of FP registers, by number.
 type registers struct{ gprs, fprs uint32 }

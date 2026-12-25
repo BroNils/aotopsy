@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
@@ -56,7 +55,10 @@ func (in *inputs) repairTested(v *vector, tr *machine.Trace) bool {
 		if !decides {
 			continue
 		}
-		wanted = append(wanted, in.plain)
+		if declared := in.declared(v, tr, object); declared > 0 {
+			wanted = slices.DeleteFunc(wanted, func(class int32) bool { return !in.img.IsSubclass(class, declared) })
+		}
+		wanted = append(wanted, in.ordinary(v, tr, object))
 		v.classes[object] = wanted[hashOf(v.seed, s.At)%uint64(len(wanted))]
 		changed = true
 	}
@@ -97,8 +99,8 @@ func (in *inputs) classAt(now int32, d machine.Decision, distance int64) (int32,
 	if id <= 0 || id > 1<<20 || id == int64(in.ct.Mint-1) || slices.Contains(in.fixed, int32(id)) {
 		return 0, false
 	}
-	_, ok := in.img.Class(int32(id))
-	return int32(id), ok
+	c, ok := in.img.Class(int32(id))
+	return int32(id), ok && !c.Abstract
 }
 
 // signed extends the low bytes of a word.
@@ -109,8 +111,9 @@ func signed(w uint64, width int) int64 {
 
 // repairUnknown gives classes to objects without one where the replay says that it needs
 // them: that of a box where the text takes an object for the number that the code reads in
-// it, that of a list with the elements that the code reads, that of a closure, or one that
-// has the field that the text names.
+// it, and else the one that the object is known to have. What the text says about an object
+// is no evidence: some class has the field that it names, and right and wrong text would
+// both be judged by that.
 func (in *inputs) repairUnknown(v *vector, tr *machine.Trace, out replay.Outcome) bool {
 	reasons := reasonsOf(out)
 	if len(reasons) == 0 {
@@ -132,15 +135,100 @@ func (in *inputs) repairUnknown(v *vector, tr *machine.Trace, out replay.Outcome
 		if _, known := v.classes[object]; known {
 			continue
 		}
-		for _, why := range reasons {
-			if class := in.classFor(why, object, accesses[object]); class > 0 {
-				v.classes[object] = class
-				changed = true
-				break
-			}
+		class := int32(0)
+		if in.declared(v, tr, object) > 0 {
+			class = in.ordinary(v, tr, object)
+		} else if slices.Contains(reasons, "class of a box") {
+			class = in.boxFor(object, accesses[object])
+		}
+		if class > 0 {
+			v.classes[object] = class
+			changed = true
 		}
 	}
 	return changed
+}
+
+// declared is a class that an object has, or whose subclass it is of, 0 if nobody knows one:
+// that of the function's first argument, which facts know, or the one that a type test has
+// asked for.
+func (in *inputs) declared(v *vector, tr *machine.Trace, object uint64) int32 {
+	if in.receiver > 0 && in.receiverOf(v, tr) == object {
+		return in.receiver
+	}
+	for _, e := range tr.Events {
+		name, asserts := strings.CutPrefix(e.Target.Stub, "assert type is ")
+		if ids := in.img.ClassesNamed(name); asserts && e.Regs[0] == object && len(ids) == 1 && in.hasFields(ids[0]) {
+			return ids[0]
+		}
+	}
+	return 0
+}
+
+// ordinary is a class for an object of which nothing else is wanted: the declared one, or the
+// first of its subclasses if that is abstract. The ids of subclasses follow that of their
+// class.
+func (in *inputs) ordinary(v *vector, tr *machine.Trace, object uint64) int32 {
+	declared := in.declared(v, tr, object)
+	if declared == 0 {
+		return in.plain
+	}
+	class, known := in.concrete[declared]
+	if !known {
+		class = declared
+		for id := declared; id < declared+1<<12; id++ {
+			if c, ok := in.img.Class(id); ok && !c.Abstract && in.img.IsSubclass(id, declared) {
+				class = id
+				break
+			}
+		}
+		in.concrete[declared] = class
+	}
+	return class
+}
+
+// receiverOf is the function's first argument in a vector, 0 if it is none that a vector
+// chooses. It is the first one of the text. If the code reads an argument on the stack that
+// lies in front of that, the text has left some out, and nobody knows which one is the first.
+func (in *inputs) receiverOf(v *vector, tr *machine.Trace) uint64 {
+	if len(in.params) == 0 || in.params[0].fp ||
+		slices.ContainsFunc(tr.Sources, func(s machine.Source) bool { return s.At.Kind == mem.StackSlot && s.At.N >= in.printed }) {
+		return 0
+	}
+	for _, a := range slices.Backward(v.assigned) {
+		if a.at == in.params[0].at {
+			return a.word
+		}
+	}
+	return 0
+}
+
+// hasFields reports whether instances of a class are objects with fields of their own, and
+// no numbers, strings or lists, whose classes the VM chooses.
+func (in *inputs) hasFields(class int32) bool {
+	c, ok := in.img.Class(class)
+	return ok && class >= int32(in.ct.NumPredefinedCids) && c.SizeBytes > 8
+}
+
+// prove says to the memory which classes of the vector the program has there as well: a
+// declared one, which is enough for its fields, and one that the code has compared the
+// header with and found.
+func (in *inputs) prove(v *vector, tr *machine.Trace, m *mem.Memory) {
+	for object, class := range v.classes {
+		declared := in.declared(v, tr, object)
+		proved := declared > 0 && in.img.IsSubclass(class, declared)
+		for _, d := range tr.Decisions {
+			if !d.Equality || d.Left.Bits != d.Right.Bits {
+				continue
+			}
+			for n, s := range tr.Sources {
+				proved = proved || (d.Left.From|d.Right.From) == 1<<n && in.holdsClass(s.At) && latentObject(s.At.Addr) == object
+			}
+		}
+		if proved {
+			m.SetClass(object, uint32(class))
+		}
+	}
 }
 
 // reasonsOf are the things that the text left open in an outcome.
@@ -161,84 +249,18 @@ func reasonsOf(out replay.Outcome) []string {
 	return all
 }
 
-// classFor is a class for an object that is accessed in these ways and that the reason why
-// can be about, 0 if there is none.
-func (in *inputs) classFor(why string, object uint64, accesses []mem.Access) int32 {
-	at := func(off int64, width int) (fp, ok bool) {
-		n := slices.IndexFunc(accesses, func(a mem.Access) bool { return a.Addr == object-1+uint64(off) && (width == 0 || a.Width == width) })
-		return n >= 0 && accesses[n].FP, n >= 0
+// boxFor is the class of the box that an object is if the code reads a number where a box
+// holds its own, 0 if it does not. Package replay marks what rests on that.
+func (in *inputs) boxFor(object uint64, accesses []mem.Access) int32 {
+	n := slices.IndexFunc(accesses, func(a mem.Access) bool { return a.Addr == object-1+uint64(in.core.MintValueOff) && a.Width == 8 })
+	switch {
+	case n < 0:
+		return 0
+	case accesses[n].FP:
+		return int32(in.ct.Double)
 	}
-	switch name, isField := strings.CutPrefix(why, "field "); {
-	case why == "class of a box":
-		if fp, ok := at(in.core.MintValueOff, 8); ok && fp {
-			return int32(in.ct.Double)
-		} else if ok {
-			return int32(in.ct.Mint)
-		}
-	case why == "element-layout" || why == "load-width" || why == "sign":
-		return in.listFor(object, accesses)
-	case name == "context", name == "receiver":
-		// From 3.13 on they are among the closure's elements.
-		l, _ := sdk.ClosureObjectLayout(in.img.Version, in.img.Compressed)
-		for _, a := range accesses {
-			off := int64(a.Addr - (object - 1))
-			if off == l.ContextOff || l.ContextOff < 0 && off >= l.ElementsStart && a.Width == in.slot {
-				return int32(in.ct.Closure)
-			}
-		}
-	case isField:
-		for id := int32(1); id < 1<<16; id++ {
-			c, ok := in.img.Class(id)
-			if !ok {
-				continue
-			}
-			for off, field := range c.Fields {
-				if _, read := at(int64(off), 0); field == name && read {
-					return id
-				}
-			}
-		}
-	}
-	return 0
+	return int32(in.ct.Mint)
 }
-
-// Kinds of typed lists, by their position in CLASS_LIST_TYPED_DATA (SDK @2.10.0
-// runtime/vm/class_id.h:107-121, @3.13.0 runtime/vm/class_id.h:138-152).
-var (
-	integerLists = map[int]int{1: 1, 2: 3, 4: 5, 8: 7} // Uint8Array, Int16Array, Int32Array, Int64Array
-	doubleLists  = map[int]int{4: 9, 8: 10}            // Float32Array, Float64Array
-)
 
 // typedDataPayload is where the elements of a typed list start (see package replay).
 const typedDataPayload = 24
-
-// listFor is the class of a list whose elements are read in this way.
-func (in *inputs) listFor(object uint64, accesses []mem.Access) int32 {
-	readsLength := func(off int64) bool {
-		return slices.ContainsFunc(accesses, func(a mem.Access) bool { return a.Addr == object-1+uint64(off) && a.Width == in.slot })
-	}
-	tagged := false
-	for _, a := range accesses {
-		off := int64(a.Addr - (object - 1))
-		if !a.FP && a.Width == in.slot {
-			tagged = tagged || off >= in.core.ArrayDataOff
-			continue
-		}
-		kinds := integerLists
-		if a.FP {
-			kinds = doubleLists
-		}
-		kind, ok := kinds[a.Width]
-		switch {
-		case !ok:
-		case a.Width == 1 && off >= in.core.OneByteStringData && readsLength(in.core.StringLengthOff) && !readsLength(in.core.TypedDataBaseLengthOff):
-			return int32(in.ct.OneByteString)
-		case off >= typedDataPayload:
-			return int32(in.ct.TypedDataInt8ArrayCid + kind*in.ct.TypedDataCidStride)
-		}
-	}
-	if tagged {
-		return int32(in.ct.Array)
-	}
-	return 0
-}

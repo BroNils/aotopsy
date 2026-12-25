@@ -634,6 +634,11 @@ func (c *comparer) interpolation(p *pairing, stores, prints []int) {
 
 	s := c.spotOf(c.effectOf(p), p.event.PC)
 	if len(made) != len(printed) {
+		if n := slices.IndexFunc(printed, func(x part) bool { return x.value.Kind == replay.Tainted }); n >= 0 {
+			// If the machine has a constant string there, that has become one with its neighbours.
+			c.leave("object-open", printed[n].value.Why, printed[n].at)
+			return
+		}
 		c.judge(different("object-length", "%d parts, the machine makes a string of %d", len(printed), len(made)), s, "", "")
 	}
 	for n, x := range printed {

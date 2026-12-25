@@ -14,6 +14,7 @@ type syntax struct {
 	called    map[string]int // how many calls are printed by name, by that name
 	binaries  []*text.Binary // what can stand for a call of an operator method (R10)
 	divisions []text.Expr    // different ones that throw if the divisor is zero
+	yields    bool
 }
 
 // divide notes x, unless its divisor is a number that is not zero. The printer repeats
@@ -28,7 +29,7 @@ func (s *syntax) divide(x, divisor text.Expr) {
 }
 
 func syntaxOf(fn *text.Func) syntax {
-	s := syntax{called: map[string]int{}}
+	s := syntax{called: map[string]int{}, yields: text.Yields(fn)}
 	for _, x := range text.Exprs(fn) {
 		switch x := x.(type) {
 		case *text.Binary:

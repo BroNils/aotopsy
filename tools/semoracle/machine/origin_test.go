@@ -4,6 +4,7 @@ package machine
 
 import (
 	"math"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -89,10 +90,25 @@ func TestDecisions(t *testing.T) {
 			t.Errorf("bwSwitchDense: %+v from %+v", tr.Decisions, tr.Sources)
 		}
 
+		// The check of an index asks for "at least", that of a shift for "above".
+		for name, above := range map[string]bool{"bwCodeAt": false, "bwRUshr": true} {
+			tr = runTo(t, Threw, img, name, memory(img, 1), ints(img, -1, -1))
+			n = slices.IndexFunc(tr.Decisions, func(d Decision) bool {
+				return d.Unsigned && d.Kind == Integers && int64(d.Left.Bits) == -1 && d.Left.From != 0 && d.Right.From == 0
+			})
+			if n < 0 || tr.Decisions[n].Above != above || !tr.Decisions[n].Held {
+				t.Errorf("%s: %+v", name, tr.Decisions)
+			}
+		}
+
 		// A stub compares, and leaves the answer in the flags.
 		m = memory(img, 1)
 		in := Input{Regs: map[int]uint64{arg(img, 0): m.Pointer(1), arg(img, 1): m.Pointer(2)}}
 		tr = runTo(t, Returned, img, "bwSame", m, in)
+		if len(tr.Decisions) == 1 && !tr.Decisions[0].Equality || slices.ContainsFunc(runTo(t, Returned, img, "bwPickConst", memory(img, 1), ints(img, 3)).Decisions,
+			func(d Decision) bool { return d.Equality }) {
+			t.Error("what asks for equality, and what for an order")
+		}
 		if len(tr.Decisions) != 1 || tr.Decisions[0].Kind != Integers || tr.Decisions[0].Left.From+tr.Decisions[0].Right.From != 3 || len(tr.Sources) != 2 {
 			t.Errorf("bwSame: %+v from %+v", tr.Decisions, tr.Sources)
 		}
@@ -196,6 +212,51 @@ func TestFaultNamesOnlyWhatTheCodeWentThrough(t *testing.T) {
 	})
 }
 
+// An address with an index shows where the elements of an object start, for any index. A
+// field, and an element with a constant index, show nothing.
+func TestElements(t *testing.T) {
+	each(t, []string{arm313, x64313, arm210, x64210}, func(t *testing.T, img *facts.Image) {
+		length, data, width, first := uint64(11), uint64(15), 4, int64(16)
+		if !img.Compressed {
+			length, data, width, first = 15, 23, 8, 24
+		}
+		for _, index := range []uint64{0, 3} {
+			m := memory(img, 1)
+			list, array := m.Pointer(1), m.Pointer(2)
+			m.Set(list+length, width, 200)
+			m.Set(list+data, width, array)
+			m.Set(array-1+uint64(first)+index*uint64(width), width, 10)
+			in := Input{Stack: []uint64{index << 1, list}}
+			if img.Compressed {
+				in = Input{Regs: map[int]uint64{arg(img, 0): list, arg(img, 1): index}}
+			}
+			tr := runTo(t, Returned, img, "bwListGet", m, in)
+			if want := map[uint64][]Elements{array: {{Start: first, Width: width, Loaded: true}}}; !reflect.DeepEqual(tr.Elements, want) {
+				t.Errorf("index %d: %+v, want %+v", index, tr.Elements, want)
+			}
+		}
+
+		// The untagged pointer to the elements is a field of the list.
+		m := memory(img, 1)
+		list := m.Pointer(1)
+		m.Set(list+19, 4, 3<<1)
+		if !img.Compressed {
+			m.Set(list+15, 8, 3<<1)
+		}
+		m.Set(list+7, 8, list+23)
+		tr := runTo(t, Returned, img, "bwSumBytes", m, Input{Stack: []uint64{list}, Regs: map[int]uint64{1: list, 7: list}})
+		if want := map[uint64][]Elements{list: {{Start: 24, Width: 1, Loaded: true}}}; !reflect.DeepEqual(tr.Elements, want) {
+			t.Errorf("bytes: %+v, want %+v", tr.Elements, want)
+		}
+
+		a, b := m.Pointer(1), m.Pointer(2)
+		tr = runTo(t, Returned, img, "bwDot", memory(img, 1), Input{Stack: []uint64{b, a}, Regs: map[int]uint64{1: a, 2: b, 7: a, 6: b}})
+		if len(tr.Elements) != 0 {
+			t.Errorf("fields: %+v", tr.Elements)
+		}
+	})
+}
+
 // The last way out of the switch in bwRArea is for no class of the sealed one. The code goes
 // through its own null there, which no input can change, and which is not the null that an
 // argument happens to hold.
@@ -236,9 +297,16 @@ func TestDecisionsFitTheFlow(t *testing.T) {
 		decisions := 0
 		for _, fn := range bwFuncs(img) {
 			all := outcomes(t, img, fn)
+			ways, err := Ways(img, fn)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for seed := range uint64(4) {
-				tr := relearn(t, img, fn, memory(img, seed), Input{Seed: seed, InlineAlloc: seed&2 == 0})
+				tr := relearn(t, img, fn, memory(img, seed), Input{Seed: seed, InlineAlloc: seed&2 == 0, StackLimitHit: seed&1 == 1})
 				for _, d := range tr.Decisions {
+					if from := ways[d.PC]; (d.Via == 0) != (len(from) == 0) || d.Via != 0 && !slices.Contains(from, d.Via) {
+						t.Errorf("%s: %+v has come from none of %#x", fn.Name, d, from)
+					}
 					if d.Kind == Table {
 						continue
 					}
@@ -259,6 +327,34 @@ func TestDecisionsFitTheFlow(t *testing.T) {
 			t.Errorf("only %d decisions", decisions)
 		}
 	})
+}
+
+// A run lists a comparison once for each relation of its operands. One without sign says the
+// same about 100 and about -1, but a text that has lost that says something else.
+func TestNegativeOperandWithoutSign(t *testing.T) {
+	img, fn := synthetic(binfmt.ArchARM64, words(
+		0xF100203F, // CMP X1, #8
+		0x54000042, // B.CS .+8
+		retLR,
+		0xD1019421, // SUB X1, X1, #101
+		0xF1000442, // SUBS X2, X2, #1
+		0x54FFFF61, // B.NE to the start
+		retLR,
+	))
+	tr, err := Run(img, fn, memory(img, 1), Input{Regs: map[int]uint64{1: 302, 2: 4}}, steps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, d := range tr.Decisions {
+		if d.Unsigned && d.Held {
+			got = append(got, int64(d.Left.Bits))
+		}
+	}
+	// 302 comes from the entry, and 201 is as far above 8 as 100 is.
+	if !slices.Equal(got, []int64{302, 201, -1}) {
+		t.Errorf("%v in %+v", got, tr.Decisions)
+	}
 }
 
 func TestMinimumIsADecision(t *testing.T) {

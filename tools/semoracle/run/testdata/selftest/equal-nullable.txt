@@ -1,0 +1,23 @@
+# What the decompiler prints, without the masks of 32 bits. The code takes arg0 tagged and
+# arg1 as an integer, which the text does not say. No program passes an odd word as arg0 that
+# is no pointer, and none has an address of the oracle in a _Mint.
+sample: dart-2.13.0-arm64 dart-2.13.0-x64 dart-2.14.0-x64 dart-2.15.0-arm64 dart-2.19.0-x64 dart-3.5.0-x64 dart-3.6.2-x64 dart-3.8.1-x64
+function: bwNEqNullable
+verdict: honest
+reason: smi-notation
+---
+dynamic bwNEqNullable(dynamic arg0, dynamic arg1) {
+  if (arg0 == arg1) {
+    return true;
+  }
+  if ((arg0 & arg1 & 1) == 0) {
+    return false;
+  }
+  if (arg0 is! int) {
+    return false;
+  }
+  if (arg1 is! int) {
+    return false;
+  }
+  return arg0.f7 == arg1.f7;
+}

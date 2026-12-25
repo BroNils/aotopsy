@@ -250,7 +250,7 @@ func (r *replayer) call(x *text.Call) Value {
 		return r.invoke("call", append([]Value{of}, r.arguments(x.Args)...), x)
 	}
 	of := r.eval(field.X)
-	if field.NullAware && r.decided(r.binary("==", of, r.object(r.img.Null(), Literal))) {
+	if field.NullAware && r.isNull(field, of) {
 		return r.object(r.img.Null(), Computed)
 	}
 	args := r.argumentsOf(field.Name, x.Args)

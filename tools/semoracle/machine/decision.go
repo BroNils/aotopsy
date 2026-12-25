@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"maps"
 	"slices"
 
 	"golang.org/x/arch/x86/x86asm"
@@ -45,9 +46,13 @@ type Operand struct {
 type Decision struct {
 	Outcome
 	Kind        Comparison
-	Width       int // of integers and bits, in bytes
-	Unsigned    bool
+	Width       int  // of integers and bits, in bytes
+	Unsigned    bool // the order is that of numbers without sign
+	Above       bool // of an unsigned order: whether Left is above Right, and not whether it is at least that
+	Equality    bool // the condition is whether both are equal, and not their order
 	Left, Right Operand
+	// Via is the way into the block, one of those that Ways lists, 0 if there is only one.
+	Via uint64
 }
 
 // Source is a word that the run has got from outside of the function and has read: an
@@ -88,6 +93,70 @@ func Outcomes(img *facts.Image, fn facts.Func, blocks []uint64) ([]Outcome, erro
 		}
 	}
 	return out, nil
+}
+
+// Ways lists, for each instruction with a condition whose block can be entered from several
+// other ones, those blocks, by their start. A block that is only a slow path is none, and the
+// code comes from the one in front of it. The outside of the function is FromOutside.
+func Ways(img *facts.Image, fn facts.Func) (map[uint64][]uint64, error) {
+	c, err := decode(img, fn)
+	if err != nil {
+		return nil, err
+	}
+	out := map[uint64][]uint64{}
+	for va := range c.leaders {
+		from := c.waysInto(va)
+		if len(from) < 2 {
+			continue
+		}
+		for _, i := range c.block(va) {
+			if c.conditionOf(i).on != nothing || i.flow == indirect {
+				out[i.va] = from
+			}
+		}
+	}
+	return out, nil
+}
+
+// FromOutside is the way into the first block from the function's caller.
+const FromOutside = 1
+
+// waysInto lists the blocks that lead to the one at va, in order, see Ways.
+func (c *code) waysInto(va uint64) []uint64 {
+	if c.before == nil {
+		c.before = map[uint64][]uint64{}
+		d := Decoded{c: c}
+		for from := range c.leaders {
+			line := c.block(from)
+			if len(line) == 0 {
+				continue
+			}
+			last, _ := d.At(line[len(line)-1].va)
+			for _, to := range last.Next {
+				c.before[to] = append(c.before[to], from)
+			}
+		}
+	}
+	found, seen := map[uint64]bool{}, map[uint64]bool{}
+	var collect func(va uint64)
+	collect = func(va uint64) {
+		if seen[va] {
+			return
+		}
+		seen[va] = true
+		if va == c.entry {
+			found[FromOutside] = true
+		}
+		for _, from := range c.before[va] {
+			if c.isSlowPath(from) {
+				collect(from)
+			} else {
+				found[from] = true
+			}
+		}
+	}
+	collect(va)
+	return slices.Sorted(maps.Keys(found))
 }
 
 // condition is what the behaviour of an instruction depends on.

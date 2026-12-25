@@ -21,8 +21,8 @@ Each function gets one verdict:
 | `unmodelled` | nothing is said about the text: the code or the text needs something the oracle has no model for (exception handlers, async and generator functions, a stub nobody has read in the SDK), or no input runs |
 | `unreadable` | there is no text, or the oracle cannot read its syntax |
 | `honest` | no difference was found, but something is left open: the text or the oracle does not say what would be needed to decide, such as a value the decompiler has not recovered, an argument that is not printed, or an integer that can be read as tagged or not |
-| `thin` | no difference was found, but some basic block or some outcome of a condition was never reached, or no run came to the function's end |
-| `equal` | no difference on any input tried, and every basic block and both outcomes of every condition were reached (blocks of slow paths that the text leaves out by design do not count) |
+| `thin` | no difference was found, but one of the points that `equal` asks for was never reached, the search ended with inputs left to try, or no run came to the function's end |
+| `equal` | no difference on any input tried, nothing was left to try, and the inputs have reached every basic block, both outcomes of every condition on each way into its block, a negative number wherever the code compares without sign, and both answers to every question that the text asks (slow paths that the text leaves out by design do not count; `RULES.md` R4 has the details) |
 
 ## What it does not prove
 
