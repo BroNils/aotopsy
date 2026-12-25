@@ -654,6 +654,11 @@ func (r *replayer) statement(s text.Stmt, enter string) signal {
 	case *text.Try:
 		return r.try(s, enter)
 	case *text.Return:
+		if s.Value == nil && r.syntax.yields {
+			// Before 2.18 the code of a sync* function returns false here, for moveNext (SDK
+			// @2.10.0 sdk/lib/_internal/vm/lib/core_patch.dart:165-173).
+			r.end(machine.Unmodelled, "suspend", Value{})
+		}
 		v := r.object(r.img.Null(), Literal)
 		if s.Value != nil {
 			v = r.eval(s.Value)

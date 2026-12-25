@@ -2007,6 +2007,8 @@ func TestControlFlow(t *testing.T) {
 		"goto L1; L1:; L1:;": "unmodelled goto-target tainted L1",
 		"if (true) { goto L1; } return 1; /* goto block_3: block not emitted */ L1:;": "returned null",
 		"yield 3;": "unmodelled suspend none",
+		// The code returns to moveNext whether there is another element.
+		"if (true) { return; } yield 3;": "unmodelled suspend none",
 	} {
 		o := newWorld(t).run("", body)
 		if s == "" {

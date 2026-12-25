@@ -226,6 +226,8 @@ func TestExplain(t *testing.T) {
 		{x64313, "bwRMinMax", []string{"thin coverage", "not reached", "coming from the block at 0x"}},
 		// What the text asks has no address.
 		{arm313, "bwDoubleBranch", []string{"a condition true in line 11 of the text"}},
+		// Only other vectors show that this one proves a difference.
+		{arm313, "_Utf8Encoder._writeSurrogate", []string{"differs store-missing", "first difference"}},
 	} {
 		b := realBinary(t, c.sample)
 		var out bytes.Buffer

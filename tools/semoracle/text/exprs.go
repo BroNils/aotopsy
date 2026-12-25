@@ -17,6 +17,17 @@ func Exprs(fn *Func) []Expr {
 	return out
 }
 
+// Yields reports whether a function has a yield.
+func Yields(fn *Func) bool {
+	found := false
+	each(fn, func(node any) {
+		if _, ok := node.(*Yield); ok {
+			found = true
+		}
+	})
+	return found
+}
+
 // each visits every expression and statement of a function and of its helpers.
 func each(fn *Func, visit func(node any)) {
 	var walk func(v reflect.Value)
