@@ -69,6 +69,11 @@ scripts/oracle.sh record bw             # make the results the baseline
 ```
 
 Among other things, `check` fails when a binary or the set of functions is not the recorded one, when a function is no
-longer `equal`, and when one `differs` that did not. A change of the oracle alone may record a new baseline; a change of
-the decompiler may not (R18). Exit codes: 0 ok, 1 the gate has failed or the run broke off, 2 a wrong command line or
-something is missing.
+longer `equal`, and when one `differs` that did not or for another reason than recorded. A change of the oracle alone may
+record a new baseline; a change of the decompiler may not (R18). Exit codes: 0 ok, 1 the gate has failed or the run broke
+off, 2 a wrong command line or something is missing.
+
+### What the gate does not see
+
+Another fault with the same reason goes unnoticed: a text that returned one wrong result and now returns another is
+`differs result` both times, because the baseline holds no line, address or value of the difference.
