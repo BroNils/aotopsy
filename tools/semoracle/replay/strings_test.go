@@ -2,10 +2,12 @@ package replay
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
+	"aotopsy/tools/semoracle/text"
 )
 
 // latentString is a world whose first argument points at a string with the given code units.
@@ -235,8 +237,8 @@ func TestEqualityOfObjects(t *testing.T) {
 	}
 }
 
-// The outcome says from where on the text rests on two objects not being equal.
-func TestUnequalFrom(t *testing.T) {
+// The outcome says from where on the text rests on what the class of an object says is equal.
+func TestObjectsFrom(t *testing.T) {
 	for body, from := range map[string]int{
 		"g(1); return arg0 == arg1;":                  1,
 		"g(1); if (arg0 == arg1) { h(2); } return 0;": 1,
@@ -251,8 +253,42 @@ func TestUnequalFrom(t *testing.T) {
 	} {
 		w := newWorld(t)
 		o := w.arg(0, w.m.Pointer(6)).arg(1, w.m.Pointer(7)).run("dynamic arg0, dynamic arg1", body)
-		if o.UnequalFrom != from {
-			t.Errorf("%s: from %d, want %d", body, o.UnequalFrom, from)
+		if o.ObjectsFrom != from {
+			t.Errorf("%s: from %d, want %d", body, o.ObjectsFrom, from)
+		}
+	}
+}
+
+// Others are all the other ways in which the open comparisons can come out, each of them once,
+// and none knows what an earlier one has stored.
+func TestOthers(t *testing.T) {
+	for body, s := range map[string][]string{
+		"return arg0 == arg1 ? 4 : 3;":          {"returned 3", "returned 4"},
+		"return arg0 != arg1 ? 4 : 3;":          {"returned 4", "returned 3"},
+		"return identical(arg0, arg1) ? 4 : 3;": {"returned 3"},
+		// The second is only asked if the first is false.
+		"return arg0 == arg1 ? 4 : (arg0 == arg2 ? 5 : 3);":                 {"returned 3", "returned 5", "returned 4"},
+		"return (arg0 == arg1 ? 4 : 0) + (arg0 == arg2 ? 1 : 0);":           {"returned 0", "returned 1", "returned 4", "returned 5"},
+		"return nobody && arg0 != arg1;":                                    {"returned tainted unknown name nobody"}, // open as it is
+		"var n = 0; while (n < 3 && arg0 != arg1) { n = n + 1; } return n;": {"returned 3", "returned 2", "returned 1", "returned 0"},
+		"if (arg0 != arg1) { arg2.f7 = 5; } return arg2.f7;":                {"(ref 0x110008001)+7 = 5; returned 5|10", "returned 6|3"},
+	} {
+		w := newWorld(t)
+		w.arg(0, w.m.Pointer(6)).arg(1, w.m.Pointer(7)).arg(2, w.m.Pointer(8))
+		w.m.Set(w.m.Pointer(8)+7, 4, 6)
+		w.reads(w.m.Pointer(8)+7, 4, false)
+		w.tr.Loads = w.m.Accesses()
+		fn, err := text.Parse("dynamic f(dynamic arg0, dynamic arg1, dynamic arg2) {\n" + body + "\n}\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := Run(fn, w.tr, w.m, w.img, w.in, 0)
+		got := []string{first.String()}
+		for o := range Others(first, fn, w.tr, w.m, w.img, w.in, 0) {
+			got = append(got, o.String())
+		}
+		if !slices.Equal(got, s) {
+			t.Errorf("%s: %q, want %q", body, got, s)
 		}
 	}
 }

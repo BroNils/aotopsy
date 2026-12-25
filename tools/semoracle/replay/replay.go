@@ -28,7 +28,7 @@
 // Meaning (R22). An expression means what it does in Dart, unless it is one of the printer's
 // notations: `s[i]` is a String, and what a narrow list gives back has been cut. Where a class
 // decides that and is not known, the value is tainted ("string-element"), or the outcome says
-// what has been taken for granted (Outcome.UnequalFrom).
+// what has been taken for granted (Outcome.ObjectsFrom).
 //
 // Classes. The name of a field, the place of an element and the number behind a pointer
 // depend on the class of the object: the printed one, that of a constant, or one that is
@@ -79,11 +79,12 @@
 //	the machine's reason  the machine did not run, so there is nothing to replay
 //
 // Run stores into the text side of the memory: there is one replay for each
-// machine.Run.
+// machine.Run, and those of Others, which drop what the one before has stored.
 package replay
 
 import (
 	"cmp"
+	"iter"
 	"slices"
 
 	"aotopsy/internal/binfmt"
@@ -154,10 +155,11 @@ type Outcome struct {
 	// in a box which is one only because the vector says so, -1 when there is none. All
 	// that follows counts as resting on it.
 	BoxFrom int
-	// UnequalFrom is the number of effects in front of the first `==` or `!=` that has taken two
-	// objects for unequal because they are not the same, -1 when there is none. Their class can
-	// say otherwise. As there are always two that are unequal, a difference behind it is one.
-	UnequalFrom int
+	// ObjectsFrom is the number of effects in front of the first `==` or `!=` that has compared
+	// objects without a call, -1 when there is none. It has asked whether they are the same, but
+	// their class can say otherwise, and the code can contain its `==`: see Others.
+	ObjectsFrom int
+	otherwise   []bool // whether each of these comparisons has come out so
 	// MayThrow are the stubs that an operation of the text can throw through whose result is
 	// open. The replay has gone on as if it did not.
 	MayThrow []string
@@ -212,6 +214,7 @@ type replayer struct {
 	declared []declaration // in the blocks that are open
 	receiver Value         // of a cascade
 	short    bool          // see target
+	assumed  []bool        // which of the first comparisons of objects come out otherwise
 	labels   map[text.Stmt]map[string]int
 	current  text.Stmt
 	tries    int
@@ -224,8 +227,34 @@ type replayer struct {
 // gives up after four times the instructions the machine took, 1000 statements, or
 // maxSteps, whichever is most.
 func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int) Outcome {
+	return run(fn, tr, m, img, in, maxSteps, nil)
+}
+
+// Others are what the text does if the comparisons that Outcome.ObjectsFrom is about come out
+// in another way than in first, which Run has given for the same arguments: one for each way
+// there is. In a loop there can be many.
+func Others(first Outcome, fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int) iter.Seq[Outcome] {
+	return func(yield func(Outcome) bool) {
+		for out := first; ; {
+			// The last one that was not otherwise is now, and what comes behind it is new.
+			last := len(out.otherwise) - 1
+			for last >= 0 && out.otherwise[last] {
+				last--
+			}
+			if last < 0 {
+				return
+			}
+			m.Forget(mem.Text)
+			if out = run(fn, tr, m, img, in, maxSteps, append(slices.Clone(out.otherwise[:last]), true)); !yield(out) {
+				return
+			}
+		}
+	}
+}
+
+func run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int, assumed []bool) Outcome {
 	r := &replayer{
-		fn: fn, syntax: syntaxOf(fn), tr: tr, m: m, img: img, in: in, out: Outcome{RawFrom: -1, BoxFrom: -1, UnequalFrom: -1},
+		fn: fn, syntax: syntaxOf(fn), tr: tr, m: m, img: img, in: in, assumed: assumed, out: Outcome{RawFrom: -1, BoxFrom: -1, ObjectsFrom: -1},
 		loads: map[uint64][]mem.Access{}, storeWidth: map[uint64]int{}, pool: map[string][]uint64{},
 		cells: map[uint64]cell{}, sites: map[any]uint64{}, vars: map[string]Value{},
 		labels: map[text.Stmt]map[string]int{}, tested: map[uint64]bool{},

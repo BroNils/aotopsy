@@ -3,12 +3,15 @@
 package run
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/snapshot"
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/judge"
+	"aotopsy/tools/semoracle/replay"
 )
 
 // Two fields are compared, and if they are the same the code computes with one of the words. So
@@ -34,6 +37,159 @@ func TestSameIntegerInTwoFields(t *testing.T) {
 		// is honest for 20 and more.
 		if got[judge.Equal] < 20 || got[judge.Differs] > 0 {
 			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+}
+
+// The compiler makes many things of an `==`. A right text is never accused, whatever it was,
+// and it is equal where the code does not leave open what it means.
+func TestRightEqualities(t *testing.T) {
+	const open = judge.Honest
+	ct := snapshot.ProfileForVersion("3.13.0").CIDs
+	b := facts.PoolSlot{IsStr: true, Str: "b", Ref: 40, Class: int32(ct.OneByteString)}
+	const objects = "dynamic arg0, dynamic arg1"
+	for _, c := range []struct {
+		name       string
+		arm64, x64 string
+		params     string
+		texts      map[string]judge.Verdict // whole bodies, with "" for any verdict but differs
+	}{
+		{
+			"64 bits", "3f0002eb61000054800080d2c0035fd6600080d2c0035fd6", "4839f77506b804000000c3b803000000c3", "int arg0, int arg1",
+			map[string]judge.Verdict{"return arg0 == arg1 ? 4 : 3;": judge.Equal, "return arg0 != arg1 ? 3 : 4;": judge.Equal},
+		},
+		{
+			// Words that differ in their upper halves only are none that a program compares so.
+			"32 bits", "3f00026b61000054800080d2c0035fd6600080d2c0035fd6", "39f77506b804000000c3b803000000c3", objects,
+			map[string]judge.Verdict{"return arg0 == arg1 ? 4 : 3;": open, "return identical(arg0, arg1) ? 4 : 3;": ""},
+		},
+		{
+			"32 bits, computed", "3f00026be0179f9a000c0091c0035fd6", "31c039f70f94c04883c003c3", objects,
+			map[string]judge.Verdict{"return arg0 == arg1 ? 4 : 3;": open, "return identical(arg0, arg1) ? 4 : 3;": ""},
+		},
+		{
+			"32 bits, integers", "3f00026b61000054800080d2c0035fd6600080d2c0035fd6", "39f77506b804000000c3b803000000c3", "int arg0, int arg1",
+			map[string]judge.Verdict{"return arg0 == arg1 ? 4 : 3;": ""},
+		},
+		{
+			"numbers", "3f0002eb610000542000028bc0035fd6200002cbc0035fd6", "4839f77505488d0437c34889f84829f0c3", objects,
+			map[string]judge.Verdict{"return arg0 == arg1 ? arg0 + arg1 : arg0 - arg1;": ""},
+		},
+		{
+			"null", "3f00166b61000054800080d2c0035fd6600080d2c0035fd6", "493bbe880000007506b804000000c3b803000000c3", "dynamic arg0",
+			map[string]judge.Verdict{
+				"return arg0 == null ? 4 : 3;":              judge.Equal,
+				"return null == arg0 ? 4 : 3;":              judge.Equal,
+				"final n = null; return arg0 == n ? 4 : 3;": judge.Equal,
+			},
+		},
+		{
+			"null, and then two objects",
+			"3f00166ba10000545f00166be0000054600080d2c0035fd63f0002eb60000054600080d2c0035fd6800080d2c0035fd6",
+			"493bbe88000000750f493bb6880000007411b803000000c34839f77406b803000000c3b804000000c3", objects,
+			map[string]judge.Verdict{"return arg0 == arg1 ? 4 : 3;": open, "return arg0 == null ? (arg1 == null ? 4 : 3) : (arg0 == arg1 ? 4 : 3);": open},
+		},
+		{
+			"a loop until two objects are the same",
+			"3f00026bc00000543f00166bc000005421b040b821801c8bfaffff17800080d2c0035fd6600080d2c0035fd6",
+			"39f77412493bbe88000000740f8b7f0b49037e58ebeab804000000c3b803000000c3", objects,
+			map[string]judge.Verdict{
+				"while (arg0 != arg1) { if (arg0 == null) { return 3; } arg0 = arg0.f11; } return 4;":           open,
+				"while (!identical(arg0, arg1)) { if (arg0 == null) { return 3; } arg0 = arg0.f11; } return 4;": "",
+			},
+		},
+		{
+			"an == that is called",
+			"fd79bfa9fd030faafe0f009460002037800080d202000014600080d2ef031daafd79c1a8c0035fd6",
+			"554889e5e8f73f0000a8107507b804000000eb05b8030000004889ec5dc3", objects,
+			map[string]judge.Verdict{"return arg0 == arg1 ? 4 : 3;": "", "return arg0 != arg1 ? 3 : 4;": ""},
+		},
+		{
+			"an inlined == of two fields",
+			"23b040b844b040b87f00046be100005423f040b844f040b87f00046b61000054800080d2c0035fd6600080d2c0035fd6",
+			"8b470b3b460b750e8b470f3b460f7506b804000000c3b803000000c3", objects,
+			map[string]judge.Verdict{
+				"return arg0 == arg1 ? 4 : 3;":              open,
+				"return arg0 != arg1 ? 3 : 4;":              open,
+				"if (arg0 == arg1) { return 4; } return 3;": open,
+			},
+		},
+		{
+			"an inlined == of a double",
+			"20f040fc41f040fc0020611e61000054800080d2c0035fd6600080d2c0035fd6",
+			"f20f10470ff20f104e0f660f2fc17a087506b804000000c3b803000000c3", objects,
+			map[string]judge.Verdict{"return arg0 == arg1 ? 4 : 3;": open},
+		},
+		{
+			"an inlined == of an integer",
+			"23f040f844f040f87f0004eb61000054800080d2c0035fd6600080d2c0035fd6",
+			"488b470f483b460f7506b804000000c3b803000000c3", objects,
+			map[string]judge.Verdict{"return arg0 == arg1 ? 4 : 3;": open},
+		},
+		{
+			"the same object, or an inlined ==",
+			"3f00026ba0000054237040f8447040f87f0004eb61000054800080d2c0035fd6600080d2c0035fd6",
+			"39f7740a488b4707483b46077506b804000000c3b803000000c3", objects,
+			map[string]judge.Verdict{"return arg0 == arg1 ? 4 : 3;": open, "return identical(arg0, arg1) || arg0 == arg1 ? 4 : 3;": open},
+		},
+		{
+			"a constant String", "620b40f93f00026b61000054800080d2c0035fd6600080d2c0035fd6", "498b4f0f39cf7506b804000000c3b803000000c3", "dynamic arg0",
+			map[string]judge.Verdict{
+				`return arg0 == "b" ? 4 : 3;`:                     open,
+				`return "b" == arg0 ? 4 : 3;`:                     open,
+				`switch (arg0) { case "b": return 4; } return 3;`: open,
+				`return identical(arg0, "b") ? 4 : 3;`:            judge.Equal,
+			},
+		},
+		{
+			"a constant String and a field",
+			"21b040b821801c8b620b40f93f00026b61000054800080d2c0035fd6600080d2c0035fd6", "8b7f0b49037e58498b4f0f39cf7506b804000000c3b803000000c3", "dynamic arg0",
+			map[string]judge.Verdict{`return arg0.f11 == "b" ? 4 : 3;`: open, `return identical(arg0.f11, "b") ? 4 : 3;`: judge.Equal},
+		},
+	} {
+		for arch, code := range map[binfmt.Arch]string{binfmt.ArchARM64: c.arm64, binfmt.ArchX86_64: c.x64} {
+			t.Run(fmt.Sprint(c.name, " ", arch), func(t *testing.T) {
+				t.Parallel()
+				img, fn := assembled(t, arch, code, b)
+				for text, want := range c.texts {
+					got := verdictsBySeed(img, "dynamic f("+c.params+") {\n  "+text+"\n}\n", fn)
+					if got[judge.Differs] > 0 || want != "" && got[want] != 30 {
+						t.Errorf("%s: %v, want %s", text, got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A difference behind comparisons of objects counts if there is one in every way in which they
+// can come out, as far as these are tried.
+func TestDifferenceInEveryWay(t *testing.T) {
+	img, fn := assembled(t, binfmt.ArchARM64, "600080d2c0035fd6") // return 3
+	const other = "(arg0 == arg1 ? 0 : 0)"
+	for body, want := range map[string]string{
+		"return 7;":                                                  "differs result",
+		"return arg0 == arg1 ? 4 : 7;":                               "differs result",
+		"return arg0 == arg1 ? 3 : 7;":                               "honest object-equality",
+		"return arg0 == arg0 ? 7 : 3;":                               "honest object-equality",
+		"return identical(arg0, arg1) ? 3 : 7;":                      "differs result",
+		"if (arg0 == arg1) { g(); } return 7;":                       "differs result",
+		"return 7 + " + strings.Repeat(other+" + ", 3) + other + ";": "differs result", // 16 ways
+		"return 7 + " + strings.Repeat(other+" + ", 4) + other + ";": "honest object-equality",
+	} {
+		s, _ := newSearch(img, "dynamic f(dynamic arg0, dynamic arg1) {\n  "+body+"\n}\n", fn, Config{}.withDefaults())
+		v := s.base(0)
+		for _, p := range s.params {
+			s.assign(v, s.pointerAt(v, p.at, chosen))
+		}
+		m, in := s.memory(v), s.input(v)
+		tr, err := s.machine(m, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := s.compare(tr, replay.Run(s.ast, tr, m, img, in, 0), m, in)
+		if got := string(f.Verdict) + " " + f.Reason; got != want {
+			t.Errorf("%s: %s: %s, want %s", body, got, f.Detail, want)
 		}
 	}
 }

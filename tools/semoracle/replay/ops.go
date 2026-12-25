@@ -530,14 +530,15 @@ func (r *replayer) vmObject(name string) int {
 	return slices.Index(snapshot.BaseObjectNames(r.img.Version), name) + 1
 }
 
-// equalObjects is a == b where the code makes no call for it. Two different objects are taken
-// for unequal, but they can still be equal: the class of a says what that means, as String does.
+// equalObjects is a == b where the code makes no call for it. It says whether they are the same
+// object, or for Others the opposite: the class of a decides what `==` means. String compares
+// characters, and an object with NaN in it need not be equal to itself.
 // That a function `==` of the class is not in the snapshot proves nothing, as the compiler
 // leaves out what nobody calls. The VM's own objects, which only the printer names, are equal to
 // nothing else.
 func (r *replayer) equalObjects(a, b Value) Value {
 	v := r.equal(a, b)
-	if !v.isBool() || v.Bits == r.img.Bool(true) {
+	if !v.isBool() || len(r.inMint(a)) > 0 || r.isDouble(a) {
 		return v
 	}
 	constant := func(v Value) facts.PoolSlot {
@@ -552,8 +553,16 @@ func (r *replayer) equalObjects(a, b Value) Value {
 		return v.Kind == Fresh || v.Kind == Str || v.Kind == Ref && (ref <= 0 || ref != r.vmObject("sentinel") && ref != r.vmObject("transition_sentinel"))
 	}
 	isString := func(v Value) bool { return v.Kind == Str || constant(v).IsStr }
-	if isObject(a) && isObject(b) && !(isString(a) && isString(b)) && r.out.UnequalFrom < 0 {
-		r.out.UnequalFrom = len(r.out.Effects)
+	if !isObject(a) || !isObject(b) || isString(a) && isString(b) {
+		return v
+	}
+	if r.out.ObjectsFrom < 0 {
+		r.out.ObjectsFrom = len(r.out.Effects)
+	}
+	n := len(r.out.otherwise)
+	otherwise := n < len(r.assumed) && r.assumed[n]
+	if r.out.otherwise = append(r.out.otherwise, otherwise); otherwise {
+		return r.not(v)
 	}
 	return v
 }

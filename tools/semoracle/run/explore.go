@@ -224,41 +224,59 @@ func (in *inputs) signsAsDoubles(u use, d machine.Decision) []signOf {
 	return out
 }
 
-// pair are the two sources that d asks whether they are the same, if neither is a number for all
-// that is known. reached says that they are two objects.
-func (in *inputs) pair(tr *machine.Trace, d machine.Decision) (l, r machine.Source, reached, ok bool) {
-	if d.Kind != machine.Integers || !d.Equality || d.Left.From&(d.Left.From-1)|d.Right.From&(d.Right.From-1) != 0 ||
-		d.Left.From == 0 || d.Right.From == 0 || d.Left.From == d.Right.From {
-		return l, r, false, false
+// isWord reports whether an operand of width bytes is the word s as it is.
+func (in *inputs) isWord(s machine.Source, x machine.Operand, width int) bool {
+	unused := 64 - 8*width
+	return !s.FP && x.Bits<<unused == in.full(s)<<unused
+}
+
+// pair are the sources that d asks whether they are the same object, two of them or one and a
+// constant String. ok is false if one is a number for all that is known, or if d asks something
+// else. The text says of no other constant what it is. reached says that they are two objects.
+func (in *inputs) pair(tr *machine.Trace, d machine.Decision) (sources []machine.Source, reached, ok bool) {
+	if d.Kind != machine.Integers || !d.Equality || d.Left.From == d.Right.From {
+		return nil, false, false
 	}
-	l, r = tr.Sources[index(d.Left.From)], tr.Sources[index(d.Right.From)]
+	reached = true
+	for _, x := range []machine.Operand{d.Left, d.Right} {
+		if x.From == 0 {
+			if o, _ := in.img.ObjectAt(in.object(d, x.Bits)); !o.IsStr {
+				return nil, false, false
+			}
+			continue
+		}
+		s := tr.Sources[index(x.From)]
+		isNumber := in.numbers[homeOf(s)] || in.lengths[lengthLoadOf(s)] == isLength
+		if x.From&(x.From-1) != 0 || !in.isWord(s, x, d.Width) || isNumber || isHeader(s.At) || !in.isGiven(s.At) && !(s.At.Kind == mem.MemSlot && in.isTagged(s.At)) {
+			return nil, false, false
+		}
+		w := in.full(s)
+		reached = reached && in.isObject(w) && w != in.img.Null() && !in.isBool(w)
+		sources = append(sources, s)
+	}
 	unused := 64 - 8*d.Width
-	canBeObject := func(s machine.Source, x machine.Operand) bool {
-		isWord, isNumber := x.Bits<<unused == in.full(s)<<unused, in.numbers[homeOf(s)] || in.lengths[lengthLoadOf(s)] == isLength
-		return isWord && !s.FP && !isHeader(s.At) && !isNumber && (in.isGiven(s.At) || s.At.Kind == mem.MemSlot && in.isTagged(s.At))
-	}
-	ok = canBeObject(l, d.Left) && canBeObject(r, d.Right)
-	isObject := func(w uint64) bool { return in.isObject(w) && w != in.img.Null() && !in.isBool(w) }
-	return l, r, isObject(in.full(l)) && isObject(in.full(r)) && in.full(l) != in.full(r), ok
+	return sources, reached && d.Left.Bits<<unused != d.Right.Bits<<unused, true
 }
 
 // proposePair makes objects of what d compares.
 func (in *inputs) proposePair(v *vector, tr *machine.Trace, d machine.Decision) []proposal {
-	l, r, reached, ok := in.pair(tr, d)
+	sources, reached, ok := in.pair(tr, d)
 	if !ok || reached {
 		return nil
 	}
 	v = v.clone()
-	pointer := func(s machine.Source) assignment {
+	p := proposal{goal: goal{pc: d.PC, objects: true}, from: v}
+	for n, s := range sources {
 		h, a := homeOf(s), in.pointerAt(v, s.At, chosen)
 		v.objects, in.paired[h] = append(v.objects, h), true
 		if s.At.Kind == mem.MemSlot && s.At.Width < 8 {
 			a.word &= 1<<(8*s.At.Width) - 1
 		}
-		return a
+		if p.at, p.word = a.at, a.word; n < len(sources)-1 {
+			in.assign(v, a)
+		}
 	}
-	in.assign(v, pointer(l))
-	return []proposal{{goal: goal{pc: d.PC, objects: true}, from: v, at: r.At, word: pointer(r).word}}
+	return []proposal{p}
 }
 
 func (g goal) ordered(order int) goal {

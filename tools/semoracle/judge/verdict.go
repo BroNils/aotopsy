@@ -79,8 +79,9 @@
 // Combine finds another vector that proves it: that `<` stands for `<=` can show for one
 // number only, and that one can be even. Behind Outcome.BoxFrom agreement leaves the verdict open
 // (box-assumed), and a difference is one: the vector has made the object a box, and the
-// text is wrong for it. Outcome.UnequalFrom is like that (object-equality): some two objects are
-// not equal, and the text is wrong for those. Differences in front of the marks are never touched.
+// text is wrong for it. Behind Outcome.ObjectsFrom agreement does so too (object-equality), and a
+// difference is one only if the text is wrong whatever the class of the objects says is equal, see
+// Finding.Difference. Differences in front of the marks are never touched.
 //
 // # Reasons
 //
@@ -172,7 +173,8 @@ type Finding struct {
 	early string  // with rests: why the run ended in front of the function's end
 	shows []claim // what this vector proves
 	// wrong is what this finding is if the claims in rests are proved: a difference.
-	wrong *Finding
+	wrong     *Finding
+	onObjects bool // see Difference
 }
 
 // Covers reports whether the blocks that the vector's run has executed count as covered:
@@ -182,7 +184,14 @@ func (f Finding) Covers() bool {
 	return f.Verdict == Equal || f.Verdict == Honest && len(f.rests) > 0 && f.early == "" && f.wrong == nil
 }
 
-// Doubted is f for a caller that does not know whether a program can make the vector: a
+// Difference reports whether f is a difference, also one that rests on claims, and whether it
+// lies behind a comparison of objects whose class decides it (replay.Outcome.ObjectsFrom). Then it
+// counts only if there is one too if that comes out otherwise, which the caller has to find out.
+func (f Finding) Difference() (is, onObjects bool) {
+	return f.Verdict == Differs || f.wrong != nil, f.onObjects
+}
+
+// Doubted is f for a caller that does not know whether a program can come to it: a
 // difference, also one that rests on claims, leaves the verdict open then, for that reason.
 func (f Finding) Doubted(reason, detail string) Finding {
 	of := &f

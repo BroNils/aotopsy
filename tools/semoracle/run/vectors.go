@@ -362,8 +362,9 @@ const (
 )
 
 // isTagged reports whether a location holds a tagged word: a field as wide as one, or any
-// other place that the code has gone through in some run. A test of the lowest bit does not
-// say so, since a program can ask whether a number is even.
+// other place that the code has gone through in some run, or has compared as a compressed
+// word. A test of the lowest bit does not say so, since a program can ask whether a number is
+// even.
 func (in *inputs) isTagged(at mem.Loc) bool {
 	if at.Kind == mem.MemSlot {
 		return at.Width == in.slot || at.Width == 8 && at.Addr >= in.img.StaticBase()
@@ -385,6 +386,22 @@ func (in *inputs) learn(v *vector, tr *machine.Trace) bool {
 		if h := homeOf(s); (s.Computed || u.ordered>>n&1 == 1) && !in.numbers[h] {
 			in.numbers[h] = true
 			changed = changed || in.paired[h] // else no vector is less plausible for it
+		}
+	}
+	for _, d := range tr.Decisions {
+		// The upper half of a compressed word is undefined, so the code compares the lower one. It
+		// compares other integers of 64 bits whole, or makes a Smi of them first, and that of 0 is
+		// 0 too.
+		if !in.img.Compressed || d.Kind != machine.Integers || d.Width != 4 {
+			continue
+		}
+		for _, x := range []machine.Operand{d.Left, d.Right} {
+			if x.From == 0 || x.From&(x.From-1) != 0 {
+				continue
+			}
+			if s := tr.Sources[index(x.From)]; !s.Computed && in.isWord(s, x, d.Width) {
+				found = append(found, s.At)
+			}
 		}
 	}
 	if tr.BadBase != nil {

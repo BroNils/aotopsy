@@ -136,8 +136,9 @@ vector left: `unmodelled`, reason `no-input`.
 shown what a place holds:
 
 - An integer is never an address of the oracle, whether in a register, in a field or in a box.
-- A place that holds a tagged word has a Smi or an object. A place is tagged if the code goes through it, or if the code
-  tests its tag together with that of a word that it has made out of an integer itself.
+- A place that holds a tagged word has a Smi or an object. A place is tagged if the code goes through it, if the code
+  tests its tag together with that of a word that it has made out of an integer itself, or if a build with compressed
+  pointers compares the lower half of it as it is.
 - A word whose lower half is that of null or a bool, and which the code compares with it by that half, is that object.
 - An object ends with its page. A run that gets from one into another is dropped.
 - The first argument of a member is of its class.
@@ -151,8 +152,8 @@ shown what a place holds:
 
 **What is tried.** For each comparison that a run or the text has made: operands that are equal and one apart, and for
 doubles NaN, in up to six different ways through the function; two different objects, where the code asks whether two
-words are the same and nothing says that they are numbers (R22); and an odd number in each argument, which shows that it
-is no Smi. A function gets 48 vectors. One that can still be `equal` then gets up to 24 more for each of its points. If
+words are the same, or a word and a constant String, and nothing says that they are numbers (R22); and an odd number in
+each argument, which shows that it is no Smi. A function gets 48 vectors. One that can still be `equal` then gets up to 24 more for each of its points. If
 something is left to try even so, it is `thin`, reason `vectors`. What cannot be modelled on one way through the
 function does not end the search, since a difference on another way counts more, unless none of the first four vectors
 can be modelled.
@@ -411,10 +412,11 @@ an expression means and nobody knows the class, the expression is open.
   `s.codeUnitAt(i)` is the number of that character, and open if `s` or `i` is. Both are a call where the code calls the
   method, and so is `String.fromCharCode(n)`, with `new` or without. The check of the index belongs to them, whether the
   text prints it or not (R21).
-- `a == b` can be a method of the class of `a`. If the code compares two different objects without a call, the text goes
-  on as if they were not equal. Two such objects always exist, so a difference behind that is one. Agreement is
-  `honest`, reason `object-equality`, unless both are constant strings or one is the VM's sentinel. `identical(a, b)` is
-  not affected.
+- `a == b` can be a method of the class of `a`. If the code compares two objects without a call, the text goes on as if
+  it asked whether they are the same. But the code can contain the `==` of the class, which can find two objects equal,
+  and one with NaN in it unequal to itself. So a difference behind that counts only if there is one whichever way all
+  such comparisons come out, as far as 16 ways go. Everything else is `honest`, reason `object-equality`, unless both are
+  constant strings or one is the VM's sentinel. `identical(a, b)` is not affected.
 - A list of numbers keeps what fits an element: `b[0] = 300; return b[0];` gives 44 for a `Uint8List`, 255 for a
   `Uint8ClampedList`, and a `Float32List` rounds.
 - Behind `a?.b`, all that is selected from it is not evaluated if `a` is null, and an assignment to it is not made.

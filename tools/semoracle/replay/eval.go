@@ -593,7 +593,8 @@ func (r *replayer) unlessPure(x text.Expr, why string) (b bool, bad string, undo
 		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
 	}
 	return b, bad, func() {
-		r.raw, r.out.RawFrom, r.out.BoxFrom, r.out.UnequalFrom = raw, out.RawFrom, out.BoxFrom, out.UnequalFrom
+		r.raw, r.out.RawFrom, r.out.BoxFrom = raw, out.RawFrom, out.BoxFrom
+		r.out.ObjectsFrom, r.out.otherwise = out.ObjectsFrom, out.otherwise
 	}
 }
 
