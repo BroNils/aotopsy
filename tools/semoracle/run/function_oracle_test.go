@@ -209,6 +209,13 @@ func TestBudget(t *testing.T) {
 	if r.Finding.Verdict != judge.Thin || r.Finding.Reason != "budget" || r.Covered != r.Reachable {
 		t.Errorf("with every point reached: %+v", r)
 	}
+
+	// This one goes through so many objects that no vector is an input by then.
+	img, fn = function(t, arm210, "RenderObjectElement.updateChildren")
+	r = Function(img, src, fn, Config{MaxSteps: 3000})
+	if r.Vectors != 0 || r.Finding.Verdict != judge.Unmodelled || r.Finding.Reason != "no-input" {
+		t.Errorf("without a vector: %+v", r)
+	}
 }
 
 // A text is equal only when the search has tried everything that could still show a
