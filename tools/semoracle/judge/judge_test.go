@@ -960,7 +960,7 @@ func TestResultPlaces(t *testing.T) {
 	want(t, "unknown, in X0", at(nowhere, 9, 0, 2.5, "return 9;"), "honest return-location")
 	want(t, "unknown, in D0", at(nowhere, 9, 0, 2.5, "return 2.5;"), "honest return-location")
 	want(t, "unknown, in neither", at(nowhere, 9, 0, 2.5, "return 3.5;"), "differs result")
-	want(t, "pair", at(pair, smi(3), smi(4), 0, "return (3, 4);"), "equal")
+	want(t, "pair", at(pair, smi(3), smi(4), 0, "return (3, 4);"), "honest record-shape")
 	want(t, "pair, second wrong", at(pair, smi(3), smi(4), 0, "return (3, 5);"), "differs result")
 	want(t, "pair, second wrong behind an unknown", at(pair, smi(3), smi(4), 0, "return (x9, 5);"), "differs result")
 	want(t, "one value for a pair", at(pair, smi(3), smi(4), 0, "return 3;"), "differs result-kind")
