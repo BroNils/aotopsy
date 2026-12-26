@@ -74,33 +74,66 @@ func acrossVersions(name string) string {
 	return mixinNumber.ReplaceAllString(name, "_MixinApplication")
 }
 
+// outermost is the name of the function of the source that the code called name comes from, of
+// a name as facts.Func has it: Class.member, member or new Class.constructor, with the closures
+// and local functions behind it that lead to the code, and an async or generator body. The
+// forwarder dyn:member belongs to member.
+//
+// member.helper looks like Class.member. What begins with a small letter is taken for a member,
+// unless it is one of the classes that do. Compared with the parents that the snapshots of wide
+// and held-out give, that is wrong for 12 of 336 thousand functions, all with obfuscated names,
+// and for one constructor that is called GlyphInfo.GlyphInfo._ in 24 binaries.
+func outermost(name string) string {
+	name, isNew := strings.CutPrefix(strings.ReplaceAll(name, "dyn:", ""), "new ")
+	parts := strings.Split(name, ".")
+	first := strings.TrimLeft(parts[0], "_")
+	hasClass := !strings.Contains(parts[0], ":") && first != "" &&
+		(first[0] < 'a' || first[0] > 'z' || slices.Contains([]string{"int", "double", "num", "bool"}, parts[0]))
+	keep := 1
+	if len(parts) > 1 && (hasClass || isNew) && !strings.HasPrefix(parts[1], "<anonymous") {
+		keep = 2
+	}
+	if name = strings.Join(parts[:keep], "."); isNew {
+		name = "new " + name
+	}
+	return name
+}
+
 var neverHeldOut = sync.OnceValue(func() map[string]bool {
 	out := map[string]bool{}
 	for line := range strings.Lines(semoracle.NeverHeldOut) {
-		out[acrossVersions(strings.TrimSpace(line))] = true
+		out[outermost(acrossVersions(strings.TrimSpace(line)))] = true
 	}
 	return out
 })
 
 // IsHeldOut reports whether the function that the snapshot calls name belongs to held-out. The
 // hash of the name decides, so it does in every version: the same source function must not be
-// tuned on in one sample and held out in another. A function without a name never does, nor
-// does one whose name somebody has read already.
+// tuned on in one sample and held out in another. A closure goes with the function that it
+// stands in (outermost), since the text of the one shows the other. A function without a name
+// never is held out, nor is one whose name somebody has read already.
 func IsHeldOut(name string) bool {
-	name = acrossVersions(name)
+	name = outermost(acrossVersions(name))
 	return name != "" && !neverHeldOut()[name] && sha256.Sum256([]byte("held-out " + name))[0] < 32
 }
 
-// Rank orders the functions of a sample by chance, but always in the same way. It is also the
-// key of a function that may not be named. That hides the address from readers, not from
-// somebody who tries out all addresses, to whom it would say nothing without the binary.
-func Rank(sample string, va uint64) uint64 {
-	var rank uint64
-	hash := sha256.Sum256(fmt.Appendf(nil, "%s %#x", sample, va))
+// Rank orders the functions of a sample by chance, but always in the same way. It may not be
+// shown of a function that is hidden: whoever tries out all addresses has its address.
+func Rank(sample string, va uint64) uint64 { return hash64(fmt.Appendf(nil, "%s %#x", sample, va)) }
+
+// hiddenKey stands for a function that may not be named. It has the hash of the code in it, so
+// that only somebody with the binary finds the function.
+func hiddenKey(sample string, fn facts.Func) string {
+	return fmt.Sprintf("#%016x", hash64(append(fmt.Appendf(nil, "%s %#x ", sample, fn.VA), fn.Code...)))
+}
+
+// hash64 is the head of the SHA-256 of text.
+func hash64(text []byte) (head uint64) {
+	hash := sha256.Sum256(text)
 	for _, b := range hash[:8] {
-		rank = rank<<8 | uint64(b)
+		head = head<<8 | uint64(b)
 	}
-	return rank
+	return head
 }
 
 // Choose draws the functions of a sample: the first ones by Rank, up to the quota. A smaller

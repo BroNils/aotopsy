@@ -91,7 +91,12 @@ A quick check that passes ends with how many functions it has looked at, and is 
 full tier has to pass before a merge into `develop`, before a baseline is committed, and at the end of a group of fixes.
 
 Of a real app nothing is printed but a key, `#` and 16 digits, that `explain <so> '#...'` finds the function by. What
-`explain` prints has names and strings of the app, and must not leave the machine.
+`explain` prints has names and strings of the app, and must not leave the machine. If the oracle itself crashes in a run
+with `wide` or `held-out`, there is no trace, since that would have addresses of the app in it; `run bw` shows one.
+
+`causes` has one entry for each verdict, reason and detail, with X for a name, S for a string and N for a number that
+counts something. Values are given by their sort, `null` or `a double` or `a new object`. A printed double without a
+fraction can count as an integer there, because the detail prints both alike.
 
 Exit codes: 0 ok. 1 the gate has failed or the run broke off; a pinned binary that is missing or has changed is a failed
 gate, and so is a checkout without `samples/`. 2 a wrong command line, which includes a file for `explain` that does not

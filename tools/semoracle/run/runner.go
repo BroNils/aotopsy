@@ -459,11 +459,15 @@ func (b *binary) judge(fn facts.Func) Result {
 		r = Function(b.img, text, fn, Config{})
 	}
 	r.Sample, r.Func, r.Size, r.TextPath = b.Sample, name, fn.Size, TextPath
+	if IsRealApp(b.Sample) {
+		r.ID = hiddenKey(b.Sample, fn)
+	}
 	return r
 }
 
 // SelfTest runs the cases, opening each sample that they name once, and writes a line for
-// each. It returns how many have not given what they expect.
+// each. It returns how many have not given what they expect. A case for a function that is held
+// out is refused: its verdict would say what the text of that function has to be.
 func (r *Runner) SelfTest(w io.Writer, cases []Case, bins []Binary) (failed int, err error) {
 	images := map[string]*facts.Image{}
 	defer func() {
@@ -471,6 +475,11 @@ func (r *Runner) SelfTest(w io.Writer, cases []Case, bins []Binary) (failed int,
 			_ = img.Close()
 		}
 	}()
+	for _, c := range cases {
+		if !c.IsSynthetic() && IsHeldOut(c.Func) && !inBW(c.Func) {
+			return 0, fmt.Errorf("case %s: %w", c.Name, ErrHeldOut)
+		}
+	}
 	for _, c := range cases {
 		if c.IsSynthetic() || images[c.Sample] != nil {
 			continue

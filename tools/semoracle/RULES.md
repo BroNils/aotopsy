@@ -350,18 +350,25 @@ agrees with itself, and only 4 of the 46 files have a symtab.
 
 ## R17. Naming functions of real apps
 
-**Rule.** identify a function of a real app by the sample's pseudonym plus the hash by which it was drawn, `#` and 16
-hexadecimal digits. No results file, baseline, report, list of causes or error has a name, an address, a size or a detail
-of one. `scripts/oracle.sh explain <so> '#...'` finds it again on the machine that has the binary, and what that prints
-stays there. Functions of our own reference builds are listed by address and name.
+**Rule.** identify a function of a real app by the sample's pseudonym plus a key, `#` and 16 hexadecimal digits: the
+head of the SHA-256 of sample, address and machine code. No results file, baseline, report, list of causes or error has
+a name, an address, a size or a detail of one. `scripts/oracle.sh explain <so> '#...'` finds it again on the machine
+that has the binary, and what that prints stays there. Functions of our own reference builds are listed by address and
+name.
 
 **What nobody has seen.** The functions of `held-out` measure whether a change helps where nobody has looked. Which ones
 these are is decided by the hash of their name, in every binary alike: the first byte of the SHA-256 of `held-out ` and
-the name, with the number of a `_MixinApplication` cut off, is below 32. So a function is not held out in one version and
-worked on in another. A function without a name in the snapshot is never held out, nor is one whose name has already been
-read (`testdata/never-held-out.txt`). `explain` refuses a held-out function in every binary, also in one that is in no
-population. If the oracle hangs or panics on one, the run breaks off with the sample and the function's hash, and only the
-oracle may be repaired with that.
+the name, with the number of a `_MixinApplication` cut off, is below 32. So a function is not held out in one version
+and worked on in another. The name is that of the outermost function: closures, local functions, async and generator
+bodies and `dyn:` forwarders go with the function that they stand in, since their text shows parts of it. A function
+without a name in the snapshot is never held out, nor is one whose name, by the same rule, has already been read
+(`testdata/never-held-out.txt`). `explain` refuses a held-out function in every binary, also in one that is in no
+population, and `self-test` refuses a case for one, except for those of `bw`. If the oracle hangs or panics on one, the
+run breaks off with the sample and the function's key, and only the oracle may be repaired with that.
+
+**Crashes.** After a stack overflow or a fault in the C library the Go runtime prints the arguments of all functions,
+and no setting keeps it from that. So a run with `wide` or `held-out` gives the runtime no standard error: it says at
+its start that a crash will leave no trace, and that `run bw` shows one.
 
 Why: `wide` has functions of a real app of `internal/samplecorpus`. Listing one by name when it leaves `differs` puts
 names extracted from a real app into tracked files or commit messages. And 99 % of the function names of 3.8.1 are in
@@ -369,8 +376,9 @@ names extracted from a real app into tracked files or commit messages. And 99 % 
 
 **What this does not hide.** Code that several functions share has no name in the snapshot, so it can be in `wide` and
 have a name in another version that is held out there. The obfuscated names of the real app hash like any others, so a
-framework function can be held out in our builds and in `wide` of the app. The hash of an address is not secret from
-somebody who tries out all addresses, but an address says nothing without the binary.
+framework function can be held out in our builds and in `wide` of the app. The key of a function has its code in it,
+because the hash of an address alone gives the address to anybody who tries out all of them. Whoever has the binary
+finds the function by its key, which is what the key is for.
 
 ## R18. Ratchet storage
 
@@ -386,9 +394,11 @@ is a note, also for the worse: a failure would ask somebody to look at the funct
 
 **Two tiers.** `check` judges the quick tier, a part of each population, and `check --all` the full one. Both compare
 with the same baseline, which is always recorded from the full tier. The quick choice is the head of the full one, so a
-quick check knows which functions it has to have a result for. It says how many it did not look at, and never that the
-gate has passed. The full tier must run and pass before every merge into `develop`, before every commit that records a
-baseline, and at the end of a group of fixes.
+quick check knows which functions it has to have a result for; for a real app, whose keys say nothing about the order,
+the baseline lists them. A binary of `bw` that is in the quick tier and not in the run fails too, unless `--only` has
+chosen others. A check of a part says how many functions it looked at, and never that the gate has passed. The full tier
+must run and pass before every merge into `develop`, before every commit that records a baseline, and at the end of a
+group of fixes.
 
 **Recording an improvement.** What a change of the decompiler has made better is recorded in a commit of its own that
 holds only the baseline, after the commit of the change, and only if nothing has left `equal` and nothing newly differs.

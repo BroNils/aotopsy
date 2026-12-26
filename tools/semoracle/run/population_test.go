@@ -236,14 +236,16 @@ func TestHeldOutWithAllThatIsInside(t *testing.T) {
 		t.Errorf("%d of 720 are held out", held)
 	}
 	// The members of a class are functions of their own, also of one whose name is a type's.
-	members := map[bool]int{}
-	for n := range 200 {
-		for _, name := range []string{"int.m%d", "double.m%d", "num.m%d", "bool.m%d", "Box.m%d", "new Box.m%d"} {
-			members[IsHeldOut(fmt.Sprintf(name, n))]++
+	for _, name := range []string{"int.m%d", "double.m%d", "num.m%d", "bool.m%d", "Box.m%d", "new Box.m%d"} {
+		members := 0
+		for n := range 200 {
+			if IsHeldOut(fmt.Sprintf(name, n)) {
+				members++
+			}
 		}
-	}
-	if members[true] < 100 || members[true] > 200 {
-		t.Errorf("%v", members)
+		if members < 10 || members > 45 {
+			t.Errorf("%s: %d of 200 are held out", name, members)
+		}
 	}
 	// Alignment.+ has been read.
 	for _, name := range []string{"Alignment.dyn:+", "Alignment.+.<anonymous closure>", "Rect.contains.helper"} {

@@ -384,6 +384,9 @@ func TestFindByKey(t *testing.T) {
 	if fn, err := b.find(secretKey); err != nil || fn.VA != 0x5ec2e7 || fn.Name != secretName {
 		t.Errorf("%+v, %v", fn, err)
 	}
+	if r := b.judge(facts.Func{VA: 0x5ec2e7}); r.public().ID != secretKey {
+		t.Errorf("judged as %q", r.public().ID)
+	}
 	// Whoever has no binary could try out all addresses, if the key were that of the address.
 	for _, key := range []string{"#0000000000000000", "#zz", "#", fmt.Sprintf("#%016x", Rank(realApp, 0x5ec2e7))} {
 		if _, err := b.find(key); err == nil {
@@ -444,7 +447,10 @@ func TestSelfTestRefusesHeldOut(t *testing.T) {
 	if !errors.Is(err, ErrHeldOut) || !strings.Contains(err.Error(), "mine") || out.Len() > 0 {
 		t.Errorf("%v, %q", err, out.String())
 	}
-	for _, name := range []string{"bwFib", "bwDot", "bwHelper", "BwVec.plus", "bwPick", "bwLen", "bwCopy", "bwInterp", "bwCastLen", "bwCodeAt", "Rect.contains"} {
+	if !IsHeldOut("bwSwitchStr") {
+		t.Error("the hash of bwSwitchStr does not hold it out, take another function of bw")
+	}
+	for _, name := range []string{"bwFib", "bwSwitchStr", "Rect.contains"} {
 		if _, err := r.SelfTest(&out, []Case{{Name: "mine", Sample: "dart-9-arm64", Func: name}}, twoBinaries()); err == nil || errors.Is(err, ErrHeldOut) {
 			t.Errorf("%s: %v", name, err)
 		}

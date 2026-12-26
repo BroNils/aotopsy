@@ -138,7 +138,14 @@ func TestClosing(t *testing.T) {
 	if got := closing(run.QuickTier, 1396, 4254); !strings.HasSuffix(got, "quick tier: 1396 of 4254 functions, no proof for a milestone or a merge") || strings.Contains(got, "has passed") {
 		t.Errorf("%q", got)
 	}
-	// Of a few binaries it is neither tier, also with --all.
+	for _, c := range []struct {
+		r    request
+		want run.Scope
+	}{{request{}, run.QuickTier}, {request{all: true}, run.FullTier}, {request{only: []string{"x"}}, run.SomeBinaries}, {request{all: true, only: []string{"x"}}, run.SomeBinaries}} {
+		if got := c.r.scope(); got != c.want {
+			t.Errorf("%+v: %v", c.r, got)
+		}
+	}
 	if got := closing(run.SomeBinaries, 91, 4254); !strings.HasSuffix(got, "some binaries: 91 of 4254 functions, no proof for a milestone or a merge") || strings.Contains(got, "has passed") || strings.Contains(got, "quick") {
 		t.Errorf("%q", got)
 	}
@@ -159,7 +166,12 @@ func TestSelfTestRefusesHeldOut(t *testing.T) {
 // prints every goroutine with its arguments, and no recover helps.
 //
 //go:noinline
-func overflow(marker uint64, bytes []byte) uint64 { return overflow(marker, bytes) + marker }
+func overflow(marker uint64, bytes []byte) uint64 {
+	if marker == 0 {
+		return 0
+	}
+	return overflow(marker, bytes) + marker
+}
 
 const (
 	crashAs = "ORACLE_TEST_CRASH" // the command line of a process that is to crash

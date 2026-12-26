@@ -97,10 +97,10 @@
 package run
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
-	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/judge"
 )
 
@@ -112,12 +112,13 @@ type Config struct {
 }
 
 // Result is what the oracle says about one function. Function leaves Population, Sample, Size,
-// Quick and TextPath, where the text came from (R19), to its caller.
+// Quick, TextPath, where the text came from (R19), and ID to its caller.
 type Result struct {
 	Population   string
 	Sample, Func string
 	VA           uint64
-	// ID stands for the function where its name and address may not be shown, see Key.
+	// ID stands for a function of a real app, whose name and address may not be shown. It is
+	// made from its code (hiddenKey), and nothing else here can give it.
 	ID      string `json:",omitempty"`
 	Size    int    // of the code in bytes
 	Finding judge.Finding
@@ -134,19 +135,13 @@ type Result struct {
 }
 
 // Key is what a function is called in a results file and in a baseline: its address and its
-// name, or for a function of a real app the Rank that it was drawn by, #<16 hex digits> (R17).
+// name, or for a function of a real app its ID, #<16 hex digits> (R17). One without an ID has
+// the key "#", which no baseline takes.
 func (r Result) Key() string {
-	switch {
-	case r.ID != "":
-		return r.ID
-	case IsRealApp(r.Sample):
-		return hiddenKey(r.Sample, facts.Func{VA: r.VA})
+	if IsRealApp(r.Sample) {
+		return cmp.Or(r.ID, "#")
 	}
 	return strings.TrimSpace(fmt.Sprintf("%#x %s", r.VA, r.Func))
-}
-
-func hiddenKey(sample string, fn facts.Func) string {
-	return fmt.Sprintf("#%016x", Rank(sample, fn.VA))
 }
 
 // public is what may be shown of a result, to a file, to the terminal or to a reader of the
@@ -165,7 +160,7 @@ func (r Result) public() Result {
 		reason = words[0] // "stub new C": only a stub of the VM has a name of one word
 	}
 	return Result{
-		Population: r.Population, Sample: r.Sample, ID: r.Key(), AfterCall: r.AfterCall, Vectors: r.Vectors,
+		Population: r.Population, Sample: r.Sample, ID: r.ID, AfterCall: r.AfterCall, Vectors: r.Vectors,
 		Covered: r.Covered, Reachable: r.Reachable, NamesUnverified: r.NamesUnverified, TextPath: r.TextPath, Quick: r.Quick,
 		Finding: judge.Finding{Verdict: r.Finding.Verdict, Reason: reason},
 	}

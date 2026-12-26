@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"aotopsy/tools/semoracle/run"
@@ -52,7 +53,44 @@ var (
 	errNeeds = errors.New("something is missing")
 )
 
+// stderr is where the program writes what is no result. It is not always file descriptor 2, see
+// withoutTraces.
+var stderr io.Writer = os.Stderr
+
+// beforeHidden is called before a run opens a binary for wide or held-out. Only the program
+// itself sets it, so that tests keep their standard error.
+var beforeHidden = func() error { return nil }
+
+// withoutTraces takes file descriptor 2 away from the Go runtime and the C library, and lets
+// stderr go to the same place through another one. After a stack overflow or a fault in the C
+// library the runtime prints the arguments of all functions, among which are addresses of the
+// binary. debug.SetTraceback has no say in that, since such a trace is always complete
+// (runtime.gotraceback, Go 1.27).
+//
+// os.Stderr stays what it is: a File that nobody holds any more is closed, and the next one that
+// is opened would get the number 2, and the trace.
+func withoutTraces() error {
+	other, err := syscall.Dup(2)
+	if err != nil {
+		return err
+	}
+	syscall.CloseOnExec(other)
+	nowhere, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = nowhere.Close() }()
+	if err := syscall.Dup3(int(nowhere.Fd()), 2, 0); err != nil {
+		return err
+	}
+	stderr = os.NewFile(uintptr(other), "stderr")
+	_, err = fmt.Fprintln(stderr, "if the oracle itself crashes in this run, it ends with code 2 and no trace, because that has"+
+		" addresses of the binary in it; to see one, crash it with: scripts/oracle.sh run bw")
+	return err
+}
+
 func main() {
+	beforeHidden = withoutTraces
 	if os.Getenv("GOGC") == "" {
 		// Little is alive at a time and much is made, so a small heap costs an eighth of the
 		// time and saves a few hundred megabytes.
@@ -63,13 +101,13 @@ func main() {
 	case err == nil:
 		return
 	case errors.Is(err, errUsage):
-		fmt.Fprintf(os.Stderr, "oracle: %v\n%s", err, usage)
+		_, _ = fmt.Fprintf(stderr, "oracle: %v\n%s", err, usage)
 		os.Exit(2)
 	case errors.Is(err, errNeeds):
-		fmt.Fprintf(os.Stderr, "oracle: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "oracle: %v\n", err)
 		os.Exit(2)
 	}
-	fmt.Fprintf(os.Stderr, "oracle: %v\n", err)
+	_, _ = fmt.Fprintf(stderr, "oracle: %v\n", err)
 	os.Exit(1)
 }
 
@@ -81,7 +119,7 @@ func command(args []string) error {
 	if root == "" {
 		return fmt.Errorf("%w: ORACLE_ROOT, start scripts/oracle.sh", errNeeds)
 	}
-	o := oracle{root: root, data: filepath.Join(root, "tools", "semoracle", "testdata"), log: os.Stderr}
+	o := oracle{root: root, data: filepath.Join(root, "tools", "semoracle", "testdata"), log: stderr}
 	name, args := args[0], args[1:]
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -144,6 +182,12 @@ func command(args []string) error {
 		}
 	}
 
+	if len(r.populations) > 0 && name != "causes" && !slices.Equal(r.populations, []string{run.BW}) {
+		if err := beforeHidden(); err != nil {
+			return err
+		}
+		o.log = stderr
+	}
 	switch name {
 	case "self-test":
 		return o.selfTest(cases)
@@ -187,6 +231,17 @@ type request struct {
 	only        []string // samples of bw, all if empty
 	baseline    string   // of the one population, "" for the tracked one
 	binaries    string   // directory, "" for where they lie on this machine
+}
+
+// scope is what of the populations a request looks at.
+func (r request) scope() run.Scope {
+	switch {
+	case len(r.only) > 0:
+		return run.SomeBinaries // also with --all
+	case r.all:
+		return run.FullTier
+	}
+	return run.QuickTier
 }
 
 // parse takes flags out of args wherever they are.
@@ -420,10 +475,7 @@ func (o oracle) check(r request) error {
 	if err != nil {
 		return err
 	}
-	scope := run.QuickTier
-	if r.all && len(r.only) == 0 {
-		scope = run.FullTier
-	}
+	scope := r.scope()
 	failures, judged, all := 0, 0, 0
 	for _, p := range r.populations {
 		report := baselines[p].Compare(bins[p], results[p], scope)
@@ -444,10 +496,14 @@ func (o oracle) check(r request) error {
 
 // closing is the last line of a check. One of a part never says that the gate has passed.
 func closing(scope run.Scope, judged, recorded int) string {
-	if scope == run.FullTier {
+	what := "quick tier"
+	switch scope {
+	case run.FullTier:
 		return "\nthe gate has passed"
+	case run.SomeBinaries:
+		what = "some binaries"
 	}
-	return fmt.Sprintf("\nquick tier: %d of %d functions, no proof for a milestone or a merge", judged, recorded)
+	return fmt.Sprintf("\n%s: %d of %d functions, no proof for a milestone or a merge", what, judged, recorded)
 }
 
 // record makes the results of the full tier the baseline, and shows what that changes.
@@ -546,6 +602,9 @@ func (o oracle) selfTest(dir string) error {
 		return err
 	}
 	failed, err := run.NewRunner(limit, o.log).SelfTest(os.Stdout, cases, bins)
+	if errors.Is(err, run.ErrHeldOut) {
+		return fmt.Errorf("%w: %v", errUsage, err)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %v\n%s", errNeeds, err, strings.Join(problems, "\n"))
 	}

@@ -40,6 +40,25 @@ type sampleState struct {
 	Counts map[judge.Verdict]int `json:"counts"`
 	// Functions are the verdicts with their reasons, by Result.Key.
 	Functions map[string]string `json:"functions"`
+	// Quick are the keys of the quick tier of a real app. Elsewhere the addresses say it.
+	Quick []string `json:"quick,omitempty"`
+}
+
+// checkQuick is an error if a quick check could not know what it has to look at.
+func (s sampleState) checkQuick(sample string) error {
+	want := 0
+	if IsRealApp(sample) {
+		want = min(len(s.Functions), QuotaOf(sample, false).Wide)
+	}
+	if n := len(slices.Compact(slices.Sorted(slices.Values(s.Quick)))); n != want {
+		return fmt.Errorf("%d functions in the quick tier, want %d", n, want)
+	}
+	for _, key := range s.Quick {
+		if _, ok := s.Functions[key]; !ok {
+			return fmt.Errorf("%s is in the quick tier, and no function", key)
+		}
+	}
+	return nil
 }
 
 // state is one entry of sampleState.Functions.
@@ -73,10 +92,17 @@ func NewBaseline(population string, bins []Binary, results []Result) (*Baseline,
 		s.Functions[r.Key()] = strings.TrimSpace(string(r.Finding.Verdict) + " " + r.Finding.Reason)
 		s.Counts[r.Finding.Verdict]++
 		b.Counts[r.Finding.Verdict]++
+		if r.Quick && IsRealApp(r.Sample) {
+			s.Quick = append(s.Quick, r.Key())
+			b.Samples[r.Sample] = s
+		}
 	}
 	for name, s := range b.Samples {
 		if len(s.Functions) == 0 {
 			return nil, fmt.Errorf("%s: no results", name)
+		}
+		if err := s.checkQuick(name); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 	}
 	return b, nil
@@ -97,6 +123,9 @@ func unusable(r Result, seen map[place]bool) error {
 		return errors.New("a result of held-out")
 	}
 	at := placeOf(r)
+	if _, err := parsePlace(at.at); err != nil {
+		return fmt.Errorf("%s: a result without a key", describe(r))
+	}
 	if seen[at] {
 		return fmt.Errorf("two results for %s", describe(r))
 	}
@@ -156,6 +185,9 @@ func ReadBaseline(r io.Reader) (*Baseline, error) {
 		if len(functions) == 0 || !maps.Equal(counts, s.Counts) {
 			return nil, fmt.Errorf("%s: the counts are not those of the functions", name)
 		}
+		if err := s.checkQuick(name); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
 	}
 	if !maps.Equal(total, b.Counts) {
 		return nil, errors.New("the counts are not those of the functions")
@@ -183,10 +215,10 @@ func (s sampleState) byPlace() (map[string]state, error) {
 	return out, nil
 }
 
-// parsePlace is the address or the Rank that a place has.
+// parsePlace is the address or the number of the key that a place has.
 func parsePlace(at string) (uint64, error) {
-	if rank, ok := strings.CutPrefix(at, "#"); ok {
-		return strconv.ParseUint(rank, 16, 64)
+	if key, ok := strings.CutPrefix(at, "#"); ok {
+		return strconv.ParseUint(key, 16, 64)
 	}
 	va, err := strconv.ParseUint(at, 0, 64)
 	if err == nil && at != fmt.Sprintf("%#x", va) {
@@ -196,18 +228,19 @@ func parsePlace(at string) (uint64, error) {
 }
 
 // quickPart is what the quick tier has of the functions of a sample: those with the smallest
-// ranks, as Choose takes them.
-func quickPart(sample string, functions map[string]state) map[string]bool {
-	rank := func(at string) uint64 {
-		n, _ := parsePlace(at) // byPlace has read it
-		if strings.HasPrefix(at, "#") {
-			return n
+// ranks, as Choose takes them, or for a real app those that the baseline says.
+func (s sampleState) quickPart(sample string, functions map[string]state) map[string]bool {
+	quick := s.Quick
+	if !IsRealApp(sample) {
+		rank := func(at string) uint64 {
+			va, _ := parsePlace(at) // byPlace has read it
+			return Rank(sample, va)
 		}
-		return Rank(sample, n)
+		quick = slices.SortedFunc(maps.Keys(functions), func(a, b string) int { return cmp.Compare(rank(a), rank(b)) })
+		quick = quick[:min(len(quick), QuotaOf(sample, false).Wide)]
 	}
-	all := slices.SortedFunc(maps.Keys(functions), func(a, b string) int { return cmp.Compare(rank(a), rank(b)) })
 	out := map[string]bool{}
-	for _, at := range all[:min(len(all), QuotaOf(sample, false).Wide)] {
+	for _, at := range quick {
 		out[at] = true
 	}
 	return out
@@ -245,9 +278,9 @@ func (r *Report) note(format string, args ...any) {
 // wrong. Everything else that has changed, a reason too, is a note.
 //
 // If the run was not over the whole population, functions that it had not to look at are no
-// failure, and are counted. Those are, of bw, all of the binaries that are not in bins, and
-// otherwise what is not in the quick tier. A function that it had to look at and has no result
-// for is a failure all the same.
+// failure, and are counted. Those are, of bw, all of the binaries that are not in the quick
+// tier or were not chosen, and otherwise what is not in the quick tier. A binary or a function
+// that it had to look at and has no result for is a failure all the same.
 func (b *Baseline) Compare(bins []Binary, results []Result, scope Scope) Report {
 	whole := scope == FullTier
 	var rep Report
@@ -273,7 +306,7 @@ func (b *Baseline) Compare(bins []Binary, results []Result, scope Scope) Report 
 	}
 	for _, sample := range slices.Sorted(maps.Keys(b.Samples)) {
 		rep.Recorded += len(b.Samples[sample].Functions)
-		if paths[sample] == "" && (whole || b.Population != BW) {
+		if paths[sample] == "" && (whole || b.Population != BW || scope == QuickTier && QuickBW(sample)) {
 			rep.fail("missing binary %s.so: in the baseline, not in this run", sample)
 		}
 	}
@@ -321,7 +354,7 @@ func (b *Baseline) Compare(bins []Binary, results []Result, scope Scope) Report 
 	}
 	for _, sample := range slices.Sorted(maps.Keys(comparable)) {
 		functions := comparable[sample]
-		part := quickPart(sample, functions)
+		part := b.Samples[sample].quickPart(sample, functions)
 		// By address: they are written alike, so the shorter one is the smaller.
 		for _, at := range slices.SortedFunc(maps.Keys(functions), func(a, b string) int {
 			return cmp.Or(cmp.Compare(len(a), len(b)), cmp.Compare(a, b))
