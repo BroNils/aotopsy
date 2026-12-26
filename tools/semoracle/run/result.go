@@ -96,7 +96,13 @@
 //	            engine         Unicorn has failed
 package run
 
-import "aotopsy/tools/semoracle/judge"
+import (
+	"cmp"
+	"fmt"
+	"strings"
+
+	"aotopsy/tools/semoracle/judge"
+)
 
 // Config bounds the work on one function. A zero field has its default.
 type Config struct {
@@ -105,16 +111,57 @@ type Config struct {
 	Seed     uint64 // 1
 }
 
-// Result is what the oracle says about one function. Function leaves Sample and TextPath,
-// where the text came from (R19), to its caller.
+// Result is what the oracle says about one function. Function leaves Population, Sample, Size,
+// Quick, TextPath, where the text came from (R19), and ID to its caller.
 type Result struct {
+	Population   string
 	Sample, Func string
 	VA           uint64
-	Finding      judge.Finding
-	Vectors      int // that were judged
+	// ID stands for a function of a real app, whose name and address may not be shown. It is
+	// made from its code (hiddenKey), and nothing else here can give it.
+	ID      string `json:",omitempty"`
+	Size    int    // of the code in bytes
+	Finding judge.Finding
+	// AfterCall says that a difference needs a call that changes memory (R7).
+	AfterCall bool
+	Vectors   int // that were judged
 	// Covered of Reachable are the points of code and text that vectors with a complete
 	// comparison have reached, see the package comment.
 	Covered, Reachable int
 	NamesUnverified    bool
 	TextPath           string
+	// Quick says that the function is in the quick tier too.
+	Quick bool
+}
+
+// Key is what a function is called in a results file and in a baseline: its address and its
+// name, or for a function of a real app its ID, #<16 hex digits> (R17). One without an ID has
+// the key "#", which no baseline takes.
+func (r Result) Key() string {
+	if IsRealApp(r.Sample) {
+		return cmp.Or(r.ID, "#")
+	}
+	return strings.TrimSpace(fmt.Sprintf("%#x %s", r.VA, r.Func))
+}
+
+// public is what may be shown of a result, to a file, to the terminal or to a reader of the
+// repository. Of a function of a real app that is its key, but no name, address, size, or
+// anything else with text or a place in it; of a held-out function it is the verdict alone.
+// Whatever prints or stores results goes through this first. Doing it twice changes nothing.
+func (r Result) public() Result {
+	switch {
+	case r.Population == HeldOut:
+		return Result{Population: r.Population, Quick: r.Quick, Finding: judge.Finding{Verdict: r.Finding.Verdict}}
+	case !IsRealApp(r.Sample):
+		return r
+	}
+	reason := r.Finding.Reason
+	if words := strings.Fields(reason); len(words) > 2 {
+		reason = words[0] // "stub new C": only a stub of the VM has a name of one word
+	}
+	return Result{
+		Population: r.Population, Sample: r.Sample, ID: r.ID, AfterCall: r.AfterCall, Vectors: r.Vectors,
+		Covered: r.Covered, Reachable: r.Reachable, NamesUnverified: r.NamesUnverified, TextPath: r.TextPath, Quick: r.Quick,
+		Finding: judge.Finding{Verdict: r.Finding.Verdict, Reason: reason},
+	}
 }
