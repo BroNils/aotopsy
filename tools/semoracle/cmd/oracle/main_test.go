@@ -45,7 +45,7 @@ func TestCommandLine(t *testing.T) {
 	dir := root(t)
 	empty := t.TempDir()
 	for _, args := range []string{
-		"", "judge", "run", "run wide", "run bw bw", "record", "check wide", "check --colour red", "check --baseline", "self-test bw",
+		"", "judge", "run all", "run bw bw", "check bws", "check --colour red", "check --baseline", "self-test bw",
 		"explain", "explain a.so", "run bw --binaries x", "explain " + dir + "/bin/dart-1-x64.so 0xzz",
 	} {
 		if err := command(strings.Fields(args)); !errors.Is(err, errUsage) {
@@ -53,7 +53,7 @@ func TestCommandLine(t *testing.T) {
 		}
 	}
 	for _, args := range []string{
-		"check --baseline " + dir + "/none.json", "explain " + dir + "/none.so f", "self-test --cases " + dir + "/none", "self-test --cases " + empty,
+		"check bw --baseline " + dir + "/none.json", "explain " + dir + "/none.so f", "self-test --cases " + dir + "/none", "self-test --cases " + empty,
 	} {
 		if err := command(strings.Fields(args)); !errors.Is(err, errNeeds) {
 			t.Errorf("%q: %v", args, err)
@@ -109,7 +109,7 @@ func TestCheckWithABadBaselineLeavesNoResults(t *testing.T) {
 		if err := os.WriteFile(baseline, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := command([]string{"check", "--baseline", baseline}); !errors.Is(err, errNeeds) {
+		if err := command([]string{"check", "bw", "--baseline", baseline}); !errors.Is(err, errNeeds) {
 			t.Errorf("%q: %v", content, err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, ".tmp/oracle/bw.jsonl")); !errors.Is(err, os.ErrNotExist) {

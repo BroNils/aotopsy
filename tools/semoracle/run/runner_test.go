@@ -216,11 +216,12 @@ func TestFunctionsOfRealBinaries(t *testing.T) {
 		count   int
 	}{
 		// No symbol table: the names are those of the snapshot, and for code that functions
-		// share those in the header.
-		arm210: {in: []string{"bwFib", "BwVec.plus", "BwVec", "bwEvens.:sync_op_gen.<anonymous closure>", "init:bwTable"}, out: []string{"init_bwTable"}, count: 80},
+		// share those in the header. The stub that allocates a BwVec is no function: it is
+		// Code whose owner is the class (SDK @3.13.0 runtime/vm/raw_object.h:2049-2052).
+		arm210: {in: []string{"bwFib", "BwVec.plus", "bwEvens.:sync_op_gen.<anonymous closure>", "init:bwTable"}, out: []string{"init_bwTable", "BwVec"}, count: 70},
 		// The symbol table has the initialiser under the name of the global.
-		arm313:              {in: []string{"bwFib", "BwVec.plus", "new BwVec", "init:bwTable", "BwNLazy.init:label"}, out: []string{"bwTable", "BwNLazy.label"}, count: 100},
-		"dart-2.14.0-arm64": {in: []string{"init:bwTable", "init:bwNLateFinalTop"}, count: 90},
+		arm313:              {in: []string{"bwFib", "BwVec.plus", "init:bwTable", "BwNLazy.init:label"}, out: []string{"bwTable", "BwNLazy.label", "new BwVec"}, count: 90},
+		"dart-2.14.0-arm64": {in: []string{"init:bwTable", "init:bwNLateFinalTop"}, count: 80},
 	} {
 		b, err := openBinary(realBinary(t, sample))
 		if err != nil {
