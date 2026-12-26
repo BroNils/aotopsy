@@ -20,6 +20,7 @@ var numberVersions = []struct {
 // into the registers in which later versions pass them: X1, X2, D0, D1 and RDI, RSI, XMM1, XMM2.
 var numberParameters = map[string]map[binfmt.Arch]string{
 	"int arg0":                   {binfmt.ArchARM64: "e10140f9", binfmt.ArchX86_64: "488b7c2408"},
+	"dynamic arg0":               {binfmt.ArchARM64: "e10140f9", binfmt.ArchX86_64: "488b7c2408"},
 	"int arg0, int arg1":         {binfmt.ArchARM64: "e10540f9e20140f9", binfmt.ArchX86_64: "488b7c2410488b742408"},
 	"double farg0":               {binfmt.ArchARM64: "e00140fd", binfmt.ArchX86_64: "f20f104c2408"},
 	"double farg0, double farg1": {binfmt.ArchARM64: "e00540fde10140fd", binfmt.ArchX86_64: "f20f104c2410f20f10542408"},
@@ -68,6 +69,34 @@ func TestNumbersThatTellOperatorsApart(t *testing.T) {
 			"00c0601e01106e1e0020611ee0d79f9a00f47ed3000c0091c0035fd6",
 			"66480f7ec848d1e048d1e866480f6ec848b9000000000000f03f66480f6ed1660f2fca0f97c00fb6c048c1e0024883c003c3",
 		},
+	} {
+		t.Run(c.right, func(t *testing.T) {
+			numberVerdicts(t, c.params, c.arm64, c.x64, map[string]judge.Verdict{c.right: judge.Equal, c.wrong: judge.Differs})
+		})
+	}
+}
+
+// The same holds for a number that only one way through the function uses, for what two numbers
+// make together, for a field, and for a word that the code only cuts or extends.
+func TestNumbersInEveryPlace(t *testing.T) {
+	const integer, integers, doubles = "int arg0", "int arg0, int arg1", "double farg0, double farg1"
+	for _, c := range []struct{ params, right, wrong, arm64, x64 string }{
+		{
+			integers, "arg1 > 5 ? arg0 >> 3 : arg0 >>> 3", "arg1 > 5 ? arg0 >> 3 : arg0 >> 3",
+			"5f1400f16d00005420fc4393c0035fd620fc43d3c0035fd6", "4889f84883fe057e0548c1f803c348c1e803c3",
+		},
+		{integers, "(arg0 + arg1) ~/ 2", "(arg0 + arg1) >> 1", "2100028b20fc418b00fc4193c0035fd6", "4801f74889f848c1e83f4801f848d1f8c3"},
+		{
+			integers, "arg0 > arg1 ? 7 : 3", "arg0 - arg1 > 0 ? 7 : 3",
+			"3f0002ebe00080d2630080d200c0839ac0035fd6", "b807000000b9030000004839f7480f4ec1c3",
+		},
+		{
+			doubles, "identical(farg0, farg1) ? 7 : 3", "farg0 == farg1 ? 7 : 3",
+			"0300669e2400669e7f0004ebe00080d2630080d20000839ac0035fd6", "66480f7eca66480f7ed3b807000000b9030000004839da480f45c1c3",
+		},
+		{integer, "arg0 & 0xffffffff", "arg0", "e003012ac0035fd6", "89f8c3"},
+		{integer, "arg0.toSigned(8)", "arg0 & 0xff", "201c4093c0035fd6", "480fbec7c3"},
+		{"dynamic arg0", "arg0.f15 >> 3", "arg0.f15 >>> 3", "22f040f840fc4393c0035fd6", "488b470f48c1f803c3"},
 	} {
 		t.Run(c.right, func(t *testing.T) {
 			numberVerdicts(t, c.params, c.arm64, c.x64, map[string]judge.Verdict{c.right: judge.Equal, c.wrong: judge.Differs})
