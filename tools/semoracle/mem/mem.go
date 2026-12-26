@@ -447,8 +447,22 @@ func (m *Memory) Changed() []uint64 {
 	}
 	var out []uint64
 	for page := range m.pages {
+		// Every call asks this for all the memory touched so far, and half of the slots are as
+		// they were. So first comes what is cheap: whether the last call has changed the slot,
+		// with only the ranges that lie at this page. A slot can begin in front of it.
+		near := span{page - 8, page + PageSize + 8}
+		image := slices.DeleteFunc(slices.Clone(m.image), func(s span) bool { return !s.overlaps(near) })
+		guards := slices.DeleteFunc(slices.Clone(m.guards), func(g guard) bool { return !g.overlaps(near) })
 		for unit := page; unit < page+PageSize; unit += unitBytes {
-			if _, written := m.shared(unit, m.epoch); slices.Contains(written[:], m.epoch) {
+			base, width, _, _ := m.slotAt(unit)
+			if m.isHeader(unit) || !m.isMutated(base, m.epoch) {
+				continue
+			}
+			slot := span{base, base + width}
+			if on, _ := guardedAt(guards, slot, m.epoch); on || slices.ContainsFunc(image, slot.overlaps) {
+				continue
+			}
+			if c := m.known(unit); slices.Contains(c.known[:], false) {
 				out = append(out, unit)
 			}
 		}
@@ -481,19 +495,12 @@ func (m *Memory) newest(addr uint64, b byte, written, at int, side Side) byte {
 // shared is the unit both sides find at epoch at before their own stores, and
 // the epochs in which its bytes were last written.
 func (m *Memory) shared(unit uint64, at int) (b [unitBytes]byte, written [unitBytes]int) {
-	c := m.fixed[unit]
-	for _, r := range m.bytes {
-		for n := range c.b {
-			if off := unit + uint64(n) - r.from; !c.known[n] && off < uint64(len(r.content)) {
-				c.b[n], c.known[n] = r.content[off], true
-			}
-		}
-	}
+	c := m.known(unit)
 	if !slices.Contains(c.known[:], false) {
 		return c.b, written
 	}
 	base, width, kind, learned := m.slotAt(unit)
-	header := unit-HeapBase < heapSize && unit%PageSize < uint64(m.layout.WordSize)
+	header := m.isHeader(unit)
 	switch {
 	case header:
 		kind = SlotRaw
@@ -511,6 +518,24 @@ func (m *Memory) shared(unit uint64, at int) (b [unitBytes]byte, written [unitBy
 		}
 	}
 	return c.b, written
+}
+
+// known are the bytes of a unit that are the same in every epoch, from Set and MapImage.
+func (m *Memory) known(unit uint64) unitContent {
+	c := m.fixed[unit]
+	for _, r := range m.bytes {
+		for n := range c.b {
+			if off := unit + uint64(n) - r.from; !c.known[n] && off < uint64(len(r.content)) {
+				c.b[n], c.known[n] = r.content[off], true
+			}
+		}
+	}
+	return c
+}
+
+// isHeader reports whether a unit belongs to the header of an object.
+func (m *Memory) isHeader(unit uint64) bool {
+	return unit-HeapBase < heapSize && unit%PageSize < uint64(m.layout.WordSize)
 }
 
 // slotAt is the slot holding addr, and its kind if one was learned.
@@ -534,20 +559,32 @@ func (m *Memory) lastMutation(base, width uint64, at int) int {
 		return 0
 	}
 	for e := at; e > 0; e-- {
-		on, since := false, 0
-		for _, g := range m.guards {
-			if g.epoch < e && g.overlaps(slot) {
-				on, since = g.on, g.epoch
-			}
-		}
+		on, since := guardedAt(m.guards, slot, e)
 		switch {
 		case on:
 			e = since + 1 // no call mutated it in (since, e]
-		case mix(m.seed, saltMutate, base, uint64(e))&1 == 1:
+		case m.isMutated(base, e):
 			return e
 		}
 	}
 	return 0
+}
+
+// isMutated reports whether the call that began epoch e overwrote the slot at base, if
+// nothing protects that.
+func (m *Memory) isMutated(base uint64, e int) bool {
+	return mix(m.seed, saltMutate, base, uint64(e))&1 == 1
+}
+
+// guardedAt reports whether guards protect a slot from the call that began epoch e, and
+// since which epoch.
+func guardedAt(guards []guard, slot span, e int) (on bool, since int) {
+	for _, g := range guards {
+		if g.epoch < e && g.overlaps(slot) {
+			on, since = g.on, g.epoch
+		}
+	}
+	return on, since
 }
 
 // checkWidth rejects what does not fit a word.

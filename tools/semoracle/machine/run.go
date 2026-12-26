@@ -989,6 +989,11 @@ func (r *runner) call(t Target) int {
 	return r.calls - 1
 }
 
+// unitsPerStep is how many units of memory that a call has changed count as a step, beside
+// the CallSteps of every call (RULES.md R5). All that the run has touched so far can change, so
+// without this the calls behind a long run would take much longer than they count.
+const unitsPerStep = 64
+
 // dartCall runs code that nobody looks at: it can change any object that it can
 // reach and every register that a Dart function may use, and it returns something.
 func (r *runner) dartCall(t Target, name string) {
@@ -1011,7 +1016,9 @@ func (r *runner) dartCall(t Target, name string) {
 	r.org.fpAt[0] = &inFP
 
 	r.m.Mutate()
-	for _, unit := range r.m.Changed() {
+	changed := r.m.Changed()
+	r.tr.Steps += len(changed) / unitsPerStep
+	for _, unit := range changed {
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(r.load(unit, 4)))
 		r.check(r.e.poke(unit, b[:]))
