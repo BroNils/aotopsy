@@ -4,7 +4,10 @@ package run
 
 import (
 	"encoding/hex"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"aotopsy/internal/binfmt"
@@ -40,9 +43,20 @@ func assembledFor(t *testing.T, version string, arch binfmt.Arch, compressed boo
 
 // verdictsBySeed are the verdicts on a text with the seeds 1 to 30.
 func verdictsBySeed(img *facts.Image, src string, fn facts.Func) map[judge.Verdict]int {
+	var verdicts [30]judge.Verdict
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range runtime.GOMAXPROCS(0) {
+		wg.Go(func() {
+			for n := next.Add(1) - 1; n < int64(len(verdicts)); n = next.Add(1) - 1 {
+				verdicts[n] = Function(img, src, fn, Config{Seed: uint64(n) + 1}).Finding.Verdict
+			}
+		})
+	}
+	wg.Wait()
 	out := map[judge.Verdict]int{}
-	for seed := range uint64(30) {
-		out[Function(img, src, fn, Config{Seed: seed + 1}).Finding.Verdict]++
+	for _, v := range verdicts {
+		out[v]++
 	}
 	return out
 }
