@@ -208,6 +208,32 @@ func TestLoadIntoItsBase(t *testing.T) {
 	}
 }
 
+// Register 31 is zero in the operands of a comparison, or the stack pointer, of which nobody
+// follows what it is compared with.
+func TestComparisonWithRegister31(t *testing.T) {
+	for _, c := range []struct {
+		name, code string
+		kind       Comparison
+	}{
+		{"negs x3, x1", "e30301eb2b000054c0035fd6", Integers},
+		{"ccmp xzr, #5, #0, al", "e0eb45fa2b000054c0035fd6", Integers},
+		{"cmp sp, x1", "ff6321eb2b000054c0035fd6", Other},
+		{"cmp sp, #5", "ff1700f12b000054c0035fd6", Other},
+	} {
+		code, err := hex.DecodeString(c.code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, _ := runSynthetic(t, binfmt.ArchARM64, code, 1, Input{Regs: map[int]uint64{1: 70}})
+		if len(tr.Decisions) != 1 || tr.Exit != Returned {
+			t.Fatalf("%s: %s %q, %+v", c.name, tr.Exit, tr.Reason, tr.Decisions)
+		}
+		if d := tr.Decisions[0]; d.Kind != c.kind || d.Left != (Operand{}) || d.Kind == Integers && !d.Held {
+			t.Errorf("%s: %s %q, %+v", c.name, tr.Exit, tr.Reason, tr.Decisions)
+		}
+	}
+}
+
 // A source says which other one the code has computed or compared it with, as long as these are
 // two. A move is no computation, but one that extends the sign is.
 func TestComputedTogether(t *testing.T) {

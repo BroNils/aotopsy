@@ -3,8 +3,10 @@
 package run
 
 import (
+	"fmt"
 	"maps"
 	"math"
+	"strings"
 	"testing"
 
 	"aotopsy/internal/binfmt"
@@ -73,10 +75,83 @@ func TestNumbersThatTellOperatorsApart(t *testing.T) {
 			"00c0601e01106e1e0020611ee0d79f9a00f47ed3000c0091c0035fd6",
 			"66480f7ec848d1e048d1e866480f6ec848b9000000000000f03f66480f6ed1660f2fca0f97c00fb6c048c1e0024883c003c3",
 		},
+		// The least integer is its own negative, and one less than it is the largest one.
+		{
+			integer, "arg0.abs() > 5 ? 7 : 3", "arg0 > 5 || arg0 < -5 ? 7 : 3",
+			"3f0000f121a481da3f1400f1e0d79f9a00f47ed3000c0091c0035fd6", "4889f948f7d94883ff00480f4cf94883ff050f9fc00fb6c048c1e0024883c003c3",
+		},
+		{
+			integer, "-arg0 < 0 ? 7 : 3", "arg0 > 0 ? 7 : 3",
+			"e10301cb3f0000f1e0a79f9a00f47ed3000c0091c0035fd6", "48f7df4883ff000f9cc00fb6c048c1e0024883c003c3",
+		},
+		{
+			integers, "arg0 - 1 < arg1 ? 7 : 3", "arg0 <= arg1 ? 7 : 3",
+			"210400d13f0002ebe0a79f9a00f47ed3000c0091c0035fd6", "4883ef014839f70f9cc00fb6c048c1e0024883c003c3",
+		},
+		// The product of two negative numbers is positive.
+		{
+			integers, "arg0 * arg1 > 0 ? 7 : 3", "arg0 > 0 && arg1 > 0 ? 7 : 3",
+			"217c029b3f0000f1e0d79f9a00f47ed3000c0091c0035fd6", "480faffe4883ff000f9fc00fb6c048c1e0024883c003c3",
+		},
+		// 33 & 31 is 1.
+		{integers, "arg0 >> (arg1 & 63)", "arg0 >> (arg1 & 31)", "2028c29ac0035fd6", "4889f14889f848d3f8c3"},
+		{integers, "arg0 >>> (arg1 & 63)", "arg0 >> (arg1 & 63)", "2024c29ac0035fd6", "4889f14889f848d3e8c3"},
+		// From 2^53 on two integers can be the same double.
+		{
+			integers, "arg0.toDouble() == arg1.toDouble() ? 7 : 3", "arg0 == arg1 ? 7 : 3",
+			"2000629e4100629e0020611ee0179f9a00f47ed3000c0091c0035fd6", "f2480f2acff2480f2ad6660f2fca0f94c00fb6c048c1e0024883c003c3",
+		},
+		// x - x is 0.0, and -(x - x) is -0.0.
+		{
+			doubles, "1.0 / (farg0 - farg1) > 0.0 ? 7 : 3", "1.0 / -(farg1 - farg0) > 0.0 ? 7 : 3",
+			"0038611e01106e1e2018601e0820601ee0d79f9a00f47ed3000c0091c0035fd6",
+			"f20f5cca48b9000000000000f03f66480f6ed1f20f5ed10f57c9660f2fd10f97c00fb6c048c1e0024883c003c3",
+		},
+		// Zero times infinity is NaN, and so is the difference of infinity and itself.
+		{
+			doubles, "farg0 * farg1 == 0.0 ? 7 : 3", "farg0 == 0.0 || farg1 == 0.0 ? 7 : 3",
+			"0008611e0820601ee0179f9a00f47ed3000c0091c0035fd6", "f20f59ca0f57d2660f2fca0f94c00f9bc120c80fb6c048c1e0024883c003c3",
+		},
+		{
+			doubles, "farg0 - farg1 == 0.0 ? 7 : 3", "farg0 == farg1 ? 7 : 3",
+			"0038611e0820601ee0179f9a00f47ed3000c0091c0035fd6", "f20f5cca0f57d2660f2fca0f94c00f9bc120c80fb6c048c1e0024883c003c3",
+		},
 	} {
 		t.Run(c.right, func(t *testing.T) {
 			numberVerdicts(t, c.params, c.arm64, c.x64, map[string]judge.Verdict{c.right: judge.Equal, c.wrong: judge.Differs})
 		})
+	}
+}
+
+// A function without branches can have many numbers. The text is that of
+// vector_math-2.4.3/lib/src/vector_math_64/matrix4.dart:1112-1131, with the elements of the list
+// of 16 doubles at f7 where they lie in it.
+func TestManyNumbers(t *testing.T) {
+	text := `dynamic determinant(dynamic arg0) {
+  final m = arg0.f7;
+  final a = m.E0 * m.E5 - m.E1 * m.E4;
+  final b = m.E0 * m.E6 - m.E2 * m.E4;
+  final c = m.E0 * m.E7 - m.E3 * m.E4;
+  final d = m.E1 * m.E6 - m.E2 * m.E5;
+  final e = m.E1 * m.E7 - m.E3 * m.E5;
+  final f = m.E2 * m.E7 - m.E3 * m.E6;
+  final p = m.E8 * d - m.E9 * b + m.E10 * a;
+  final q = m.E8 * e - m.E9 * c + m.E11 * a;
+  final r = m.E8 * f - m.E10 * c + m.E11 * b;
+  final s = m.E9 * f - m.E10 * e + m.E11 * d;
+  return -s * m.E12 + r * m.E13 - q * m.E14 + p * m.E15;
+}
+`
+	for n := 15; n >= 0; n-- {
+		text = strings.ReplaceAll(text, fmt.Sprint("m.E", n), fmt.Sprint("m.f", 23+8*n))
+	}
+	for _, sample := range []string{"dart-2.19.0-arm64", "dart-3.13.0-arm64", "dart-3.13.0-x64"} {
+		img, fn := function(t, sample, "Matrix4.determinant")
+		for seed := uint64(1); seed <= 5; seed++ {
+			if r := Function(img, text, fn, Config{Seed: seed}); r.Finding.Verdict != judge.Equal {
+				t.Errorf("%s, seed %d: %s %s %s, %d vectors", sample, seed, r.Finding.Verdict, r.Finding.Reason, r.Finding.Detail, r.Vectors)
+			}
+		}
 	}
 }
 
