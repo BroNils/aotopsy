@@ -819,12 +819,14 @@ func TestMeterDemandsOnlyWhatIsThere(t *testing.T) {
 			if folded := "analytics:user_email:email:user@example.com"; !ok || !m.loads(t, fn)[folded] {
 				t.Errorf("logAnalytics (%v) does not load %q", ok, folded)
 			}
-			// The strings of the sources that the binary holds, wherever they went: "prod" is
-			// a field of a const ConfigData only, "Wednesday" was folded into _runAll's text.
+			// The strings of the sources that the binary holds as values, wherever they went:
+			// "prod" is a field of a const ConfigData only, "Wednesday" was folded into _runAll's
+			// text, and the only String "Triangle" is the name of the class, whose name() the
+			// program never calls, so the literal of that method is gone.
 			for lit, want := range map[string]bool{"flutter": true, "compare sample": true, "prod": true,
-				"user_email": false, "Wednesday": false} {
+				"user_email": false, "Wednesday": false, "Triangle": false} {
 				if m.holds(lit) != want {
-					t.Errorf("the snapshot holds a String %q: %v, want %v", lit, m.holds(lit), want)
+					t.Errorf("the snapshot holds the value %q: %v, want %v", lit, m.holds(lit), want)
 				}
 			}
 		})
