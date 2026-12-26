@@ -26,7 +26,7 @@ func TestCauses(t *testing.T) {
 	const lost = " is in a register that a caller, this one or another, has lost in a call and not set since"
 	results := []Result{
 		cause(Wide, "dart-3.4.3-gt-arm64", "A.b", 0x1000, 400, judge.Differs, "argument-extra", "argument 3 of RangeError.checkValidRange"+lost),
-		cause(Wide, "dart-3.14.0-gt-arm64", "A.b", 0x1100, 300, judge.Differs, "argument-extra", "argument 1 of _List.[]="+lost),
+		cause(Wide, "dart-3.14.0-gt-arm64", "A.b", 0x1100, 300, judge.Differs, "argument-extra", "argument 1 of _Uint16ArrayView.[]="+lost),
 		cause(Wide, "dart-3.10.7-gt-x64", "new C", 0x1200, 200, judge.Differs, "argument-extra", "argument 2 of new Map<K, V>.from"+lost),
 		cause(BW, "dart-3.14.0-bw-x64", "bwD", 0x1300, 100, judge.Differs, "argument-extra", "argument 2 of runApp"+lost),
 		cause(BW, "dart-3.5.0-x64", "bwE", 0x1400, 100, judge.Differs, "argument-extra", "argument 0 of <anonymous closure>"+lost),
@@ -98,7 +98,7 @@ func TestCausesKeepOnlyWhatTheOracleSays(t *testing.T) {
 		"neither null, the machine has 0x31 nor NaN, the machine has the double -1.2e+148": "neither null, the machine has N nor N, the machine has the double N",
 		"[0x1762d4001] = 0x2":          "[N] = N",
 		"unknown name local_m8":        "unknown name X",
-		`"a \"quoted\" word" and more`: "S X",
+		`"a \"quoted\" word" and more`: "S and more",
 		"pool-placeholder":             "pool-placeholder",
 		"":                             "",
 	} {
