@@ -1,0 +1,9 @@
+# The wrong bit, or the two results swapped, is still a difference.
+sample: dart-3.13.0-arm64 dart-3.14.0-bw-arm64
+undamaged: right-pick-address
+verdict: differs
+reason: result
+line: 8
+damage: >> 4 => >> 5
+damage: != 0 => == 0
+---

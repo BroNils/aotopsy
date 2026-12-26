@@ -34,7 +34,7 @@ var functions = map[uint64]string{
 	0x1000: "f", 0x2000: "g", 0x2100: "h", 0x2200: "_StringBase._interpolate", 0x2300: "_StringBase._interpolateSingle",
 	0x2400: "_StringBase.[]", 0x2500: "BwList.get:length", 0x2600: "_OneByteString.==", 0x2700: "new Shape", 0x2800: "BwList.[]=",
 	0x2900: "_IntegerImplementation.<", 0x2940: "_IntegerImplementation.-", 0x2a00: "_Double.get:isNaN", 0x2b00: "_Double.toInt",
-	0x2c00: "_OneByteString.codeUnitAt", 0x2c40: "new String.fromCharCode",
+	0x2c00: "_OneByteString.codeUnitAt", 0x2c40: "new String.fromCharCode", 0x2c80: "_LinkedHashMapMixin._getValueOrData",
 }
 
 func cids(version string) *snapshot.CIDTable { return snapshot.ProfileForVersion(version).CIDs }

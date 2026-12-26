@@ -32,8 +32,12 @@ Each function gets one verdict:
   sides. Whether the callee does what its name says is not checked.
 - Declared types are not compared: neither that of the result nor those of parameters and variables. `String
   bwHelper(int arg0)` is `equal` where `int` would be right, if the body is.
-- Nor are the names of the fields of a record that a function returns: `(a, b)` and `(x: a, y: b)` are the same to the
-  oracle.
+- Nor are the names of the fields of a record that a function returns. The code does not show them there, so such a
+  function is `honest`, reason `record-shape`, at best: `(a, b)` and `(x: a, y: b)` are the same to the oracle.
+- The implicit checks that the text leaves out: of an index, for null, of a late field, of a divisor (`RULES.md` R21).
+  A run of the code that ends in one is compared only up to there, whatever the text does then. So
+  `"backward".codeUnitAt(arg0 & 7)` is `equal` for code that reads the String at `arg0`: for 8 the code throws, and the
+  text returns 98.
 - A text can be `equal` and still not compile. The printer has notations that are no Dart, such as `arg0.f7` for a word
   at an offset, and those are read as what they stand for (`RULES.md` R22).
 - Where the binary names no function at a call target, the printed callee cannot be checked (`names-unverified`).

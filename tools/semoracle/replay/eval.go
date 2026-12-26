@@ -127,7 +127,15 @@ func (r *replayer) ident(x *text.Ident) Value {
 			}
 		}
 	}
+	if slots := r.statics(x.Name); len(slots) == 1 && !r.isLocal(x.Name) {
+		return r.initialized(r.field(r.static(slots[0]), 0, x), Value{}, x)
+	}
 	return tainted("unknown name " + x.Name)
+}
+
+// static is the address of a static field, by its place in their table.
+func (r *replayer) static(slot int) Value {
+	return Value{Kind: Int, Bits: r.img.StaticBase() + uint64(slot*sdk.FieldTableSlotBytes), Origin: Computed}
 }
 
 // path spells an expression that is only names, such as `BwRegistry.hits`. ok is
@@ -191,7 +199,7 @@ func (r *replayer) place(x text.Expr) place {
 			if len(slots) != 1 {
 				return place{why: "unknown name " + name}
 			}
-			return place{base: Value{Kind: Int, Bits: r.img.StaticBase(), Origin: Computed}, off: int64(slots[0] * sdk.FieldTableSlotBytes)}
+			return place{base: r.static(slots[0])}
 		}
 		base, short := r.target(x.X)
 		if short || x.NullAware && r.isNull(x, base) {
@@ -274,8 +282,10 @@ func (r *replayer) assign(x *text.Assign) Value {
 		}
 		v = r.eval(x.Value)
 	default:
-		left := old()
-		v = r.binary(strings.TrimSuffix(x.Op, "="), left, r.eval(x.Value))
+		op, left := strings.TrimSuffix(x.Op, "="), old()
+		right := r.eval(x.Value)
+		left, right = r.bitOperands(op, left, right, false)
+		v = r.binary(op, left, right)
 	}
 	set(v)
 	return v
@@ -346,7 +356,7 @@ func (r *replayer) member(x *text.Field) Value {
 		if p.why != "" {
 			return tainted(p.why)
 		}
-		return r.field(p.base, p.off, x)
+		return r.initialized(r.field(p.base, p.off, x), Value{}, x)
 	}
 	of, short := r.target(x.X)
 	if short {
@@ -376,7 +386,35 @@ func (r *replayer) member(x *text.Field) Value {
 	if why == "" {
 		v = r.field(of, off, x)
 	}
-	return r.loadOrCall(r.fits(x.Name, of), v, x.Name, []Value{of}, x)
+	return r.loadOrCall(r.fits(x.Name, of), r.initialized(v, of, x), x.Name, []Value{of}, x)
+}
+
+// initialized is v, which has been loaded from a field of an object, or from a static field if of
+// is no value. If that has none yet and the code runs its initializer first, it is what that gives
+// (SDK @3.13.0 runtime/vm/compiler/backend/il.cc:4590-4664, 4799-4851), unless the text prints the
+// call. Of an object whose class nobody knows it is not known either which field is meant.
+func (r *replayer) initialized(v, of Value, at any) Value {
+	e := r.upcoming()
+	if e == nil || r.syntax.called[e.Target.Stub] > 0 || v.Kind != Tainted && !r.isSentinel(v) {
+		return v
+	}
+	switch e.Target.Stub {
+	case "InitStaticField", "InitLateStaticField", "InitLateFinalStaticField":
+		if of.Kind != 0 || v.Kind == Tainted {
+			return v
+		}
+	case "InitInstanceField", "InitLateInstanceField", "InitLateFinalInstanceField":
+		m, _ := machine.Model(r.img.Version, r.img.Arch, e.Target.Stub)
+		if of.Kind != Ref && of.Kind != Fresh || !r.holds(e, e.Regs[m.Args[0]], of) {
+			return v
+		}
+	default:
+		return v
+	}
+	if made := r.invoke(e.Target.Stub, nil, at); v.Kind != Tainted {
+		return made
+	}
+	return v
 }
 
 // isNull decides whether v is null, which is what the operator in x asks.
@@ -427,6 +465,9 @@ func (r *replayer) subscript(x *text.Index) Value {
 		}
 		return tainted("argsDesc")
 	}
+	if v, ok := r.lookup(base, i, x); ok {
+		return v
+	}
 	fits := r.fits("[]", base, i)
 	if r.isString(base) {
 		// No load gives this String, so what can be a call of the method is one.
@@ -444,6 +485,23 @@ func (r *replayer) subscript(x *text.Index) Value {
 		v = tainted(stringElement)
 	}
 	return r.loadOrCall(fits, v, "[]", []Value{base, i}, x)
+}
+
+// lookup is m[k] or m.containsKey(k) where the code contains that method of the VM's maps: it calls
+// the lookup itself, and compares what that gives (SDK @3.13.0
+// sdk/lib/_internal/vm_shared/lib/compact_hash.dart:670-700, @2.12.0
+// sdk/lib/_internal/vm/lib/compact_hash.dart:375-380). Nobody has modelled the comparison, so the
+// value is open, and so is what the text calls.
+func (r *replayer) lookup(m, k Value, at any) (v Value, ok bool) {
+	e := r.upcoming()
+	if e == nil || e.Target.VA == 0 || e.Target.Stub != "" || r.namesNextCallee() || !r.passes(e, []Value{m, k}) {
+		return Value{}, false
+	}
+	if f, _ := r.img.Func(e.Target.VA); !strings.HasSuffix(f.Name, "._getValueOrData") {
+		return Value{}, false
+	}
+	r.invoke("", []Value{m, k}, at)
+	return tainted("a lookup in a map"), true
 }
 
 func (r *replayer) operator(x *text.Binary) Value {
@@ -474,7 +532,17 @@ func (r *replayer) operator(x *text.Binary) Value {
 	}
 	if isInline(x) || r.namesNextCallee() {
 		r.operators.inline[x] = true
-		return r.binary(x.Op, a, b)
+		return r.inline(x, a, b)
+	}
+	if name == "==" {
+		n := len(r.out.Effects)
+		if v, called := r.equalStrings(a, b, x); called {
+			r.operators.taken[n] = x
+			if x.Op == "!=" {
+				v = r.unary("!", v)
+			}
+			return v
+		}
 	}
 	switch fits := r.fits(name, a, b); {
 	case fits == no:
@@ -493,7 +561,49 @@ func (r *replayer) operator(x *text.Binary) Value {
 		r.end(machine.Unmodelled, "call-or-load", tainted(name))
 	}
 	r.operators.inline[x] = true
-	return r.binary(x.Op, a, b)
+	return r.inline(x, a, b)
+}
+
+// inline is x, with the operands a and b, computed by the code itself.
+func (r *replayer) inline(x *text.Binary, a, b Value) Value {
+	if x.Op == "==" || x.Op == "!=" {
+		return r.compare(x.Op, a, b, r.syntax.isNumber(x.L) || r.syntax.isNumber(x.R))
+	}
+	testsTag := r.syntax.testsTag(x)
+	a, b = r.bitOperands(x.Op, a, b, testsTag)
+	v := r.binary(x.Op, a, b)
+	if n, ok := x.R.(*text.Int); testsTag && ok && n.Value == 1 {
+		v.ofBool = notOfBool // 0 or 1, the answer of the test
+	}
+	return v
+}
+
+// boolBit is the bit in which the addresses of true and false differ (SDK @3.13.0
+// runtime/vm/pointer_tagging.h:37).
+const boolBit = 4
+
+// bitOperands are a and b as the operands of op. Where the text asks for the tag of a word, for
+// the half of it that a compressed field holds or for the bit that tells the bools apart, they are
+// the words themselves. Any other shift or mask of an address, or of what is made of that of a
+// bool, marks what follows, see Outcome.AddressFrom, and so do the first two if the bits do not lie
+// where they were.
+func (r *replayer) bitOperands(op string, a, b Value, testsTag bool) (Value, Value) {
+	by := func(n uint64) bool { return b.Kind == Int && b.Origin == Literal && b.Bits == n }
+	isNotation := testsTag || op == "&" && by(math.MaxUint32)
+	if isNotation || op == ">>" && by(boolBit) && a.isBool() {
+		a, b = a.asWord(), b.asWord()
+	}
+	isAddress := func(v Value) bool {
+		return !v.isInt && (v.isOfBool() || v.Kind == Null || v.Kind == Ref && len(r.inMint(v)) == 0)
+	}
+	isLogic := op == "&" || op == "|" || op == "^"
+	switch {
+	case !isLogic && op != "<<" && op != ">>" && op != ">>>", a.isBool() && b.isBool():
+	case isNotation && a.ofBool != moved && b.ofBool != moved:
+	case r.out.AddressFrom < 0 && (isAddress(a) || isLogic && isAddress(b)):
+		r.out.AddressFrom = len(r.out.Effects)
+	}
+	return a, b
 }
 
 // isInline reports whether the form of x says that the code computes it itself: a
@@ -593,7 +703,7 @@ func (r *replayer) unlessPure(x text.Expr, why string) (b bool, bad string, undo
 		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
 	}
 	return b, bad, func() {
-		r.raw, r.out.RawFrom, r.out.BoxFrom = raw, out.RawFrom, out.BoxFrom
+		r.raw, r.out.RawFrom, r.out.BoxFrom, r.out.AddressFrom = raw, out.RawFrom, out.BoxFrom, out.AddressFrom
 		r.out.ObjectsFrom, r.out.otherwise = out.ObjectsFrom, out.otherwise
 	}
 }

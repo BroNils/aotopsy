@@ -21,7 +21,11 @@ var opened sync.Map // sample to func() (*facts.Image, error)
 // samplePath is where the reference binaries lie.
 func samplePath(sample string) string {
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, "dev", "backward_gt", "out", sample+".so")
+	dir := filepath.Join("backward_gt", "out")
+	if strings.Contains(sample, "-bw-") {
+		dir = "rsi_samples"
+	}
+	return filepath.Join(home, "dev", dir, sample+".so")
 }
 
 func openSample(sample string) (*facts.Image, error) {

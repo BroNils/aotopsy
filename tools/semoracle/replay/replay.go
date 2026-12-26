@@ -155,6 +155,10 @@ type Outcome struct {
 	// in a box which is one only because the vector says so, -1 when there is none. All
 	// that follows counts as resting on it.
 	BoxFrom int
+	// AddressFrom is the number of effects in front of the first shift or mask of a word that is
+	// the address of an object, of null or of a bool, -1 when there is none. Dart has no such
+	// operation. All that follows counts as resting on where the VM has put the object.
+	AddressFrom int
 	// ObjectsFrom is the number of effects in front of the first `==` or `!=` that has compared
 	// objects without a call, -1 when there is none. It has asked whether they are the same, but
 	// their class can say otherwise, and the code can contain its `==`: see Others.
@@ -254,7 +258,7 @@ func Others(first Outcome, fn *text.Func, tr *machine.Trace, m *mem.Memory, img 
 
 func run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int, assumed []bool) Outcome {
 	r := &replayer{
-		fn: fn, syntax: syntaxOf(fn), tr: tr, m: m, img: img, in: in, assumed: assumed, out: Outcome{RawFrom: -1, BoxFrom: -1, ObjectsFrom: -1},
+		fn: fn, syntax: syntaxOf(fn), tr: tr, m: m, img: img, in: in, assumed: assumed, out: Outcome{RawFrom: -1, BoxFrom: -1, AddressFrom: -1, ObjectsFrom: -1},
 		loads: map[uint64][]mem.Access{}, storeWidth: map[uint64]int{}, pool: map[string][]uint64{},
 		cells: map[uint64]cell{}, sites: map[any]uint64{}, vars: map[string]Value{},
 		labels: map[text.Stmt]map[string]int{}, tested: map[uint64]bool{},
@@ -447,6 +451,7 @@ func (r *replayer) bindParams() {
 			reg = r.word(r.register(at.Reg), Param, p.Name)
 		}
 		v := r.parameter(p.Name, reg, at.Slot)
+		v.isInt = p.Type == "int" || p.Type == "num"
 		r.vars[p.Name] = v
 		r.params |= r.sites[p.Name]
 		r.out.Params = append(r.out.Params, r.give(v))
@@ -827,7 +832,11 @@ func (r *replayer) selected(s *text.Switch) []text.Stmt {
 	for _, c := range s.Cases {
 		for _, v := range c.Values {
 			value := r.eval(v)
-			is := r.decided(r.binary("==", x, value))
+			equal, called := r.equalStrings(x, value, v)
+			if !called {
+				equal = r.binary("==", x, value)
+			}
+			is := r.decided(equal)
 			r.asking.operands[v] = [2]Value{x, value}
 			if r.answer(v, is); is {
 				return c.Body

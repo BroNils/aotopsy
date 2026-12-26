@@ -61,6 +61,16 @@ bits: `arg0.f11.toSigned(32) >> 1`; `return 2` for source `return 1` (`bwSwitchS
 (`bwSmiConstStore`, 0x2d0880); `t1 + arg1.f15.f27` where the code untags or unboxes the element (`bwMultiCatch`,
 0x2cfd6c to 0x2cfd80); `THR.field_table_values.f4528 + arg0`. Both occur in one function (`bwMultiCatch`).
 
+**The result of a call** can also be a Smi if it is an odd word or a pointer, as far as the text computes with it. Code
+that knows a result to be a Smi takes the tag off without asking for it, whatever the vector has put there. If only that
+reading agrees, the verdict is `honest`, reason `smi-notation`. The bits that the text asks for of the word itself have
+one reading only: the tag, the half that a compressed field holds, `toSigned` and `toUnsigned`, and `t >> 4` of a bool,
+the bit in which the addresses of true and false differ. With another one there, seven functions of 3.13.0 whose text is
+wrong were `honest`, such as `Iterable.any`.
+
+Why: `bwHashPair` was `differs` with the text of its source, `arg0.hashCode ^ (arg1.hashCode * 31)`. The code shifts the
+first `hashCode` right by one without a test (0x2cf364 on 3.13.0 arm64), and the vector had 559 or an object there.
+
 ## R2. Fresh objects
 
 **Rule.** when a fresh object is returned, passed or stored into an old object, compare the reachable fresh graph by
@@ -232,6 +242,11 @@ Functions with the same code share one address. What one of their callers passes
 others, so callers are no evidence for shared code. The symbol table has one name for all of them, and another printed
 name leaves the verdict `honest`, reason `callee-open`.
 
+**Type arguments of a factory.** Before 3.13.0 every factory constructor takes a vector of type arguments first (SDK
+@3.12.2 `runtime/vm/compiler/frontend/kernel_binary_flowgraph.cc:3403-3407`, gone in @3.13.0
+`runtime/vm/object.cc:9480-9496`). Where the code passes null for it, the text may leave it out:
+`new String.fromCharCode(arg0)` has all its arguments. Another vector that is left out leaves the verdict open.
+
 Why the shared code: at 0x2958d8 (3.13.0 arm64, `return null`) 37 of 42 callers pass a second argument and one has lost
 that register, which made the right text of `Opacity.updateRenderObject` `differs`.
 
@@ -258,6 +273,23 @@ uses register or stack convention does not follow from the version either (`cont
 **Rule.** a fixed table maps syntax to callee (`$x` in a string, `a[b]`, `a.name`, `a == b`, `a + b`, `is`, `as`). The
 syntax is a call event exactly when the machine event at that position is a call to that callee, otherwise a load or
 operation. Allocations are not ordered events; they are compared through rule 2.
+
+Three more pieces of syntax stand for calls that Dart does not write:
+
+- `a == b`, `a != b` and the `case` of a `switch`, where `a` or `b` is a String for certain and the code calls the `==`
+  of a String with the two, in either order. The compiler makes the constant the receiver.
+- A field or a static that has no value yet and whose initialiser the code runs first (`InitStaticField`,
+  `InitLateStaticField`, `InitLateFinalStaticField` and the same three for instances; SDK @3.13.0
+  `runtime/vm/compiler/backend/il.cc:4590-4664, 4799-4851`). The read gives what the initialiser returns. If the class
+  of the object is not known, the call still belongs to the read, and the value is open.
+- `m[k]` and `m.containsKey(k)` of a map whose method the code contains. The code then calls `_getValueOrData(m, k)` and
+  compares what that returns (SDK @3.13.0 `sdk/lib/_internal/vm_shared/lib/compact_hash.dart:670-700`). Both stand for
+  that call: `honest`, reason `callee-open`. The rest of `Map.[]` is not modelled, so `?? -2` cannot be told from `?? -1`.
+
+A text that prints such a call by its name has it once, and its other syntax is no call.
+
+Why these: the switch and the comparisons of the source of `bwSwitchStr`, `arg0[arg1] ?? -1` of `bwMapLookup` and
+`arg0.label` of `bwNReadLateFinal` were `differs`, reason `call-missing`.
 
 Why: Dart functions, not only stubs, are turned into syntax, and allocation can move. `"a=$arg0 b=$arg1"` replaces
 `AllocateArray`, the stores and `_StringBase._interpolate` (`stmt_interp.go:11-34`); `arg0[arg1]` in `bwCharAt` is a
@@ -437,6 +469,9 @@ other, and its block is a point of coverage. A machine that ends in it while the
 number, nobody knows which one is meant: `honest`, reason `implicit-check`. The same holds if the text goes on only
 because an operation is open that may throw the same error, such as a shift by a count that is negative in one reading.
 
+So an `equal` does not prove that the text has the checks of the code: `"backward".codeUnitAt(arg0 & 7)` is `equal` for
+`bwCodeAt`, although it returns 98 for 8, where the code throws.
+
 Why: `bwSmiConstStore` on a list of length 1 exits after the first store; correct text goes on to the second. `bwCodeAt`
 with its range check under a wrong condition was `equal`. `bwRUshr` and `bwRotl32` on ARM64 were `differs`, although
 `arg0 >>> arg1` throws the same error for a negative count.
@@ -456,7 +491,12 @@ an expression means and nobody knows the class, the expression is open.
   it asked whether they are the same. But the code can contain the `==` of the class, which can find two objects equal,
   and one with NaN in it unequal to itself. So a difference behind that counts only if there is one whichever way all
   such comparisons come out, as far as 16 ways go. Everything else is `honest`, reason `object-equality`, unless both are
-  constant strings or one is the VM's sentinel. `identical(a, b)` is not affected.
+  constant strings or one is the VM's sentinel. `identical(a, b)` is not affected. Null, a bool and a Smi are equal to
+  themselves, but the contained `==` can say no to them too, since a program comes there with another receiver only. So
+  `a == b` with the same null, bool or Smi on both sides is as open, unless the text compares with a literal or knows
+  the operands to be numbers or bools: a parameter is declared as one, or the text computes with an operand or orders
+  it. This costs right texts their `equal`, and that is no regression: `arg0.f7 == arg1.f7` in `Duration.==` compares two
+  integers, but the text does not say that they are any.
 - A list of numbers keeps what fits an element: `b[0] = 300; return b[0];` gives 44 for a `Uint8List`, 255 for a
   `Uint8ClampedList`, and a `Float32List` rounds.
 - Behind `a?.b`, all that is selected from it is not evaluated if `a` is null, and an assignment to it is not made.
@@ -471,7 +511,16 @@ an expression means and nobody knows the class, the expression is open.
   `argsDesc[4]`, `THR.name`, `classId(x)`, `mulHigh64(a, b)` and `sentinel`.
 - An integer can be the machine word, twice the number that it is in Dart (R1). `toSigned(32)` on a word that nothing
   has been done with is the code's own extension of that word.
-- `+`, `-`, `&`, `|`, `^` and `>>` on addresses and tagged words.
+- `+` and `-` on addresses, and `&`, `|`, `^` and shifts on tagged words. On the address of an object, null or a bool a
+  shift or a mask has no meaning in Dart, and what follows from it says where the VM has put the object: agreement is
+  `honest`, reason `address-bits`, and a difference is one. Two forms stay what they are: the test of a tag,
+  `x >> 0 & 1` or `x & 1`, also of several words put together with `&` or `|`; and `x & 0xffffffff`, the half of an
+  address that a compressed field holds. `&`, `|` and `^` of two bools are Dart. A parameter that the text declares as
+  `int` or `num` is one, also where a vector has put null there. What is computed from a bool, such as
+  `x.toSigned(32)`, `x & 0xffffffff` or `x ~/ 16`, is still its address for the next shift or mask, and then the two
+  forms do not count if the bits have moved. What is computed from another object is a number: a vector can have a
+  pointer where the code takes the tag off without a test, and the text goes on with the number that is there in a
+  program.
 - `x.name` is the slot of that name, also where the class has a getter or a setter. So `list.length = 3` stores a length
   and moves nothing.
 - `C()` and `new C()` without arguments make an object with empty slots where the code allocates one, and run no
@@ -489,12 +538,17 @@ an expression means and nobody knows the class, the expression is open.
 
 - The declared types of the result, of parameters and of variables: `String bwHelper(int arg0)` is `equal` if the body
   is right. A parameter declared as a number only gets no objects from the search.
-- The shape of a record that a function returns. The code returns two values, and nothing in it says what they are
-  called: `(arg0, arg0 << 1)` and `(x: arg0, y: arg0 << 1)` are both `equal` for `bwRNamed`. The values are compared in
-  the order in which they lie, those without a name first and then the others by name.
+- The shape of a record that a function returns in two registers. Nothing in the function says what the fields are
+  called, so both `(arg0, arg0 << 1)` and `(x: arg0, y: arg0 << 1)` are `honest`, reason `record-shape`, for `bwRNamed`.
+  The values are compared in the order in which they lie, those without a name first and then the others by name. A
+  caller that puts the two values into a new record would show the shape. The oracle does not look for one: no caller in
+  the reference binaries does that. `runBackwardR` calls `bwRPair` and allocates a record, but another one.
 
 Why: the text `return "backward"[arg0];` of `bwCodeAt` was `equal` on all 48 binaries. In Dart it is the String "b" for
 0, while the code returns the integer 98. The right text, `"backward".codeUnitAt(arg0)`, was `differs`.
 `DialogThemeData.lerp` (3.13.0) prints `arg0 == arg1` where the code compares two pointers (0x23b2bc on arm64), although
 the class has an `==` of its own in the same binary. `_IdentityThemeDataCacheKey.==`, whose source has `identical` for
-both fields, was `equal` with `==` for them, as long as only arguments were made two different objects.
+both fields, was `equal` with `==` for them, as long as only arguments were made two different objects. `bwPick` was
+`equal` with `if ((arg0 >> 4 & 1) != 0)` for `if (arg0)`, which tests a bit of the addresses of `true` and `false`. The
+right `arg0 == arg1` was `differs` where the code contains an `==` that rejects a second operand of another class, for
+two nulls and for two equal Smis.
