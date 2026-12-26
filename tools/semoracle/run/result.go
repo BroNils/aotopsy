@@ -96,7 +96,12 @@
 //	            engine         Unicorn has failed
 package run
 
-import "aotopsy/tools/semoracle/judge"
+import (
+	"fmt"
+	"strings"
+
+	"aotopsy/tools/semoracle/judge"
+)
 
 // Config bounds the work on one function. A zero field has its default.
 type Config struct {
@@ -127,4 +132,38 @@ type Result struct {
 	Quick bool
 }
 
-func (r Result) Key() string { return "" }
+// Key is what a function is called in a results file and in a baseline: its address and its
+// name, or for a function of a real app the Rank that it was drawn by, #<16 hex digits> (R17).
+func (r Result) Key() string {
+	switch {
+	case r.ID != "":
+		return r.ID
+	case IsRealApp(r.Sample):
+		return hiddenKey(r.Sample, r.VA)
+	}
+	return strings.TrimSpace(fmt.Sprintf("%#x %s", r.VA, r.Func))
+}
+
+func hiddenKey(sample string, va uint64) string { return fmt.Sprintf("#%016x", Rank(sample, va)) }
+
+// public is what may be shown of a result, to a file, to the terminal or to a reader of the
+// repository. Of a function of a real app that is its key, but no name, address, size, or
+// anything else with text or a place in it; of a held-out function it is the verdict alone.
+// Whatever prints or stores results goes through this first. Doing it twice changes nothing.
+func (r Result) public() Result {
+	switch {
+	case r.Population == HeldOut:
+		return Result{Population: r.Population, Quick: r.Quick, Finding: judge.Finding{Verdict: r.Finding.Verdict}}
+	case !IsRealApp(r.Sample):
+		return r
+	}
+	reason := r.Finding.Reason
+	if words := strings.Fields(reason); len(words) > 2 {
+		reason = words[0] // "stub new C": only a stub of the VM has a name of one word
+	}
+	return Result{
+		Population: r.Population, Sample: r.Sample, ID: r.Key(), AfterCall: r.AfterCall, Vectors: r.Vectors,
+		Covered: r.Covered, Reachable: r.Reachable, NamesUnverified: r.NamesUnverified, TextPath: r.TextPath, Quick: r.Quick,
+		Finding: judge.Finding{Verdict: r.Finding.Verdict, Reason: reason},
+	}
+}

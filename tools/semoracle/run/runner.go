@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -24,8 +25,8 @@ import (
 // TextPath is where the judged text comes from (R19).
 const TextPath = "inspect --decompile"
 
-// Runner judges the functions of the population bw in a list of binaries, one binary after
-// the other. The results do not depend on the number of workers. No more than three binaries
+// Runner judges the functions of the populations of a list of binaries, one binary after the
+// other. The results do not depend on the number of workers. No more than three binaries
 // are open at a time: one that is judged, the last functions of the one before, and the next.
 type Runner struct {
 	Workers int           // functions at the same time, GOMAXPROCS if 0
@@ -42,10 +43,12 @@ func NewRunner(limit time.Duration, log io.Writer) *Runner {
 	return &Runner{Workers: runtime.GOMAXPROCS(0), Limit: limit, Log: log, open: openBinary, judge: (*binary).judge}
 }
 
-// Run returns either a result for every function of the population or an error, never a part
-// of the results. A binary that does not open or has no such function, a panic, a function
-// that takes longer than the limit and a failure of Unicorn are errors: they say nothing
-// about the text, so they must not look like a verdict. Each error names binary and function.
+// Run returns either a result for every function of the populations or an error, never a part
+// of the results. A binary that does not open or has fewer functions than it should, a panic, a
+// function that takes longer than the limit and a failure of Unicorn are errors: they say
+// nothing about the text, so they must not look like a verdict. Each error names binary and
+// function. Results and errors have only what may be shown (Result.public), so of a function
+// of held-out nobody learns more than its key, and that only when the oracle has failed on it.
 func (r *Runner) Run(bins []Binary) ([]Result, error) {
 	samples := make([]sample, len(bins))
 	start := time.Now()
@@ -90,7 +93,7 @@ func (r *Runner) Run(bins []Binary) ([]Result, error) {
 				s.binary.close()
 			}
 			_, _ = fmt.Fprintf(r.Log, "%4.0f s  %s: %d functions\n", time.Since(start).Seconds(), s.name, len(s.results))
-			s.binary, s.funcs = nil, nil // which hold the code
+			s.binary, s.tasks = nil, nil // which hold the code
 		})
 	}
 	workers.finish()
@@ -112,66 +115,151 @@ func (r *Runner) Run(bins []Binary) ([]Result, error) {
 type sample struct {
 	name    string
 	binary  *binary
-	funcs   []facts.Func
+	tasks   []task
 	results []Result
-	failed  []error // by function
+	failed  []error // by task
 	err     error   // of the binary
+}
+
+// task is one function to be judged.
+type task struct {
+	fn         facts.Func
+	population string
+	quick      bool // of the quick tier
 }
 
 func (s *sample) open(r *Runner, bin Binary) {
 	s.name = bin.Sample
-	s.binary, s.err = guarded(r.Limit, bin.Path, func() (*binary, error) { return r.open(bin) })
+	hidden := IsRealApp(bin.Sample)
+	s.binary, s.err = guarded(r.Limit, bin.Path, hidden, func() (*binary, error) { return r.open(bin) })
 	if s.err != nil {
 		return
 	}
-	s.funcs, s.err = guarded(r.Limit, bin.Path, func() ([]facts.Func, error) {
-		funcs, err := s.binary.population()
-		if err == nil && len(funcs) == 0 {
-			err = errors.New("no function of the population")
+	s.tasks, s.err = guarded(r.Limit, bin.Path, hidden, func() ([]task, error) { return s.binary.tasks(r.All) })
+	if s.err == nil {
+		s.err = checkQuota(bin, s.tasks, r.All)
+	}
+	if s.err != nil {
+		s.tasks = nil
+	}
+	s.results, s.failed = make([]Result, len(s.tasks)), make([]error, len(s.tasks))
+}
+
+// checkQuota is an error if a binary has fewer functions for its populations than it should.
+func checkQuota(bin Binary, tasks []task, all bool) error {
+	quota := QuotaOf(bin.Sample, all)
+	want := map[string]int{BW: 1, Wide: quota.Wide, HeldOut: quota.HeldOut}
+	got := map[string]int{}
+	for _, t := range tasks {
+		got[t.population]++
+	}
+	if len(bin.Populations) == 0 {
+		return fmt.Errorf("%s: of no population", bin.Path)
+	}
+	for _, p := range bin.Populations {
+		if got[p] == 0 && want[p] > 0 {
+			return fmt.Errorf("%s: no function of the population %s, want %d", bin.Path, p, want[p])
 		}
+		if got[p] < want[p] {
+			return fmt.Errorf("%s: only %d functions of the population %s, want %d", bin.Path, got[p], p, want[p])
+		}
+	}
+	return nil
+}
+
+// tasks are the functions of a binary for its populations. Those of wide and held-out are
+// drawn before the text of any function is printed, so that the text has no part in it.
+func (b *binary) tasks(all bool) ([]task, error) {
+	var out []task
+	if slices.Contains(b.Populations, BW) {
+		funcs, err := b.population()
 		if err != nil {
 			return nil, err
 		}
-		return funcs, nil
-	})
-	s.results, s.failed = make([]Result, len(s.funcs)), make([]error, len(s.funcs))
+		for _, fn := range funcs {
+			out = append(out, task{fn, BW, QuickBW(b.Sample)})
+		}
+	}
+	quota, quick := QuotaOf(b.Sample, all), QuotaOf(b.Sample, false)
+	if !slices.Contains(b.Populations, Wide) {
+		quota.Wide = 0
+	}
+	if !slices.Contains(b.Populations, HeldOut) {
+		quota.HeldOut = 0
+	}
+	if quota == (Quota{}) {
+		return out, nil
+	}
+	wide, heldOut := Choose(b.Sample, b.functions(), quota)
+	for n, fn := range wide {
+		out = append(out, task{fn, Wide, n < quick.Wide})
+	}
+	for n, fn := range heldOut {
+		out = append(out, task{fn, HeldOut, n < quick.HeldOut})
+	}
+	return out, nil
 }
 
-// largestFirst are the numbers of the functions. The large ones tend to take the longest, and
+// largestFirst are the numbers of the tasks. The large functions tend to take the longest, and
 // no worker should begin with one when the others have finished.
 func (s *sample) largestFirst() []int {
-	out := make([]int, len(s.funcs))
+	out := make([]int, len(s.tasks))
 	for n := range out {
 		out[n] = n
 	}
-	slices.SortStableFunc(out, func(a, b int) int { return cmp.Compare(s.funcs[b].Size, s.funcs[a].Size) })
+	slices.SortStableFunc(out, func(a, b int) int { return cmp.Compare(s.tasks[b].fn.Size, s.tasks[a].fn.Size) })
 	return out
 }
 
 func (s *sample) judge(r *Runner, n int) {
-	what := fmt.Sprintf("%s %#x %s", s.name, s.funcs[n].VA, s.funcs[n].Name)
-	b, fn := s.binary, s.funcs[n] // a function that hangs keeps them
-	s.results[n], s.failed[n] = guarded(r.Limit, what, func() (Result, error) {
-		out := r.judge(b, fn)
-		return out, engineFailure(out)
+	b, t := s.binary, s.tasks[n] // a function that hangs keeps them
+	hidden := t.population == HeldOut || IsRealApp(s.name)
+	what := fmt.Sprintf("%s %#x %s", s.name, t.fn.VA, t.fn.Name)
+	if hidden {
+		what = s.name + " " + hiddenKey(s.name, t.fn.VA)
+	}
+	s.results[n], s.failed[n] = guarded(r.Limit, what, hidden, func() (Result, error) {
+		out := r.judge(b, t.fn)
+		out.Population, out.Quick = t.population, t.quick
+		return out.public(), engineFailure(out)
 	})
 }
 
 const engineReason = "engine" // of a verdict that is none, see engineFailure
 
+var (
+	errEngine = errors.New("engine")
+	errLimit  = errors.New("longer than the limit")
+	errHidden = errors.New("the reason is not shown, because it can say what is in the binary")
+)
+
 // engineFailure is the failure of Unicorn that a result stands for.
 func engineFailure(r Result) error {
 	if r.Finding.Verdict == judge.Unmodelled && r.Finding.Reason == engineReason {
-		return errors.New("engine: " + r.Finding.Detail)
+		return fmt.Errorf("%w: %s", errEngine, r.Finding.Detail)
 	}
 	return nil
 }
 
-var errLimit = errors.New("longer than the limit")
+// frames are the functions of a panic with their lines. A stack of package debug has the
+// arguments too, among which are addresses.
+func frames() string {
+	at := make([]uintptr, 64)
+	at = at[:runtime.Callers(3, at)]
+	var out strings.Builder
+	for all := runtime.CallersFrames(at); ; {
+		f, more := all.Next()
+		_, _ = fmt.Fprintf(&out, "\t%s %s:%d\n", f.Function, filepath.Base(f.File), f.Line)
+		if !more {
+			return out.String()
+		}
+	}
+}
 
 // guarded is f, whose panic and whose running for longer than limit are errors. It leaves a
-// call that has not come back behind.
-func guarded[T any](limit time.Duration, what string, f func() (T, error)) (T, error) {
+// call that has not come back behind. If hidden, an error says what has happened and where in
+// the oracle, but nothing that the oracle was working on.
+func guarded[T any](limit time.Duration, what string, hidden bool, f func() (T, error)) (T, error) {
 	type outcome struct {
 		value T
 		err   error
@@ -180,8 +268,16 @@ func guarded[T any](limit time.Duration, what string, f func() (T, error)) (T, e
 	go func() {
 		var o outcome
 		defer func() {
-			if p := recover(); p != nil {
+			p := recover()
+			switch {
+			case p != nil && hidden:
+				o.err = fmt.Errorf("panic (%T)\n%s", p, frames())
+			case p != nil:
 				o.err = fmt.Errorf("panic: %v\n%s", p, debug.Stack())
+			case hidden && errors.Is(o.err, errEngine):
+				o.err = errEngine
+			case hidden && o.err != nil:
+				o.err = errHidden
 			}
 			done <- o
 		}()
@@ -237,8 +333,8 @@ type binary struct {
 	stub  func(va uint64) bool            // whether the code is a stub and no function
 }
 
-// ErrHeldOut says that a function belongs to held-out.
-var ErrHeldOut = errors.New("the function is held out")
+// ErrHeldOut says that a function is held out, see IsHeldOut.
+var ErrHeldOut = errors.New("the function is held out, and nobody may look at it (tools/semoracle/RULES.md R17)")
 
 func openBinary(b Binary) (*binary, error) {
 	out := &binary{Binary: b}
@@ -251,6 +347,7 @@ func openBinary(b Binary) (*binary, error) {
 		return nil, err
 	}
 	out.emit = out.texts.Emit
+	out.stub = func(va uint64) bool { _, ok := out.img.StubAt(va); return ok }
 	return out, nil
 }
 
@@ -261,12 +358,18 @@ func (b *binary) close() {
 	}
 }
 
+// functions is all code but the stubs: those of the VM, those that test a type, and those that
+// allocate an object of a class.
+func (b *binary) functions() []facts.Func {
+	return slices.DeleteFunc(slices.Clone(b.img.Funcs()), func(f facts.Func) bool { return b.stub != nil && b.stub(f.VA) })
+}
+
 // population is the functions of bw, by address, with the names that put them there: the
 // name in the symbol table; without one, the name in the snapshot; and where that has none,
-// because functions share the code or it is a stub that allocates, the name in the header
-// of the emitted text. A function that nothing names is an error, since it can be one of them.
+// because functions share the code, the name in the header of the emitted text. A function
+// that nothing names is an error, since it can be one of them.
 func (b *binary) population() ([]facts.Func, error) {
-	funcs := slices.Clone(b.img.Funcs())
+	funcs := b.functions()
 	var failed []error
 	for n := range funcs {
 		var err error
@@ -293,11 +396,6 @@ func (b *binary) nameOf(fn facts.Func) (string, error) {
 			return name, nil
 		}
 		err = fmt.Errorf("the header %q cannot be read", header(text))
-	}
-	if stub, ok := b.img.StubAt(fn.VA); ok {
-		// Those of the VM lie in front of the code that has text. If it allocates an object of
-		// ours, the name says so.
-		return stub.Name, nil
 	}
 	return "", fmt.Errorf("nothing says what the function at %#x is called: %w", fn.VA, err)
 }
@@ -360,7 +458,7 @@ func (b *binary) judge(fn facts.Func) Result {
 	} else {
 		r = Function(b.img, text, fn, Config{})
 	}
-	r.Sample, r.Func, r.TextPath = b.Sample, name, TextPath
+	r.Sample, r.Func, r.Size, r.TextPath = b.Sample, name, fn.Size, TextPath
 	return r
 }
 
@@ -391,7 +489,7 @@ func (r *Runner) SelfTest(w io.Writer, cases []Case, bins []Binary) (failed int,
 	workers := newPool(r.Workers)
 	for n, c := range cases {
 		workers.do(func() {
-			results[n], failures[n] = guarded(r.Limit, c.Name, func() (Result, error) {
+			results[n], failures[n] = guarded(r.Limit, c.Name, false, func() (Result, error) {
 				return c.Run(func(sample string) (*facts.Image, error) { return images[sample], nil }, Config{})
 			})
 		})

@@ -62,27 +62,47 @@ in `~/dev/rsi_samples`, and `samples/` for the leaf getters. The CI job `semorac
 
 ## The gate
 
-`scripts/oracle.sh` judges the population `bw`: the functions named `bw...` or `Bw...` of the binaries that
-`testdata/bw.sha256` pins. They are not in the repository and are looked for in `~/dev/backward_gt/out` and
-`~/dev/rsi_samples`.
+`scripts/oracle.sh` judges three populations. None of their binaries is in the repository; the lists in `testdata` pin
+them by hash.
+
+| Population | Functions | Binaries | Quick tier | Full tier |
+|---|---|---|---|---|
+| `bw` | named `bw...` or `Bw...`, written to try out single features | `bw.sha256`, in `~/dev/backward_gt/out` and `~/dev/rsi_samples` | 16 binaries of 8 versions | 48 of 24 |
+| `wide` | drawn by hash | `wide.sha256`, in `samples/`: 23 versions on two architectures and a real app | 20 each, 60 of the app | 60 and 200 |
+| `held-out` | drawn by hash, and nobody may look at them (R17) | the same, and `held-out.sha256` in `~/dev/rsi_samples` | 8, 20 of the app, 40 of the two others | 20, 50 and 100 |
 
 ```bash
 scripts/oracle.sh self-test             # judge texts that are known to be right or wrong
-scripts/oracle.sh check                 # judge bw and compare with testdata/baseline/bw.json
+scripts/oracle.sh check                 # judge the quick tier and compare with testdata/baseline
+scripts/oracle.sh check --all           # the full tier
+scripts/oracle.sh check wide            # one population; bw takes --only <sample>,<sample> too
 scripts/oracle.sh explain <so> <func>   # show how the verdict on one function comes about
-scripts/oracle.sh run bw                # judge only, results in .tmp/oracle/bw.jsonl
-scripts/oracle.sh record bw             # make the results the baseline
+scripts/oracle.sh run                   # judge only, results in .tmp/oracle/{bw,wide}.jsonl
+scripts/oracle.sh causes wide           # what is wrong in those results, the largest groups first
+scripts/oracle.sh record                # make the results of the full tier the baseline
 ```
 
 Among other things, `check` fails when a binary or the set of functions is not the recorded one, when a function is no
-longer `equal`, and when one `differs` that did not or for another reason than recorded. A change of the oracle alone may
-record a new baseline; a change of the decompiler may not (R18).
+longer `equal`, and when one `differs` that did not or for another reason than recorded. Of `held-out` it only knows
+totals, and says when one has changed. A change of the oracle alone may record a new baseline; a change of the decompiler
+may not (R18).
+
+A quick check that passes ends with how many functions it has looked at, and is no proof for a milestone or a merge. The
+full tier has to pass before a merge into `develop`, before a baseline is committed, and at the end of a group of fixes.
+
+Of a real app nothing is printed but a key, `#` and 16 digits, that `explain <so> '#...'` finds the function by. What
+`explain` prints has names and strings of the app, and must not leave the machine.
 
 Exit codes: 0 ok. 1 the gate has failed or the run broke off; a pinned binary that is missing or has changed is a failed
-gate. 2 a wrong command line, which includes a file for `explain` that does not exist, or a missing tool, list of pins
-or baseline.
+gate, and so is a checkout without `samples/`. 2 a wrong command line, which includes a file for `explain` that does not
+exist and a function that is held out, or a missing tool, list of pins, baseline or, for `causes`, results file.
 
 ### What the gate does not see
 
 Another fault with the same reason goes unnoticed: a text that returned one wrong result and now returns another is
 `differs result` both times, because the baseline holds no line, address or value of the difference.
+
+Nor does it see what was not drawn. A defect that one function in 500 has turns up at least three times in the full
+`wide` in 95 of 100 draws, a rarer one may not. A fix that breaks one function in 1000 goes unseen in 38 of 100 cases by
+the quick `wide`, and in 5 by the full one. The versions are not independent of each other, as they compile much of the
+same framework.

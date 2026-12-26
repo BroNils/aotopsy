@@ -41,11 +41,12 @@ explain`, before anyone changes the decompiler.
 ## What is built
 
 R1 to R11, R15, R16 and R19 to R22, for ARM64 and x86-64. A function that needs R12, R13 or R14 is `unmodelled`, with
-reason `handlers`, `suspend` or `inlined-continuation`. R17 and R18 are about populations other than `bw`, which do not
-exist yet; of R18, the stored verdicts of `bw` and their comparison are built.
+reason `handlers`, `suspend` or `inlined-continuation`. R17 and R18 are built for the populations `bw`, `wide` and
+`held-out`.
 
-The generic allocation stub `AllocateObject` has no model. The allocation stub of a class, which jumps to it from 2.19.0
-on, is therefore `unmodelled` with reason `stub AllocateObject`, and that is the largest reason of `unmodelled`.
+Stubs are in no population: those of the VM, those that test a type, and those that allocate an object of a class. They
+are no functions of the program. The generic allocation stub `AllocateObject`, to which the last ones jump from 2.19.0
+on, has no model.
 
 ## R1. Integer notation
 
@@ -177,9 +178,12 @@ elements start, and the instruction how wide they are and whether they have a si
 reason `element-layout`.
 
 **Budget.** The work on one function is bounded by steps, not by time, so that a result is the same on every machine. A
-step is an instruction, and a call counts as 50 more. When the steps of all runs together reach twenty times what one
-run may take, the search ends. A function that hits the budget is never `equal`: it is `thin`, reason `budget`, however
-many vectors it has had, or `unmodelled`, reason `no-input`, if it has had none.
+step is an instruction. A call counts as 50 more, and one more for each 64 units of 4 bytes that it has changed (R7): it
+can change all the memory that the run has touched so far, which is what a call costs behind a long run. When the steps
+of all runs together reach twenty times what one run may take, the search ends. A function that hits the budget is never
+`equal`: it is `thin`, reason `budget`, however many vectors it has had, or `unmodelled`, reason `no-input`, if it has
+had none. A clock of two minutes for each function is only a guard against a hang. When it strikes, the run breaks off
+without results.
 
 Why: Sets of boundary values do not produce runnable inputs. `bwCastLen`, `bwDot`, `bwNPointSum`, `bwMultiCatch` and
 `bwAwaitLoop` dereference parameters without any type check, so "objects of classes that the function's type checks
@@ -346,27 +350,53 @@ agrees with itself, and only 4 of the 46 files have a symtab.
 
 ## R17. Naming functions of real apps
 
-**Rule.** outside `bw`, identify a function by sample pseudonym plus the hash used to choose it.
+**Rule.** identify a function of a real app by the sample's pseudonym plus the hash by which it was drawn, `#` and 16
+hexadecimal digits. No results file, baseline, report, list of causes or error has a name, an address, a size or a detail
+of one. `scripts/oracle.sh explain <so> '#...'` finds it again on the machine that has the binary, and what that prints
+stays there. Functions of our own reference builds are listed by address and name.
 
-Why: A wide population includes the two real apps of `internal/samplecorpus`. Listing a function by name when it leaves
-`differs` puts names extracted from a real app into tracked files or commit messages.
+**What nobody has seen.** The functions of `held-out` measure whether a change helps where nobody has looked. Which ones
+these are is decided by the hash of their name, in every binary alike: the first byte of the SHA-256 of `held-out ` and
+the name, with the number of a `_MixinApplication` cut off, is below 32. So a function is not held out in one version and
+worked on in another. A function without a name in the snapshot is never held out, nor is one whose name has already been
+read (`testdata/never-held-out.txt`). `explain` refuses a held-out function in every binary, also in one that is in no
+population. If the oracle hangs or panics on one, the run breaks off with the sample and the function's hash, and only the
+oracle may be repaired with that.
+
+Why: `wide` has functions of a real app of `internal/samplecorpus`. Listing one by name when it leaves `differs` puts
+names extracted from a real app into tracked files or commit messages. And 99 % of the function names of 3.8.1 are in
+3.9.2 too: drawn by address, `held-out` would share its functions with the `wide` of the next version.
+
+**What this does not hide.** Code that several functions share has no name in the snapshot, so it can be in `wide` and
+have a name in another version that is held out there. The obfuscated names of the real app hash like any others, so a
+framework function can be held out in our builds and in `wide` of the app. The hash of an address is not secret from
+somebody who tries out all addresses, but an address says nothing without the binary.
 
 ## R18. Ratchet storage
 
-**Rule.** store per-function verdicts of all populations, keyed as in 17; for `held-out` the gate prints only totals. A
-commit that changes only the oracle may re-record verdicts; a commit that changes the decompiler may not.
+**Rule.** store the verdict and reason of every function of `bw` and `wide`, keyed as in R17. Of `held-out` store and
+print only how many functions have each verdict, for each tier. A commit that changes only the oracle may re-record
+verdicts; a commit that changes the decompiler may not.
 
 **What the gate fails on.** `check` fails when a binary or the set of functions is not the recorded one, when a function
 is no longer `equal`, and when one `differs` that did not, or for another reason than recorded. Every other change is
-only a note: a function that goes from `honest` or `thin` to `unmodelled` or `unreadable` does not fail the gate.
+only a note: a function that goes from `honest` or `thin` to `unmodelled` or `unreadable` does not fail the gate. For
+`held-out` it fails only when the binaries or the number of functions are not the recorded ones. A total that has changed
+is a note, also for the worse: a failure would ask somebody to look at the function.
+
+**Two tiers.** `check` judges the quick tier, a part of each population, and `check --all` the full one. Both compare
+with the same baseline, which is always recorded from the full tier. The quick choice is the head of the full one, so a
+quick check knows which functions it has to have a result for. It says how many it did not look at, and never that the
+gate has passed. The full tier must run and pass before every merge into `develop`, before every commit that records a
+baseline, and at the end of a group of fixes.
 
 **Recording an improvement.** What a change of the decompiler has made better is recorded in a commit of its own that
 holds only the baseline, after the commit of the change, and only if nothing has left `equal` and nothing newly differs.
 A `differs` that has changed its reason fails the gate too. Such a run may be recorded only if the new reason was read
 in the disassembly and is named in the commit message.
 
-Why: Per-function verdicts are tracked only for `bw`, so for `wide` and `held-out` a function that leaves `equal` while
-another enters is invisible. The rule also forbids improving the oracle: a new vector that turns an `equal` into
+Why: With totals alone, a function that leaves `equal` while another enters is invisible. That is so for `held-out`, and
+is the price for not looking at it. The rule also forbids improving the oracle: a new vector that turns an `equal` into
 `differs` turns the gate red.
 
 ## R19. Which text

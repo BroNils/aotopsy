@@ -10,8 +10,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"aotopsy/tools/semoracle"
 	"aotopsy/tools/semoracle/facts"
@@ -38,19 +40,101 @@ type Binary struct {
 // Quota is how many functions of a sample are in the populations that are drawn.
 type Quota struct{ Wide, HeldOut int }
 
-func QuotaOf(sample string, all bool) Quota { return Quota{} }
-
-func IsHeldOut(name string) bool { return semoracle.NeverHeldOut == name }
-
-func Rank(sample string, va uint64) uint64 { return 0 }
-
-func Choose(sample string, funcs []facts.Func, q Quota) (wide, heldOut []facts.Func) {
-	return nil, nil
+// QuotaOf is the quota of a sample in the quick tier, or in the full one. Of the sizes there
+// is a reason for each in docs/rsi/plans/M2-oracle-breadth.md, decisions 1 and 2.
+func QuotaOf(sample string, all bool) Quota {
+	quick, full := Quota{Wide: 20, HeldOut: 8}, Quota{Wide: 60, HeldOut: 20}
+	switch {
+	case strings.Contains(sample, "-cmp-"): // of a version that wide does not have
+		quick, full = Quota{HeldOut: 40}, Quota{HeldOut: 100}
+	case IsRealApp(sample):
+		quick, full = Quota{Wide: 60, HeldOut: 20}, Quota{Wide: 200, HeldOut: 50}
+	}
+	if all {
+		return full
+	}
+	return quick
 }
 
-func QuickBW(sample string) bool { return false }
+// IsRealApp reports whether a sample is an app of somebody else, of which nothing may be
+// shown: no name, no address and no string (RULES.md R17).
+func IsRealApp(sample string) bool { return strings.Contains(sample, "-sampleapp") }
 
-func IsRealApp(sample string) bool { return false }
+// QuickBW reports whether a binary of bw is in the quick tier. Its eight versions show 310 of
+// the 318 combinations of function, architecture, verdict and reason.
+func QuickBW(sample string) bool {
+	version, _, _ := strings.Cut(strings.TrimPrefix(sample, "dart-"), "-")
+	return slices.Contains([]string{"2.10.0", "2.12.0", "2.13.0", "2.19.0", "3.0.5", "3.4.3", "3.13.0", "3.14.0"}, version)
+}
+
+var mixinNumber = regexp.MustCompile(`_MixinApplication\d+`)
+
+// acrossVersions is a name without the number that a mixin application has got in one build.
+func acrossVersions(name string) string {
+	return mixinNumber.ReplaceAllString(name, "_MixinApplication")
+}
+
+var neverHeldOut = sync.OnceValue(func() map[string]bool {
+	out := map[string]bool{}
+	for line := range strings.Lines(semoracle.NeverHeldOut) {
+		out[acrossVersions(strings.TrimSpace(line))] = true
+	}
+	return out
+})
+
+// IsHeldOut reports whether the function that the snapshot calls name belongs to held-out. The
+// hash of the name decides, so it does in every version: the same source function must not be
+// tuned on in one sample and held out in another. A function without a name never does, nor
+// does one whose name somebody has read already.
+func IsHeldOut(name string) bool {
+	name = acrossVersions(name)
+	return name != "" && !neverHeldOut()[name] && sha256.Sum256([]byte("held-out " + name))[0] < 32
+}
+
+// Rank orders the functions of a sample by chance, but always in the same way. It is also the
+// key of a function that may not be named. That hides the address from readers, not from
+// somebody who tries out all addresses, to whom it would say nothing without the binary.
+func Rank(sample string, va uint64) uint64 {
+	var rank uint64
+	hash := sha256.Sum256(fmt.Appendf(nil, "%s %#x", sample, va))
+	for _, b := range hash[:8] {
+		rank = rank<<8 | uint64(b)
+	}
+	return rank
+}
+
+// Choose draws the functions of a sample: the first ones by Rank, up to the quota. A smaller
+// quota gives the head of what a larger one does. The caller has taken out the stubs.
+func Choose(sample string, funcs []facts.Func, q Quota) (wide, heldOut []facts.Func) {
+	ranks := make(map[uint64]uint64, len(funcs))
+	for _, f := range funcs {
+		ranks[f.VA] = Rank(sample, f.VA)
+	}
+	ranked := slices.SortedFunc(slices.Values(funcs), func(a, b facts.Func) int {
+		return cmp.Or(cmp.Compare(ranks[a.VA], ranks[b.VA]), cmp.Compare(a.VA, b.VA))
+	})
+	for _, f := range ranked {
+		switch held := IsHeldOut(f.Name); {
+		case held && len(heldOut) < q.HeldOut:
+			heldOut = append(heldOut, f)
+		case !held && len(wide) < q.Wide:
+			wide = append(wide, f)
+		}
+	}
+	return wide, heldOut
+}
+
+// Dir is where the binaries of a population lie: in a directory of the repository, or under
+// ~/dev on the machine that has built them.
+func Dir(population, sample string) string {
+	switch {
+	case strings.Contains(sample, "-bw-"), strings.Contains(sample, "-cmp-"):
+		return "~/dev/rsi_samples"
+	case population == BW:
+		return "~/dev/backward_gt/out"
+	}
+	return "samples"
+}
 
 // ReadPins reads the hashes of a population's binaries, by file name, from the output of
 // sha256sum.
@@ -78,8 +162,9 @@ func ReadPins(r io.Reader) (map[string]string, error) {
 }
 
 // Find looks for the pinned binaries in dirs. Each problem names the file: a binary that is
-// missing, that is not the pinned one, or that has no pin. Binaries for ARM32, and those
-// whose name has -cmp-, belong to no population of this milestone and may lie there too.
+// missing, that is not the pinned one, or that has no pin. If the directories are mixed, they
+// hold other binaries as well, as samples/ does. Otherwise only binaries for ARM32, and those
+// whose name has -cmp-, may lie there too.
 func Find(pins map[string]string, dirs []string, mixed bool) (found []Binary, problems []string) {
 	seen := map[string]bool{}
 	for _, dir := range dirs {
@@ -90,10 +175,11 @@ func Find(pins map[string]string, dirs []string, mixed bool) (found []Binary, pr
 		}
 		for _, file := range files {
 			name, path := file.Name(), filepath.Join(dir, file.Name())
-			if !strings.HasSuffix(name, ".so") || strings.HasSuffix(name, "-arm32.so") || strings.Contains(name, "-cmp-") {
+			pin := pins[name]
+			isOther := mixed || !strings.HasSuffix(name, ".so") || strings.HasSuffix(name, "-arm32.so") || strings.Contains(name, "-cmp-")
+			if pin == "" && isOther {
 				continue
 			}
-			pin := pins[name]
 			if pin == "" || seen[name] {
 				problems = append(problems, "extra binary "+path)
 				continue

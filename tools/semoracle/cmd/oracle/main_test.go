@@ -266,7 +266,7 @@ func TestRecordKeepsTheBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := oracle{root: dir, data: filepath.Join(dir, "tools/semoracle/testdata"), log: io.Discard}
-	if err := o.record(); err == nil {
+	if err := o.record(request{populations: []string{run.BW}}); err == nil {
 		t.Error("recorded nothing")
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {

@@ -9,13 +9,16 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,18 +27,22 @@ import (
 )
 
 const (
-	population = "bw"
-	usage      = `usage: scripts/oracle.sh <command>
+	usage = `usage: scripts/oracle.sh <command>
   self-test [--cases <dir>]     judge texts that are known to be right or wrong
-  run <population>              judge a population, results in .tmp/oracle/<population>.jsonl
-  check [population] [--baseline <file>] [--binaries <dir>]
-                                judge a population and compare it with the baseline
-  explain <so> <func>           show how the verdict on a function comes about;
-                                <func> is a name or an address, 0x...
-  record <population>           judge a population and make that the baseline
-The only population is bw.
+  run [population] [--all]      judge, results in .tmp/oracle/<population>.jsonl
+  check [population] [--all]    judge and compare with the baseline
+  record [population]           judge and make that the baseline, always with --all
+  causes [bw|wide]              group the results of the last run by what is wrong
+  explain <so> <func>           show how the verdict on a function comes about; <func> is a
+                                name, an address 0x..., or '#...' for one of a real app
+The populations are bw, wide and held-out; without a name it is all of them. --all is the
+full tier, which has to pass before a merge and a baseline. With one population:
+  --baseline <file>             for check and record, another file than the tracked one
+  --binaries <dir>              for check, where the binaries lie
+  --only <sample>,<sample>      for run and check of bw, only these binaries
 `
-	// limit is for one function or for opening one binary, which take a few seconds at most.
+	// limit is a guard against a hang. The work on a function is bounded by counted steps, which
+	// take less than half a minute, and opening a binary takes a few seconds.
 	limit = 2 * time.Minute
 )
 
@@ -78,28 +85,48 @@ func command(args []string) error {
 	name, args := args[0], args[1:]
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	var cases, baseline, binaries string
+	var cases, only string
+	var r request
 	switch name {
 	case "self-test":
 		flags.StringVar(&cases, "cases", filepath.Join(root, "tools", "semoracle", "run", "testdata", "selftest"), "")
-	case "check":
-		flags.StringVar(&baseline, "baseline", o.baseline(), "")
-		flags.StringVar(&binaries, "binaries", "", "")
+	case "run", "check", "record":
+		flags.BoolVar(&r.all, "all", false, "")
+		if name != "run" {
+			flags.StringVar(&r.baseline, "baseline", "", "")
+		}
+		if name == "check" {
+			flags.StringVar(&r.binaries, "binaries", "", "")
+		}
+		if name != "record" {
+			flags.StringVar(&only, "only", "", "")
+		}
 	}
 	args, err := parse(flags, args)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
 	}
-	if name == "check" && len(args) == 0 {
-		args = []string{population}
-	}
 	switch name {
 	case "run", "check", "record":
-		if len(args) != 1 || args[0] != population {
-			return fmt.Errorf("%w: %s takes the population bw", errUsage, name)
+		if r.populations, err = populations(args, run.Populations); err != nil {
+			return err
+		}
+		if len(r.populations) > 1 && (r.baseline != "" || r.binaries != "" || only != "") {
+			return fmt.Errorf("%w: --baseline, --binaries and --only need one population", errUsage)
+		}
+		if only != "" {
+			if r.only = strings.Split(only, ","); r.populations[0] != run.BW {
+				return fmt.Errorf("%w: --only is for bw", errUsage)
+			}
 		}
 		// Whatever goes wrong from here on, nobody finds the results of an earlier run.
-		if err := os.Remove(o.results()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		for _, p := range r.populations {
+			if err := os.Remove(o.results(p)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	case "causes":
+		if r.populations, err = populations(args, []string{run.BW, run.Wide}); err != nil {
 			return err
 		}
 	case "self-test":
@@ -121,19 +148,45 @@ func command(args []string) error {
 	case "self-test":
 		return o.selfTest(cases)
 	case "run":
-		_, _, err := o.run("")
+		_, _, err := o.judge(r)
 		return err
 	case "check":
-		return o.check(baseline, binaries)
+		return o.check(r)
 	case "record":
-		return o.record()
+		return o.record(r)
+	case "causes":
+		return o.causes(r.populations)
 	case "explain":
 		if _, err := os.Stat(args[0]); err != nil {
 			return fmt.Errorf("%w: %v", errNeeds, err)
 		}
-		return run.Explain(os.Stdout, args[0], args[1])
+		err := run.Explain(os.Stdout, args[0], args[1])
+		if errors.Is(err, run.ErrHeldOut) {
+			return fmt.Errorf("%w: %v", errUsage, err)
+		}
+		return err
 	}
 	return fmt.Errorf("%w: no command %s", errUsage, name)
+}
+
+// populations are the ones named in args, one or all of them.
+func populations(args, all []string) ([]string, error) {
+	switch {
+	case len(args) == 0:
+		return all, nil
+	case len(args) == 1 && slices.Contains(all, args[0]):
+		return args, nil
+	}
+	return nil, fmt.Errorf("%w: %q is not one of %s", errUsage, strings.Join(args, " "), strings.Join(all, ", "))
+}
+
+// request is what run, check and record are asked for.
+type request struct {
+	populations []string
+	all         bool     // the full tier
+	only        []string // samples of bw, all if empty
+	baseline    string   // of the one population, "" for the tracked one
+	binaries    string   // directory, "" for where they lie on this machine
 }
 
 // parse takes flags out of args wherever they are.
@@ -155,128 +208,309 @@ type oracle struct {
 	log        io.Writer
 }
 
-func (o oracle) baseline() string { return filepath.Join(o.data, "baseline", population+".json") }
+func (o oracle) baseline(population string) string {
+	return filepath.Join(o.data, "baseline", population+".json")
+}
 
-func (o oracle) results() string {
+func (o oracle) results(population string) string {
 	return filepath.Join(o.root, ".tmp", "oracle", population+".jsonl")
 }
 
+// pins are the hashes of the binaries of a population. held-out has those of wide, and two
+// of its own.
+func (o oracle) pins(population string) (map[string]string, error) {
+	lists := []string{population}
+	if population == run.HeldOut {
+		lists = []string{run.Wide, run.HeldOut}
+	}
+	all := map[string]string{}
+	for _, name := range lists {
+		list := filepath.Join(o.data, name+".sha256")
+		content, err := os.ReadFile(list)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errNeeds, err)
+		}
+		pins, err := run.ReadPins(bytes.NewReader(content))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", errNeeds, list, err)
+		}
+		maps.Copy(all, pins)
+	}
+	return all, nil
+}
+
 // binaries are the pinned ones in dir, or where they lie on this machine if dir is "".
-func (o oracle) binaries(dir string) (bins []run.Binary, problems []string, err error) {
+func (o oracle) binaries(population, dir string) (bins []run.Binary, problems []string, err error) {
+	pins, err := o.pins(population)
+	if err != nil {
+		return nil, nil, err
+	}
 	dirs := []string{dir}
 	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: %v", errNeeds, err)
 		}
-		dirs = []string{filepath.Join(home, "dev", "backward_gt", "out"), filepath.Join(home, "dev", "rsi_samples")}
+		at := map[string]bool{}
+		for name := range pins {
+			dir := run.Dir(population, strings.TrimSuffix(name, ".so"))
+			if under, ok := strings.CutPrefix(dir, "~/"); ok {
+				at[filepath.Join(home, filepath.FromSlash(under))] = true
+			} else {
+				at[filepath.Join(o.root, dir)] = true
+			}
+		}
+		dirs = slices.Sorted(maps.Keys(at))
 	}
-	list := filepath.Join(o.data, population+".sha256")
-	file, err := os.Open(list)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", errNeeds, err)
+	// The directories of bw hold nothing else, so a binary without a hash is a mistake there.
+	bins, problems = run.Find(pins, dirs, population != run.BW)
+	for n := range bins {
+		bins[n].Populations = []string{population}
 	}
-	defer func() { _ = file.Close() }()
-	pins, err := run.ReadPins(file)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %s: %v", errNeeds, list, err)
-	}
-	bins, problems = run.Find(pins, dirs, false)
 	return bins, problems, nil
 }
 
-// run judges the population, writes the results file and prints the summary.
-func (o oracle) run(dir string) ([]run.Binary, []run.Result, error) {
-	path := o.results()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, nil, err
+// choose takes the binaries that a request is about. None at all is an error: a check that
+// looks at nothing finds nothing.
+func (r request) choose(population string, bins []run.Binary) ([]run.Binary, error) {
+	if population != run.BW {
+		return bins, nil // the tiers differ in the functions
 	}
-	bins, problems, err := o.binaries(dir)
-	if err != nil {
-		return nil, nil, err
+	out := slices.DeleteFunc(slices.Clone(bins), func(b run.Binary) bool {
+		if len(r.only) > 0 {
+			return !slices.Contains(r.only, b.Sample)
+		}
+		return !r.all && !run.QuickBW(b.Sample)
+	})
+	if len(out) == 0 {
+		return nil, errors.New("no binary of bw is in the quick tier")
 	}
-	if len(problems) > 0 {
-		return nil, nil, fmt.Errorf("the binaries are not those of testdata/%s.sha256\n%s", population, strings.Join(problems, "\n"))
-	}
-	start := time.Now()
-	results, err := run.NewRunner(limit, o.log).Run(bins)
-	if err != nil {
-		return nil, nil, err
-	}
-	var out bytes.Buffer
-	if err := run.WriteResults(&out, results); err != nil {
-		return nil, nil, err
-	}
-	if err := replaceFile(path, out.Bytes()); err != nil {
-		return nil, nil, err
-	}
-	_, _ = fmt.Fprintf(o.log, "%.0f s, %s of memory at most, results in %s\n", time.Since(start).Seconds(), peakMemory(), path)
-	fmt.Print(run.Summary(results))
-	return bins, results, nil
+	return out, nil
 }
 
-func (o oracle) check(baseline, dir string) error {
-	file, err := os.Open(baseline)
+// judge judges what is asked for, writes the results files and prints the summaries. It
+// returns binaries and results by population.
+func (o oracle) judge(r request) (map[string][]run.Binary, map[string][]run.Result, error) {
+	if len(r.only) > 0 {
+		pins, err := o.pins(run.BW)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, sample := range r.only {
+			if pins[sample+".so"] == "" {
+				return nil, nil, fmt.Errorf("%w: bw has no binary %q", errUsage, sample)
+			}
+		}
+	}
+	chosen := map[string][]run.Binary{}
+	var problems []string
+	var all []run.Binary // each once, whatever populations it has
+	for _, p := range r.populations {
+		bins, wrong, err := o.binaries(p, r.binaries)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, problem := range wrong {
+			problems = append(problems, p+": "+problem)
+		}
+		if len(wrong) > 0 {
+			continue
+		}
+		if chosen[p], err = r.choose(p, bins); err != nil {
+			return nil, nil, err
+		}
+		for _, bin := range chosen[p] {
+			if n := slices.IndexFunc(all, func(b run.Binary) bool { return b.Path == bin.Path }); n >= 0 {
+				all[n].Populations = append(all[n].Populations, p)
+			} else {
+				all = append(all, bin)
+			}
+		}
+	}
+	if len(problems) > 0 {
+		return nil, nil, fmt.Errorf("the binaries are not those of the lists in testdata\n%s", strings.Join(problems, "\n"))
+	}
+	start := time.Now()
+	runner := run.NewRunner(limit, o.log)
+	runner.All = r.all
+	results, err := runner.Run(all)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errNeeds, err)
+		return nil, nil, err
 	}
-	defer func() { _ = file.Close() }()
-	base, err := run.ReadBaseline(file)
-	if err != nil {
-		return fmt.Errorf("%w: %s: %v", errNeeds, baseline, err)
+	if err := o.save(r.populations, results); err != nil {
+		return nil, nil, err
 	}
-	if base.Population != population {
-		return fmt.Errorf("%w: %s is a baseline of the population %q", errNeeds, baseline, base.Population)
+	_, _ = fmt.Fprintf(o.log, "%.0f s, %s of memory at most\n", time.Since(start).Seconds(), peakMemory())
+	by := split(results)
+	for _, p := range r.populations {
+		fmt.Printf("\n%s\n%s", p, run.Summary(by[p]))
 	}
-	bins, results, err := o.run(dir)
-	if err != nil {
-		return err
+	return chosen, by, nil
+}
+
+func split(results []run.Result) map[string][]run.Result {
+	by := map[string][]run.Result{}
+	for _, r := range results {
+		by[r.Population] = append(by[r.Population], r)
 	}
-	report := base.Compare(bins, results, true)
-	print(os.Stdout, report)
-	if len(report.Failures) > 0 {
-		return fmt.Errorf("%w: %d failures against %s", errGate, len(report.Failures), baseline)
+	return by
+}
+
+// save writes the results files. There is none of held-out.
+func (o oracle) save(populations []string, results []run.Result) error {
+	by := split(results)
+	for _, p := range populations {
+		if p == run.HeldOut {
+			continue
+		}
+		var out bytes.Buffer
+		if err := run.WriteResults(&out, by[p]); err != nil {
+			return err
+		}
+		path := o.results(p)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := replaceFile(path, out.Bytes()); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(o.log, "results in %s\n", path)
 	}
-	fmt.Println("\nthe gate has passed")
 	return nil
 }
 
-// record makes the results the baseline, and shows what that changes.
-func (o oracle) record() error {
-	bins, results, err := o.run("")
-	if err != nil {
-		return err
+// recorded is a baseline, by function or of totals.
+type recorded interface {
+	Compare(bins []run.Binary, results []run.Result, whole bool) run.Report
+	Write(w io.Writer) error
+}
+
+func readRecorded(population string, r io.Reader) (recorded, error) {
+	if population == run.HeldOut {
+		return run.ReadTiers(r)
 	}
-	base, err := run.NewBaseline(population, bins, results)
-	if err != nil {
-		return err
+	base, err := run.ReadBaseline(r)
+	if err == nil && base.Population != population {
+		err = fmt.Errorf("a baseline of the population %q", base.Population)
 	}
-	old, err := os.ReadFile(o.baseline())
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		fmt.Println("\nthe first baseline")
-	case err != nil:
-		return err
-	default:
-		before, err := run.ReadBaseline(bytes.NewReader(old))
+	return base, err
+}
+
+func newRecorded(population string, bins []run.Binary, results []run.Result) (recorded, error) {
+	if population == run.HeldOut {
+		return run.NewTiers(bins, results)
+	}
+	return run.NewBaseline(population, bins, results)
+}
+
+func (o oracle) check(r request) error {
+	// First what can fail at once, and then what takes minutes.
+	baselines := map[string]recorded{}
+	for _, p := range r.populations {
+		path := cmp.Or(r.baseline, o.baseline(p))
+		content, err := os.ReadFile(path)
 		if err != nil {
-			fmt.Printf("\nthe old baseline cannot be read: %v\n", err)
-			break
+			return fmt.Errorf("%w: %v", errNeeds, err)
 		}
-		fmt.Println("\nagainst the baseline that this one replaces")
-		print(os.Stdout, before.Compare(bins, results, true))
+		if baselines[p], err = readRecorded(p, bytes.NewReader(content)); err != nil {
+			return fmt.Errorf("%w: %s: %v", errNeeds, path, err)
+		}
 	}
-	var out bytes.Buffer
-	if err := base.Write(&out); err != nil {
+	bins, results, err := o.judge(r)
+	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(o.baseline()), 0o755); err != nil {
+	whole := r.all && len(r.only) == 0
+	failures, judged, all := 0, 0, 0
+	for _, p := range r.populations {
+		report := baselines[p].Compare(bins[p], results[p], whole)
+		fmt.Printf("\n%s against %s", p, cmp.Or(r.baseline, o.baseline(p)))
+		print(os.Stdout, report)
+		failures += len(report.Failures)
+		judged += report.Judged
+		all += report.Recorded
+	}
+	if failures == 0 || !whole {
+		fmt.Println(closing(whole, judged, all))
+	}
+	if failures > 0 {
+		return fmt.Errorf("%w: %d failures", errGate, failures)
+	}
+	return nil
+}
+
+// closing is the last line of a check. One of a part never says that the gate has passed.
+func closing(whole bool, judged, recorded int) string {
+	if whole {
+		return "\nthe gate has passed"
+	}
+	return fmt.Sprintf("\nquick tier: %d of %d functions, no proof for a milestone or a merge", judged, recorded)
+}
+
+// record makes the results of the full tier the baseline, and shows what that changes.
+func (o oracle) record(r request) error {
+	r.all = true
+	bins, results, err := o.judge(r)
+	if err != nil {
 		return err
 	}
-	if err := replaceFile(o.baseline(), out.Bytes()); err != nil {
-		return err
+	files := map[string][]byte{}
+	for _, p := range r.populations {
+		base, err := newRecorded(p, bins[p], results[p])
+		if err != nil {
+			return err
+		}
+		var out bytes.Buffer
+		if err := base.Write(&out); err != nil {
+			return err
+		}
+		path := cmp.Or(r.baseline, o.baseline(p))
+		files[path] = out.Bytes()
+
+		old, err := os.ReadFile(path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			fmt.Printf("\n%s: the first baseline\n", p)
+			continue
+		case err != nil:
+			return err
+		}
+		before, err := readRecorded(p, bytes.NewReader(old))
+		if err != nil {
+			fmt.Printf("\n%s: the old baseline cannot be read: %v\n", p, err)
+			continue
+		}
+		fmt.Printf("\n%s against the baseline that this one replaces", p)
+		print(os.Stdout, before.Compare(bins[p], results[p], true))
 	}
-	fmt.Printf("recorded %s\n", o.baseline())
+	// All of them or none.
+	for _, path := range slices.Sorted(maps.Keys(files)) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := replaceFile(path, files[path]); err != nil {
+			return err
+		}
+		fmt.Printf("recorded %s\n", path)
+	}
+	return nil
+}
+
+// causes groups the results that the last run has written.
+func (o oracle) causes(populations []string) error {
+	var all []run.Result
+	for _, p := range populations {
+		content, err := os.ReadFile(o.results(p))
+		if err != nil {
+			return fmt.Errorf("%w: %v; scripts/oracle.sh run %s writes it", errNeeds, err, p)
+		}
+		results, err := run.ReadResults(bytes.NewReader(content))
+		if err != nil {
+			return fmt.Errorf("%w: %s: %v", errNeeds, o.results(p), err)
+		}
+		all = append(all, results...)
+	}
+	run.Causes(os.Stdout, all)
 	return nil
 }
 
@@ -304,7 +538,7 @@ func (o oracle) selfTest(dir string) error {
 	if len(cases) == 0 {
 		return fmt.Errorf("%w: no cases in %s", errNeeds, dir)
 	}
-	bins, problems, err := o.binaries("")
+	bins, problems, err := o.binaries(run.BW, "")
 	if err != nil {
 		return err
 	}
@@ -318,10 +552,6 @@ func (o oracle) selfTest(dir string) error {
 	fmt.Printf("%d cases are as expected\n", len(cases))
 	return nil
 }
-
-func (o oracle) save(populations []string, results []run.Result) error { return nil }
-
-func closing(whole bool, judged, recorded int) string { return "" }
 
 // replaceFile writes a file so that nobody finds half of it.
 func replaceFile(path string, content []byte) error {

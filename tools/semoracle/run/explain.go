@@ -29,9 +29,16 @@ import (
 
 // Explain writes how the verdict on one function of the binary at path came about: the text,
 // and for a verdict that one vector has decided its inputs, what code and text do for them,
-// side by side, and the code around the first difference. name is a name of the function or
-// its address, 0x....
+// side by side, and the code around the first difference. name is a name of the function, its
+// address, 0x..., or the key #... that stands for a function of a real app. All of that is for the
+// terminal of the machine that has the binary: of a real app nothing of it may leave that.
+//
+// A function that is held out gives ErrHeldOut, in every binary: whoever works on the
+// decompiler must not see one, and the same function is in the binaries of other versions.
 func Explain(w io.Writer, path, name string) error {
+	if IsHeldOut(name) && !inBW(name) {
+		return ErrHeldOut
+	}
 	b, err := openBinary(Binary{Sample: strings.TrimSuffix(filepath.Base(path), ".so"), Path: path})
 	if err != nil {
 		return err
@@ -82,27 +89,39 @@ func Explain(w io.Writer, path, name string) error {
 	return err
 }
 
-// find looks a function up by its address, or by its name in the population, the snapshot or
-// the symbol table. One that nothing names can be found by its address.
+// find looks a function up by its address, by the key that stands for that, or by its name in
+// the population, the snapshot or the symbol table. One that nothing names can be found by
+// its address. It does not give one that is held out.
 func (b *binary) find(name string) (facts.Func, error) {
-	if strings.HasPrefix(name, "0x") {
+	var found []facts.Func // with the snapshot's names, which say what is held out
+	switch {
+	case strings.HasPrefix(name, "0x"):
 		va, err := strconv.ParseUint(name, 0, 64)
 		if err != nil {
 			return facts.Func{}, err
 		}
-		fn, ok := b.img.Func(va)
-		if !ok {
-			return facts.Func{}, fmt.Errorf("%s: no function at %s", b.Path, name)
-		}
-		fn.Name, _ = b.nameOf(fn)
-		return fn, nil
-	}
-	var found []facts.Func
-	for _, fn := range b.img.Funcs() {
-		if known, _ := b.nameOf(fn); known == name || fn.Name == name || b.img.Symtab()[fn.VA] == name {
-			fn.Name = known
+		if fn, ok := b.img.Func(va); ok {
 			found = append(found, fn)
 		}
+	case strings.HasPrefix(name, "#"):
+		for _, fn := range b.img.Funcs() {
+			if hiddenKey(b.Sample, fn.VA) == name {
+				found = append(found, fn)
+			}
+		}
+	default:
+		for _, fn := range b.img.Funcs() {
+			if known, _ := b.nameOf(fn); known == name || fn.Name == name || b.img.Symtab()[fn.VA] == name {
+				found = append(found, fn)
+			}
+		}
+	}
+	for n := range found {
+		known, _ := b.nameOf(found[n])
+		if IsHeldOut(found[n].Name) && !inBW(known) {
+			return facts.Func{}, ErrHeldOut
+		}
+		found[n].Name = known
 	}
 	switch len(found) {
 	case 0:
