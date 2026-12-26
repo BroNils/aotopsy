@@ -593,7 +593,7 @@ func (m *factMeter) demanded(truth truthSet, name string) (out truthFunc, ok boo
 }
 
 // texts is the pseudocode of every function, by the address of its code.
-func (m *factMeter) texts(t *testing.T) map[uint64]string {
+func (m *factMeter) texts(t *testing.T, _ demands) map[uint64]string {
 	t.Helper()
 	sym := func(va uint64) (string, bool) {
 		n, ok := m.ctx.SymbolNames[va]
@@ -632,9 +632,9 @@ func isEnum(img *facts.Image, id int32) bool {
 }
 
 // printed takes a text apart: the values of its string literals, of which a template is
-// none, and the names of what it calls, without the suffixes of the printer.
-func printed(src string) (lits, calls map[string]bool) {
-	lits, calls = map[string]bool{}, map[string]bool{}
+// none, and how often it calls each name, without the suffixes of the printer.
+func printed(src string) (lits map[string]bool, calls map[string]int) {
+	lits, calls = map[string]bool{}, map[string]int{}
 	var code strings.Builder // the text without comments and strings
 	var str func(i int) int
 	// scan reads from i to the end, or in an interpolation to the brace that closes it.
@@ -709,7 +709,7 @@ func printed(src string) (lits, calls map[string]bool) {
 		for n := range parts {
 			parts[n] = reHashSuffix.ReplaceAllString(parts[n], "$1")
 		}
-		calls[strings.Join(parts, ".")] = true
+		calls[strings.Join(parts, ".")]++
 	}
 	return lits, calls
 }
@@ -725,54 +725,78 @@ type qualityResult struct {
 	absent                     []string // functions of the sources that the binary has no code of
 }
 
-func measureQuality(t *testing.T, sampleName string, truth truthSet) qualityResult {
+// measured is a function of the sources that the binary has code of.
+type measured struct {
+	name string
+	va   uint64
+	want truthFunc // the facts of its source that its code holds
+}
+
+// demands is what a sample holds of the facts of the sources, so what a text of it can be
+// asked for.
+type demands struct {
+	funcs  []measured
+	absent []string // functions of the sources that the binary has no code of
+	source []string // the literals of the sources that the binary holds
+}
+
+func (m *factMeter) demands(truth truthSet) demands {
+	var d demands
+	for _, name := range slices.Sorted(maps.Keys(truth.Funcs)) {
+		want, ok := m.demanded(truth, name)
+		if !ok {
+			d.absent = append(d.absent, name)
+			continue
+		}
+		fn, _ := m.function(truth.symbol(name))
+		d.funcs = append(d.funcs, measured{name, fn.VA, want})
+	}
+	for _, lit := range truth.Literals {
+		if m.holds(lit) {
+			d.source = append(d.source, lit)
+		}
+	}
+	return d
+}
+
+// score measures the texts, by the address of each function, against the demands.
+func (d demands) score(t *testing.T, truth truthSet, texts map[uint64]string) qualityResult {
 	t.Helper()
-	m := openMeter(t, sampleName)
-	texts := m.texts(t)
 	anywhere := map[string]bool{} // the literals of all the texts
 	for _, src := range texts {
 		lits, _ := printed(src)
 		maps.Copy(anywhere, lits)
 	}
 
-	res := qualityResult{defects: map[string]int{}}
-	for _, name := range slices.Sorted(maps.Keys(truth.Funcs)) {
-		want, ok := m.demanded(truth, name)
-		if !ok {
-			res.absent = append(res.absent, name)
-			continue
-		}
+	res := qualityResult{defects: map[string]int{}, absent: d.absent}
+	for _, f := range d.funcs {
 		res.funcs++
-		fn, _ := m.function(truth.symbol(name))
-		src, ok := texts[fn.VA]
+		src, ok := texts[f.va]
 		if !ok {
-			t.Fatalf("%s: no text for %s at %#x", sampleName, name, fn.VA)
+			t.Fatalf("no text for %s at %#x", f.name, f.va)
 		}
 		lits, calls := printed(src)
-		for _, l := range want.Literals {
+		for _, l := range f.want.Literals {
 			res.litTotal++
 			if lits[l] {
 				res.litHit++
 			} else {
-				res.missingLits = append(res.missingLits, fmt.Sprintf("%s@%#x:%q", name, fn.VA, l))
+				res.missingLits = append(res.missingLits, fmt.Sprintf("%s@%#x:%q", f.name, f.va, l))
 			}
 		}
-		for _, c := range want.Callees {
+		for _, c := range f.want.Callees {
 			res.calleeTotal++
-			if calls[truth.symbol(c)] {
+			if calls[truth.symbol(c)] > 0 {
 				res.calleeHit++
 			} else {
-				res.missingCallee = append(res.missingCallee, fmt.Sprintf("%s@%#x->%s", name, fn.VA, c))
+				res.missingCallee = append(res.missingCallee, fmt.Sprintf("%s@%#x->%s", f.name, f.va, c))
 			}
 		}
-		for _, d := range defectPatterns {
-			res.defects[d.name] += len(d.re.FindAllString(src, -1))
+		for _, p := range defectPatterns {
+			res.defects[p.name] += len(p.re.FindAllString(src, -1))
 		}
 	}
-	for _, lit := range truth.Literals {
-		if !m.holds(lit) {
-			continue
-		}
+	for _, lit := range d.source {
 		res.sourceTotal++
 		if anywhere[lit] {
 			res.sourceHit++
@@ -781,6 +805,34 @@ func measureQuality(t *testing.T, sampleName string, truth truthSet) qualityResu
 		}
 	}
 	return res
+}
+
+func measureQuality(t *testing.T, sampleName string, truth truthSet) qualityResult {
+	t.Helper()
+	m := openMeter(t, sampleName)
+	d := m.demands(truth)
+	return d.score(t, truth, m.texts(t, d))
+}
+
+// violations are the floors that r does not meet.
+func (fl qualityFloor) violations(r qualityResult) []string {
+	var out []string
+	if litR := pct(r.litHit, r.litTotal); litR < fl.minLiteralRecall {
+		out = append(out, fmt.Sprintf("literal recall %.1f%% fell below floor %.1f%%", litR, fl.minLiteralRecall))
+	}
+	if calR := pct(r.calleeHit, r.calleeTotal); calR < fl.minCalleeRecall {
+		out = append(out, fmt.Sprintf("callee recall %.1f%% fell below floor %.1f%%", calR, fl.minCalleeRecall))
+	}
+	if srcR := pct(r.sourceHit, r.sourceTotal); srcR < fl.minSourceRecall {
+		out = append(out, fmt.Sprintf("%.1f%% of the literals of the sources are printed, floor %.1f%%: missing %v",
+			srcR, fl.minSourceRecall, r.missingSource))
+	}
+	for _, k := range slices.Sorted(maps.Keys(fl.maxDefects)) {
+		if r.defects[k] > fl.maxDefects[k] {
+			out = append(out, fmt.Sprintf("defect %s = %d exceeds ceiling %d", k, r.defects[k], fl.maxDefects[k]))
+		}
+	}
+	return out
 }
 
 func pct(a, b int) float64 {
@@ -823,20 +875,8 @@ func TestDecompileFidelityGroundTruth(t *testing.T) {
 			if !ok {
 				t.Fatalf("%s: no measured floor registered in qualityFloors; copy the numbers logged above", sampleName)
 			}
-			if litR < fl.minLiteralRecall {
-				t.Errorf("literal recall %.1f%% fell below floor %.1f%%", litR, fl.minLiteralRecall)
-			}
-			if calR < fl.minCalleeRecall {
-				t.Errorf("callee recall %.1f%% fell below floor %.1f%%", calR, fl.minCalleeRecall)
-			}
-			if srcR := pct(r.sourceHit, r.sourceTotal); srcR < fl.minSourceRecall {
-				t.Errorf("%.1f%% of the literals of the sources are printed, floor %.1f%%: missing %v",
-					srcR, fl.minSourceRecall, r.missingSource)
-			}
-			for k, max := range fl.maxDefects {
-				if r.defects[k] > max {
-					t.Errorf("defect %s = %d exceeds ceiling %d", k, r.defects[k], max)
-				}
+			for _, v := range fl.violations(r) {
+				t.Error(v)
 			}
 		})
 	}
@@ -930,12 +970,12 @@ func TestMeterReadsTheText(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"logAnalytics", "Class.helper"} {
-		if !calls[name] {
+		if calls[name] == 0 {
 			t.Errorf("the call of %s is not found", name)
 		}
 	}
 	for _, name := range []string{"classify", "b"} {
-		if calls[name] {
+		if calls[name] > 0 {
 			t.Errorf("%s is taken for a call", name)
 		}
 	}
