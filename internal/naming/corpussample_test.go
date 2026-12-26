@@ -1,7 +1,6 @@
 package naming
 
 import (
-	"errors"
 	"testing"
 
 	"aotopsy/internal/samplecorpus"
@@ -20,15 +19,8 @@ const (
 
 // corpusSample resolves a sample by file name. No samples/ directory at
 // all (fresh clone, CI) skips; a corpus that has one but not this sample
-// fails. RequireSample/CorpusRoot deliberately preserve that distinction.
+// fails (see samplecorpus.RequireSampleForTest).
 func corpusSample(t *testing.T, name string) string {
 	t.Helper()
-	p, err := samplecorpus.RequireSample(name)
-	if errors.Is(err, samplecorpus.ErrNoCorpus) {
-		t.Skipf("no samples/ directory in this checkout; %s cannot be resolved", name)
-	}
-	if err != nil {
-		t.Fatalf("corpus sample %s cannot be used: %v", name, err)
-	}
-	return p
+	return samplecorpus.RequireSampleForTest(t, name)
 }

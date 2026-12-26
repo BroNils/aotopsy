@@ -1,0 +1,10 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.18.0-x64
+function: bwSmiConstStore
+verdict: equal
+---
+int bwSmiConstStore(dynamic arg0) {
+  final _t1 = arg0.f15;
+  arg0.f15.f15 = 21;
+  _t1.f19 = -5;
+  return arg0.f11.toSigned(32) >> 1;
+}

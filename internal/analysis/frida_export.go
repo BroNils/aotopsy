@@ -4,26 +4,128 @@ import (
 	"crypto/sha256"
 	"debug/elf"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math/bits"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
+	"aotopsy/internal/cluster"
+	"aotopsy/internal/decompiler"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/elfx"
 	"aotopsy/internal/evidence"
 	"aotopsy/internal/frida"
 	"aotopsy/internal/jsonutil"
+	"aotopsy/internal/machox"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 	"aotopsy/internal/vmtables"
 )
 
 var fridaHexOffsetRE = regexp.MustCompile(`^0x[0-9A-Fa-f]+$`)
+
+// ErrFridaExportARM32Unsupported: the frida-export metadata contract
+// (registers, pointer decompression, probe recipes) is defined for arm64 and
+// x86_64 only.
+var ErrFridaExportARM32Unsupported = errors.New("ARM32 (armeabi-v7a) is not supported; frida-export covers arm64 and x86_64 builds")
+
+// FridaModuleName is the default runtime module name for generated Frida
+// scripts: the file name of the binary OpenInput selected inside a container
+// (App for an iOS framework, libapp.so for an APK; a nested split APK is
+// "x.apk!lib/.../libapp.so"), else fallback for a bare binary.
+func FridaModuleName(ctx *AnalysisContext, fallback string) string {
+	if ctx == nil || ctx.Container == nil || ctx.Container.InnerPath == "" {
+		return fallback
+	}
+	inner := ctx.Container.InnerPath
+	if i := strings.LastIndexAny(inner, `!/\`); i >= 0 {
+		inner = inner[i+1:]
+	}
+	if inner == "" {
+		return fallback
+	}
+	return inner
+}
+
+// fridaHookSites places frida-export's installed function hooks with the same
+// builder as every other generator. The installed VAs come from
+// functions.jsonl of this same binary (provenance-checked), so a VA without
+// code here means the artifacts and the binary disagree.
+func fridaHookSites(ctx *AnalysisContext, installed []frida.FridaFunction) ([]frida.FridaHookSite, error) {
+	img := ctx.Image()
+	rangeByVA := make(map[uint64]cluster.CodeRange, len(ctx.Ranges))
+	for _, r := range ctx.Ranges {
+		va, ok := img.FuncVA(r)
+		if !ok || r.Size == 0 {
+			continue
+		}
+		if prev, seen := rangeByVA[va]; seen && (prev.RefID >= 0 || r.RefID < 0) {
+			continue
+		}
+		rangeByVA[va] = r
+	}
+	sites := make([]frida.FridaHookSite, 0, len(installed))
+	for _, f := range installed {
+		va, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(f.VA), "0x"), 16, 64)
+		if err != nil {
+			return nil, fmt.Errorf("installed function %s has invalid VA %q", f.Name, f.VA)
+		}
+		r, ok := rangeByVA[va]
+		if !ok {
+			return nil, fmt.Errorf("installed function %s at %s has no code range in the analysed binary", f.Name, f.VA)
+		}
+		hook, ok := ctx.FridaHook(r, f.Name, nil)
+		if !ok {
+			return nil, fmt.Errorf("installed function %s at %s has no code bytes", f.Name, f.VA)
+		}
+		sites = append(sites, frida.FridaHookSite{
+			VA:      f.VA,
+			EntryVA: fmt.Sprintf("0x%x", hook.VA),
+			Guard:   hex.EncodeToString(hook.GuardBytes),
+		})
+	}
+	return sites, nil
+}
+
+// FridaHook is the one place a generated Frida script's function hook is
+// derived, for every producer (inspect --gen-frida, _debug decompile-native
+// --func/--all/--from-main). It hooks the function's entry point, past the
+// monomorphic checked-entry prefix when the Code has one, because that is
+// where static calls land (sdk/entry.go); a hook at the payload start only
+// sees switchable calls. GuardBytes are the first bytes at that entry (one
+// ARM64 instruction, or 8 bytes on x86_64) so the script refuses to patch a
+// different build. ok is false when r has no bytes in the image.
+func (c *AnalysisContext) FridaHook(r cluster.CodeRange, name string, fir *decompiler.FuncIR) (frida.FridaHook, bool) {
+	fs, ok := c.Slice(r)
+	if !ok || len(fs.Code) == 0 {
+		return frida.FridaHook{}, false
+	}
+	entryOff := c.EntryOffsets[fs.VA]
+	if entryOff >= uint64(len(fs.Code)) {
+		entryOff = 0
+	}
+	guardLen := 8
+	if c.IsARM64 {
+		guardLen = 4
+	}
+	rem := fs.Code[entryOff:]
+	hook := frida.FridaHook{
+		VA:         fs.VA + entryOff,
+		Name:       name,
+		GuardBytes: append([]byte(nil), rem[:min(guardLen, len(rem))]...),
+	}
+	if fir != nil {
+		hook.ArgRegs = frida.RealArgRegs(fir)
+	}
+	return hook, true
+}
 
 type fridaDispatchRecord struct {
 	Index    int    `json:"index"`
@@ -42,6 +144,9 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 	if ctx == nil || ctx.Info == nil || ctx.Info.Version == nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: missing analysis context/version")
 	}
+	if ctx.Arch == binfmt.ArchARM32 {
+		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: %w", ErrFridaExportARM32Unsupported)
+	}
 	provBytes, provDigest, err := readFridaGenerationArtifact(filepath.Join(dir, ProvenanceFileName), ProvenanceFileName, maxMetadataArtifactBytes, true)
 	if err != nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: provenance: %w", err)
@@ -53,7 +158,7 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 	if len(prov.SHA256) != 64 || prov.Size <= 0 || prov.SourceName == "" || prov.DartVersion == "" {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: incomplete provenance identity")
 	}
-	resolvedModule := prov.SourceName
+	resolvedModule := FridaModuleName(ctx, prov.SourceName)
 	if len(moduleName) > 0 && strings.TrimSpace(moduleName[0]) != "" {
 		resolvedModule = strings.TrimSpace(moduleName[0])
 	}
@@ -71,12 +176,12 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 	if prov.Arch != arch || prov.DartVersion != ctx.DartVersion || prov.CompressedPointers != ctx.Info.Version.CompressedPointers {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: provenance does not match analysis context")
 	}
-	if ctx.EF != nil {
-		sha, err := ctx.EF.SHA256()
+	if ctx.Bin != nil {
+		sha, err := ctx.Bin.SHA256()
 		if err != nil {
 			return frida.FridaMetadata{}, fmt.Errorf("frida metadata: hash context binary: %w", err)
 		}
-		if !strings.EqualFold(sha, prov.SHA256) || ctx.EF.FileSize() != prov.Size {
+		if !strings.EqualFold(sha, prov.SHA256) || ctx.Bin.FileSize() != prov.Size {
 			return frida.FridaMetadata{}, fmt.Errorf("frida metadata: provenance SHA/size does not match context binary")
 		}
 	}
@@ -131,7 +236,7 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 		HeaderBitOffset:    bitOffset,
 		HeaderBitWidth:     bitWidth,
 	}
-	meta.RuntimeIdentity, err = fridaRuntimeIdentityRegions(ctx.EF)
+	meta.RuntimeIdentity, err = fridaRuntimeIdentityRegions(ctx.Bin)
 	if err != nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: runtime identity: %w", err)
 	}
@@ -244,13 +349,70 @@ func BuildFridaMetadata(ctx *AnalysisContext, dir string, moduleName ...string) 
 	if err := frida.FinalizeMetadata(&meta); err != nil {
 		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: semantic validation: %w", err)
 	}
+	// The installed set is fixed by FinalizeMetadata; place its hooks and
+	// validate the result as a whole.
+	if meta.HookSites, err = fridaHookSites(ctx, meta.InstalledFunctions); err != nil {
+		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: %w", err)
+	}
+	meta.DartLayout = frida.BuildDartLayout(ctx.Info.Version, isARM64)
+	if err := frida.ValidateMetadata(meta); err != nil {
+		return frida.FridaMetadata{}, fmt.Errorf("frida metadata: semantic validation: %w", err)
+	}
 	return meta, nil
 }
 
-func fridaRuntimeIdentityRegions(source *elfx.File) ([]frida.RuntimeRegionDigest, error) {
+func fridaRuntimeIdentityRegions(source binfmt.Binary) ([]frida.RuntimeRegionDigest, error) {
 	if source == nil {
-		return nil, fmt.Errorf("missing ELF source")
+		return nil, fmt.Errorf("missing binary source")
 	}
+	switch s := unwrapBinary(source).(type) {
+	case *elfx.File:
+		return fridaRuntimeIdentityELF(s)
+	case *machox.File:
+		return fridaRuntimeIdentityMachO(s)
+	default:
+		return nil, fmt.Errorf("unsupported binary format %q for Frida runtime identity", source.Format())
+	}
+}
+
+func fridaRuntimeIdentityMachO(source *machox.File) ([]frida.RuntimeRegionDigest, error) {
+	segments := source.Segments()
+	if len(segments) == 0 {
+		return nil, fmt.Errorf("Mach-O has no file-backed segments")
+	}
+	minVaddr := segments[0].Vaddr
+	for _, seg := range segments[1:] {
+		if seg.Vaddr < minVaddr {
+			minVaddr = seg.Vaddr
+		}
+	}
+	var regions []frida.RuntimeRegionDigest
+	for _, seg := range source.ImmutableSegments() {
+		if seg.Vaddr < minVaddr {
+			return nil, fmt.Errorf("immutable Mach-O segment is outside supported range")
+		}
+		digest, err := source.HashSegment(seg)
+		if err != nil {
+			return nil, fmt.Errorf("hash immutable Mach-O segment: %w", err)
+		}
+		kind := "readonly"
+		if seg.IsExecutable() {
+			kind = "executable"
+		}
+		regions = append(regions, frida.RuntimeRegionDigest{
+			Kind:   kind,
+			Offset: fmt.Sprintf("0x%x", seg.Vaddr-minVaddr),
+			Size:   int64(seg.Filesz),
+			SHA256: digest,
+		})
+	}
+	if len(regions) == 0 {
+		return nil, fmt.Errorf("Mach-O has no runtime-verifiable identity region")
+	}
+	return regions, nil
+}
+
+func fridaRuntimeIdentityELF(source *elfx.File) ([]frida.RuntimeRegionDigest, error) {
 	segments := source.LoadSegments()
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("ELF has no load segments")

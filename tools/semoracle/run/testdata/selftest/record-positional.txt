@@ -1,0 +1,8 @@
+# What the decompiler prints. The shape of a record is not compared.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: bwRNamed
+verdict: equal
+---
+dynamic bwRNamed(dynamic arg0) {
+  return (arg0, arg0 << 1);
+}

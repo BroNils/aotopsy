@@ -1,0 +1,11 @@
+# Before 2.18 the text shows the body of another function (R14).
+sample: dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwAwaitTry
+verdict: unmodelled
+reason: inlined-continuation
+---
+Future<int> bwAwaitTry(dynamic arg0) async {
+  // pre-2.18 async body inlined from bwAwaitTry.:async_op_19386c (0x1a286c)
+  final _t1 = (SP + (argsDesc[1] - 2 << 2)).f16.f39;
+  await _t1.f39;
+}

@@ -1,0 +1,7 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: bwCastLen
+verdict: equal
+---
+int bwCastLen(dynamic arg0) {
+  return arg0.f7.toSigned(32) >> 1;
+}

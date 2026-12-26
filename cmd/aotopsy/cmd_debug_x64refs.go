@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"aotopsy/internal/analysis"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
@@ -12,10 +13,20 @@ import (
 	"aotopsy/internal/vmtables"
 )
 
+// requireX86_64 refuses every non-x86_64 input: the scans below decode x86
+// only, so an ARM32 image would otherwise be decoded as garbage x86.
+func requireX86_64(arch binfmt.Arch, path string) error {
+	if arch != binfmt.ArchX86_64 {
+		return fmt.Errorf("x64refs requires an x86_64 libapp.so; %s is %s", path, arch)
+	}
+	return nil
+}
+
 // cmdX64Refs implements "aotopsy _debug x64refs": x86_64 disasm/callers-of/hash-scan.
 func cmdX64Refs(args []string) error {
 	fs := flag.NewFlagSet("x64refs", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so (x86_64)")
+	abi := bindABIFlag(fs)
 	find := fs.String("find", "", "substring to search for in resolved pool-entry display strings (case-sensitive); empty = dump all pool refs found")
 	maxHits := fs.Int("max", 200, "stop after this many matches (0 = unlimited)")
 	disasmFuncVA := fs.String("disasm-func", "", "hex VA of any address inside a function; dumps full disassembly with pool annotations")
@@ -72,13 +83,13 @@ func cmdX64Refs(args []string) error {
 
 	opts := dartfmt.Options{Mode: dartfmt.ModeBestEffort}
 
-	sc, err := analysis.LoadSnapshot(*libapp, opts)
+	sc, err := analysis.LoadSnapshotWith(*libapp, abi.openOptions(), opts)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = sc.Close() }()
-	if sc.IsARM64 {
-		return fmt.Errorf("x64refs requires an x86_64 libapp.so; %s is ARM64", *libapp)
+	if err := requireX86_64(sc.Arch, *libapp); err != nil {
+		return err
 	}
 
 	info := sc.Info

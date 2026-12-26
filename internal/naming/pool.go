@@ -218,6 +218,7 @@ type PoolLookups struct {
 	InstanceByRef    map[int]*cluster.InstanceInfo
 	ArrayByRef       map[int]*cluster.ArrayInfo
 	MintValues       map[int]int64
+	TypedDataByRef   map[int]cluster.TypedDataPayload
 }
 
 // BuildPoolLookups builds the lookup maps from a fill result.
@@ -254,6 +255,7 @@ func BuildPoolLookups(result *cluster.Result, ct *snapshot.CIDTable, vmResult *c
 		InstanceByRef:    make(map[int]*cluster.InstanceInfo, len(result.Instances)),
 		ArrayByRef:       make(map[int]*cluster.ArrayInfo, len(result.Arrays)),
 		MintValues:       result.MintValues,
+		TypedDataByRef:   result.TypedDataByRef,
 	}
 
 	for _, ps := range result.Strings {
@@ -944,6 +946,38 @@ func (r *TypeParamResolver) ParamNonNullBools(ft cluster.FuncTypeInfo, boolClass
 	for i, elemRef := range arr.ElementRefIDs {
 		ti, ok := r.typeByRef[elemRef]
 		if ok && int(ti.ClassID) == boolClassID && ti.Nullability == cluster.TypeNullabilityNonNullable {
+			out[i] = true
+		}
+	}
+	return out
+}
+
+// ParamNonNullDoubles returns, aligned with ParamTypeNames(ft), whether each
+// parameter has exact non-nullable `dart:core.double` (or `_Double`) type.
+//
+// This is the declared type only, a hint for which parameters an AOT callee
+// may take unboxed in FPU registers, not the SDK's rule. ComputeCallingConvention
+// (SDK @3.12.2 runtime/vm/compiler/backend/dart_calling_conventions.cc:70-99)
+// uses FlowGraph::ParameterRepresentationAt (flow_graph.cc:105-118), i.e. TFA's
+// unboxing metadata built from INFERRED types (pkg/vm/lib/transformations/
+// type_flow/unboxing_info.dart), which the AOT snapshot does not carry. A
+// declared `double` is boxed for natives, entry points and dynamically
+// extendable classes, and a `num` inferred as double may be unboxed. Callers
+// that bind arguments must corroborate it from the callee's code.
+func (r *TypeParamResolver) ParamNonNullDoubles(ft cluster.FuncTypeInfo, doubleClassID, vmDoubleCID int) []bool {
+	if (doubleClassID <= 0 && vmDoubleCID <= 0) || ft.ParamTypesArrayRefID < 0 {
+		return nil
+	}
+	arr, ok := r.arrayByRef[ft.ParamTypesArrayRefID]
+	if !ok {
+		return nil
+	}
+	out := make([]bool, len(arr.ElementRefIDs))
+	for i, elemRef := range arr.ElementRefIDs {
+		ti, ok := r.typeByRef[elemRef]
+		if ok && ti.Nullability == cluster.TypeNullabilityNonNullable &&
+			((doubleClassID > 0 && int(ti.ClassID) == doubleClassID) ||
+				(vmDoubleCID > 0 && int(ti.ClassID) == vmDoubleCID)) {
 			out[i] = true
 		}
 	}

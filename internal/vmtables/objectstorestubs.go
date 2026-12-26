@@ -1546,6 +1546,7 @@ var objectStoreStubFields = map[string][]objectStoreStubField{
 		{243, "slow_tts_stub", "SlowTypeTest"},
 	},
 	"3.13.0": {},
+	"3.14.0": {},
 }
 
 // objectStoreRecordFieldNamesIndex is the serialized ObjectStore root
@@ -1566,4 +1567,5 @@ var objectStoreRecordFieldNamesIndex = map[string]int{
 	"3.11.0": 133,
 	"3.12.2": 134,
 	"3.13.0": 136,
+	"3.14.0": 136,
 }

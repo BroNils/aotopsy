@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 
+	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
 )
 
@@ -70,8 +71,9 @@ func dataImageAlignment(profile *snapshot.VersionProfile) int64 {
 }
 
 // oneByteStringHeaderSize is the size of a OneByteString object header in the
-// image. On arm64, WriteROData writes tags (8 bytes) + length (8 bytes via
-// WriteTargetWord) = 16 bytes before the payload data.
+// image. On 64-bit, WriteROData writes tags (8 bytes) + length (8 bytes via
+// WriteTargetWord) = 16 bytes. On 32-bit (TARGET_ARCH_ARM) it is tags, hash
+// and length, sdk.ARM32StringDataOffset.
 const oneByteStringHeaderSize = 16
 
 // instrTableDataHeaderSize is sizeof(UntaggedInstructionsTable::Data):
@@ -126,15 +128,20 @@ func ParseInstructionsTable(data []byte, hdr *Header, profile *snapshot.VersionP
 		return nil, fmt.Errorf("instrtable: table offset overflow data_image=%d relative=%d", diStart, hdr.InstructionTableDataOffset)
 	}
 
+	strHdrSize := int64(oneByteStringHeaderSize)
+	if profile.Is32Bit {
+		strHdrSize = sdk.ARM32StringDataOffset
+	}
+
 	// Minimum: oneByteStringHeader + Data header + 0 entries
-	minSize, ok := checkedAddInt64(tableObjOff, oneByteStringHeaderSize+instrTableDataHeaderSize)
+	minSize, ok := checkedAddInt64(tableObjOff, strHdrSize+instrTableDataHeaderSize)
 	if !ok || minSize > int64(len(data)) {
 		return nil, fmt.Errorf("instrtable: data too short for table at offset %d (need %d, have %d)",
 			tableObjOff, minSize, len(data))
 	}
 
 	// Skip OneByteString header to reach Data payload.
-	payloadOff := int(tableObjOff) + oneByteStringHeaderSize
+	payloadOff := int(tableObjOff + strHdrSize)
 
 	// Read Data header: {canon_offset u32, length u32, first_entry_with_code u32, padding u32}
 	canonOff := binary.LittleEndian.Uint32(data[payloadOff : payloadOff+4])
@@ -306,16 +313,36 @@ func MergeRanges(stubs, codes []CodeRange) []CodeRange {
 	all = append(all, codes...)
 
 	sort.Slice(all, func(i, j int) bool {
-		return all[i].PCOffset < all[j].PCOffset
+		if all[i].PCOffset != all[j].PCOffset {
+			return all[i].PCOffset < all[j].PCOffset
+		}
+		if (all[i].RefID >= 0) != (all[j].RefID >= 0) {
+			return all[i].RefID >= 0
+		}
+		if all[i].RefID != all[j].RefID {
+			return all[i].RefID < all[j].RefID
+		}
+		if all[i].Index != all[j].Index {
+			return all[i].Index < all[j].Index
+		}
+		return all[i].OwnerRef < all[j].OwnerRef
 	})
 
-	// Recompute sizes from sorted order.
-	for i := 0; i < len(all)-1; i++ {
-		all[i].Size = all[i+1].PCOffset - all[i].PCOffset
-	}
-	// Last entry: size 0 until caller sets it.
-	if len(all) > 0 {
-		all[len(all)-1].Size = 0
+	// Recompute sizes against the next DISTINCT PCOffset so deduplicated Code
+	// entries sharing a PCOffset all receive the shared span rather than Size 0.
+	for i := 0; i < len(all); {
+		j := i + 1
+		for j < len(all) && all[j].PCOffset == all[i].PCOffset {
+			j++
+		}
+		var sz uint32
+		if j < len(all) {
+			sz = all[j].PCOffset - all[i].PCOffset
+		}
+		for k := i; k < j; k++ {
+			all[k].Size = sz
+		}
+		i = j
 	}
 
 	return all

@@ -19,6 +19,7 @@ import (
 func cmdFFITrace(args []string) error {
 	fs := flag.NewFlagSet("ffi-trace", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so (ARM64 or x86_64)")
+	abi := bindABIFlag(fs)
 	out := fs.String("out", "", "write findings as JSONL to this path (default: stdout)")
 	filter := fs.String("filter", "", "restrict to functions whose resolved name contains this substring")
 	maxScan := fs.Int("max-scan", 0, "cap how many functions ffi-trace processes (0 = package default of 500)")
@@ -45,7 +46,7 @@ func cmdFFITrace(args []string) error {
 		}
 	}
 
-	ctx, err := analysis.LoadContext(*libapp)
+	ctx, err := analysis.LoadContextWith(*libapp, abi.openOptions())
 	if err != nil {
 		return err
 	}

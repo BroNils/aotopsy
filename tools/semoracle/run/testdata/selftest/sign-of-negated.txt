@@ -1,0 +1,17 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwSignOf
+undamaged: sign-of
+verdict: differs
+reason: result
+line: 3
+---
+int bwSignOf(int arg0) {
+  if (arg0 >= 0) {
+    return -1;
+  }
+  if (arg0 != 0) {
+    return 1;
+  } else {
+    return 0;
+  }
+}

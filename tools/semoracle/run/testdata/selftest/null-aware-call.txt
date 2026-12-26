@@ -1,0 +1,18 @@
+# s?.toUpperCase() ?? 'none': the code compares the argument with null, and then what the
+# call has returned.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.18.0-arm64 dart-3.0.5-x64 dart-3.3.0-arm64 dart-3.4.3-x64
+function: bwNNullAwareCall
+verdict: equal
+---
+dynamic bwNNullAwareCall(dynamic arg0) {
+  var phi;
+  if (arg0 != null) {
+    phi = _OneByteString.toUpperCase(arg0);
+  } else {
+    phi = null;
+  }
+  if (phi != null) {
+    return phi;
+  }
+  return "none";
+}

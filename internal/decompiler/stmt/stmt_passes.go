@@ -23,6 +23,7 @@ func CompactTree(stmts []Stmt) ([]Stmt, bool) {
 			collapseSmiTestRejoinStmt,
 			removeEmptyElseStmt,
 			removeEmptyIfStmt,
+			collapseIdenticalIfElseStmt,
 			collapseElseIfStmt,
 			collapseRedundantGuardedReturnStmt,
 			collapseDuplicateReturnsStmt,
@@ -37,12 +38,216 @@ func CompactTree(stmts []Stmt) ([]Stmt, bool) {
 			stmts, c = mapBodies(stmts, fn)
 			changed = changed || c
 		}
+		if stmts2, c := dropUnusedSpillTempsStmt(stmts); c {
+			stmts = stmts2
+			changed = true
+		}
 		anyChanged = anyChanged || changed
 		if !changed {
 			break
 		}
 	}
 	return stmts, anyChanged
+}
+
+// dropUnusedSpillTempsStmt drops `final _tN = <pure>;` declarations whose
+// temporary name is never referenced anywhere else in the function.
+func dropUnusedSpillTempsStmt(root []Stmt) ([]Stmt, bool) {
+	if !treeContainsAny(root, "final _t") {
+		return root, false
+	}
+	counts := countPrefixedIdents(root, "_t")
+	return mapBodies(root, func(body []Stmt) ([]Stmt, bool) {
+		var out []Stmt
+		changed := false
+		for i, s := range body {
+			l := asLine(s)
+			if l != nil && strings.HasPrefix(l.Text, "final _t") && strings.HasSuffix(l.Text, ";") {
+				eq := strings.Index(l.Text, " = ")
+				if eq > 6 {
+					name := l.Text[6:eq]
+					rhs := l.Text[eq+3 : len(l.Text)-1]
+					if isSpillTempName(name) && !HasSideEffect(rhs) && counts[name] <= 1 {
+						if out == nil {
+							out = make([]Stmt, 0, len(body)-1)
+							out = append(out, body[:i]...)
+						}
+						changed = true
+						continue
+					}
+				}
+			}
+			if out != nil {
+				out = append(out, s)
+			}
+		}
+		if !changed {
+			return body, false
+		}
+		return out, true
+	})
+}
+
+func countPrefixedIdents(stmts []Stmt, prefix string) map[string]int {
+	counts := make(map[string]int)
+	addText := func(text string) {
+		if !strings.Contains(text, prefix) {
+			return
+		}
+		if strings.ContainsAny(text, `'"/`) {
+			// Preserve Dart string interpolations ($ident / ${expr}) while
+			// stripping literal string contents and comments.
+			text = CodeOutsideStrings(text)
+			if !strings.Contains(text, prefix) {
+				return
+			}
+		}
+		n := len(text)
+		for i := 0; i < n; {
+			c := text[i]
+			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+				start := i
+				i++
+				for i < n && isWordByte(text[i]) {
+					i++
+				}
+				id := text[start:i]
+				if strings.HasPrefix(id, prefix) {
+					counts[id]++
+				}
+				continue
+			}
+			i++
+		}
+	}
+	var walk func([]Stmt)
+	walk = func(body []Stmt) {
+		for _, s := range body {
+			switch n := s.(type) {
+			case *Line:
+				addText(n.Text)
+			case *Construct:
+				for _, cl := range n.Clauses {
+					addText(cl.Header)
+					walk(cl.Body)
+				}
+				addText(n.Closer)
+			case *Verbatim:
+				addText(n.Raw)
+			}
+		}
+	}
+	walk(stmts)
+	return counts
+}
+
+func isSpillTempName(s string) bool {
+	if len(s) < 3 || s[0] != '_' || s[1] != 't' {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func treeContainsAny(stmts []Stmt, needles ...string) bool {
+	for _, s := range stmts {
+		switch n := s.(type) {
+		case *Line:
+			for _, nd := range needles {
+				if strings.Contains(n.Text, nd) {
+					return true
+				}
+			}
+		case *Construct:
+			for _, cl := range n.Clauses {
+				for _, nd := range needles {
+					if strings.Contains(cl.Header, nd) {
+						return true
+					}
+				}
+				if treeContainsAny(cl.Body, needles...) {
+					return true
+				}
+			}
+			for _, nd := range needles {
+				if strings.Contains(n.Closer, nd) {
+					return true
+				}
+			}
+		case *Verbatim:
+			for _, nd := range needles {
+				if strings.Contains(n.Raw, nd) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// collapseIdenticalIfElseStmt replaces `if (cond) { A } else { A }` with `A`
+// when cond has no side effects and both arms render identically with no labels.
+func collapseIdenticalIfElseStmt(body []Stmt) ([]Stmt, bool) {
+	for i, s := range body {
+		c := asConstruct(s)
+		if c == nil || !c.isIf() || len(c.Clauses) != 2 || c.Clauses[1].Header != "} else {" {
+			continue
+		}
+		cond := headerCond(c.Clauses[0].Header)
+		if cond == "" || !isPureCondition(cond) {
+			continue
+		}
+		a := c.Clauses[0].Body
+		b := c.Clauses[1].Body
+		if len(a) == 0 || len(a) != len(b) || bodyHasLabelOrGoto(a) || bodyHasLabelOrGoto(b) {
+			continue
+		}
+		pa, pb := PrintStmts(a), PrintStmts(b)
+		if len(pa) != len(pb) {
+			continue
+		}
+		same := true
+		for k := range pa {
+			if pa[k] != pb[k] {
+				same = false
+				break
+			}
+		}
+		if !same {
+			continue
+		}
+		for _, st := range a {
+			st.shift(-1)
+		}
+		out := make([]Stmt, 0, len(body)-1+len(a))
+		out = append(out, body[:i]...)
+		out = append(out, a...)
+		out = append(out, body[i+1:]...)
+		return out, true
+	}
+	return body, false
+}
+
+func bodyHasLabelOrGoto(stmts []Stmt) bool {
+	for _, s := range stmts {
+		switch n := s.(type) {
+		case *Line:
+			if n.isLabel() || strings.HasPrefix(strings.TrimSpace(n.Text), "goto ") {
+				return true
+			}
+		case *Construct:
+			for _, cl := range n.Clauses {
+				if bodyHasLabelOrGoto(cl.Body) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // removeDeadCodeAfterTerminatorStmt drops the statements that follow an
@@ -215,12 +420,18 @@ func isPureCondition(cond string) bool {
 		switch code[i] {
 		case '(':
 			// A `(` immediately after an identifier char, `]`, or `)` is a call
-			// (including `(fn)(x)`), except the pure top-level `classId(...)`
-			// (not `obj.classId(...)`).
+			// (including `(fn)(x)`), except pure top-level intrinsics
+			// `classId(...)`, `isSmi(...)`, `isNotSmi(...)` (never `obj.classId(...)`).
 			if i > 0 && (IsIdentChar(code[i-1]) || code[i-1] == ']' || code[i-1] == ')') {
-				isPureClassID := i >= len("classId") && code[i-len("classId"):i] == "classId" &&
-					(i == len("classId") || (!IsIdentChar(code[i-len("classId")-1]) && code[i-len("classId")-1] != '.'))
-				if !isPureClassID {
+				pureIntrinsic := false
+				for _, name := range []string{"classId", "isSmi", "isNotSmi"} {
+					if i >= len(name) && code[i-len(name):i] == name &&
+						(i == len(name) || (!IsIdentChar(code[i-len(name)-1]) && code[i-len(name)-1] != '.')) {
+						pureIntrinsic = true
+						break
+					}
+				}
+				if !pureIntrinsic {
 					return false
 				}
 			}
@@ -459,14 +670,40 @@ func deadStoreEliminationStmt(body []Stmt) ([]Stmt, bool) {
 // splitSimpleAssign splits `name = expr;` into its parts. It rejects
 // declarations, compound assignments and comparisons.
 func splitSimpleAssign(text string) (lhs, rhs string, ok bool) {
-	if !strings.HasSuffix(text, ";") || !strings.Contains(text, "=") {
+	n := len(text)
+	if n < 4 || text[n-1] != ';' {
 		return "", "", false
 	}
-	m := SimpleAssignRe.FindStringSubmatch(text)
-	if m == nil {
+	// Scan leading \w+ identifier.
+	i := 0
+	for i < n && isWordByte(text[i]) {
+		i++
+	}
+	if i == 0 {
 		return "", "", false
 	}
-	return m[1], m[2], true
+	lhsEnd := i
+	for i < n && (text[i] == ' ' || text[i] == '\t') {
+		i++
+	}
+	if i >= n || text[i] != '=' {
+		return "", "", false
+	}
+	i++
+	if i < n && text[i] == '=' {
+		return "", "", false
+	}
+	for i < n && (text[i] == ' ' || text[i] == '\t') {
+		i++
+	}
+	if i >= n-1 {
+		return "", "", false
+	}
+	return text[:lhsEnd], text[i : n-1], true
+}
+
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 // removeSelfAssignStmt removes redundant self-assignments like `x = x;`.

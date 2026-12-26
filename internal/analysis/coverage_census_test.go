@@ -4,6 +4,7 @@ import (
 	"os"
 	"testing"
 
+	"aotopsy/internal/elfx"
 	"aotopsy/internal/samplecorpus"
 )
 
@@ -37,8 +38,8 @@ func TestCoverageCensus(t *testing.T) {
 			defer func() { _ = ctx.Close() }()
 			fns := len(ctx.Ranges)
 			symtab := 0
-			if ctx.EF != nil {
-				if syms, err := ctx.EF.FuncSymbols(); err == nil {
+			if ef, ok := unwrapBinary(ctx.Bin).(*elfx.File); ok && ef != nil {
+				if syms, err := ef.FuncSymbols(); err == nil {
 					symtab = len(syms)
 				} else {
 					t.Fatalf("FuncSymbols(%s): %v", name, err)

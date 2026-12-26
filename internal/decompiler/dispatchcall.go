@@ -29,16 +29,11 @@ import (
 // that computes LR on ARM64. What is NOT there is the receiver's class id, so
 // the call has no single target: the slot is `selector_offset + cid`.
 //
-// The selector NAME is deliberately not recovered. The obvious route -- read
-// the dispatch table at `selector + cid` for every cid and take the majority
-// method name -- was built and measured on dart-3.12.2-x64, and it does not
-// hold: selector 16421 gives 72 distinct method names over 2565 slots, selector
-// 16 gives 152 over 3228. The table is PACKED, so a selector occupies only the
-// cids that actually implement it and the surrounding slots belong to other
-// selectors. There is signal in the vote (toString, ==, <anonymous closure>
-// each dominate different offsets) but not enough to name one without
-// inventing, so the offset is reported instead: it is a stable identifier, and
-// two call sites sharing one call the same selector.
+// The selector offset is recovered directly from the instruction stream on both
+// targets and paired with `analysis.DispatchSelectorTable` (the SDK-verified
+// inverse of `DispatchTableGenerator`) to recover corroborated selector names
+// while failing closed on packed multi-selector offsets unless the receiver's
+// concrete class is known.
 var (
 	// `[rax+8*rcx+0x200a8]`, `[rax+8*rcx-0x80]`, `[rax+8*rcx]` -- the x86_64
 	// shape. The displacement is signed because the GDT register points at a
@@ -48,14 +43,24 @@ var (
 	// predicate can reject a modern call using a legacy-only register shape.
 	// The table register is RAX by construction (`const Register table_reg = RAX`).
 	x64DispatchCallRe = regexp.MustCompile(`^\[rax\+8\*([a-z0-9]+)(?:([+-])0x([0-9a-f]+))?\]$`)
-	// `add/sub Xindex, Xcid, #imm`, the instruction that computes the ARM64
-	// dispatch index. Xindex is LR from 2.13 onward but is the incoming cid_reg
-	// itself in 2.10/2.12.
-	arm64IndexAddRe = regexp.MustCompile(`^(add|sub)\s+(x[0-9]+),\s*(x[0-9]+),\s*#(?:0x([0-9a-f]+)|(\d+))`)
+	// `add/sub Xindex, Xcid, #imm[, lsl #12]`, the instruction that computes
+	// the ARM64 dispatch index (SDK @3.12.2 assembler_arm64.cc:878-882).
+	// Xindex is LR from 2.13 onward, or the incoming cid_reg in 2.10/2.12.
+	arm64IndexAddRe = regexp.MustCompile(`^(add|sub)\s+(x[0-9]+),\s*(x[0-9]+),\s*#(?:0x([0-9a-f]+)|(\d+))(?:,\s*lsl\s*#(\d+))?$`)
+	// `mov Xindex, Xcid` when selector_offset == DispatchTable::kOriginElement
+	// (imm == 0; SDK @3.12.2 assembler_arm64.cc:872-875).
+	arm64IndexMovRe = regexp.MustCompile(`^mov\s+(x[0-9]+),\s*(x[0-9]+)$`)
 	// Large selector offsets do not fit AddImmediate's immediate forms. The SDK
-	// materializes them in TMP2 (x17) and then uses a register ADD. Track the
-	// common MOVZ form exactly; MOVK/ORR variants remain conservatively unknown.
-	arm64Tmp2MovzRe     = regexp.MustCompile(`^movz\s+x17,\s*#(?:0x([0-9a-f]+)|(\d+))(?:,\s*lsl\s*#(\d+))?$`)
+	// calls LoadImmediate(TMP2 (x17), imm) and then `add Xindex, Xcid, x17`
+	// (SDK @3.12.2 assembler_arm64.cc:886-891). LoadImmediate (:711-794) emits
+	// `orri x17, zr, #imm` for a bitmask immediate, else movz/movn + movk.
+	// arm64asm prints MOVZ, MOVN and the bitmask MOV alias as
+	// `mov x17, #0x<full 64-bit pattern>`, a MOVZ it cannot alias as
+	// `movz x17, #0x0, lsl #16`, and an ORR whose value one MOVZ could also
+	// build (0x1ff8) as `orr x17, xzr, #0x1ff8`.
+	arm64Tmp2MovRe      = regexp.MustCompile(`^(?:mov|movz)\s+x17,\s*#(?:0x([0-9a-f]+)|(\d+))(?:,\s*lsl\s*#(\d+))?$`)
+	arm64Tmp2OrrRe      = regexp.MustCompile(`^orr\s+x17,\s*xzr,\s*#(?:0x([0-9a-f]+)|(\d+))$`)
+	arm64Tmp2MovkRe     = regexp.MustCompile(`^movk\s+x17,\s*#(?:0x([0-9a-f]+)|(\d+))(?:,\s*lsl\s*#(\d+))?$`)
 	arm64IndexAddTmp2Re = regexp.MustCompile(`^add\s+(x[0-9]+),\s*(x[0-9]+),\s*x17$`)
 	// `ldr x30, [x21,xN,lsl #3]` -- the dispatch-table load itself. x21 is
 	// DISPATCH_TABLE_REG (constants_arm64.h), indexed by LR and scaled by the
@@ -84,97 +89,141 @@ func annotateDispatchCalls(fir *FuncIR) {
 
 	for bi := range fir.Blocks {
 		blk := &fir.Blocks[bi]
+		hasIndirectCall := false
+		for i := range blk.Instrs {
+			ins := &blk.Instrs[i]
+			if ins.Op == OpCall && !strings.HasPrefix(ins.Target, "0x") {
+				hasIndirectCall = true
+				break
+			}
+		}
+		if !hasIndirectCall {
+			continue
+		}
 		// lastIndexImm is the offset most recently written into the register used
-		// as the dispatch-table index by an add/sub, or none. Reset per block: a value flowing in from a
-		// predecessor is not something this pass can claim to know.
+		// as the dispatch-table index by an add/sub/mov, or none. Reset per block:
+		// a value flowing in from a predecessor is not something this pass can claim to know.
 		lastIndexImm, haveIndex := 0, false
 		lastIndexReg := ""
-		tmp2Val, haveTmp2 := 0, false
+		tmp2Val, haveTmp2 := int64(0), false
 		dispatchLoadSeen := false
 		for i := range blk.Instrs {
 			ins := &blk.Instrs[i]
 			if ins.Op != OpCall {
 				if isARM64 {
-					switch {
-					case arm64DispatchLoadRe.MatchString(ins.Src):
-						// The load reads LR and writes it back; it consumes
-						// the index rather than destroying it. If an add/sub was
-						// recovered, require the load to use its destination.
-						m := arm64DispatchLoadRe.FindStringSubmatch(ins.Src)
-						idxReg, regOK := arm64RegNumber(m[1])
-						dispatchLoadSeen = regOK && sdk.IsARM64DispatchTableIndexReg(fir.DartVersion, idxReg) && (!haveIndex || m[1] == lastIndexReg)
-					case arm64IndexAddRe.MatchString(ins.Src):
-						m := arm64IndexAddRe.FindStringSubmatch(ins.Src)
-						dstReg, dstOK := arm64RegNumber(m[2])
-						srcReg, srcOK := arm64RegNumber(m[3])
-						if !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
+					src := ins.Src
+					if strings.HasPrefix(src, "ldr x30, [x21,") {
+						if m := arm64DispatchLoadRe.FindStringSubmatch(src); m != nil {
+							idxReg, regOK := arm64RegNumber(m[1])
+							dispatchLoadSeen = regOK && sdk.IsARM64DispatchTableIndexReg(fir.DartVersion, idxReg) && (!haveIndex || m[1] == lastIndexReg)
+							continue
+						}
+					} else if strings.HasPrefix(src, "add ") || strings.HasPrefix(src, "sub ") {
+						if m := arm64IndexAddRe.FindStringSubmatch(src); m != nil {
+							dstReg, dstOK := arm64RegNumber(m[2])
+							srcReg, srcOK := arm64RegNumber(m[3])
+							v, vOK := parseImmDec(m[4], m[5])
+							if !dstOK || !srcOK || !vOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
+								if m[2] == "x17" {
+									haveTmp2 = false
+								}
+								if m[2] == "x30" {
+									dispatchLoadSeen = false
+								}
+								if m[2] == "x30" || m[2] == lastIndexReg {
+									haveIndex, lastIndexReg = false, ""
+								}
+								continue
+							}
+							if m[6] != "" {
+								if sh, err := strconv.Atoi(m[6]); err == nil && sh > 0 && sh < 32 {
+									v <<= sh
+								}
+							}
+							if m[1] == "sub" {
+								v = -v
+							}
 							if m[2] == "x17" {
 								haveTmp2 = false
 							}
-							if m[2] == "x30" {
-								dispatchLoadSeen = false
+							lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = v, m[2], true, false
+							continue
+						}
+						if strings.HasSuffix(src, ", x17") {
+							if m := arm64IndexAddTmp2Re.FindStringSubmatch(src); m != nil {
+								dstReg, dstOK := arm64RegNumber(m[1])
+								srcReg, srcOK := arm64RegNumber(m[2])
+								if !haveTmp2 || !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
+									if m[1] == "x17" {
+										haveTmp2 = false
+									}
+									if m[1] == "x30" {
+										dispatchLoadSeen = false
+									}
+									if m[1] == "x30" || m[1] == lastIndexReg {
+										haveIndex, lastIndexReg = false, ""
+									}
+									continue
+								}
+								if m[1] == "x17" {
+									haveTmp2 = false
+								}
+								lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = int(tmp2Val), m[1], true, false
+								continue
 							}
-							if m[2] == "x30" || m[2] == lastIndexReg {
+						}
+					} else if strings.HasPrefix(src, "mov x17,") || strings.HasPrefix(src, "movz x17,") || strings.HasPrefix(src, "orr x17,") {
+						if v, ok := parseTmp2Load(src); ok {
+							tmp2Val, haveTmp2 = v, true
+							if lastIndexReg == "x17" {
 								haveIndex, lastIndexReg = false, ""
 							}
-							break
+							continue
 						}
-						v := parseImmDec(m[4], m[5])
-						if m[1] == "sub" {
-							v = -v
-						}
-						if m[2] == "x17" {
-							haveTmp2 = false
-						}
-						lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = v, m[2], true, false
-					case arm64Tmp2MovzRe.MatchString(ins.Src):
-						m := arm64Tmp2MovzRe.FindStringSubmatch(ins.Src)
-						v := parseImmDec(m[1], m[2])
-						shift := 0
-						if m[3] != "" {
-							shift, _ = strconv.Atoi(m[3])
-						}
-						tmp2Val, haveTmp2 = v<<shift, true
-						if lastIndexReg == "x17" {
-							haveIndex, lastIndexReg = false, ""
-						}
-					case arm64IndexAddTmp2Re.MatchString(ins.Src):
-						m := arm64IndexAddTmp2Re.FindStringSubmatch(ins.Src)
-						dstReg, dstOK := arm64RegNumber(m[1])
-						srcReg, srcOK := arm64RegNumber(m[2])
-						if !haveTmp2 || !dstOK || !srcOK || !sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
-							if m[1] == "x17" {
-								haveTmp2 = false
-							}
-							if m[1] == "x30" {
-								dispatchLoadSeen = false
-							}
-							if m[1] == "x30" || m[1] == lastIndexReg {
-								haveIndex, lastIndexReg = false, ""
-							}
-							break
-						}
-						if m[1] == "x17" {
-							haveTmp2 = false
-						}
-						lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = tmp2Val, m[1], true, false
-					default:
-						// Invalidate tracked constants/facts only on actual writes. Text
-						// mentions of x17/x30 as sources must not destroy provenance.
-						if definesReg(ins, "x17") {
-							haveTmp2 = false
-						}
-						if definesReg(ins, "x30") {
-							dispatchLoadSeen = false
-							if lastIndexReg == "x30" {
-								haveIndex = false
-								lastIndexReg = ""
+					} else if strings.HasPrefix(src, "movk x17,") {
+						if haveTmp2 {
+							if m := arm64Tmp2MovkRe.FindStringSubmatch(src); m != nil {
+								imm, immOK := parseImmDec(m[1], m[2])
+								v := uint64(imm) & 0xffff
+								shift := 0
+								if m[3] != "" {
+									shift, _ = strconv.Atoi(m[3])
+								}
+								if immOK && shift >= 0 && shift <= 48 && shift%16 == 0 {
+									mask := ^(uint64(0xffff) << shift)
+									tmp2Val = int64((uint64(tmp2Val) & mask) | (v << shift))
+									continue
+								}
 							}
 						}
-						if haveIndex && lastIndexReg != "" && definesReg(ins, lastIndexReg) {
+					} else if strings.HasPrefix(src, "mov ") {
+						if m := arm64IndexMovRe.FindStringSubmatch(src); m != nil {
+							dstReg, dstOK := arm64RegNumber(m[1])
+							srcReg, srcOK := arm64RegNumber(m[2])
+							if dstOK && srcOK && sdk.IsARM64DispatchTableIndexComputation(fir.DartVersion, dstReg, srcReg) {
+								if m[1] == "x17" {
+									haveTmp2 = false
+								}
+								lastIndexImm, lastIndexReg, haveIndex, dispatchLoadSeen = 0, m[1], true, false
+								continue
+							}
+						}
+					}
+					// Invalidate tracked constants/facts only on actual writes. Text
+					// mentions of x17/x30 as sources must not destroy provenance.
+					if definesReg(ins, "x17") {
+						haveTmp2 = false
+					}
+					if definesReg(ins, "x30") {
+						dispatchLoadSeen = false
+						if lastIndexReg == "x30" {
 							haveIndex = false
 							lastIndexReg = ""
 						}
+					}
+					if haveIndex && lastIndexReg != "" && definesReg(ins, lastIndexReg) {
+						haveIndex = false
+						lastIndexReg = ""
 					}
 				}
 				continue
@@ -182,13 +231,13 @@ func annotateDispatchCalls(fir *FuncIR) {
 			if isARM64 {
 				if ins.Target == fir.LinkReg && dispatchLoadSeen {
 					ins.IsDispatchCall = true
-					if haveIndex {
+					if haveIndex && lastIndexImm+origin >= 0 {
 						ins.DispatchSelector = lastIndexImm + origin
 					} else {
 						ins.DispatchSelector = dispatchSelectorUnknown
 					}
 				}
-				haveIndex, dispatchLoadSeen = false, false
+				haveIndex, haveTmp2, dispatchLoadSeen = false, false, false
 				continue
 			}
 			if m := x64DispatchCallRe.FindStringSubmatch(ins.Target); m != nil {
@@ -229,17 +278,39 @@ func definesReg(ins *Instr, reg string) bool {
 	return false
 }
 
-func parseImmDec(hex, dec string) int {
-	if hex != "" {
-		if v, err := strconv.ParseInt(hex, 16, 64); err == nil {
-			return int(v)
+// parseTmp2Load returns the value a LoadImmediate(TMP2, imm) instruction
+// (movz/movn/bitmask mov, or orr from xzr) leaves in x17.
+func parseTmp2Load(src string) (int64, bool) {
+	if m := arm64Tmp2OrrRe.FindStringSubmatch(src); m != nil {
+		v, ok := parseImmDec(m[1], m[2])
+		return int64(v), ok
+	}
+	m := arm64Tmp2MovRe.FindStringSubmatch(src)
+	if m == nil {
+		return 0, false
+	}
+	v, ok := parseImmDec(m[1], m[2])
+	shift := 0
+	if m[3] != "" {
+		var err error
+		if shift, err = strconv.Atoi(m[3]); err != nil || shift > 48 || shift%16 != 0 {
+			return 0, false
 		}
-		return 0
 	}
-	if v, err := strconv.Atoi(dec); err == nil {
-		return v
+	return int64(v) << shift, ok
+}
+
+// parseImmDec parses an immediate printed in hex or decimal. arm64asm prints a
+// 64-bit wide-move or bitmask immediate as its full unsigned pattern
+// (`mov x17, #0xfffffffffffff000` for MOVN), so hex is read as uint64 and
+// reinterpreted as two's complement.
+func parseImmDec(hex, dec string) (int, bool) {
+	if hex != "" {
+		v, err := strconv.ParseUint(hex, 16, 64)
+		return int(int64(v)), err == nil
 	}
-	return 0
+	v, err := strconv.Atoi(dec)
+	return v, err == nil
 }
 
 func arm64RegNumber(name string) (int, bool) {

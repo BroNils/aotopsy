@@ -98,7 +98,7 @@ func skipAllocV(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool, ct *snapsh
 		// In Dart ≤2.13, Code alloc has no per-object state_bits (they are in fill).
 		// In 2.14+, state_bits moved to alloc phase.
 		stateBitsInAlloc := profile.Tags != snapshot.TagStyleCidInt32
-		return skipCodeAlloc(s, cm, stateBitsInAlloc, maxSteps)
+		return skipCodeAlloc(s, cm, stateBitsInAlloc, profile.CodeDiscardedBit, maxSteps)
 	case AllocObjectPool:
 		return skipCountedLengthAlloc(s, cm, maxSteps, "object_pool", true)
 	case AllocROData:
@@ -129,7 +129,7 @@ func skipAllocV(s *dartfmt.Stream, cm *ClusterMeta, isCanonical bool, ct *snapsh
 	case AllocLocalVarDescriptors:
 		return skipCountedLengthAlloc(s, cm, maxSteps, "local_var_descriptors", true)
 	case AllocInstance:
-		return skipInstanceAllocV(s, cm, maxSteps, profile.CompressedPointers)
+		return skipInstanceAllocV(s, cm, maxSteps, !profile.Is32Bit && profile.CompressedPointers)
 	case AllocEmpty:
 		// WeakSerializationReference changes at 2.13. In 2.10/2.12 WriteAlloc
 		// carries a count and allocates canonical WSR objects; 2.13+ forwards the
@@ -417,7 +417,10 @@ func skipClassAlloc(s *dartfmt.Stream, cm *ClusterMeta, ct *snapshot.CIDTable, f
 // Format depends on Dart version:
 //   - 2.14+: count + per-code state_bits(int32_t), deferred_count + per-deferred state_bits(int32_t)
 //   - ≤2.13: count, deferred_count (no per-object data; state_bits read during fill)
-func skipCodeAlloc(s *dartfmt.Stream, cm *ClusterMeta, stateBitsInAlloc bool, maxSteps int) (int64, error) {
+//
+// discardedBit is VersionProfile.CodeDiscardedBit: 0 means the word carries
+// nothing the fill section depends on.
+func skipCodeAlloc(s *dartfmt.Stream, cm *ClusterMeta, stateBitsInAlloc bool, discardedBit, maxSteps int) (int64, error) {
 	count, err := s.ReadUnsigned()
 	if err != nil {
 		return 0, err
@@ -431,8 +434,7 @@ func skipCodeAlloc(s *dartfmt.Stream, cm *ClusterMeta, stateBitsInAlloc bool, ma
 			if err != nil {
 				return count, fmt.Errorf("code %d/%d state_bits: %w", i, count, err)
 			}
-			// DiscardedBit is bit 3 of state_bits (Dart 2.14+).
-			if (sb>>3)&1 != 0 {
+			if discardedBit > 0 && (sb>>discardedBit)&1 != 0 {
 				if cm.DiscardedCodes == nil {
 					cm.DiscardedCodes = make(map[int64]bool)
 				}
@@ -456,7 +458,7 @@ func skipCodeAlloc(s *dartfmt.Stream, cm *ClusterMeta, stateBitsInAlloc bool, ma
 				return count + deferred, fmt.Errorf("deferred code %d/%d state_bits: %w", i, deferred, err)
 			}
 			// Deferred codes should not be discarded (Dart asserts this).
-			if (sb>>3)&1 != 0 {
+			if discardedBit > 0 && (sb>>discardedBit)&1 != 0 {
 				if cm.DiscardedCodes == nil {
 					cm.DiscardedCodes = make(map[int64]bool)
 				}

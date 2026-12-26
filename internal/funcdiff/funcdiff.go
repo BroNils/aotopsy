@@ -69,6 +69,9 @@ type FuncInfo struct {
 	CodeSize  int64  // instruction bytes, from cluster.CodeRange.Size
 	InstrHash string // SHA-256 of those bytes; "" when the code is unavailable
 	NormHash  string // relocation/pool-index/THR-offset normalized SHA-256; "" if unavailable
+	// va is the payload start of the implementing code (0 when unknown), so
+	// staged diff can attach this descriptor to its code range.
+	va uint64
 }
 
 // FuncSet preserves every Function object. A descriptor can map to multiple
@@ -126,6 +129,22 @@ func Build(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.Ver
 func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.VersionProfile,
 	table *cluster.InstructionsTable, ranges []cluster.CodeRange, code []byte, codeOff uint64,
 	norm *SemanticNormalizer) BuildResult {
+	return buildFuncSet(result, pl, profile, table, ranges, code, codeOff, norm, nil)
+}
+
+// normHashKey identifies one exact function byte range; NormHash is a pure
+// function of those bytes and their VA.
+type normHashKey struct {
+	va   uint64
+	size int
+}
+
+// buildFuncSet is BuildWithNormalizer with NormHashes the caller already
+// computed (staged diff fingerprints every function first); a range absent
+// from known is hashed here.
+func buildFuncSet(result *cluster.Result, pl *naming.PoolLookups, profile *snapshot.VersionProfile,
+	table *cluster.InstructionsTable, ranges []cluster.CodeRange, code []byte, codeOff uint64,
+	norm *SemanticNormalizer, known map[normHashKey]string) BuildResult {
 	out := make(FuncSet)
 	var stats IdentityStats
 	if result == nil || pl == nil || profile == nil || profile.CIDs == nil {
@@ -138,6 +157,7 @@ func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile
 		size     int64
 		hash     string
 		normHash string
+		va       uint64
 	}
 	classByRef := make(map[int]*cluster.ClassInfo, len(result.Classes))
 	for i := range result.Classes {
@@ -182,10 +202,17 @@ func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile
 			return codeInfo{}
 		}
 		ci := codeInfo{size: int64(r.Size)}
-		if fnCode, _, exact := im.SliceExact(r); exact {
+		if va, ok := im.FuncVA(r); ok && norm != nil { // CodeVA is known only with a normalizer
+			ci.va = va
+		}
+		if fnCode, va, exact := im.SliceExact(r); exact {
 			sum := sha256.Sum256(fnCode)
 			ci.hash = hex.EncodeToString(sum[:])
-			ci.normHash = computeFuncNormHash(norm, im, r, fnCode)
+			if h, ok := known[normHashKey{va, len(fnCode)}]; ok {
+				ci.normHash = h
+			} else {
+				ci.normHash = norm.ComputeNormHash(fnCode, va)
+			}
 		}
 		return ci
 	}
@@ -236,6 +263,7 @@ func BuildWithNormalizer(result *cluster.Result, pl *naming.PoolLookups, profile
 			CodeSize:  ci.size,
 			InstrHash: ci.hash,
 			NormHash:  ci.normHash,
+			va:        ci.va,
 		})
 		stats.ResolvedFunctions++
 		if ci.hash != "" {
@@ -454,33 +482,57 @@ type LoadedSet struct {
 	Identity    IdentityStats
 	DartVersion string
 	Machine     string
+	// Obfuscated: the precompiler renamed this build's identifiers
+	// (obfuscatedBuild).
+	Obfuscated bool
 }
 
-// Load runs aotopsy's standard fast-path parse (elfx -> snapshot -> cluster
-// scan+fill, isolate + VM snapshot) and builds the descriptor set for one
-// libapp.so build. A present-but-unparseable VM snapshot is fatal here: VM base
-// object names contribute to descriptor identity, so silently dropping them
-// manufactures removals/renames.
-func Load(libPath string) (*LoadedSet, error) {
-	// A function diff cannot safely use a partially recovered object graph:
-	// placeholders and truncated clusters turn parser damage into plausible
-	// additions/removals. Fail at the first structural error instead.
-	sc, err := analysis.LoadSnapshot(libPath, dartfmt.Options{Mode: dartfmt.ModeStrict})
+// loadStrict is the one way funcdiff opens a build, for plain and staged
+// diff alike: aotopsy's standard parse (elfx -> snapshot -> cluster scan+fill,
+// isolate + VM snapshot) in strict mode, projected to an AnalysisContext. A
+// function diff cannot safely use a partially recovered object graph:
+// placeholders and truncated clusters turn parser damage into plausible
+// additions/removals, so it fails at the first structural error. A
+// present-but-unparseable VM snapshot is fatal too: VM base object names
+// contribute to descriptor identity. Close the returned SnapshotContext.
+func loadStrict(libPath string, in analysis.OpenInputOptions) (*analysis.SnapshotContext, *analysis.AnalysisContext, error) {
+	sc, err := analysis.LoadSnapshotWith(libPath, in, dartfmt.Options{Mode: dartfmt.ModeStrict})
 	if err != nil {
-		return nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
+		return nil, nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
+	}
+	if err := requireCompleteVM(sc); err != nil {
+		_ = sc.Close()
+		return nil, nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
+	}
+	ctx, err := analysis.AnalysisContextFromSnapshot(sc)
+	if err != nil {
+		_ = sc.Close()
+		return nil, nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
+	}
+	return sc, ctx, nil
+}
+
+// Load opens one build (loadStrict) and builds its descriptor set.
+func Load(libPath string) (*LoadedSet, error) {
+	return LoadWith(libPath, analysis.OpenInputOptions{})
+}
+
+// LoadWith is Load with explicit container resolution options (the ABI of a
+// multi-ABI container).
+func LoadWith(libPath string, in analysis.OpenInputOptions) (*LoadedSet, error) {
+	sc, ctx, err := loadStrict(libPath, in)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { _ = sc.Close() }()
-	if err := requireCompleteVM(sc); err != nil {
-		return nil, fmt.Errorf("funcdiff: %s: %w", libPath, err)
-	}
-
-	norm := buildSemanticNormalizer(sc)
+	norm := buildSemanticNormalizer(ctx)
 	built := BuildWithNormalizer(sc.Result, sc.Pool, sc.Info.Version, sc.Table, sc.Ranges, sc.Code, sc.CodeOff, norm)
 	return &LoadedSet{
 		Descriptors: built.Functions,
 		Identity:    built.Stats,
 		DartVersion: sc.Info.Version.DartVersion,
-		Machine:     sc.EF.Machine().String(),
+		Machine:     sc.Bin.MachineName(),
+		Obfuscated:  obfuscatedBuild(ctx),
 	}, nil
 }
 
@@ -511,15 +563,24 @@ func requireCompleteVM(sc *analysis.SnapshotContext) error {
 // change: pool numbering, relocation/layout, compiler flags and codegen can all
 // alter bytes while Dart source behavior remains equivalent.
 type Report struct {
-	OldPath                            string        `json:"old_path"`
-	NewPath                            string        `json:"new_path"`
-	OldVersion                         string        `json:"old_dart_version"`
-	NewVersion                         string        `json:"new_dart_version"`
-	SameDartVersion                    bool          `json:"same_dart_version"`
-	OldMachine                         string        `json:"old_machine"`
-	NewMachine                         string        `json:"new_machine"`
-	InstructionBytesComparable         bool          `json:"instruction_bytes_comparable"`
-	InstructionBytesIncomparableReason string        `json:"instruction_bytes_incomparable_reason,omitempty"`
+	OldPath                            string `json:"old_path"`
+	NewPath                            string `json:"new_path"`
+	OldVersion                         string `json:"old_dart_version"`
+	NewVersion                         string `json:"new_dart_version"`
+	SameDartVersion                    bool   `json:"same_dart_version"`
+	OldMachine                         string `json:"old_machine"`
+	NewMachine                         string `json:"new_machine"`
+	InstructionBytesComparable         bool   `json:"instruction_bytes_comparable"`
+	InstructionBytesIncomparableReason string `json:"instruction_bytes_incomparable_reason,omitempty"`
+	// ObfuscatedOld/ObfuscatedNew: the precompiler renamed that build's
+	// identifiers. When either is set, a descriptor the obfuscator could have
+	// produced (survivesObfuscation) identifies nothing across the builds; its
+	// Function objects are counted in IdentityUnproven*Total and take no part
+	// in matched/added/removed.
+	ObfuscatedOld                      bool          `json:"obfuscated_old"`
+	ObfuscatedNew                      bool          `json:"obfuscated_new"`
+	IdentityUnprovenOldTotal           int           `json:"identity_unproven_old_total"`
+	IdentityUnprovenNewTotal           int           `json:"identity_unproven_new_total"`
 	OldIdentity                        IdentityStats `json:"old_identity"`
 	NewIdentity                        IdentityStats `json:"new_identity"`
 	MatchedIdentityTotal               int           `json:"matched_identity_total"`
@@ -547,19 +608,43 @@ type DiffEntry struct {
 // Diff loads both builds and computes descriptor-multiset identity differences
 // plus equal/different/indeterminate instruction-byte status for matched identity.
 func Diff(oldPath, newPath string, topN int) (*Report, error) {
-	oldBuild, err := Load(oldPath)
-	if err != nil {
-		return nil, err
-	}
-	newBuild, err := Load(newPath)
-	if err != nil {
-		return nil, err
-	}
+	return DiffWith(oldPath, newPath, topN, analysis.OpenInputOptions{})
+}
 
-	bytesComparable := oldBuild.Machine == newBuild.Machine
-	rep := diffDescriptors(oldBuild.Descriptors, newBuild.Descriptors, topN, bytesComparable)
+// DiffWith is Diff with explicit container resolution options, applied to both
+// builds.
+func DiffWith(oldPath, newPath string, topN int, in analysis.OpenInputOptions) (*Report, error) {
+	oldBuild, err := LoadWith(oldPath, in)
+	if err != nil {
+		return nil, err
+	}
+	newBuild, err := LoadWith(newPath, in)
+	if err != nil {
+		return nil, err
+	}
+	rep := diffLoadedSets(oldBuild, newBuild, topN)
 	rep.OldPath = oldPath
 	rep.NewPath = newPath
+	return rep, nil
+}
+
+// diffLoadedSets is the descriptor diff of two loaded builds, shared by Diff
+// and the base report of DiffStaged.
+func diffLoadedSets(oldBuild, newBuild *LoadedSet, topN int) *Report {
+	bytesComparable := oldBuild.Machine == newBuild.Machine
+	oldDescs, newDescs := oldBuild.Descriptors, newBuild.Descriptors
+	var unprovenOld, unprovenNew int
+	if oldBuild.Obfuscated || newBuild.Obfuscated {
+		// Same rule as staged diff's Stage 1 (stage1Key): one obfuscated side
+		// is enough, since a plain name can coincide with a rename.
+		oldDescs, unprovenOld = withoutObfuscatable(oldDescs)
+		newDescs, unprovenNew = withoutObfuscatable(newDescs)
+	}
+	rep := diffDescriptors(oldDescs, newDescs, topN, bytesComparable)
+	rep.ObfuscatedOld = oldBuild.Obfuscated
+	rep.ObfuscatedNew = newBuild.Obfuscated
+	rep.IdentityUnprovenOldTotal = unprovenOld
+	rep.IdentityUnprovenNewTotal = unprovenNew
 	rep.OldVersion = oldBuild.DartVersion
 	rep.NewVersion = newBuild.DartVersion
 	rep.SameDartVersion = oldBuild.DartVersion != "" && oldBuild.DartVersion == newBuild.DartVersion
@@ -571,7 +656,22 @@ func Diff(oldPath, newPath string, topN int) (*Report, error) {
 	if !bytesComparable {
 		rep.InstructionBytesIncomparableReason = fmt.Sprintf("instruction bytes use different machines (%s vs %s)", oldBuild.Machine, newBuild.Machine)
 	}
-	return rep, nil
+	return rep
+}
+
+// withoutObfuscatable drops the descriptors that do not survive obfuscation
+// (survivesObfuscation) and returns how many Function objects they held.
+func withoutObfuscatable(set FuncSet) (FuncSet, int) {
+	kept := make(FuncSet, len(set))
+	dropped := 0
+	for d, infos := range set {
+		if survivesObfuscation(d) {
+			kept[d] = infos
+		} else {
+			dropped += len(infos)
+		}
+	}
+	return kept, dropped
 }
 
 // DiffDescriptors computes differences between two in-memory function descriptor sets.

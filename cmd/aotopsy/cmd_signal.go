@@ -23,6 +23,7 @@ func cmdSignalPipeline(args []string) error {
 	fs.BoolVar(&quiet, "quiet", false, "suppress verbose output")
 	fs.BoolVar(&quiet, "q", false, "suppress verbose output")
 	from := fs.String("from", "", "reuse existing disasm output directory")
+	abi := bindABIFlag(fs)
 
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -68,7 +69,7 @@ func cmdSignalPipeline(args []string) error {
 	}
 
 	libPath := fs.Arg(0)
-	if resolvePositionalLib(libPath) == "" {
+	if resolveInputPath(libPath) == "" {
 		return fmt.Errorf("file not found: %s", libPath)
 	}
 
@@ -77,12 +78,13 @@ func cmdSignalPipeline(args []string) error {
 	}
 
 	result, err := analysis.Run(analysis.Opts{
-		LibPath:  libPath,
-		OutDir:   *outDir,
-		MaxSteps: *maxSteps,
-		Signal:   true,
-		SignalK:  *k,
-		Quiet:    quiet,
+		LibPath:   libPath,
+		OpenInput: abi.openOptions(),
+		OutDir:    *outDir,
+		MaxSteps:  *maxSteps,
+		Signal:    true,
+		SignalK:   *k,
+		Quiet:     quiet,
 	})
 	if err != nil {
 		return err

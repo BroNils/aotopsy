@@ -209,6 +209,7 @@ var funcKindLayouts = map[string]*funcKindLayout{
 	"3.11.0": &layout219,
 	"3.12.2": &layout219,
 	"3.13.0": &layout219,
+	"3.14.0": &layout219,
 }
 
 // funcKindLayoutFor returns the raw-ordinal numbering for a Dart version, or

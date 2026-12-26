@@ -11,7 +11,6 @@ import (
 
 	"aotopsy/internal/analysis"
 	"aotopsy/internal/cli"
-	"aotopsy/internal/elfx"
 	"aotopsy/internal/output"
 )
 
@@ -27,6 +26,7 @@ func cmdIDA(args []string) error {
 	fs.BoolVar(&quiet, "q", false, "suppress verbose output")
 	scriptsPath := fs.String("scripts", "", "explicit ida_scripts directory or aotopsy_apply.py path (overrides ~/.aotopsy discovery)")
 	from := fs.String("from", "", "reuse existing disasm output directory")
+	abi := bindABIFlag(fs)
 
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -42,17 +42,13 @@ func cmdIDA(args []string) error {
 	}
 
 	libPath := fs.Arg(0)
-	absLibPath := resolvePositionalLib(libPath)
-	if absLibPath == "" {
-		return fmt.Errorf("file not found: %s", libPath)
-	}
-	ef, err := elfx.Open(absLibPath)
+	input, err := openToolInput(libPath, abi)
 	if err != nil {
-		return fmt.Errorf("open input ELF: %w", err)
+		return err
 	}
-	isARM64 := ef.IsARM64()
-	_ = ef.Close()
-	if !isARM64 {
+	defer func() { _ = input.Close() }()
+	absLibPath := input.Source
+	if !input.ARM64 {
 		return fmt.Errorf("ida decompilation is ARM64-only for now (register retyping scripts aren't ported to x86_64 yet -- see ARCHITECTURE.md); use `aotopsy _debug decompile-native` for x86_64 pseudocode instead")
 	}
 
@@ -88,6 +84,7 @@ func cmdIDA(args []string) error {
 		var err error
 		pipeResult, err = analysis.Run(analysis.Opts{
 			LibPath:   libPath,
+			OpenInput: abi.openOptions(),
 			OutDir:    *outDir,
 			MaxSteps:  *maxSteps,
 			Signal:    true,
@@ -139,7 +136,7 @@ func cmdIDA(args []string) error {
 	}()
 	absMetaPath, _ := filepath.Abs(metaPath)
 	absDecompStage, _ := filepath.Abs(decompTx.StageDir())
-	workDir, workBinary, err := stageIDAWorkBinary(absDecompStage, absLibPath)
+	workDir, workBinary, err := stageIDAWorkBinary(absDecompStage, input.BinaryPath)
 	if err != nil {
 		return fmt.Errorf("stage private IDA work binary: %w", err)
 	}

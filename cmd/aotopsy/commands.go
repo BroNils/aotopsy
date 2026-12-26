@@ -21,10 +21,10 @@ type Command struct {
 
 // primaryCommands is the registry of top-level (non-_debug) commands.
 var primaryCommands = []Command{
-	{Name: "meta", Usage: "meta <libapp.so> [flags] | meta --from <dir> [flags]", Short: "Generate flutter_meta.json", Run: cmdMeta},
-	{Name: "ghidra", Usage: "ghidra <libapp.so> [flags]", Short: "Ghidra headless decompilation", Run: cmdGhidra},
-	{Name: "ida", Usage: "ida <libapp.so> [flags]", Short: "IDA headless decompilation", Run: cmdIDA},
-	{Name: "doctor", Usage: "doctor <libapp.so> [flags]", Short: "Diagnostic scan", Run: cmdDoctor},
+	{Name: "meta", Usage: "meta <input> [flags] | meta --from <dir> [flags]", Short: "Generate flutter_meta.json", Run: cmdMeta},
+	{Name: "ghidra", Usage: "ghidra <input> [flags]", Short: "Ghidra headless decompilation (ARM64 only)", Run: cmdGhidra},
+	{Name: "ida", Usage: "ida <input> [flags]", Short: "IDA headless decompilation (ARM64 only)", Run: cmdIDA},
+	{Name: "doctor", Usage: "doctor <input> [--max-steps N] [--abi <abi>]", Short: "Diagnostic scan", Run: cmdDoctor},
 	{Name: "find-libapp", Usage: "find-libapp --apk <apk-or-zip> [--out <dir>]", Short: "Find Dart library in APK", Run: cmdFindLibapp},
 	{Name: "frida-export", Usage: "frida-export [flags]", Short: "Export metadata for Frida scripts", Run: cmdFridaExport},
 	{Name: "frida-import", Usage: "frida-import --in <log> --static <dir> [--out <dir>]", Short: "Import Frida runtime results", Run: cmdFridaImport},
@@ -33,10 +33,21 @@ var primaryCommands = []Command{
 	{Name: "inventory", Usage: "inventory [flags]", Short: "Sample inventory", Run: cmdInventory},
 	{Name: "compare-blutter", Usage: "compare-blutter <blutter-dir> <aotopsy-dir>", Short: "Compare output with blutter", Run: cmdCompareBlutter},
 	{Name: "import-darter", Usage: "import-darter <darter.json> <out.r2>", Short: "Import darter output for older Dart versions", Run: cmdImportDarter},
-	{Name: "export-dart", Usage: "export-dart [<libapp.so> [out-dir]] [flags]", Short: "Export decompiled Dart project structure to .dart files", Run: cmdExportDart},
-	{Name: "inspect", Usage: "inspect <libapp.so> (--func <va> | --find <substr>) [flags]", Short: "Inspect function disassembly, Dart pseudocode, xrefs, and Frida hooks (ARM64 + x64)", Run: cmdInspect},
+	{Name: "export-dart", Usage: "export-dart [<input> [out-dir]] [flags]", Short: "Export decompiled Dart project structure to .dart files", Run: cmdExportDart},
+	{Name: "serve", Usage: "serve <input> --socket <path> [--idle 15m]", Short: "Run persistent Unix-socket query daemon", Run: cmdServe},
+	{Name: "classes", Usage: "classes <input> [--filter <pat>] [--app-only] [-j]", Short: "List recovered Dart classes and field layouts", Run: cmdClasses},
+	{Name: "functions", Usage: "functions <input> [--filter <pat>] [--class <c>] [--graph] [-j]", Short: "Search recovered functions with callers/callees", Run: cmdFunctions},
+	{Name: "strings", Usage: "strings <input> [--filter <pat>] [--limit N] [-j]", Short: "Search snapshot strings and ObjectPool indices", Run: cmdQueryStrings},
+	{Name: "constants", Usage: "constants <input> [--pool N] [--kind K] [--filter <pat>] [-j]", Short: "Inspect embedded TypedData tables, const objects, and enums", Run: cmdConstants},
+	{Name: "xrefs", Usage: "xrefs <input> (string|pool|function) <pat> [--graph] [--dot] [--depth N] [-j]", Short: "Cross-reference strings, pool slots, and call graphs", Run: cmdXrefs},
+	{Name: "diff", Usage: "diff <old> <new> [--stages] [--body [--body-limit N]] [--filter <pat>] [--top N] [--out <file>] [-j]", Short: "Diff two builds (6-stage obfuscation-resilient matching & --body Dart diff)", Run: cmdDiff},
+	{Name: "signatures", Usage: "signatures (extract <in> --out <db.json> | match <in> --sigs <db.json> [--limit N]) [-j]", Short: "Extract and match obfuscation-resilient function signatures", Run: cmdSignatures},
+	{Name: "symbols", Usage: "symbols <input> [--format r2|ghidra|ida|json] [--out <file>]", Short: "Export recovered symbols for radare2, Ghidra, IDA, or JSON", Run: cmdSymbols},
+	{Name: "behavior", Usage: "behavior <input> [--category <cat>] [-j]", Short: "Report security/API behavioral surface with caller VAs & libraries", Run: cmdBehavior},
+	{Name: "inspect", Usage: "inspect <input> (--func <va> | --find <substr>) [flags]", Short: "Inspect disassembly, Dart pseudocode (--dart), callers/xrefs, Frida hooks, -j", Run: cmdInspect},
+	{Name: "verify", Usage: "verify <input> [--strict] [--max-decompile N] [-j]", Short: "Run byte-exact structural, accessor disasm, and CFG self-verification gates (G3-G17)", Run: cmdVerify},
 	{Name: "sdk-check", Usage: "sdk-check [flags]", Short: "Verify SDK tables (THR, ObjectStore, stubs, roots) against dart-lang/sdk", Run: cmdSDKCheck},
-	{Name: "signal", Usage: "signal <libapp.so> [flags] | signal --from <dir> [flags]", Short: "Signal analysis", Run: cmdSignalPipeline},
+	{Name: "signal", Usage: "signal <input> [flags] | signal --from <dir> [flags]", Short: "Signal analysis", Run: cmdSignalPipeline},
 	{Name: "_debug", Usage: "_debug <command> [args]", Short: "Internal commands", Run: cmdDebug},
 }
 
@@ -44,7 +55,7 @@ var primaryCommands = []Command{
 var debugCommands = []Command{
 	{Name: "dump", Short: "Disassemble and dump symbols", Run: cmdDump, Debug: true},
 	{Name: "objects", Short: "Dump object pool", Run: cmdObjects, Debug: true},
-	{Name: "strings", Short: "Extract strings from snapshot", Run: cmdStrings, Debug: true},
+	{Name: "raw-strings", Short: "Extract low-level snapshot strings (legacy debug)", Run: cmdStrings, Debug: true},
 	{Name: "graph", Short: "Extract named object graph", Run: cmdGraph, Debug: true},
 	{Name: "clusters", Short: "Parse clusters", Run: cmdClusters, Debug: true},
 	{Name: "render", Short: "Render callgraph and HTML from JSONL", Run: cmdRender, Debug: true},
@@ -79,9 +90,9 @@ func printPrimaryUsage() {
 	cli.Errf(`aotopsy — Dart AOT snapshot analyzer
 
 Usage:
-  aotopsy <libapp.so>                         Full analysis pipeline
+  aotopsy <input>                             Full analysis pipeline
   aotopsy --from <analysis-dir> [flags]       Re-run signal/meta from existing output
-	`)
+`)
 	for _, c := range primaryCommands {
 		if c.Debug {
 			continue
@@ -93,6 +104,15 @@ Usage:
 		cli.Errf("  aotopsy %-52s %s\n", usage, c.Short)
 	}
 	cli.Errf(`
+<input> is a libapp.so / App binary (ELF, Mach-O), an APK, AAB, IPA, XAPK, or an unpacked app directory.
+
+Flags of every command that opens an input:
+  --abi <abi>         ABI to analyse when the input holds several (arm64-v8a, armeabi-v7a,
+                      x86_64, ios, macos); default order arm64-v8a, ios/macos, armeabi-v7a, x86_64
+  -j, --json          Structured JSON output (query commands, diff, signatures, verify)
+
+Exit codes: 0 ok, 1 error, 2 usage, 3 filter matched nothing, 130/143 SIGINT/SIGTERM
+
 Full-analysis flags:
   --out <dir>         Output directory (default: <basename>.aotopsy/). It is
                       replaced as a whole, so an existing one must be empty or

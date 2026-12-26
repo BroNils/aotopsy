@@ -12,10 +12,13 @@ import (
 // declared type, so the next `.b` resolves. Only populated where the type
 // resolves to a concrete class; elsewhere it stays unknown (honest).
 //
-// Shared by Context.ensureDecompileMaps and the cmd funcIRBuilder so both the
-// pipeline and cmd decompile paths type field chains identically instead of one
-// silently lacking it.
-func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups, compressedPtrs bool) map[int]map[int64]int {
+// A field whose declared class is in implemented (ClassIsImplemented: VM and
+// isolate classes another class implements) stays untyped, since the value may
+// be an implementing class.
+//
+// Called from buildDecompileMaps, the single place decompile enrichment is
+// built, with the implemented set computed there.
+func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups, compressedPtrs bool, implemented map[int]bool) map[int]map[int64]int {
 	wordSize := int64(8)
 	if compressedPtrs {
 		wordSize = 4
@@ -46,7 +49,7 @@ func BuildFieldTypeByClassOffset(result *cluster.Result, pl *naming.PoolLookups,
 			continue
 		}
 		tc, ok := typeClassByRef[f.TypeRefID]
-		if !ok || tc <= 0 {
+		if !ok || tc <= 0 || implemented[int(tc)] {
 			continue
 		}
 		ownerClass, ok := classByRef[owners.EffectiveClassRef(f.OwnerRefID)]

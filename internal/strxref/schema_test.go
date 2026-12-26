@@ -24,8 +24,8 @@ func jsonKeys(t *testing.T, v any) []string {
 	return keys
 }
 
-// TestReferenceSchema pins the JSON keys `aotopsy _debug strings --xref`
-// emits. Reference had no tags before the snake_case pass; nothing pinned
+// TestReferenceSchema pins the JSON keys `aotopsy _debug raw-strings --xref`
+// and `aotopsy xrefs` emit. Reference had no tags before the snake_case pass; nothing pinned
 // the old spelling and nothing pinned the new one until now.
 //
 // No omitempty here, deliberately: a pool cross-reference with FuncVA 0 or

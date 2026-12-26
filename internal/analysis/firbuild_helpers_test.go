@@ -92,7 +92,7 @@ func TestBuildClassLayoutsExcludesCompressedObjectHeader(t *testing.T) {
 	}}}
 	pl := &naming.PoolLookups{RefToStr: map[int]string{11: "Widget"}}
 
-	layouts := BuildClassLayouts(result, pl, true)
+	layouts := BuildClassLayouts(result, pl, true, false)
 	if len(layouts) != 1 {
 		t.Fatalf("layouts = %d, want 1", len(layouts))
 	}
@@ -101,6 +101,16 @@ func TestBuildClassLayoutsExcludesCompressedObjectHeader(t *testing.T) {
 	}
 	if layouts[0].Fields[0].ByteOffset != 8 || layouts[0].Fields[1].ByteOffset != 12 {
 		t.Fatalf("compressed field offsets = %d,%d, want 8,12", layouts[0].Fields[0].ByteOffset, layouts[0].Fields[1].ByteOffset)
+	}
+
+	// ARM32 uses 4-byte words with a 1-word header (tags only), so word 1 (+0x4)
+	// is the first real instance field and must NOT be dropped.
+	arm32Layouts := BuildClassLayouts(result, pl, false, true)
+	if len(arm32Layouts) != 1 || len(arm32Layouts[0].Fields) != 3 {
+		t.Fatalf("arm32 fields = %+v, want 3 fields at offsets 4, 8, 12", arm32Layouts[0].Fields)
+	}
+	if arm32Layouts[0].Fields[0].ByteOffset != 4 || arm32Layouts[0].Fields[1].ByteOffset != 8 || arm32Layouts[0].Fields[2].ByteOffset != 12 {
+		t.Fatalf("arm32 field offsets = %+v, want 4, 8, 12", arm32Layouts[0].Fields)
 	}
 }
 
@@ -125,7 +135,7 @@ func TestNamingConsumersUseGuardedVMBaseStrings(t *testing.T) {
 		},
 	}
 
-	layouts := BuildClassLayouts(result, pl, true)
+	layouts := BuildClassLayouts(result, pl, true, false)
 	if len(layouts) != 1 || layouts[0].ClassName != "Widget" {
 		t.Fatalf("class layouts from VM-base names = %+v, want only Widget", layouts)
 	}
@@ -150,7 +160,7 @@ func TestBuildFieldTypeByClassOffsetResolvesHostOffsetReference(t *testing.T) {
 	}
 	pl := &naming.PoolLookups{}
 
-	compressed := BuildFieldTypeByClassOffset(result, pl, true)
+	compressed := BuildFieldTypeByClassOffset(result, pl, true, nil)
 	if got := compressed[42][12]; got != 99 {
 		t.Fatalf("compressed field type at byte offset 12 = %d, want 99", got)
 	}
@@ -158,9 +168,50 @@ func TestBuildFieldTypeByClassOffsetResolvesHostOffsetReference(t *testing.T) {
 		t.Fatal("raw HostOffset reference leaked into byte-offset map")
 	}
 
-	uncompressed := BuildFieldTypeByClassOffset(result, pl, false)
+	uncompressed := BuildFieldTypeByClassOffset(result, pl, false, nil)
 	if got := uncompressed[42][24]; got != 99 {
 		t.Fatalf("uncompressed field type at byte offset 24 = %d, want 99", got)
+	}
+}
+
+// D-F-07: a field declared as a class that another class implements does not
+// type the loaded value: the object may be the implementing class. The class
+// may live in the isolate or in the VM snapshot (a core class the app
+// implements); the field-type map counts both, as ClassIsImplemented does.
+func TestBuildFieldTypeByClassOffsetSkipsImplementedType(t *testing.T) {
+	const implementedBit = 1 // Class::ImplementedBit, cluster.ClassInfo.IsImplemented
+	build := func(isolateBits, vmBits uint32) map[int]map[int64]int {
+		ctx := &AnalysisContext{
+			Result: &cluster.Result{
+				Classes: []cluster.ClassInfo{{RefID: 10, ClassID: 42}, {RefID: 11, ClassID: 99, StateBits: isolateBits}},
+				Types:   []cluster.TypeInfo{{RefID: 20, ClassID: 99}},
+				Fields: []cluster.FieldInfo{{
+					RefID: 30, OwnerRefID: 10, TypeRefID: 20, HostOffset: 777,
+				}},
+				MintValues: map[int]int64{777: 3},
+			},
+			VMResult: &cluster.Result{Classes: []cluster.ClassInfo{{RefID: 5, ClassID: 98, StateBits: vmBits}}},
+			Pool:     &naming.PoolLookups{},
+			Info:     &snapshot.Info{Version: &snapshot.VersionProfile{DartVersion: "3.12.2", CompressedPointers: true, CIDs: &snapshot.CIDTable{}}},
+		}
+		if vmBits != 0 {
+			// The field's declared class is the VM one.
+			ctx.Result.Classes = ctx.Result.Classes[:1]
+			ctx.Result.Types[0].ClassID = 98
+		}
+		if err := ctx.EnsureDecompileMaps(); err != nil {
+			t.Fatal(err)
+		}
+		return ctx.Enrichment.FieldTypeByClassOffset
+	}
+	if got := build(0, 0)[42][12]; got != 99 {
+		t.Fatalf("unimplemented field type = %d, want 99 (fixture check)", got)
+	}
+	if got, ok := build(1<<implementedBit, 0)[42][12]; ok {
+		t.Fatalf("implemented isolate class %d typed the field", got)
+	}
+	if got, ok := build(0, 1<<implementedBit)[42][12]; ok {
+		t.Fatalf("implemented VM class %d typed the field", got)
 	}
 }
 
@@ -185,14 +236,14 @@ func TestPatchClassOwnedFieldFeedsLayoutsAndTypeChains(t *testing.T) {
 		},
 	}
 
-	layouts := BuildClassLayouts(result, pl, true)
+	layouts := BuildClassLayouts(result, pl, true, false)
 	if len(layouts) != 1 || len(layouts[0].Fields) != 2 {
 		t.Fatalf("layouts = %#v, want one 2-slot class", layouts)
 	}
 	if got := layouts[0].Fields[1]; got.ByteOffset != 12 || got.Name != "child" || got.SlotType != slotInstanceField {
 		t.Fatalf("patched field layout = %#v, want child at byte offset 12", got)
 	}
-	types := BuildFieldTypeByClassOffset(result, pl, true)
+	types := BuildFieldTypeByClassOffset(result, pl, true, nil)
 	if got := types[42][12]; got != 99 {
 		t.Fatalf("patched field type at byte offset 12 = %d, want 99", got)
 	}

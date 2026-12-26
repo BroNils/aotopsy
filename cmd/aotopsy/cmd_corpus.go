@@ -79,7 +79,7 @@ func cmdInventory(args []string) error {
 		row.ABI = abi
 
 		hash, dartVer, features, err := analysis.InventoryScanLibapp(libapp, abi)
-		_ = os.Remove(libapp)
+		_ = analysis.RemoveTempFile(libapp)
 		if err != nil {
 			row.Error = err.Error()
 			rows = append(rows, row)

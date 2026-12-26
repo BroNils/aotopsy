@@ -4,6 +4,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"aotopsy/internal/elfx"
 )
 
 // F-001. A 3.13.0 snapshot has no VM snapshot: its VM stubs are roots, and
@@ -20,7 +22,11 @@ func TestRootStubsAreNamedOn3130(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = ctx.Close() }()
-			syms, err := ctx.EF.FuncSymbols()
+			ef, ok := unwrapBinary(ctx.Bin).(*elfx.File)
+			if !ok {
+				t.Fatalf("expected ELF binary, got %T", ctx.Bin)
+			}
+			syms, err := ef.FuncSymbols()
 			if err != nil {
 				t.Fatal(err)
 			}

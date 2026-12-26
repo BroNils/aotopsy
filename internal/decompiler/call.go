@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/decompiler/ir"
+	"aotopsy/internal/decompiler/stmt"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/strutil"
 )
@@ -51,8 +52,8 @@ func (e *emitter) callArgs(calleeVA uint64, stub bool, stack []string) []string 
 	if len(regs) == 0 {
 		return stack // < 3.4.3: every argument is on the stack
 	}
-	if k, known := e.registerParamCount(calleeVA, len(stack)); known {
-		return append(e.callRegValues(k), stack...)
+	if args, known := e.knownCalleeRegArgs(calleeVA, stack); known {
+		return args
 	}
 	if len(stack) > 0 || stub {
 		// The callee is unknown: its stack arguments are arguments, and nothing
@@ -108,35 +109,84 @@ func (e *emitter) callRegValues(n int) []string {
 	return out
 }
 
-// registerParamCount returns how many arguments the direct callee at calleeVA
-// receives in registers, given the n stack arguments the call site wrote.
-//
-// A callee that may use the register convention takes min(F, registers) of
-// its F fixed parameters in registers and the rest of them, plus the optional
-// parameters passed, on the stack: n in [F - k, F - k + optionals]. Unboxing
-// metadata the full AOT snapshot does not carry can still force it onto the
-// stack entirely: n in [F, F + optionals]. The observed n decides; when it
-// fits neither, the callee is treated as unknown.
-func (e *emitter) registerParamCount(calleeVA uint64, n int) (int, bool) {
+// knownCalleeRegArgs returns the full ordered argument list (register + stack)
+// for a known direct callee at calleeVA given observed stack arguments. When
+// the callee is proven to take unboxed `double` parameters (CalleeInfo.FpuParamCount > 0)
+// and the caller has established non-speculative values in the corresponding
+// FpuArgRegs, CPU, FPU, and overflow stack arguments are placed in exact
+// declared parameter order matching ComputeCallingConvention
+// (SDK @3.12.2 dart_calling_conventions.cc:49-132).
+func (e *emitter) knownCalleeRegArgs(calleeVA uint64, stack []string) ([]string, bool) {
 	if calleeVA == 0 || e.fir.CalleeAt == nil {
-		return 0, false
+		return nil, false
 	}
 	ci, ok := e.fir.CalleeAt(calleeVA)
 	if !ok || ci.ParamsUnknown {
-		return 0, false
+		return nil, false
 	}
 	if ci.MustUseStackCC || ci.Stub {
-		return 0, true
+		return stack, true
+	}
+	n := len(stack)
+	// Check interleaved CPU + FPU register allocation when callee has non-nullable double params.
+	if ci.FpuParamCount > 0 && ci.FixedParams <= 64 && len(e.fir.FpuArgRegs) > 0 {
+		cpuUsed, fpuUsed := 0, 0
+		for i := 0; i < ci.FixedParams; i++ {
+			if ci.FpuParamMask&(uint64(1)<<i) != 0 {
+				if fpuUsed < len(e.fir.FpuArgRegs) {
+					fpuUsed++
+				}
+			} else if cpuUsed < len(e.fir.CallArgRegs) {
+				cpuUsed++
+			}
+		}
+		overflow := ci.FixedParams - (cpuUsed + fpuUsed)
+		if fpuUsed > 0 && n >= overflow && n <= overflow+ci.OptionalParams {
+			fpuReady := true
+			for fi := 0; fi < fpuUsed; fi++ {
+				freg := e.fir.FpuArgRegs[fi]
+				if (freg == e.fir.FpuReturnReg && e.state.FpuRetSpeculative) ||
+					e.state.lookupReg(freg) == freg {
+					fpuReady = false
+					break
+				}
+			}
+			if fpuReady {
+				out := make([]string, 0, ci.FixedParams+(n-overflow))
+				cIdx, fIdx, sIdx := 0, 0, 0
+				for i := 0; i < ci.FixedParams; i++ {
+					if ci.FpuParamMask&(uint64(1)<<i) != 0 {
+						if fIdx < fpuUsed {
+							out = append(out, e.state.lookupReg(e.fir.FpuArgRegs[fIdx]))
+							fIdx++
+						} else if sIdx < n {
+							out = append(out, stack[sIdx])
+							sIdx++
+						}
+					} else if cIdx < cpuUsed {
+						out = append(out, e.state.lookupReg(e.fir.CallArgRegs[cIdx]))
+						cIdx++
+					} else if sIdx < n {
+						out = append(out, stack[sIdx])
+						sIdx++
+					}
+				}
+				if sIdx < n {
+					out = append(out, stack[sIdx:]...)
+				}
+				return out, true
+			}
+		}
 	}
 	k := min(ci.FixedParams, len(e.fir.CallArgRegs))
 	overflow := ci.FixedParams - k
 	switch {
 	case n >= overflow && n <= overflow+ci.OptionalParams:
-		return k, true
+		return append(e.callRegValues(k), stack...), true
 	case n >= ci.FixedParams && n <= ci.FixedParams+ci.OptionalParams:
-		return 0, true
+		return stack, true
 	}
-	return 0, false
+	return nil, false
 }
 
 // sniffSelectorHint looks for a quoted string literal among the given
@@ -168,6 +218,7 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 
 	if entry, argc, ok := runtimeEntryCall(e.fir, e.state, ins); ok {
 		if args, ok := e.takeRuntimeArgs(argc); ok {
+			e.escapeFreshAllocsInArgs(args)
 			e.emitRuntimeCall(tmpName, entry, args, indent)
 			return
 		}
@@ -246,13 +297,23 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 	// A stub is not a Dart call; its registers are the stub's own ABI.
 	stub := e.isStubCall(ins)
-	stackArgs := e.takeOutgoingStackArgs(calleeName)
+	stackArgs, stackRecvCID := e.takeOutgoingStackArgs(calleeName)
 	args := e.callArgs(calleeVA, stub, stackArgs)
 	boundArgs := stackArgs // stack/pushed arguments bound to this call (switchable.go)
-	if pushed := e.takePushedArgs(calleeName); len(pushed) > 0 {
+	pushed, pushedRecvCID := e.takePushedArgs(calleeName)
+	if len(pushed) > 0 {
 		// <= 2.19.0: every argument is pushed.
 		args = pushed
 		boundArgs = pushed
+	}
+	dispatchRecvCID := 0
+	switch {
+	case len(pushed) > 0:
+		dispatchRecvCID = pushedRecvCID
+	case len(stackArgs) > 0:
+		dispatchRecvCID = stackRecvCID
+	case !stub && len(args) > 0 && len(e.fir.CallArgRegs) > 0:
+		dispatchRecvCID = e.state.regClassAt(e.fir.CallArgRegs[0])
 	}
 
 	// Check bool-returning and SubtypeTestCache calls before clobbering state.
@@ -267,6 +328,7 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 	selectorHint := sniffSelectorHint(args)
 	argsText := strings.Join(args, ", ")
+	e.escapeFreshAllocsInArgs(args)
 
 	// Capture AllocateRecord shape before clobbering state so VMObjRecord keeps it.
 	var allocRecShape int64
@@ -299,6 +361,25 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 					e.emit(indent, "final %s = %s;", tmpName, expr)
 				} else {
 					e.emit(indent, "final %s = %s(%s);", tmpName, target, argsText)
+				}
+				bound = true
+			}
+		}
+		if !bound && e.fir.DispatchSelectorAt != nil && ins.DispatchSelector >= 0 {
+			if sel, ok := e.fir.DispatchSelectorAt(ins.DispatchSelector, dispatchRecvCID); ok && sel.Name != "" {
+				if sel.ReturnClassID > 0 && !e.fir.ClassIsImplemented[sel.ReturnClassID] {
+					e.state.setRegClass(e.fir.ReturnReg, sel.ReturnClassID)
+				}
+				if sel.ReturnsBool {
+					returnsBool = true
+				}
+				e.stats.IndirectCalls++
+				e.stats.SemanticIndirectCalls++
+				if expr, okExpr := formatDispatchSelectorCall(sel, args); okExpr {
+					e.emit(indent, "final %s = %s;", tmpName, expr)
+				} else {
+					e.emit(indent, "final %s = dispatchCall(selector: %d /* %s */, [%s]);",
+						tmpName, ins.DispatchSelector, sel.Name, argsText)
 				}
 				bound = true
 			}
@@ -353,6 +434,12 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 	if allocKind := callAllocVMObj(ins, e.symbols); allocKind != ir.VMObjNone && !e.callReturnsPair && !isNamedSTC {
 		e.state.setVMObj(e.fir.ReturnReg, allocKind)
+		if bound {
+			if e.state.FreshAllocs == nil {
+				e.state.FreshAllocs = map[string]bool{}
+			}
+			e.state.FreshAllocs[tmpName] = true
+		}
 	}
 	if hasAllocRecShape && bound && !e.callReturnsPair && !isNamedSTC {
 		e.state.setRecordShape(e.fir.ReturnReg, allocRecShape)
@@ -366,6 +453,20 @@ func (e *emitter) emitCall(ins Instr, indent int) {
 	}
 	if knownDartCall(e.fir, ins) && e.fir.SecondReturnReg != "" && !(bound && e.callReturnsPair) {
 		e.state.clobberReg(e.fir.SecondReturnReg)
+	}
+}
+
+// escapeFreshAllocsInArgs drops the fresh allocations passed to a call: the
+// callee may store them anywhere. Arguments are rendered text here, and the
+// allocation temps are plain identifiers, so an identifier match is exact.
+func (e *emitter) escapeFreshAllocsInArgs(args []string) {
+	for name := range e.state.FreshAllocs {
+		for _, a := range args {
+			if stmt.ReferencesIdent(a, name) {
+				delete(e.state.FreshAllocs, name)
+				break
+			}
+		}
 	}
 }
 
@@ -542,15 +643,7 @@ func parseHexVA(target string) (uint64, bool) {
 
 func markSuspendableStubRole(fir *FuncIR, role sdk.StubRole) bool {
 	if fir.SuspendModifierKnown {
-		switch role {
-		case sdk.StubRoleAsyncInit, sdk.StubRoleAsyncAwait, sdk.StubRoleAsyncReturn,
-			sdk.StubRoleAsyncStarInit, sdk.StubRoleAsyncStarYield, sdk.StubRoleAsyncStarReturn,
-			sdk.StubRoleSyncStarInit, sdk.StubRoleSyncStarSuspend, sdk.StubRoleSyncStarReturn,
-			sdk.StubRoleSuspendResume:
-			return true
-		default:
-			return false
-		}
+		return role.IsSuspend()
 	}
 	switch role {
 	case sdk.StubRoleAsyncInit, sdk.StubRoleAsyncAwait, sdk.StubRoleAsyncReturn:
@@ -896,7 +989,7 @@ func (e *emitter) emitTTSSemanticCall(tmpName, typeName, dstTypeExpr string, ind
 				baseType = baseType[:lt]
 			}
 			baseType = strings.TrimSuffix(baseType, "?")
-			if cid := e.fir.ClassNameToID[baseType]; cid > 0 {
+			if cid := e.fir.ClassNameToID[baseType]; cid > 0 && !e.fir.ClassIsImplemented[cid] {
 				e.state.setRegClass(e.fir.ReturnReg, cid)
 			}
 		}
@@ -919,6 +1012,93 @@ func formatCoreOperatorCall(name string, args []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// formatDispatchSelectorCall formats a corroborated DispatchTable selector
+// call into idiomatic Dart (property get/set, index/binary/unary operator,
+// or receiver.method(...)). Returns false if arguments do not match the
+// selector's syntactic arity or if the selector name is not a valid Dart
+// identifier/operator.
+func formatDispatchSelectorCall(sel DispatchSelectorInfo, args []string) (string, bool) {
+	if sel.Name == "" || len(args) == 0 {
+		return "", false
+	}
+	recv := strings.TrimSpace(args[0])
+	if recv == "" {
+		return "", false
+	}
+	name := strings.TrimPrefix(sel.Name, "dyn:")
+	if name == "" {
+		return "", false
+	}
+	wRecv := wrapClosureReceiver(recv)
+	if sel.IsGetter {
+		if len(args) == 1 && isValidDartMemberIdent(name) {
+			return wRecv + "." + name, true
+		}
+		return "", false
+	}
+	if sel.IsSetter {
+		if len(args) == 2 && isValidDartMemberIdent(name) {
+			return wRecv + "." + name + " = " + strings.TrimSpace(args[1]), true
+		}
+		return "", false
+	}
+	switch name {
+	case "[]":
+		if len(args) == 2 {
+			return wRecv + "[" + strings.TrimSpace(args[1]) + "]", true
+		}
+		return "", false
+	case "[]=":
+		if len(args) == 3 {
+			return wRecv + "[" + strings.TrimSpace(args[1]) + "] = " + strings.TrimSpace(args[2]), true
+		}
+		return "", false
+	case "unary-":
+		if len(args) == 1 {
+			return "-" + wRecv, true
+		}
+		return "", false
+	case "~":
+		if len(args) == 1 {
+			return "~" + wRecv, true
+		}
+		return "", false
+	case "==", "+", "-", "*", "/", "~/", "%", "<", "<=", ">", ">=", "&", "|", "^", "<<", ">>", ">>>":
+		if len(args) == 2 {
+			if right := strings.TrimSpace(args[1]); right != "" {
+				return stmt.FormatBinaryText(name, recv, right)
+			}
+		}
+		return "", false
+	}
+	if !isValidDartMemberIdent(name) {
+		return "", false
+	}
+	rest := ""
+	if len(args) > 1 {
+		rest = strings.Join(args[1:], ", ")
+	}
+	return wRecv + "." + name + "(" + rest + ")", true
+}
+
+func isValidDartMemberIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if i > 0 && !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func wrapClosureReceiver(expr string) string {

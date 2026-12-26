@@ -38,6 +38,9 @@ var (
 //	->
 //	res = arg0 is List<int>;
 func FoldInstanceOfStmt(stmts []Stmt) ([]Stmt, bool) {
+	if !treeContainsAny(stmts, "Subtype", " is ", "phi_") {
+		return stmts, false
+	}
 	any := false
 	for pass := 0; pass < 32; pass++ {
 		root := stmts
@@ -46,9 +49,12 @@ func FoldInstanceOfStmt(stmts []Stmt) ([]Stmt, bool) {
 			return foldInstanceOfBody(root, body)
 		})
 		root = stmts
-		stmts, ch2 = mapBodies(stmts, func(body []Stmt) ([]Stmt, bool) {
-			return dropUnusedPhiDecls(root, body)
-		})
+		if treeContainsAny(root, "var phi_") {
+			phiCounts := countPrefixedIdents(root, "phi_")
+			stmts, ch2 = mapBodies(stmts, func(body []Stmt) ([]Stmt, bool) {
+				return dropUnusedPhiDecls(phiCounts, body)
+			})
+		}
 		if !ch1 && !ch2 {
 			break
 		}
@@ -131,25 +137,33 @@ func inlinePhiIsIntoNextIf(root, body []Stmt, i int) bool {
 	return true
 }
 
-func dropUnusedPhiDecls(root, body []Stmt) ([]Stmt, bool) {
+func dropUnusedPhiDecls(phiCounts map[string]int, body []Stmt) ([]Stmt, bool) {
+	var out []Stmt
+	changed := false
 	for i, s := range body {
 		l := asLine(s)
-		if l == nil {
-			continue
+		if l != nil {
+			t := strings.TrimSpace(l.Text)
+			if strings.HasPrefix(t, "var phi_") && strings.HasSuffix(t, ";") {
+				name := strings.TrimSuffix(strings.TrimPrefix(t, "var "), ";")
+				if isSimpleIdent(name) && phiCounts[name] == 1 {
+					if out == nil {
+						out = make([]Stmt, 0, len(body)-1)
+						out = append(out, body[:i]...)
+					}
+					changed = true
+					continue
+				}
+			}
 		}
-		t := strings.TrimSpace(l.Text)
-		if !strings.HasPrefix(t, "var phi_") || !strings.HasSuffix(t, ";") {
-			continue
-		}
-		name := strings.TrimSuffix(strings.TrimPrefix(t, "var "), ";")
-		if !isSimpleIdent(name) {
-			continue
-		}
-		if countIdentRefs(root, name) == 1 {
-			return append(append([]Stmt{}, body[:i]...), body[i+1:]...), true
+		if out != nil {
+			out = append(out, s)
 		}
 	}
-	return body, false
+	if !changed {
+		return body, false
+	}
+	return out, true
 }
 
 // isValidDartTypeName reports whether s is a syntactically valid Dart type

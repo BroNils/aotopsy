@@ -33,6 +33,9 @@ var (
 //	->
 //	final t0 = [1, 2];
 func CollectionIdiomsStmt(stmts []Stmt) ([]Stmt, bool) {
+	if !treeContainsAny(stmts, "new _LinkedHashSet", "new _Set", "new _GrowableList", "new _List") {
+		return stmts, false
+	}
 	anyChanged := false
 
 	var walk func([]Stmt) ([]Stmt, bool)
@@ -161,6 +164,9 @@ var (
 //     (String_concat native behind `operator +`), and a concatenation of two
 //     operands is not an interpolation. That rewrite was removed.
 func StringInterpolationIdiomStmt(stmts []Stmt) ([]Stmt, bool) {
+	if !treeContainsAny(stmts, "_interpolate") {
+		return stmts, false
+	}
 	anyChanged := false
 
 	var walk func([]Stmt) ([]Stmt, bool)
@@ -437,6 +443,9 @@ var (
 
 // nullAwareIdiomStmt folds null check ternaries and guards into `?.`, `??`, `??=`.
 func NullAwareIdiomStmt(stmts []Stmt) ([]Stmt, bool) {
+	if !treeContainsAny(stmts, "null") {
+		return stmts, false
+	}
 	anyChanged := false
 
 	var walk func([]Stmt) ([]Stmt, bool)

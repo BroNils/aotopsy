@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -8,21 +9,24 @@ import (
 	"strings"
 
 	"aotopsy/internal/cli"
+	"aotopsy/internal/query"
 )
 
 func main() {
 	if len(os.Args) < 2 {
 		printPrimaryUsage()
-		os.Exit(1)
+		os.Exit(2)
 	}
+	installInterruptHandler()
 
 	cmd := os.Args[1]
 	rest := os.Args[2:]
+	jsonMode := hasJSONFlag(os.Args[1:])
 
 	// Help flags.
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
 		if len(rest) != 0 {
-			cli.Errf("error: top-level help does not accept positional arguments: %q\n", rest)
+			emitStructuredCLIError(usageErrorf("top-level help does not accept positional arguments: %q", rest), 2, jsonMode)
 			os.Exit(2)
 		}
 		printPrimaryUsage()
@@ -32,7 +36,7 @@ func main() {
 	// Version flags.
 	if cmd == "version" || cmd == "--version" || cmd == "-V" {
 		if len(rest) != 0 {
-			cli.Errf("error: version does not accept positional arguments: %q\n", rest)
+			emitStructuredCLIError(usageErrorf("version does not accept positional arguments: %q", rest), 2, jsonMode)
 			os.Exit(2)
 		}
 		fmt.Printf("aotopsy %s (commit %s, built %s)\n",
@@ -47,21 +51,28 @@ func main() {
 			return
 		}
 		if err != nil {
-			cli.Errf("error: %s\n", err)
-			os.Exit(commandErrorExitCode(err))
+			var interrupted *interruptedError
+			if errors.As(err, &interrupted) {
+				os.Exit(interrupted.code)
+			}
+			code := commandErrorExitCode(err)
+			emitStructuredCLIError(err, code, jsonMode)
+			os.Exit(code)
 		}
 		return
 	}
 
-	// Default: if the first arg is a file on disk, treat as "aotopsy <libapp.so>".
-	if resolvePositionalLib(cmd) != "" {
+	// Default: if the first arg is a file or an unpacked app directory on
+	// disk, treat as "aotopsy <input>".
+	if resolveInputPath(cmd) != "" {
 		err := cmdRun(os.Args[1:])
 		if errors.Is(err, flag.ErrHelp) {
 			return
 		}
 		if err != nil {
-			cli.Errf("error: %s\n", err)
-			os.Exit(commandErrorExitCode(err))
+			code := commandErrorExitCode(err)
+			emitStructuredCLIError(err, code, jsonMode)
+			os.Exit(code)
 		}
 		return
 	}
@@ -73,24 +84,35 @@ func main() {
 			return
 		}
 		if err != nil {
-			cli.Errf("error: %s\n", err)
-			os.Exit(commandErrorExitCode(err))
+			code := commandErrorExitCode(err)
+			emitStructuredCLIError(err, code, jsonMode)
+			os.Exit(code)
 		}
 		return
 	}
 
+	if jsonMode {
+		emitStructuredCLIError(usageErrorf("unknown command: %s", cmd), 2, true)
+		os.Exit(2)
+	}
 	cli.Errf("unknown command: %s\n", cmd)
 	printPrimaryUsage()
-	os.Exit(1)
+	os.Exit(2)
 }
 
 func commandErrorExitCode(err error) int {
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
 	}
+	if errors.Is(err, context.Canceled) {
+		return interruptStatus()
+	}
 	var usageErr *cliUsageError
 	if errors.As(err, &usageErr) {
 		return 2
+	}
+	if errors.Is(err, query.ErrNotFound) {
+		return 3
 	}
 	return 1
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
@@ -19,14 +20,16 @@ import (
 
 // ExportDartOptions configures a full-codebase Dart synthesis run.
 type ExportDartOptions struct {
-	LibPath      string
-	OutDir       string
-	AppOnly      bool
-	FilterSubstr string
-	MaxFuncs     int
-	Workers      int
-	Fast         bool
-	Strict       bool
+	LibPath        string
+	OpenInput      OpenInputOptions
+	OutDir         string
+	AppOnly        bool
+	FilterSubstr   string
+	MaxFuncs       int
+	Workers        int
+	Fast           bool
+	IncludeUnnamed bool
+	Strict         bool
 }
 
 // ExportDartResult summarizes a completed Dart codebase export.
@@ -80,11 +83,14 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		return nil, fmt.Errorf("export-dart output directory %s contains source binary %s", opts.OutDir, opts.LibPath)
 	}
 
-	ctx, err := LoadContext(opts.LibPath)
+	ctx, err := LoadContextWith(opts.LibPath, opts.OpenInput)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = ctx.Close() }()
+	if ctx.Arch == binfmt.ArchARM32 {
+		return nil, ErrARM32DecompileUnsupported
+	}
 
 	tx, err := output.BeginDirTransaction(opts.OutDir)
 	if err != nil {
@@ -111,6 +117,9 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		archLabel = "ARM64"
 	}
 	cli.Errf("[export-dart] Loaded %s (Dart %s, %s)\n", opts.LibPath, info.Version.DartVersion, archLabel)
+	if c := ctx.Container; c != nil && c.Kind != "binary" {
+		cli.Errf("[export-dart] Container: %s %s (abi %s)\n", c.Kind, c.InnerPath, c.ABI)
+	}
 	cli.Errf("[export-dart] Total code entries: %d\n", len(ranges))
 
 	if !opts.Fast {
@@ -234,6 +243,14 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		return "", false
 	}
 
+	var mainURLs []string
+	for _, r := range ranges {
+		if va, ok := (cluster.CodeImage{CodeVA: codeVA, CodeOff: codeOff}).FuncVA(r); ok && IsMainSymbol(symbolNames[va]) {
+			mainURLs = append(mainURLs, codeRefToLibURL[r.RefID])
+		}
+	}
+	rootPkg := RootPackage(mainURLs)
+
 	var items []exportWorkItem
 	for _, r := range ranges {
 		if opts.MaxFuncs > 0 && len(items) >= opts.MaxFuncs {
@@ -244,22 +261,39 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 			continue
 		}
 		funcName := symbolNames[funcVA]
-		if funcName == "" || ctx.StubVAs[funcVA] || strings.HasPrefix(funcName, "stub_") || strings.HasPrefix(funcName, "Stub_") {
-			continue
+		isUnnamed := funcName == ""
+		var ci naming.CodeNameInfo
+		if r.RefID >= 0 {
+			ci = pl.CodeNames[r.RefID]
+		}
+		isStub := ctx.StubVAs[funcVA] ||
+			ci.IsAllocationStub ||
+			strings.HasPrefix(funcName, "stub_") ||
+			strings.HasPrefix(funcName, "Stub_") ||
+			strings.HasPrefix(funcName, "TypeTestingStub_")
+		if isUnnamed || isStub {
+			if !opts.IncludeUnnamed {
+				continue
+			}
+			if isUnnamed {
+				funcName = fmt.Sprintf("sub_%x", funcVA)
+			}
 		}
 		if opts.FilterSubstr != "" && !strings.Contains(funcName, opts.FilterSubstr) {
 			continue
 		}
 		libURL := codeRefToLibURL[r.RefID]
 		if libURL == "" {
-			libURL = "package:app/app.dart"
+			if isStub {
+				libURL = "package:_ranges/stubs.dart"
+			} else if isUnnamed {
+				libURL = "package:_ranges/unnamed.dart"
+			} else {
+				libURL = "package:app/app.dart"
+			}
 		}
-		if opts.AppOnly && IsFrameworkLibraryURL(libURL) {
+		if opts.AppOnly && ClassifyLibraryOrigin(libURL, rootPkg) != "app" {
 			continue
-		}
-		var ci naming.CodeNameInfo
-		if r.RefID >= 0 {
-			ci = pl.CodeNames[r.RefID]
 		}
 		ownerClass, methodName := SplitExportOwnerAndMethod(funcName, ci)
 		items = append(items, exportWorkItem{
@@ -369,6 +403,32 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		}
 		totalFiles++
 	}
+	if ctx.Container != nil && (ctx.Container.Kind != "binary" || len(ctx.Container.Dependencies) > 0 || len(ctx.Container.Assets) > 0) {
+		manifest := containerManifest(ctx.Container, archLabel, info.Version.DartVersion)
+		if err := output.WriteArtifactFile(stageOutDir, "container.txt", []byte(manifest), 0o644); err != nil {
+			return nil, fmt.Errorf("writing container.txt: %w", err)
+		}
+		if len(ctx.Container.Dependencies) > 0 {
+			var db strings.Builder
+			for _, dep := range ctx.Container.Dependencies {
+				db.WriteString(dep.Name)
+				db.WriteByte('\n')
+			}
+			if err := output.WriteArtifactFile(stageOutDir, "dependencies.txt", []byte(db.String()), 0o644); err != nil {
+				return nil, fmt.Errorf("writing dependencies.txt: %w", err)
+			}
+		}
+		if len(ctx.Container.Assets) > 0 {
+			var ab strings.Builder
+			for _, asset := range ctx.Container.Assets {
+				ab.WriteString(asset)
+				ab.WriteByte('\n')
+			}
+			if err := output.WriteArtifactFile(stageOutDir, "assets.txt", []byte(ab.String()), 0o644); err != nil {
+				return nil, fmt.Errorf("writing assets.txt: %w", err)
+			}
+		}
+	}
 	if err := failures.Finish(stageOutDir, os.Stderr); err != nil {
 		return nil, err
 	}
@@ -385,6 +445,33 @@ func RunExportDart(opts ExportDartOptions) (*ExportDartResult, error) {
 		Files:   totalFiles,
 		OutDir:  opts.OutDir,
 	}, nil
+}
+
+// containerManifest renders export-dart's container.txt. The export tree is
+// meant to be shared, so the input is recorded by file name only: the full
+// path would publish the user's local directory layout.
+func containerManifest(c *ContainerMetadata, arch, dartVersion string) string {
+	var cb strings.Builder
+	fmt.Fprintf(&cb, "kind: %s\n", c.Kind)
+	fmt.Fprintf(&cb, "input: %s\n", filepath.Base(c.InputPath))
+	if c.InnerPath != "" {
+		fmt.Fprintf(&cb, "inner_path: %s\n", c.InnerPath)
+	}
+	if c.ABI != "" {
+		fmt.Fprintf(&cb, "abi: %s\n", c.ABI)
+	}
+	fmt.Fprintf(&cb, "format: %s\n", c.Format.String())
+	fmt.Fprintf(&cb, "arch: %s\n", arch)
+	fmt.Fprintf(&cb, "dart_version: %s\n", dartVersion)
+	if c.BinarySHA256 != "" {
+		fmt.Fprintf(&cb, "binary_sha256: %s\n", c.BinarySHA256)
+	}
+	fmt.Fprintf(&cb, "dependencies: %d\n", len(c.Dependencies))
+	fmt.Fprintf(&cb, "assets: %d\n", len(c.Assets))
+	for _, w := range c.MetadataWarnings {
+		fmt.Fprintf(&cb, "warning: %s\n", w)
+	}
+	return cb.String()
 }
 
 // decompileExportItem lifts, emits, and extracts a compact MethodDecl inside

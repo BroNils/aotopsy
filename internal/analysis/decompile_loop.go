@@ -55,6 +55,9 @@ type DecompLoopDeps struct {
 	Libapp               string
 	IsARM64              bool
 	FridaOpts            frida.FridaOptions
+	// FridaHook builds each function's hook (AnalysisContext.FridaHook);
+	// required when GenFrida is set.
+	FridaHook func(r cluster.CodeRange, name string, fir *decompiler.FuncIR) (frida.FridaHook, bool)
 	// Strict aborts on the first function that cannot be decompiled instead of
 	// recording it in DecompileFailuresFile and continuing.
 	Strict bool
@@ -66,6 +69,9 @@ type DecompLoopDeps struct {
 // standalone functions directly, and periodically GC + report
 // progress. Writes one combined.dart file.
 func RunDecompileLoop(d DecompLoopDeps) error {
+	if d.GenFrida && d.FridaHook == nil {
+		return fmt.Errorf("--gen-frida: no hook builder (DecompLoopDeps.FridaHook)")
+	}
 	if d.GcEveryN <= 0 {
 		d.GcEveryN = 100
 	}
@@ -210,12 +216,12 @@ func RunDecompileLoop(d DecompLoopDeps) error {
 			AggregateStats(&agg, art.Stats)
 			emitted++
 			if d.GenFrida {
-				// Probe collection stays outside the address check: a hook
-				// needs a VA, an indirect-call probe does not, and gating
-				// both on the address would drop probes for a function
-				// whose range merely failed to place.
-				if funcVA, ok := im.FuncVA(r); ok {
-					fridaHooks = append(fridaHooks, frida.FridaHook{VA: funcVA, Name: art.FunctionName, ArgRegs: frida.RealArgRegs(fir)})
+				// Probe collection stays outside the hook check: a hook
+				// needs the function's bytes, an indirect-call probe does
+				// not, and gating both on the hook would drop probes for a
+				// function whose range merely failed to place.
+				if hook, ok := d.FridaHook(r, art.FunctionName, fir); ok {
+					fridaHooks = append(fridaHooks, hook)
 				}
 				for _, p := range frida.CollectIndirectCallProbes(fir) {
 					if len(fridaProbes) >= frida.MaxFridaProbes {

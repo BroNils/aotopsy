@@ -19,7 +19,7 @@ type BasicBlock struct {
 // Succ describes a control-flow successor edge.
 type Succ struct {
 	BlockID int
-	Cond    string // "" = unconditional, "T" = taken/true, "F" = fallthrough/false
+	Cond    string // "" = unconditional, "T" = taken/true, "F" = fallthrough/false, "case N" = jump-table case N
 }
 
 // FuncCFG is a per-function control flow graph.

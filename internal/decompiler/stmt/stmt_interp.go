@@ -165,7 +165,7 @@ func pieceSurvivesMove(piece string, at int, others []int, body []Stmt) bool {
 	}
 	calls := hasCall(piece)
 	readsMemory := strings.ContainsAny(piece, ".[*")
-	roots := identRe.FindAllString(piece, -1)
+	roots := scanIdents(piece)
 	for _, o := range others {
 		if o < at {
 			continue
@@ -260,6 +260,9 @@ func elementIndices(stores []elemStore) ([]int, bool) {
 // FoldInterpolationArrayStmt rebuilds string templates from the array element
 // stores (see the file comment).
 func FoldInterpolationArrayStmt(stmts []Stmt) ([]Stmt, bool) {
+	if !treeContainsAny(stmts, "AllocateArray(") {
+		return stmts, false
+	}
 	return foldInterpolationWalk(stmts, false)
 }
 

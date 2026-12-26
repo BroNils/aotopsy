@@ -10,6 +10,7 @@ import (
 
 	"aotopsy/internal/analysis"
 	x86arch "aotopsy/internal/arch/x86"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/disasm"
 	"aotopsy/internal/sdk"
 
@@ -183,14 +184,23 @@ func FindPoolReferences(ctx *analysis.AnalysisContext, poolIndices []int, opts O
 			scanComplete bool
 			err          error
 		)
-		if ctx.IsARM64 {
-			scanComplete, err = scanARM64(fs.Code, fs.VA, func(pc uint64, idx int) bool {
-				return emit(name, fs.VA, pc, idx)
+		emitHere := func(pc uint64, idx int) bool { return emit(name, fs.VA, pc, idx) }
+		// Arch names ARM32/ARM64; otherwise IsARM64 picks ARM64 over x64
+		// (contexts built without binfmt leave Arch unset).
+		switch {
+		case ctx.Arch == binfmt.ArchARM32:
+			scanComplete = true
+			disasm.ScanARM32PoolLoads(fs.Code, fs.VA, func(pc uint64, idx int) bool {
+				if !emitHere(pc, idx) {
+					scanComplete = false
+					return false
+				}
+				return true
 			})
-		} else {
-			scanComplete, err = scanX64(fs.Code, fs.VA, func(pc uint64, idx int) bool {
-				return emit(name, fs.VA, pc, idx)
-			})
+		case ctx.Arch == binfmt.ArchARM64 || ctx.IsARM64:
+			scanComplete, err = scanARM64(fs.Code, fs.VA, emitHere)
+		default:
+			scanComplete, err = scanX64(fs.Code, fs.VA, emitHere)
 		}
 		if err != nil {
 			return result, fmt.Errorf("strxref: scan %s @ 0x%x: %w", name, fs.VA, err)

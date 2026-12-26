@@ -25,6 +25,7 @@ import (
 func cmdGraph(args []string) error {
 	fs := flag.NewFlagSet("graph", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so")
+	abi := bindABIFlag(fs)
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
 	which := fs.String("which", "isolate", "which snapshot: vm, isolate, or both")
 	outDir := fs.String("out", "", "output directory for JSONL files")
@@ -42,7 +43,7 @@ func cmdGraph(args []string) error {
 		return fmt.Errorf("--out is required")
 	}
 
-	return analysis.RunGraph(*libapp, *outDir, *which, *maxSteps)
+	return analysis.RunGraphWith(*libapp, abi.openOptions(), *outDir, *which, *maxSteps)
 }
 
 // cmdRender implements "aotopsy _debug render" for rendering DOT and HTML from JSONL output.
@@ -183,8 +184,8 @@ func cmdRender(args []string) error {
 		if err != nil {
 			return fmt.Errorf("read provenance for CFG architecture: %w", err)
 		}
-		if !ok || (prov.Arch != "arm64" && prov.Arch != "x64") {
-			return fmt.Errorf("--cfg requires provenance.json with arch arm64 or x64")
+		if !ok || (prov.Arch != "arm64" && prov.Arch != "x64" && prov.Arch != "arm32") {
+			return fmt.Errorf("--cfg requires provenance.json with arch arm64, x64 or arm32")
 		}
 		asmInfo, err := os.Stat(*asmDir)
 		if err != nil {
@@ -267,6 +268,11 @@ func generateCFGs(logger *cli.Logger, funcs []disasm.FuncRecord, edges []disasm.
 			cfg = disasm.BuildCFG(f.Name, insts)
 		case "x64":
 			cfg = disasm.BuildX86CFG(f.Name, data, pc)
+		case "arm32":
+			// Jump-table case edges need the snapshot's pool and Int32Array
+			// payloads, which a render-only pass does not have; the
+			// pipeline's own cfg/*.dot carries them.
+			cfg = disasm.BuildARM32CFG(f.Name, disasm.DisassembleARM32(data, disasm.Options{BaseAddr: pc}))
 		default:
 			return count, cfgLinks, fmt.Errorf("unsupported CFG architecture %q", arch)
 		}

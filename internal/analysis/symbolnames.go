@@ -158,21 +158,24 @@ func BuildSymbolNames(
 		realStubs[s.VA] = true
 		qualifiedByVA[s.VA] = false
 	}
+	is32Bit := info != nil && info.Version != nil && info.Version.Is32Bit
 	// The isolate stubs whose ObjectStore field is past to_snapshot(): a Code
 	// with no owner, not named above, whose instructions are a VM stub's.
-	for _, r := range ranges {
-		if r.RefID < 0 || ttsOwnerByCodeRef[r.RefID] != cluster.RefNull {
-			continue
-		}
-		code, va, ok := image.SliceExact(r)
-		if !ok || out.Stubs[va] {
-			continue
-		}
-		if name, ok := naming.VMStubByCode(code, vmStubs, arm64); ok {
-			out.Names[va] = name
-			out.Stubs[va] = true
-			realStubs[va] = true
-			qualifiedByVA[va] = false
+	if !is32Bit {
+		for _, r := range ranges {
+			if r.RefID < 0 || ttsOwnerByCodeRef[r.RefID] != cluster.RefNull {
+				continue
+			}
+			code, va, ok := image.SliceExact(r)
+			if !ok || out.Stubs[va] {
+				continue
+			}
+			if name, ok := naming.VMStubByCode(code, vmStubs, arm64); ok {
+				out.Names[va] = name
+				out.Stubs[va] = true
+				realStubs[va] = true
+				qualifiedByVA[va] = false
+			}
 		}
 	}
 	for va, name := range naming.BuildDiscardedFunctionSymbols(
@@ -226,7 +229,9 @@ func BuildSymbolNames(
 		}
 	}
 
-	registerWriteBarrierWrapperEntries(&out, vmStubs, info.Version.DartVersion, arm64)
+	if !is32Bit {
+		registerWriteBarrierWrapperEntries(&out, vmStubs, info.Version.DartVersion, arm64)
+	}
 
 	for va, names := range candidates {
 		if realStubs[va] {

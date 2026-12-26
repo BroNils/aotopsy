@@ -1,0 +1,11 @@
+# The code has one range check, and this text prints it.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: bwCodeAt
+verdict: equal
+---
+int bwCodeAt(int arg0) {
+  if (arg0 < 0 || arg0 >= 8) {
+    RangeErrorSharedWithoutFPURegs();
+  }
+  return "backward".codeUnitAt(arg0);
+}

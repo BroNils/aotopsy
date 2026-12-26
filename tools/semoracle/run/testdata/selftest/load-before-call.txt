@@ -1,0 +1,11 @@
+# ldur x2, [x1, #7]; bl g; add x0, x2, #1
+sample: synthetic
+function: f
+verdict: equal
+code: a9bf79fd aa0f03fd d10041ef f8407022 f81f83a2 940003fb f85f83a2 91000440 aa1d03ef a8c179fd d65f03c0
+---
+int f(dynamic arg0) {
+  final t1 = arg0.f7;
+  final t2 = g();
+  return t1 + 1;
+}

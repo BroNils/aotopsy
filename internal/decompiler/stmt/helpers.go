@@ -157,6 +157,17 @@ func CodeOutsideStrings(s string) string {
 			b.WriteString(s[codeStart:i])
 			break
 		}
+		if i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+			b.WriteString(s[codeStart:i])
+			b.WriteByte(' ')
+			end := strings.Index(s[i+2:], "*/")
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 2
+			codeStart = i
+			continue
+		}
 		i++
 		if i == len(s) {
 			b.WriteString(s[codeStart:])

@@ -134,6 +134,93 @@ func tagWordClassID(fir *FuncIR, mnemonic string, lhs, amount ir.Expr, bits int6
 	return nil, false
 }
 
+// cpuShiftCount is the count the shift at ins, into dst by countTok, really
+// applies: LSLV/ASRV/LSRV and x86 SHL/SAR/SHR take it modulo the operand width
+// (x86 masks with 31 for every operand narrower than 64 bits), while Dart's
+// `<<` by 64 or more is 0, `>>` is the sign and a negative count throws. The
+// SDK emits a bare register shift either behind its range check or when range
+// analysis proved the count in range (BinaryInt64OpInstr::EmitShiftInt64
+// @3.12.2 il_arm64.cc:5782-5809, il_x64.cc:6170-6199). The second is invisible
+// in machine code, so without the check the rendering carries the CPU's mask.
+func cpuShiftCount(fir *FuncIR, ins Instr, dst, countTok string, amount ir.Expr) ir.Expr {
+	mask := uint64(63)
+	if v, ok := gprView(dst); ok && v.width < 64 {
+		mask = 31
+	}
+	if v, ok := ir.IntValOf(amount); ok {
+		return ir.IntConst(int64(uint64(v) & mask))
+	}
+	if ir.AlreadyMaskedWithin(amount, mask) || shiftCountChecked(fir, ins, countTok, mask) {
+		return amount
+	}
+	// A wider low mask from the register view (`cl` reads as `rcx & 0xff`,
+	// `w2` as `x2 & 0xffffffff`) is subsumed by the count mask.
+	if b, ok := amount.(*ir.Binary); ok && b.Op == ir.BinBitAnd {
+		if m, okM := ir.UintValOf(b.R); okM && m&mask == mask {
+			amount = b.L
+		}
+	}
+	return &ir.Binary{Op: ir.BinBitAnd, L: amount, R: ir.IntConst(int64(mask)), ValType: ir.ValType{Repr: ir.ReprInt64, NonNull: true}}
+}
+
+// shiftCountChecked reports whether the shift ins is reached only through the
+// fall-through edge of the SDK's count check `cmp count, #limit; b.hi slow`
+// (`cmpq RCX, limit; ja slow` on x64) with limit <= mask, and nothing in
+// between writes the count: the count is then in [0, limit] and the CPU's
+// mask is a no-op.
+func shiftCountChecked(fir *FuncIR, ins Instr, countTok string, mask uint64) bool {
+	countReg := canonReg(countTok)
+	countView, ok := gprView(countTok)
+	if fir == nil || !ok {
+		return false
+	}
+	for bi := range fir.Blocks {
+		blk := &fir.Blocks[bi]
+		for _, prior := range blk.Instrs {
+			if prior.Addr == ins.Addr {
+				return len(blk.Preds) == 1 && fallsThroughCountCheck(fir, blk.Preds[0], blk.ID, countReg, countView.width, mask)
+			}
+			if instrWritesReg(prior, countReg) {
+				break
+			}
+		}
+	}
+	return false
+}
+
+// fallsThroughCountCheck reports whether block pred ends in an unsigned
+// `count > limit` branch taken away from block id, with limit <= mask and the
+// compare at least as wide as the count's view.
+func fallsThroughCountCheck(fir *FuncIR, pred, id int, countReg string, countWidth uint, mask uint64) bool {
+	if pred < 0 || pred >= len(fir.Blocks) {
+		return false
+	}
+	p := &fir.Blocks[pred]
+	n := len(p.Instrs)
+	if n < 2 {
+		return false
+	}
+	br := p.Instrs[n-1]
+	if br.Op != OpBranch || br.CondKind != "cmp" || br.CondCode != "hi" {
+		return false
+	}
+	for _, s := range p.Succs {
+		if s.BlockID == id && s.Cond != "F" {
+			return false
+		}
+	}
+	mn, ops := splitOperands(p.Instrs[n-2].Src)
+	if mn != "cmp" || len(ops) != 2 || canonReg(ops[0]) != countReg {
+		return false
+	}
+	cmpView, ok := gprView(ops[0])
+	if !ok || cmpView.width < countWidth {
+		return false
+	}
+	limit, ok := parseImm(ops[1])
+	return ok && limit >= 0 && uint64(limit) <= mask
+}
+
 // shiftAmount parses an ARM64 shift suffix like "lsl #16".
 func shiftAmount(spec string) (int64, bool) {
 	spec = strings.TrimSpace(spec)

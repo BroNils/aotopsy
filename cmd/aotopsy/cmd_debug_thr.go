@@ -21,6 +21,7 @@ import (
 func cmdTHRAudit(args []string) error {
 	fs := flag.NewFlagSet("thr-audit", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so")
+	abi := bindABIFlag(fs)
 	outPath := fs.String("out", "", "output JSONL path")
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
 	limit := fs.Int("limit", 0, "max functions to scan (0 = all)")
@@ -50,7 +51,7 @@ func cmdTHRAudit(args []string) error {
 		MaxSteps: *maxSteps,
 	}
 
-	ef, info, result, err := analysis.LoadSnapshotIsolate(*libapp, opts)
+	ef, info, result, err := analysis.LoadSnapshotIsolateWith(*libapp, abi.openOptions(), opts)
 	if err != nil {
 		return err
 	}

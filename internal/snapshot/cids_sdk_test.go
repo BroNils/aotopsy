@@ -68,6 +68,7 @@ var cidTags = []cidCase{
 	{"3.6.2", &cidsV362},
 	{"3.9.2", &cidsV392},
 	{"3.13.0", &cidsV3130},
+	{"3.14.0", &cidsV3140},
 }
 
 func supportedCIDCases(t *testing.T) []cidCase {

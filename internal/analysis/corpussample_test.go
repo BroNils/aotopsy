@@ -54,27 +54,12 @@ const (
 	sampleLargeName = "dart-3.12.2-sampleapp-arm64.so"
 )
 
-// corpusSample resolves a sample by file name.
-//
-// Missing samples are treated two different ways on purpose. samples/ is
-// gitignored, so a fresh clone and every CI runner has no corpus at all
-// and these tests have nothing to assert against -- they skip. But when a
-// corpus IS present and this one sample is not in it, the corpus has
-// drifted from the registry, and that fails: silently skipping is exactly
-// how roughly 25 test functions spent months reporting ok while running
-// nothing.
+// corpusSample resolves a sample by file name: skip when there is no samples/
+// directory, fail when the corpus is present but lacks this sample (see
+// samplecorpus.RequireSampleForTest).
 func corpusSample(t *testing.T, name string) string {
 	t.Helper()
-	p, err := samplecorpus.RequireSample(name)
-	if errors.Is(err, samplecorpus.ErrNoCorpus) {
-		t.Skipf("no samples/ directory in this checkout; %s cannot be resolved", name)
-	}
-	if err != nil {
-		t.Fatalf("corpus sample %s cannot be used: %v\n"+
-			"  Restore/fix it rather than skipping: a regression test that cannot read its\n"+
-			"  input is not a passing test, and this suite spent months in that state.", name, err)
-	}
-	return p
+	return samplecorpus.RequireSampleForTest(t, name)
 }
 
 func requireCompleteCorpus(t *testing.T) {

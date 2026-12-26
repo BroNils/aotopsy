@@ -36,7 +36,13 @@ type DecompileNativeDeps struct {
 // BuildDecompileNativeDeps loads a Context and builds all the closures
 // and lookup maps the decompile-native command needs.
 func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
-	ctx, err := LoadContext(libapp)
+	return BuildDecompileNativeDepsWith(libapp, OpenInputOptions{})
+}
+
+// BuildDecompileNativeDepsWith is BuildDecompileNativeDeps with explicit
+// container resolution options.
+func BuildDecompileNativeDepsWith(libapp string, in OpenInputOptions) (*DecompileNativeDeps, error) {
+	ctx, err := LoadContextWith(libapp, in)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +122,7 @@ func BuildDecompileNativeDeps(libapp string) (*DecompileNativeDeps, error) {
 		}
 		artifact := decompiler.EmitPseudocode(fir, symbolLookup, poolLookup)
 		verification := decompiler.VerifyCFG(fir, artifact)
-		if verification.MismatchedBranches > 0 || verification.MismatchedReturns > 0 {
+		if verification.NeedsAnnotation() {
 			artifact.Source += fmt.Sprintf("\n// CFG verification: %s\n", verification.Summary())
 		}
 		return fir, artifact, nil

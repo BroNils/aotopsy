@@ -15,12 +15,15 @@ import (
 	"sort"
 	"strings"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/dartfmt"
 	"aotopsy/internal/disasm"
+	"aotopsy/internal/elfx"
 	"aotopsy/internal/evidence"
 	"aotopsy/internal/jsonutil"
+	"aotopsy/internal/machox"
 	"aotopsy/internal/naming"
 	"aotopsy/internal/output"
 	"aotopsy/internal/signal"
@@ -30,7 +33,8 @@ import (
 
 // Opts controls pipeline execution.
 type Opts struct {
-	LibPath     string // path to libapp.so
+	LibPath     string // path to libapp.so, or a container (APK/AAB/IPA/XAPK/dir)
+	OpenInput   OpenInputOptions
 	OutDir      string // output directory
 	FromDir     string // reuse existing disasm output (skip ELF/disasm)
 	Strict      bool
@@ -390,7 +394,7 @@ func runPipeline(opts Opts) (*Result, error) {
 		fmtOpts.Mode = dartfmt.ModeStrict
 	}
 
-	sc, err := LoadSnapshot(opts.LibPath, fmtOpts)
+	sc, err := LoadSnapshotWith(opts.LibPath, opts.OpenInput, fmtOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -398,8 +402,15 @@ func runPipeline(opts Opts) (*Result, error) {
 	if err := sc.RequireCompleteVM(); err != nil {
 		return nil, err
 	}
+	if c := sc.Container; c != nil && c.Kind != "binary" {
+		opts.logf("  %scontainer:%s %s %s (%s)\n", cli.Muted, cli.Reset, c.Kind, c.InnerPath, c.ABI)
+	}
+	if opts.Meta == MetaRequired && !sc.IsARM64 {
+		return nil, fmt.Errorf("meta generation is ARM64-only for now; %s Ghidra/IDA metadata is not implemented", sc.Arch)
+	}
 
-	ef := sc.EF
+	bin := sc.Bin
+	elfFile, _ := unwrapBinary(bin).(*elfx.File)
 	info := sc.Info
 	clResult := sc.Result
 	opts.reportDiagnostics(result, "snapshot", info.Diags)
@@ -424,14 +435,21 @@ func runPipeline(opts Opts) (*Result, error) {
 	codeVA := sc.CodeVA
 	payloadLen := uint64(len(code))
 	isARM64 := sc.IsARM64
+	isARM32 := sc.Arch == binfmt.ArchARM32
 	arch := "x64"
 	if isARM64 {
 		arch = "arm64"
+	} else if isARM32 {
+		arch = "arm32"
 	}
 	result.Arch = arch
-	rawFuncSyms, symErr := ef.FuncSymbols()
-	if symErr != nil {
-		return nil, fmt.Errorf("ELF function symbols: %w", symErr)
+	var rawFuncSyms map[uint64]string
+	if elfFile != nil {
+		var symErr error
+		rawFuncSyms, symErr = elfFile.FuncSymbols()
+		if symErr != nil {
+			return nil, fmt.Errorf("ELF function symbols: %w", symErr)
+		}
 	}
 	elfFuncSyms := prepareFuncSymbols(rawFuncSyms, ranges, codeVA, codeOff)
 	pl := sc.Pool
@@ -475,7 +493,7 @@ func runPipeline(opts Opts) (*Result, error) {
 		}
 		build := DetectBuildMode(len(clResult.CodeSourceMaps), discarded, len(ranges))
 		var err error
-		provenance, err = WriteProvenance(opts.OutDir, opts.LibPath, ef, dv, isARM64, compressed, build)
+		provenance, err = WriteProvenance(opts.OutDir, opts.LibPath, bin, sc.Container, dv, isARM64, compressed, build)
 		if err != nil {
 			return nil, fmt.Errorf("write provenance: %w", err)
 		}
@@ -494,7 +512,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	}
 
 	// Build and write class layouts.
-	classLayouts := BuildClassLayouts(clResult, pl, info.Version.CompressedPointers)
+	classLayouts := BuildClassLayouts(clResult, pl, info.Version.CompressedPointers, isARM32)
 	if len(classLayouts) > 0 {
 		classesPath := filepath.Join(opts.OutDir, "classes.jsonl")
 		if _, err := jsonutil.WriteJSONLFile(classesPath, classLayouts); err != nil {
@@ -533,7 +551,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	//
 	// Confirmed empirically: 0 ICData/Context entries across 16 corpus samples
 	// (Dart 2.12.0 / 3.7.0 / 3.9.2 / 3.10.7 / 3.11.0 / 3.12.2, arm64 + x64).
-	if err := writeCapturedJSONL(&opts, info.Version.DartVersion, clResult, pl, classLayouts, table); err != nil {
+	if err := writeCapturedJSONL(&opts, info.Version.DartVersion, int64(sc.Arch.WordSize()), clResult, pl, classLayouts, table); err != nil {
 		return nil, err
 	}
 
@@ -565,25 +583,23 @@ func runPipeline(opts Opts) (*Result, error) {
 	}
 	thrFields := vmtables.THRFields(targetProfile)
 	ptrSize := 8
-	if info.Version.CompressedPointers {
+	if info.Version.CompressedPointers || isARM32 {
 		ptrSize = 4
 	}
 	result.PointerSize = ptrSize
-	targetArch := "x64"
-	if isARM64 {
-		targetArch = "arm64"
-	}
+	targetArch := arch
 	if err := strutil.WriteDartMeta(opts.OutDir, targetProfile); err != nil {
 		return nil, fmt.Errorf("write dart_meta.json: %w", err)
 	}
 
-	// Step 4: Per-function disassembly. x86_64 uses a separate, narrower
-	// stage (internal/disasm/x86.go) -- see RunDisasmStageX86's doc
-	// comment for exactly what it does and doesn't cover yet.
+	// Step 4: Per-function disassembly.
 	var disasmResult *DisasmResult
-	if isARM64 {
+	switch {
+	case isARM64:
 		disasmResult, err = RunDisasmStage(&opts, pl, poolDisplay, clResult, ranges, code, codeOff, codeVA, thrFields, info, table, fmtOpts, elfFuncSyms)
-	} else {
+	case isARM32:
+		disasmResult, err = RunDisasmStageARM32(&opts, pl, poolDisplay, clResult, ranges, code, codeOff, codeVA, info, table, fmtOpts, elfFuncSyms)
+	default:
 		disasmResult, err = RunDisasmStageX86(&opts, pl, poolDisplay, clResult, ranges, code, codeOff, codeVA, info, table, fmtOpts, thrFields, elfFuncSyms)
 	}
 	if err != nil {
@@ -592,15 +608,13 @@ func runPipeline(opts Opts) (*Result, error) {
 	result.FuncCount = disasmResult.Written
 
 	// Step 4.5: Type inference — resolve dispatch-table BLR call sites
-	// by inferring receiver ClassID at each call site.
-	// A failed type inference stage would make all downstream xrefs/evidence a
-	// mixture of complete disassembly and silently degraded call semantics.
-	// Fail the staged generation instead of publishing that partial result.
-	// Runs BEFORE xref so that dispatch_table.jsonl is available for
-	// selector_dispatch_xref.jsonl generation.
-	tiOut, err := RunTypeInferenceStage(&opts, isARM64, pl, clResult, analysisRanges, code, codeOff, codeVA, info, table, thrFields, sc.VMResult, disasmResult.FuncNames)
-	if err != nil {
-		return nil, fmt.Errorf("type inference: %w", err)
+	// by inferring receiver ClassID at each call site (64-bit ARM64/x86_64).
+	var tiOut *TypeInferenceOutput
+	if !isARM32 {
+		tiOut, err = RunTypeInferenceStage(&opts, isARM64, pl, clResult, analysisRanges, code, codeOff, codeVA, info, table, thrFields, sc.VMResult, disasmResult.FuncNames)
+		if err != nil {
+			return nil, fmt.Errorf("type inference: %w", err)
+		}
 	}
 
 	// Step 4.6: Cross-referencing JSONL outputs (gap-analysis §6).
@@ -623,7 +637,7 @@ func runPipeline(opts Opts) (*Result, error) {
 	if tiOut != nil {
 		selectorTargets = tiOut.SelectorTargets
 	}
-	if err := writeXrefJSONL(opts.OutDir, clResult, pl, funcs, edges, stringRefs, selectorTargets, info.Version.CompressedPointers); err != nil {
+	if err := writeXrefJSONL(opts.OutDir, clResult, pl, funcs, edges, stringRefs, selectorTargets); err != nil {
 		return nil, fmt.Errorf("xref: %w", err)
 	}
 
@@ -649,17 +663,30 @@ func runPipeline(opts Opts) (*Result, error) {
 		}
 
 		// Step 5.1: High-entropy section observations.
-		if err := signal.WriteEntropyFindings(opts.OutDir, ef); err != nil {
-			return nil, fmt.Errorf("entropy: %w", err)
-		}
-
 		// Step 5.1b: Crypto algorithm identification from binary scan.
 		// Dart AOT compiles integer constants to MOVZ/MOVK instructions,
-		// so crypto constants appear as raw bytes in .text, not as pool
-		// immediates. Scan the binary for known crypto constant patterns.
-		cryptoFromBinary, err := signal.IdentifyCryptoFromELF(ef)
-		if err != nil {
-			return nil, fmt.Errorf("crypto binary scan: %w", err)
+		// so crypto constants appear as raw bytes in executable code, not as
+		// pool immediates. Scan the code for known crypto constant patterns.
+		var entropyFindings []signal.EntropyFinding
+		var cryptoFromBinary []signal.CryptoFinding
+		var scanErr error
+		switch b := unwrapBinary(bin).(type) {
+		case *elfx.File:
+			if entropyFindings, scanErr = signal.AnalyzeEntropy(b); scanErr == nil {
+				cryptoFromBinary, scanErr = signal.IdentifyCryptoFromELF(b)
+			}
+		case *machox.File:
+			if entropyFindings, scanErr = signal.AnalyzeEntropyMachO(b); scanErr == nil {
+				cryptoFromBinary, scanErr = signal.IdentifyCryptoFromMachO(b)
+			}
+		default:
+			scanErr = fmt.Errorf("no section scanner for %s input", bin.Format())
+		}
+		if scanErr != nil {
+			return nil, fmt.Errorf("binary scan: %w", scanErr)
+		}
+		if err := signal.WriteEntropyFindings(opts.OutDir, entropyFindings); err != nil {
+			return nil, fmt.Errorf("entropy: %w", err)
 		}
 		cryptoFromPool, err := signal.IdentifyCryptoFromPoolImmediates(opts.OutDir)
 		if err != nil {
@@ -772,25 +799,46 @@ func runPipeline(opts Opts) (*Result, error) {
 		return nil, fmt.Errorf("write deobfuscate_map.jsonl: %w", err)
 	}
 
-	// Step 12: Dart pseudocode. Off by default because it roughly triples
-	// the output directory; announced when off so it is discoverable.
-	if opts.Decompile {
-		decompileCtx, err := analysisContextFromSnapshot(sc)
-		if err != nil {
-			return nil, fmt.Errorf("decompile context: %w", err)
+	if err := runDecompileStep(&opts, result, sc, tiOut); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// runDecompileStep is Step 12, Dart pseudocode. Off by default because it
+// roughly triples the output directory; announced when off so it is
+// discoverable.
+//
+// ARM32 has no Tier-3 decompiler. Refusing at this point, after the whole
+// Tier 0-2 analysis has been staged, would abort the run and publish none of
+// it, so the request is skipped with a warning that also lands in the
+// result's diagnostics.
+func runDecompileStep(opts *Opts, result *Result, sc *SnapshotContext, tiOut *TypeInferenceOutput) error {
+	if !opts.Decompile {
+		if sc.Arch == binfmt.ArchARM32 {
+			return nil // no decompiler to advertise (ErrARM32DecompileUnsupported)
 		}
-		decompileCtx.SetTypeInference(tiOut)
-		count, err := RunDecompileStage(&opts, decompileCtx)
-		if err != nil {
-			return nil, fmt.Errorf("decompile: %w", err)
-		}
-		result.DecompiledCount = count
-	} else {
 		opts.logf("  %sdecompile:%s skipped -- pass --decompile to write per-function Dart pseudocode to %s/dart/\n",
 			cli.Muted, cli.Reset, opts.OutDir)
+		return nil
 	}
-
-	return result, nil
+	if sc.Arch == binfmt.ArchARM32 {
+		msg := "decompile: skipped -- " + ErrARM32DecompileUnsupported.Error()
+		result.Diags = append(result.Diags, msg)
+		opts.warnf("%s", msg)
+		return nil
+	}
+	decompileCtx, err := analysisContextFromSnapshot(sc)
+	if err != nil {
+		return fmt.Errorf("decompile context: %w", err)
+	}
+	decompileCtx.SetTypeInference(tiOut)
+	count, err := RunDecompileStage(opts, decompileCtx)
+	if err != nil {
+		return fmt.Errorf("decompile: %w", err)
+	}
+	result.DecompiledCount = count
+	return nil
 }
 
 func prepareFuncSymbols(
@@ -829,7 +877,7 @@ func prepareFuncSymbols(
 // capture layer. Each file is written only if the corresponding data slice is
 // non-empty. Any write failure is fatal: a pipeline result is not complete when
 // one advertised artifact silently stayed stale or was omitted.
-func writeCapturedJSONL(opts *Opts, dartVersion string, clResult *cluster.Result, pl *naming.PoolLookups, layouts []DartClassLayout, table *cluster.InstructionsTable) error {
+func writeCapturedJSONL(opts *Opts, dartVersion string, wordSize int64, clResult *cluster.Result, pl *naming.PoolLookups, layouts []DartClassLayout, table *cluster.InstructionsTable) error {
 	// Build all records first, then write each non-empty slice.
 	scripts := BuildScripts(clResult, pl)
 	loadingUnits := BuildLoadingUnits(clResult)
@@ -841,7 +889,7 @@ func writeCapturedJSONL(opts *Opts, dartVersion string, clResult *cluster.Result
 	if err != nil {
 		return fmt.Errorf("decode stack maps: %w", err)
 	}
-	stackMaps := BuildStackMaps(decodedStackMaps)
+	stackMaps := BuildStackMaps(decodedStackMaps, wordSize)
 	icdata := BuildICData(clResult)
 	closureData := BuildClosureData(clResult)
 	libFuncs := BuildLibraryFunctions(clResult, pl)
@@ -946,12 +994,12 @@ func runFromExisting(opts *Opts, result *Result) (*Result, error) {
 		return nil, fmt.Errorf("read --from provenance: %w", err)
 	}
 	if hasProv {
-		if prov.Arch == "arm64" || prov.Arch == "x64" {
+		if prov.Arch == "arm64" || prov.Arch == "x64" || prov.Arch == "arm32" {
 			result.Arch = prov.Arch
 		}
 		result.DartVersion = prov.DartVersion
 		result.PointerSize = 8
-		if prov.CompressedPointers {
+		if prov.CompressedPointers || prov.Arch == "arm32" {
 			result.PointerSize = 4
 		}
 	}
@@ -974,7 +1022,7 @@ func runFromExisting(opts *Opts, result *Result) (*Result, error) {
 	}
 
 	if opts.Meta != MetaDisabled {
-		archKnown := hasProv && (prov.Arch == "arm64" || prov.Arch == "x64")
+		archKnown := hasProv && (prov.Arch == "arm64" || prov.Arch == "x64" || prov.Arch == "arm32")
 		if err := runMetaForTarget(opts, result, opts.FromDir, outDir, prov.Arch, archKnown); err != nil {
 			return nil, err
 		}

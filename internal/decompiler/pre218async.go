@@ -197,7 +197,12 @@ func inlinePre218Continuation(fir *FuncIR, outerArt Artifact, symbols SymbolLook
 	outerArt.Stats = contArt.Stats
 	outerArt.VisitedBlocks = contArt.VisitedBlocks
 	outerArt.EmittedEdges = contArt.EmittedEdges
-	outerArt.VerifiedIR = &contCopy
+	if contArt.VerifiedIR != nil {
+		outerArt.VerifiedIR = contArt.VerifiedIR
+	} else {
+		outerArt.VerifiedIR = &contCopy
+	}
+	outerArt.DuplicatedReturns = contArt.DuplicatedReturns
 	outerArt.Pre218Linearized = contArt.Pre218Linearized
 	return outerArt
 }

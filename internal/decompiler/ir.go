@@ -86,6 +86,16 @@ type Instr struct {
 	// NAME is not.
 	IsDispatchCall   bool
 	DispatchSelector int
+
+	// Cached pre-parsed instruction fields populated once by preparseFuncIR
+	// before fixpoint/phi/emission passes to eliminate repeated string
+	// splitting and lowercasing on every visit.
+	parsed         bool
+	parsedMnemonic string
+	parsedOps      []string
+	regUsageCached bool
+	cachedReads    []string
+	cachedWrites   []string
 }
 
 // Succ is a control-flow edge out of a Block.
@@ -102,6 +112,19 @@ type Block struct {
 	Succs   []Succ
 	IsTerm  bool  // ends in RET or a branch out of the function
 	Preds   []int // predecessor block IDs (computed by ComputePreds)
+}
+
+// DispatchSelectorInfo carries SDK-corroborated metadata for a DispatchTable
+// selector offset (inverted from DispatchTableGenerator).
+type DispatchSelectorInfo struct {
+	Name          string // clean method/getter/setter/operator name (e.g. "hashCode", "length", "[]", "add")
+	IsGetter      bool
+	IsSetter      bool
+	ReturnsBool   bool // true when every corroborated implementation returns non-nullable bool
+	ReturnClassID int  // shared unimplemented concrete return ClassID across implementations (0 if heterogeneous)
+	// A declared `double` return is deliberately not carried: whether the
+	// result comes back unboxed in the FPU return register is TFA metadata the
+	// snapshot does not carry (see CalleeInfo.FpuParamMask).
 }
 
 // CalleeInfo is what a call site needs to know about the Function it calls to
@@ -136,6 +159,17 @@ type CalleeInfo struct {
 	// exact serialized Function/FunctionType return type or typetrack
 	// CalleeExitTypes), or 0 when unknown.
 	ReturnClassID int
+	// FpuParamMask has bit i set when fixed parameter i (0-indexed, including
+	// implicit receiver) is passed unboxed in an FPU register, and
+	// FpuParamCount is the number of set bits. Set only when proven: a
+	// non-nullable declared `double` names the candidates, and the callee's
+	// own code reading exactly that many FPU argument registers on entry is
+	// the proof (the SDK's unboxing metadata is not in the snapshot). Used by
+	// Dart >= 3.4 callers to interleave FpuArgRegs with CallArgRegs per
+	// ComputeCallingConvention (SDK @3.12.2 runtime/vm/compiler/backend/
+	// dart_calling_conventions.cc:49).
+	FpuParamMask  uint64
+	FpuParamCount int
 }
 
 // FuncIR is one function's arch-neutral intermediate representation, the
@@ -236,6 +270,10 @@ type FuncIR struct {
 	// ParamIsBool, aligned with ParamTypeNames when non-nil, marks parameters
 	// whose serialized TypeInfo is non-nullable `dart:core.bool`.
 	ParamIsBool []bool `json:"-"`
+	// ParamIsDouble, aligned with ParamTypeNames when non-nil, marks parameters
+	// whose serialized TypeInfo is non-nullable `dart:core.double` (eligible
+	// for unboxed FPU register passing per dart_calling_conventions.cc).
+	ParamIsDouble []bool `json:"-"`
 
 	// PoolIndexOf turns a byte displacement off PoolReg into an object-pool
 	// index. The arithmetic differs per architecture -- the ARM64 pool
@@ -461,6 +499,11 @@ type FuncIR struct {
 	// Nil disables static-field naming (F-026).
 	StaticFieldResolver func(fieldID int, shared bool) string `json:"-"`
 
+	// DispatchSelectorAt resolves a DispatchTable selector offset (plus optional
+	// known receiver class ID) to its corroborated selector name and return
+	// properties, inverted from DispatchTableGenerator (SDK dispatch_table_generator.cc).
+	DispatchSelectorAt func(selector int, receiverClassID int) (DispatchSelectorInfo, bool) `json:"-"`
+
 	// IsAsync is set from the serialized Function modifier when owner metadata is
 	// available, with SDK-classified suspendable stubs as a fallback while walking
 	// code. async* also sets it; sync* deliberately does not.
@@ -534,7 +577,8 @@ type FuncIR struct {
 	// register with a concrete class when a call resolves to that class's
 	// allocation stub (`new <Class>`), so subsequent field accesses on the freshly
 	// allocated object resolve to real field names. Nil disables the feature.
-	ClassNameToID map[string]int `json:"-"`
+	ClassNameToID      map[string]int `json:"-"`
+	ClassIsImplemented map[int]bool   `json:"-"`
 
 	// FieldTypeResolver returns the class ID of the declared type of the field at
 	// (classID, byteOffset), or 0. It types field-load chains: reading field `a`

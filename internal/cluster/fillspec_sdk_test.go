@@ -425,6 +425,22 @@ func TestFillLayoutsMatchSDK(t *testing.T) {
 				}
 			}
 
+			lvdPresent := strings.Contains(ser, "class LocalVarDescriptorSerializationCluster")
+			if ct.LocalVarDescriptor != 0 {
+				lvdSpec := spec(ct.LocalVarDescriptor)
+				if lvdPresent {
+					lvdBody := sdkClassBody(t, ser, "LocalVarDescriptor serializer", "LocalVarDescriptorSerializationCluster")
+					lvdFill := sdkFunctionBody(t, lvdBody, "void WriteFill")
+					lvdRaw := sdkClassBody(t, raw, "LocalVarDescriptor", "UntaggedLocalVarDescriptor")
+					wantRefs := len(fieldsBetweenVisitMarkers(t, lvdRaw, "LocalVarDescriptor"))
+					if lvdSpec.Kind != FillRefs || lvdSpec.NumRefs != wantRefs || !strings.Contains(lvdFill, "WriteFromTo(") {
+						t.Errorf("LocalVarDescriptor parser/source mismatch: kind=%v refs=%d wantRefs=%d", lvdSpec.Kind, lvdSpec.NumRefs, wantRefs)
+					}
+				} else if lvdSpec.Kind == FillRefs {
+					t.Error("parser accepts LocalVarDescriptor but SDK has no serialization cluster")
+				}
+			}
+
 			// ContextScope: pointer slots of one VariableDesc, a union counting once.
 			cs := sdkClassBody(t, raw, "ContextScope", "UntaggedContextScope", "ContextScopeLayout")
 			vd := regexp.MustCompile(`(?s)struct VariableDesc \{.*?\n  \};`).FindString(cs)

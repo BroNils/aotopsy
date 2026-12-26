@@ -356,9 +356,9 @@ doesn't buy anything.
   slot lookup needs the exact one. The selector scan does not have this
   limitation.
 
-## Two gates that must stay green
+## Three gates that must stay green
 
-Both exist because of bugs that slipped through for months: the object pool
+The first two exist because of bugs that slipped through for months: the object pool
 index was off by two slots, while the regression test only checked loose
 ranges ("50-300 signal", "20000-50000 edge"). The total looked reasonable,
 every line was wrong.
@@ -402,10 +402,31 @@ go run tools/extract_thr.go -write              # rewrite tables from SDK
 AOTOPSY_TEST_SDK=1 go test ./internal/disasm/ -run MatchSDK   # both, as a test
 ```
 
-THR tables in `internal/disasm/thrfields*.go` are generated code: change
+THR tables in `internal/vmtables/thrfields*.go` (including `thrfieldsarm32.go`) are generated code: change
 via `-write`, do not hand-edit. Fields the SDK genuinely doesn't export
 (`empty_array`, `dynamic_type`, etc. — see `handDerivedFields`) are listed
 explicitly in the tool, not silently tolerated.
+
+### 3. Execution oracle (`scripts/oracle.sh`)
+
+Run it after every change of the decompiler, or of what feeds its text. It runs the
+machine code of the reference functions and compares what it does with the
+pseudocode, which no golden can: a golden only says that the output changed.
+
+```bash
+scripts/oracle.sh check                  # several minutes, not in CI
+scripts/oracle.sh explain <so> <func>    # the runs and the disassembly behind a verdict
+```
+
+It needs a C compiler, `libunicorn-dev` and the binaries that
+`tools/semoracle/testdata/bw.sha256` pins, in `~/dev/backward_gt/out` and
+`~/dev/rsi_samples`.
+
+It fails when a function is no longer `equal` or newly `differs` (the other causes
+are in `tools/semoracle/README.md`). Look at the function with `explain`, and
+**confirm a `differs` in the disassembly first**: the oracle can be wrong. Then fix
+what is wrong, the decompiler or the oracle, in a commit of its own. Do not record a
+new baseline to make the gate pass (`tools/semoracle/RULES.md` R18).
 
 ## Source of Truth: SDK Verification
 

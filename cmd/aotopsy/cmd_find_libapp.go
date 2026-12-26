@@ -219,13 +219,7 @@ func cmdFindLibappBatch(args []string) error {
 }
 
 func archiveInputBase(name string) (string, bool) {
-	ext := filepath.Ext(name)
-	switch strings.ToLower(ext) {
-	case ".zip", ".apk":
-		return strings.TrimSuffix(name, ext), true
-	default:
-		return "", false
-	}
+	return analysis.ContainerArchiveBase(name)
 }
 
 func markdownCell(s string) string {

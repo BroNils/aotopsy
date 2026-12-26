@@ -10,8 +10,8 @@ import (
 	"math"
 	"strings"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/dartfmt"
-	"aotopsy/internal/elfx"
 )
 
 var (
@@ -62,15 +62,15 @@ type resolvedSnapshotSymbol struct {
 // layouts without reading snapshot payloads. Supported root AOT ELFs expose
 // either the four legacy VM/isolate symbols (through Dart 3.12) or the unified
 // data/text pair (Dart 3.13+). Partial or mixed layouts are structural errors.
-func resolveSnapshotSymbols(ef *elfx.File) ([]resolvedSnapshotSymbol, bool, error) {
+func resolveSnapshotSymbols(ef binfmt.Binary) ([]resolvedSnapshotSymbol, bool, error) {
 	if ef == nil {
-		return nil, false, fmt.Errorf("snapshot: nil ELF")
+		return nil, false, fmt.Errorf("snapshot: nil binary")
 	}
 	resolve := func(names []string) ([]resolvedSnapshotSymbol, error) {
 		out := make([]resolvedSnapshotSymbol, 0, len(names))
 		for _, name := range names {
 			va, size, err := ef.DynamicSnapshotSymbol(name)
-			if errors.Is(err, elfx.ErrNoSymbol) {
+			if errors.Is(err, binfmt.ErrNoSymbol) {
 				continue
 			}
 			if err != nil {
@@ -121,7 +121,7 @@ type Identity struct {
 // data symbols. It never materializes instructions or full snapshot regions.
 // Legacy VM and isolate headers must carry the same version hash; a mismatch is
 // returned as an explicit error instead of silently preferring one side.
-func ExtractIdentity(ef *elfx.File) (*Identity, error) {
+func ExtractIdentity(ef binfmt.Binary) (*Identity, error) {
 	symbols, unified, err := resolveSnapshotSymbols(ef)
 	if err != nil {
 		return nil, err
@@ -171,7 +171,7 @@ func consistentSnapshotHash(vmHash, isolateHash string) (string, error) {
 	return isolateHash, nil
 }
 
-func readIdentityHash(ef *elfx.File, sym resolvedSnapshotSymbol) (string, error) {
+func readIdentityHash(ef binfmt.Binary, sym resolvedSnapshotSymbol) (string, error) {
 	const identityBytes = hashOffset + hashLen
 	if sym.size != 0 && sym.size < identityBytes {
 		return "", fmt.Errorf("symbol size %d is smaller than identity header %d", sym.size, identityBytes)
@@ -376,7 +376,7 @@ func compressedPointersFromFeatures(style CompressionFeatureStyle, features stri
 	}
 }
 
-func targetFeaturesCompatible(style TargetFeatureStyle, features string, isARM64 bool) error {
+func targetFeaturesCompatible(style TargetFeatureStyle, features string, targetArch binfmt.Arch, format binfmt.Format) error {
 	tokens := strings.Fields(features)
 	has := func(want string) bool {
 		for _, token := range tokens {
@@ -400,7 +400,9 @@ func targetFeaturesCompatible(style TargetFeatureStyle, features string, isARM64
 	switch style {
 	case TargetFeatureLegacyABI:
 		// SDK @2.10.0..2.18.0 runtime/vm/dart.cc FeaturesString uses these
-		// architecture/ABI tokens and has no separate OS token.
+		// architecture/ABI tokens and has no separate OS token (arm64-sysv and
+		// x64-sysv are emitted for Linux/Android AND iOS/macOS; arm-eabi for
+		// Android/Linux ARM32).
 		n, target := count([]string{
 			"arm64-sysv", "arm64-fuchsia", "x64-sysv", "x64-win",
 			"ia32", "arm-eabi", "arm-ios", "riscv32", "riscv64",
@@ -408,37 +410,59 @@ func targetFeaturesCompatible(style TargetFeatureStyle, features string, isARM64
 		if n != 1 {
 			return fmt.Errorf("expected exactly one legacy architecture/ABI token")
 		}
-		want := "x64-sysv"
-		if isARM64 {
+		var want string
+		switch targetArch {
+		case binfmt.ArchARM64:
 			want = "arm64-sysv"
+		case binfmt.ArchX86_64:
+			want = "x64-sysv"
+		case binfmt.ArchARM32:
+			want = "arm-eabi"
+		default:
+			return fmt.Errorf("unsupported target architecture %s", targetArch)
 		}
 		if target != want {
-			return fmt.Errorf("snapshot target %q is incompatible with ELF machine (want %s)", target, want)
+			return fmt.Errorf("snapshot target %q is incompatible with %s machine (want %s)", target, format, want)
 		}
 		return nil
 
 	case TargetFeatureArchAndOS:
-		// SDK @2.19.0+ runtime/vm/dart.cc emits a bare architecture followed by
-		// exactly one OS token. The pipeline implements ELF SysV semantics only,
-		// so Windows/Fuchsia/iOS/macOS snapshots are unsupported even when their
-		// CPU family matches.
+		// SDK @2.19.0+ runtime/vm/dart.cc:1104-1136 emits a bare architecture
+		// followed by exactly one OS token. Match OS family to container format
+		// so Windows/Fuchsia or cross-OS container mismatches fail closed.
 		archCount, arch := count([]string{"arm64", "x64", "ia32", "arm", "riscv32", "riscv64"})
 		if archCount != 1 {
 			return fmt.Errorf("expected exactly one architecture token")
 		}
-		wantArch := "x64"
-		if isARM64 {
+		var wantArch string
+		switch targetArch {
+		case binfmt.ArchARM64:
 			wantArch = "arm64"
+		case binfmt.ArchX86_64:
+			wantArch = "x64"
+		case binfmt.ArchARM32:
+			wantArch = "arm"
+		default:
+			return fmt.Errorf("unsupported target architecture %s", targetArch)
 		}
 		if arch != wantArch {
-			return fmt.Errorf("snapshot architecture %q is incompatible with ELF machine (want %s)", arch, wantArch)
+			return fmt.Errorf("snapshot architecture %q is incompatible with %s machine (want %s)", arch, format, wantArch)
 		}
 		osCount, targetOS := count([]string{"android", "fuchsia", "ios", "macos", "linux", "windows"})
 		if osCount != 1 {
 			return fmt.Errorf("expected exactly one target OS token")
 		}
-		if targetOS != "android" && targetOS != "linux" {
-			return fmt.Errorf("snapshot target OS %q is unsupported for ELF analysis", targetOS)
+		switch format {
+		case binfmt.FormatELF:
+			if targetOS != "android" && targetOS != "linux" {
+				return fmt.Errorf("snapshot target OS %q is unsupported for ELF analysis", targetOS)
+			}
+		case binfmt.FormatMachO:
+			if targetOS != "ios" && targetOS != "macos" {
+				return fmt.Errorf("snapshot target OS %q is unsupported for Mach-O analysis", targetOS)
+			}
+		default:
+			return fmt.Errorf("snapshot target OS %q is unsupported for binary format %q", targetOS, format)
 		}
 		return nil
 
@@ -489,8 +513,8 @@ func (i *Info) SnapshotHash() string {
 	return ""
 }
 
-// Extract locates and reads snapshot regions from an opened ELF file.
-func Extract(ef *elfx.File, opts dartfmt.Options) (*Info, error) {
+// Extract locates and reads snapshot regions from an opened ELF or Mach-O binary.
+func Extract(ef binfmt.Binary, opts dartfmt.Options) (*Info, error) {
 	var diags dartfmt.Diags
 	info := &Info{}
 	const maxSnapshotRegionBytes = uint64(256 << 20)
@@ -666,6 +690,7 @@ func Extract(ef *elfx.File, opts dartfmt.Options) (*Info, error) {
 	// A known hash is not enough: a corrupt/fabricated binary can combine that
 	// hash with the wrong symbol era, Snapshot::Kind, or feature vocabulary.
 	if info.Version != nil {
+		info.Version.Is32Bit = ef.Arch().Is32Bit()
 		// Preserve the exact static profile before unsupported() can mark the live
 		// per-binary copy unsupported. Best-effort mode should still validate all
 		// remaining image dimensions against the canonical SDK profile after an
@@ -766,7 +791,7 @@ func Extract(ef *elfx.File, opts dartfmt.Options) (*Info, error) {
 					return nil, err
 				}
 			}
-			if err := targetFeaturesCompatible(info.Version.TargetFeatures, item.hdr.Features, ef.IsARM64()); err != nil {
+			if err := targetFeaturesCompatible(info.Version.TargetFeatures, item.hdr.Features, ef.Arch(), ef.Format()); err != nil {
 				if err2 := unsupported("%s target features are incompatible with format profile %s: %v",
 					item.label, info.Version.DartVersion, err); err2 != nil {
 					return nil, err2
@@ -776,6 +801,12 @@ func Extract(ef *elfx.File, opts dartfmt.Options) (*Info, error) {
 			if err != nil {
 				if err2 := unsupported("%s compression features are incompatible with format profile %s: %v",
 					item.label, info.Version.DartVersion, err); err2 != nil {
+					return nil, err2
+				}
+			}
+			if ef.Arch().Is32Bit() && compressed {
+				if err2 := unsupported("%s features claim compressed pointers on 32-bit %s binary",
+					item.label, ef.Arch()); err2 != nil {
 					return nil, err2
 				}
 			}
@@ -892,10 +923,19 @@ func validateDataImageRegion(data []byte, hdr *Header, profile *VersionProfile) 
 	if !ok {
 		return fmt.Errorf("snapshot size %d cannot be aligned to %d", hdr.TotalSize, profile.DataImageAlignment)
 	}
-	if start > uint64(len(data)) || uint64(len(data))-start < 8 {
+	wordBytes := uint64(8)
+	if profile.Is32Bit {
+		wordBytes = 4
+	}
+	if start > uint64(len(data)) || uint64(len(data))-start < wordBytes {
 		return fmt.Errorf("DataImage header at 0x%x exceeds region size 0x%x", start, len(data))
 	}
-	imageSize := binary.LittleEndian.Uint64(data[start : start+8])
+	var imageSize uint64
+	if profile.Is32Bit {
+		imageSize = uint64(binary.LittleEndian.Uint32(data[start : start+4]))
+	} else {
+		imageSize = binary.LittleEndian.Uint64(data[start : start+8])
+	}
 	if imageSize < profile.ImageHeaderSize {
 		return fmt.Errorf("DataImage size %d is smaller than verified Image header %d", imageSize, profile.ImageHeaderSize)
 	}
@@ -914,10 +954,11 @@ func validateDataImageRegion(data []byte, hdr *Header, profile *VersionProfile) 
 // alignment needed to locate DataImage. Such a region is only materializable
 // when the next snapshot symbol provides an unambiguous structural boundary;
 // semantic parsing will still halt because DetectVersion remains nil.
-func zeroSizeSnapshotRegionSize(ef *elfx.File, sym resolvedSnapshotSymbol, resolved []resolvedSnapshotSymbol) (uint64, error) {
+func zeroSizeSnapshotRegionSize(ef binfmt.Binary, sym resolvedSnapshotSymbol, resolved []resolvedSnapshotSymbol) (uint64, error) {
 	if ef == nil {
-		return 0, fmt.Errorf("nil ELF")
+		return 0, fmt.Errorf("nil binary")
 	}
+	is32 := ef.Arch().Is32Bit()
 	remaining, err := ef.FileBackedRemaining(sym.va)
 	if err != nil {
 		return 0, err
@@ -929,16 +970,25 @@ func zeroSizeSnapshotRegionSize(ef *elfx.File, sym resolvedSnapshotSymbol, resol
 	}
 
 	if isSnapshotInstructionsSymbol(sym.name) {
-		if limit < imageHeaderSize {
-			return 0, fmt.Errorf("mapped/bounded extent %d is smaller than Image header %d", limit, imageHeaderSize)
+		hdrLen := uint64(imageHeaderSize)
+		if is32 {
+			hdrLen = imageHeaderSize32
 		}
-		prefix, err := ef.ReadBytesAtVA(sym.va, imageHeaderSize)
+		if limit < hdrLen {
+			return 0, fmt.Errorf("mapped/bounded extent %d is smaller than Image header %d", limit, hdrLen)
+		}
+		prefix, err := ef.ReadBytesAtVA(sym.va, int(hdrLen))
 		if err != nil {
 			return 0, err
 		}
-		imageSize := binary.LittleEndian.Uint64(prefix[:8])
-		if imageSize < imageHeaderSize {
-			return 0, fmt.Errorf("declared Image size %d is smaller than header %d", imageSize, imageHeaderSize)
+		var imageSize uint64
+		if is32 {
+			imageSize = uint64(binary.LittleEndian.Uint32(prefix[:4]))
+		} else {
+			imageSize = binary.LittleEndian.Uint64(prefix[:8])
+		}
+		if imageSize < hdrLen {
+			return 0, fmt.Errorf("declared Image size %d is smaller than header %d", imageSize, hdrLen)
 		}
 		if imageSize > limit {
 			return 0, fmt.Errorf("declared Image size %d exceeds bounded extent %d", imageSize, limit)
@@ -974,18 +1024,27 @@ func zeroSizeSnapshotRegionSize(ef *elfx.File, sym resolvedSnapshotSymbol, resol
 	if !ok {
 		return 0, fmt.Errorf("clustered size %d cannot be aligned to %d", clusteredSize, profile.DataImageAlignment)
 	}
-	if dataImageStart > limit || limit-dataImageStart < 8 {
+	wordBytes := uint64(8)
+	if is32 {
+		wordBytes = 4
+	}
+	if dataImageStart > limit || limit-dataImageStart < wordBytes {
 		return 0, fmt.Errorf("DataImage header at 0x%x exceeds bounded extent 0x%x", dataImageStart, limit)
 	}
 	imageVA, ok := checkedAddUint64(sym.va, dataImageStart)
 	if !ok {
 		return 0, fmt.Errorf("DataImage virtual address overflows uint64")
 	}
-	imagePrefix, err := ef.ReadBytesAtVA(imageVA, 8)
+	imagePrefix, err := ef.ReadBytesAtVA(imageVA, int(wordBytes))
 	if err != nil {
 		return 0, err
 	}
-	imageSize := binary.LittleEndian.Uint64(imagePrefix)
+	var imageSize uint64
+	if is32 {
+		imageSize = uint64(binary.LittleEndian.Uint32(imagePrefix))
+	} else {
+		imageSize = binary.LittleEndian.Uint64(imagePrefix)
+	}
 	minImageSize := profile.ImageHeaderSize
 	if imageSize < minImageSize {
 		return 0, fmt.Errorf("DataImage size %d is smaller than verified Image header %d", imageSize, minImageSize)

@@ -1,0 +1,20 @@
+# Some versions only compare the argument, which is the only sign that it is a number.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.14.0-arm64 dart-3.10.7-arm64 dart-3.10.7-x64
+function: bwLoopWithCall
+verdict: equal
+---
+int bwLoopWithCall(int arg0) {
+  var i;
+  var sum;
+  var product;
+  i = 0;
+  sum = 0;
+  product = 1;
+  while (i < arg0) {
+    final t1 = bwHelper(i);
+    i = i + 1;
+    sum = sum + t1;
+    product = (product & 0xffffffff) * 3 & 65535;
+  }
+  return sum ^ product;
+}

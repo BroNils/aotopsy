@@ -1,0 +1,19 @@
+# The first argument of a constructor is an object of its class, whose field at 12 is this one.
+# The text leaves out the operand of a constructor, and what the closures are.
+sample: dart-3.13.0-x64
+function: new _AsyncStarStreamController
+verdict: honest
+---
+dynamic f(dynamic arg0) {
+  arg0.f19 = false;
+  arg0.f23 = false;
+  arg0.f27 = false;
+  arg0.f31 = false;
+  final t1 = new _SyncStreamController();
+  t1.f15 = 0;
+  arg0.controller = t1;
+  final t3 = _StreamController.set:onListen(t1, AllocateClosure1());
+  final t5 = dispatchCall(selector: 1407, [arg0.controller, AllocateClosure1()]);
+  final t7 = dispatchCall(selector: 949, [arg0.controller, AllocateClosure1()]);
+  return null;
+}

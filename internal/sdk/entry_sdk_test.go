@@ -39,8 +39,8 @@ func TestPolymorphicEntryOffsetMatchesSDK(t *testing.T) {
 	}
 }
 
-// polymorphicEntryOffsets maps "x64"/"arm64" to the kPolymorphicEntryOffsetAOT
-// of the TARGET_ARCH_* block it is defined in.
+// polymorphicEntryOffsets maps "x64"/"arm64"/"arm" to the
+// kPolymorphicEntryOffsetAOT of the TARGET_ARCH_* block it is defined in.
 func polymorphicEntryOffsets(src string) map[string]int {
 	out := map[string]int{}
 	arch := ""
@@ -52,6 +52,8 @@ func polymorphicEntryOffsets(src string) map[string]int {
 				arch = "x64"
 			case strings.Contains(t, "TARGET_ARCH_ARM64"):
 				arch = "arm64"
+			case strings.Contains(t, "defined(TARGET_ARCH_ARM)"):
+				arch = "arm"
 			default:
 				arch = ""
 			}

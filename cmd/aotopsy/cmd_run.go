@@ -28,6 +28,7 @@ func cmdRun(args []string) error {
 	signalK := fs.Int("k", 2, "signal context hops")
 	from := fs.String("from", "", "reuse existing disasm output directory")
 	decompile := fs.Bool("decompile", false, "write per-function Dart pseudocode to <out>/dart/ (large)")
+	abi := bindABIFlag(fs)
 
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -76,7 +77,7 @@ func cmdRun(args []string) error {
 	}
 
 	libPath := fs.Arg(0)
-	if resolvePositionalLib(libPath) == "" {
+	if resolveInputPath(libPath) == "" {
 		return fmt.Errorf("file not found: %s", libPath)
 	}
 
@@ -91,6 +92,7 @@ func cmdRun(args []string) error {
 
 	result, err := analysis.Run(analysis.Opts{
 		LibPath:   libPath,
+		OpenInput: abi.openOptions(),
 		OutDir:    *outDir,
 		MaxSteps:  *maxSteps,
 		Limit:     *limit,
@@ -150,6 +152,13 @@ func writeSummary(w io.Writer, result *analysis.Result) {
 	}
 	if result.DecompiledCount > 0 {
 		logger.Printf("  %spseudocode:%s %s%d%s functions\n", cli.Muted, cli.Reset, cli.Gold, result.DecompiledCount, cli.Reset)
+	}
+	// The stage warnings scroll away above the summary; a run ends on this.
+	if len(result.Diags) > 0 {
+		logger.Printf("  %sdiagnostics:%s %s%d%s\n", cli.Muted, cli.Reset, cli.Gold, len(result.Diags), cli.Reset)
+		for _, d := range result.Diags {
+			logger.Warn("%s", d)
+		}
 	}
 
 	// Follow-up commands.

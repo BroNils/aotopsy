@@ -60,7 +60,7 @@ func (b *archiveWorkBudget) remainingExpanded() uint64 {
 
 // extractZipEntryToTemp copies one zip entry through a hard byte limit and
 // computes its SHA-256 without rereading the whole expanded file into memory.
-// The caller owns the returned path and must remove it.
+// The caller owns the returned path and must remove it with RemoveTempFile.
 func extractZipEntryToTemp(f *zip.File, pattern string, maxBytes uint64, work *archiveWorkBudget) (path string, n int64, sha string, err error) {
 	if f.UncompressedSize64 > maxBytes {
 		return "", 0, "", fmt.Errorf("zip entry %q expands to %d bytes, limit is %d", f.Name, f.UncompressedSize64, maxBytes)
@@ -82,11 +82,12 @@ func extractZipEntryToTemp(f *zip.File, pattern string, maxBytes uint64, work *a
 	if err != nil {
 		return "", 0, "", err
 	}
+	TrackTempFile(tmp.Name())
 	ok := false
 	defer func() {
 		_ = tmp.Close()
 		if !ok {
-			_ = os.Remove(tmp.Name())
+			_ = RemoveTempFile(tmp.Name())
 		}
 	}()
 

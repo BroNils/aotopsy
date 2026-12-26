@@ -2,7 +2,9 @@ package decompiler
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -35,6 +37,13 @@ type LiftState struct {
 	// Pushed is the Dart stack pointer as a stack of values pushed in the
 	// CURRENT block, deepest first (stackmodel.go).
 	Pushed []stackEntry
+	// FreshAllocs names the temps bound to an allocation stub's result in the
+	// CURRENT block that have not escaped since (stored anywhere but a frame
+	// slot, or passed to a call). Only those objects are provably unreachable
+	// through any other expression (pinAliasedMemBeforeStore). Per block,
+	// because a loop can carry an object that escaped in the previous
+	// iteration into a block the walk emits before the escaping store.
+	FreshAllocs map[string]bool
 	// Restored lists the `push(...)` statements whose value a pop has just
 	// taken back: a save/restore, not an argument.
 	Restored []string
@@ -122,6 +131,7 @@ func (s *LiftState) Clone() *LiftState {
 	if len(s.Pushed) > 0 {
 		c.Pushed = cloneStack(s.Pushed)
 	}
+	c.FreshAllocs = maps.Clone(s.FreshAllocs)
 	return c
 }
 
@@ -356,6 +366,21 @@ func (s *LiftState) clearWrittenRegClasses(fir *FuncIR, ins Instr) {
 	if len(s.Regs) == 0 || isInPlacePointerDecompressionInstr(fir, ins) {
 		return
 	}
+	if ins.Op == OpOther {
+		mn, ops := instrText(ins)
+		switch mn {
+		case "ldr", "ldur", "ldp", "ldrsw", "ldrb", "ldrh", "ldurb", "ldurh", "ldursw",
+			"ldrsb", "ldursb", "ldrsh", "ldursh", "ldar", "ldarb", "ldarh", "ldapr",
+			"mov", "movzxb", "movzxw", "movsxb", "movsxw", "movsxd":
+			// Modeled loads and moves read their source/base operand (which may
+			// alias dst, e.g. `ldr x0, [x0, #7]` or `mov rax, [rax+7]`) before
+			// unconditionally overwriting dst via s.setReg (which drops any stale
+			// ClassID unless propagateLoadedFieldClass or reg-to-reg mov sets it).
+			if len(ops) >= 2 && !strings.HasPrefix(strings.TrimSpace(ops[0]), "[") {
+				return
+			}
+		}
+	}
 	_, writes := inspectInstrRegUsage(ins, "")
 	for _, w := range writes {
 		c := canonReg(w)
@@ -552,7 +577,7 @@ func propagateLoadedFieldClass(fir *FuncIR, s *LiftState, dst, memTok string, ba
 		return
 	}
 	if fir.FieldTypeResolver != nil {
-		if ft := fir.FieldTypeResolver(cid, fieldOff); ft > 0 {
+		if ft := fir.FieldTypeResolver(cid, fieldOff); ft > 0 && !fir.ClassIsImplemented[ft] {
 			s.setRegClass(dst, ft)
 		}
 	}
@@ -1179,6 +1204,9 @@ func ApplyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 }
 
 func memWriteback(fir *FuncIR, src string) (base string, delta int64, ok bool) {
+	if !strings.ContainsRune(src, '[') || (!strings.ContainsRune(src, '!') && !strings.Contains(src, "],")) {
+		return "", 0, false
+	}
 	mn, ops := splitOperands(strings.ToLower(src))
 	if !strings.HasPrefix(mn, "ld") && !strings.HasPrefix(mn, "st") {
 		return "", 0, false
@@ -1216,8 +1244,15 @@ func addConstExpr(v ir.Expr, c int64) ir.Expr {
 }
 
 func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool) {
-	mnemonic, ops := splitOperands(ins.Src)
-	mnemonic = normalizeMnemonic(mnemonic)
+	var mnemonic string
+	var ops []string
+	if ins.parsed {
+		mnemonic = ins.parsedMnemonic
+		ops = ins.parsedOps
+	} else {
+		mnemonic, ops = splitOperands(ins.Src)
+		mnemonic = normalizeMnemonic(mnemonic)
+	}
 	if instructionClobbersCmp(fir, mnemonic) {
 		s.clearCmp()
 	}
@@ -1396,7 +1431,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				lhs = operandExpr(fir, s, ops[1])
 				idx = 2
 			}
-			amt := operandExpr(fir, s, ops[idx])
+			amt := cpuShiftCount(fir, ins, dst, ops[idx], operandExpr(fir, s, ops[idx]))
 			res := ir.Simplify(&ir.Binary{Op: ir.BinShl, L: lhs, R: amt, ValType: intVT})
 			s.setReg(dst, res)
 			if fir != nil && fir.ThreadReg == sdk.X86ThreadRegStr && mnemonic == "shl" {
@@ -1418,7 +1453,7 @@ func applyOther(fir *FuncIR, s *LiftState, ins Instr) (line string, hasLine bool
 				lhs = operandExpr(fir, s, ops[1])
 				idx = 2
 			}
-			amount := operandExpr(fir, s, ops[idx])
+			amount := cpuShiftCount(fir, ins, dst, ops[idx], operandExpr(fir, s, ops[idx]))
 			if obj, ok := tagWordClassID(fir, mnemonic, lhs, amount, regBits(dst)); ok {
 				s.setReg(dst, ir.NewClassID(obj))
 				break
@@ -1566,6 +1601,7 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 		}
 		return fmt.Sprintf("%s = %s;", name, ir.Render(valExpr)), true
 	}
+	s.escapeFreshAllocs(valExpr)
 	if base == fir.StackReg {
 		if op.hasDisp {
 			if slot, ok := stackSlotExpr(fir, base, op.memDisp); ok {
@@ -1586,15 +1622,19 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 	}
 	if idx, indexed := parseMemIndex(memTok); indexed {
 		if expr, ok := staticFieldIndexedExpr(fir, s, base, idx, op.memDisp); ok {
+			s.pinAliasedMemBeforeStore(expr, valExpr)
 			return fmt.Sprintf("%s = %s;", ir.Render(expr), ir.Render(valExpr)), true
 		}
 		if expr, ok := foldIndexedMemExpr(fir, s, memTok); ok {
 			if isCompressedArrayStoreDisp(fir, op.memDisp, memBytes) {
 				valExpr = compressedPointerStoreVal(fir, s, srcTok, valExpr, usedSmiConst)
 			}
+			s.pinAliasedMemBeforeStore(expr, valExpr)
 			return fmt.Sprintf("%s = %s;", ir.Render(expr), ir.Render(valExpr)), true
 		}
-		return fmt.Sprintf("%s = %s;", ir.Render(&ir.Deref{Addr: addressExpr(fir, s, memTok)}), ir.Render(valExpr)), true
+		deref := &ir.Deref{Addr: addressExpr(fir, s, memTok)}
+		s.pinAliasedMemBeforeStore(deref, valExpr)
+		return fmt.Sprintf("%s = %s;", ir.Render(deref), ir.Render(valExpr)), true
 	}
 	baseExpr := s.lookupRegExpr(base)
 	var lhs ir.Expr = baseExpr
@@ -1648,7 +1688,193 @@ func applyStore(fir *FuncIR, s *LiftState, memTok, srcTok string, memBytes int) 
 	if isCompressedObjSlot {
 		valExpr = compressedPointerStoreVal(fir, s, srcTok, valExpr, usedSmiConst)
 	}
+	s.pinAliasedMemBeforeStore(lhs, valExpr)
 	return fmt.Sprintf("%s = %s;", ir.Render(lhs), ir.Render(valExpr)), true
+}
+
+// pinAliasedMemBeforeStore materializes (when spillSeq is attached) or
+// invalidates (during fixpoint/lookahead) any deferred memory-read expressions
+// held in registers that may alias a heap/array store to lhs. Keys are visited
+// in sorted order for strict determinism.
+func (s *LiftState) pinAliasedMemBeforeStore(lhs, valExpr ir.Expr) {
+	if s == nil || lhs == nil || len(s.Regs) == 0 {
+		return
+	}
+	if _, isVar := lhs.(*ir.Var); isVar {
+		return
+	}
+	if valExpr != nil && ir.EqualValue(lhs, valExpr) {
+		// Storing a slot's own unchanged value back into the exact same slot
+		// cannot invalidate deferred loads.
+		return
+	}
+	var lhsBase ir.Expr
+	lhsIsFresh := false
+	storeHasFieldOff := false
+	var storeFieldOff int64
+	switch l := lhs.(type) {
+	case *ir.Field:
+		if l.IsTag || isImmutableRuntimeExpr(l.Base) {
+			return
+		}
+		lhsBase = l.Base
+		lhsIsFresh = s.isFreshAllocBase(l.Base)
+		if l.Offset >= 0 {
+			storeHasFieldOff = true
+			storeFieldOff = l.Offset
+		}
+	case *ir.Index:
+		lhsBase = l.Base
+		lhsIsFresh = s.isFreshAllocBase(l.Base)
+	}
+	var toPin []string
+	for k, v := range s.Regs {
+		if v == nil || strings.HasPrefix(k, "local_") || !isTrackedValue(k, v) {
+			continue
+		}
+		if valExpr != nil && ir.EqualValue(v, valExpr) && isSingleLevelPureLoad(v) {
+			// Storing v's own value to any lhs either writes to a different
+			// slot (leaving v untouched) or writes v back into v's own slot
+			// (also leaving v unchanged).
+			continue
+		}
+		if exprMayAliasStore(v, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff) {
+			toPin = append(toPin, k)
+		}
+	}
+	if len(toPin) == 0 {
+		return
+	}
+	sort.Strings(toPin)
+	for _, k := range toPin {
+		v := s.Regs[k]
+		vt := v.Type()
+		if s.spillSeq != nil {
+			*s.spillSeq++
+			tmp := fmt.Sprintf("_t%d", *s.spillSeq)
+			s.Spills = append(s.Spills, fmt.Sprintf("final %s = %s;", tmp, ir.Render(v)))
+			s.Regs[k] = ir.TempVar(tmp, vt)
+		} else if vt != (ir.ValType{}) {
+			s.Regs[k] = ir.RawRegVar(k, vt)
+		} else {
+			delete(s.Regs, k)
+		}
+	}
+}
+
+// isFreshAllocBase reports whether e is an allocation result no other
+// expression can reach. A VM-object type alone proves nothing: spill temps and
+// loaded backing stores carry Array types too.
+func (s *LiftState) isFreshAllocBase(e ir.Expr) bool {
+	v, ok := e.(*ir.Var)
+	return ok && v.Kind == ir.VarTemp && s.FreshAllocs[v.Name]
+}
+
+// escapeFreshAllocs drops every fresh allocation e references: once the
+// object is stored or passed somewhere, loads through that path reach it.
+func (s *LiftState) escapeFreshAllocs(e ir.Expr) {
+	for name := range s.FreshAllocs {
+		if ir.ReferencesVar(e, name) {
+			delete(s.FreshAllocs, name)
+		}
+	}
+}
+
+// isSingleLevelPureLoad reports whether e is a single Field or Index load whose
+// base (and index) are pure value expressions containing no nested memory reads.
+func isSingleLevelPureLoad(e ir.Expr) bool {
+	isPureVal := func(x ir.Expr) bool {
+		switch x.(type) {
+		case *ir.Var, *ir.Const:
+			return true
+		}
+		return false
+	}
+	switch n := e.(type) {
+	case *ir.Field:
+		return isPureVal(n.Base)
+	case *ir.Index:
+		return isPureVal(n.Base) && isPureVal(n.Idx)
+	}
+	return false
+}
+
+func isImmutableRuntimeExpr(e ir.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *ir.Var:
+		return n.Kind == ir.VarPinned
+	case *ir.Field:
+		if n.IsTag {
+			return true
+		}
+		return isImmutableRuntimeExpr(n.Base)
+	}
+	return false
+}
+
+func exprMayAliasStore(e, lhsBase ir.Expr, lhsIsFresh, storeHasFieldOff bool, storeFieldOff int64) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *ir.Const, *ir.Var:
+		return false
+	case *ir.Field:
+		if n.IsTag || isImmutableRuntimeExpr(n.Base) {
+			return false
+		}
+		if !storeHasFieldOff || n.Offset < 0 || n.Offset == storeFieldOff {
+			if !lhsIsFresh || (lhsBase != nil && ir.EqualValue(n.Base, lhsBase)) {
+				return true
+			}
+		}
+		return exprMayAliasStore(n.Base, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff)
+	case *ir.Index:
+		if !lhsIsFresh || (lhsBase != nil && ir.EqualValue(n.Base, lhsBase)) {
+			return true
+		}
+		return exprMayAliasStore(n.Base, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff) ||
+			exprMayAliasStore(n.Idx, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff)
+	case *ir.Deref:
+		return true
+	case *ir.Unary:
+		return exprMayAliasStore(n.X, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff)
+	case *ir.Binary:
+		return exprMayAliasStore(n.L, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff) || exprMayAliasStore(n.R, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff)
+	case *ir.Ternary:
+		return exprMayAliasStore(n.Cond, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff) ||
+			exprMayAliasStore(n.Then, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff) ||
+			exprMayAliasStore(n.Else, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff)
+	case *ir.Call:
+		if exprMayAliasStore(n.Receiver, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff) {
+			return true
+		}
+		for _, a := range n.Args {
+			if exprMayAliasStore(a.Value, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff) {
+				return true
+			}
+		}
+		return false
+	case *ir.TypeOp:
+		return exprMayAliasStore(n.X, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff)
+	case *ir.ClassID:
+		return exprMayAliasStore(n.X, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff)
+	case *ir.RecordField:
+		return exprMayAliasStore(n.Base, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff)
+	case *ir.BitField:
+		return exprMayAliasStore(n.X, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff)
+	case *ir.Alloc:
+		for _, a := range n.Args {
+			if exprMayAliasStore(a.Value, lhsBase, lhsIsFresh, storeHasFieldOff, storeFieldOff) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 func isCompressedVMObjSlot(fir *FuncIR, kind ir.VMObjKind, disp int64) bool {

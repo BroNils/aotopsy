@@ -89,6 +89,65 @@ jobs:
       - name: Test
         run: go test ./cmd/... ./internal/... ./tools/... -count=1 -shuffle=on -timeout 20m
 
+  # tools/semoracle's Unicorn binding and everything that runs it are behind the
+  # `semoracle` build tag (cgo + libunicorn), so no other job compiles them and
+  # they can rot silently when the decompiler/analysis APIs they call change.
+  # Pinned to ubuntu-24.04 because its archive ships libunicorn-dev 2.0.1
+  # (Unicorn 2.x, which the binding targets); ubuntu-latest may move to a release
+  # with a different package. No runner has binaries, so the tests that need them
+  # skip; the sentinel greps make sure that the rest has run instead of all
+  # skipping.
+  semoracle:
+    name: semoracle (Unicorn differential oracle)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.9'
+          cache: true
+      - name: Install libunicorn-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libunicorn-dev
+          dpkg-query -W -f='${Version}\n' libunicorn-dev | grep -E '^2\.'
+      - name: Vet + staticcheck (tagged)
+        run: |
+          go vet -tags semoracle ./tools/semoracle/...
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
+          "$(go env GOPATH)/bin/staticcheck" -tags semoracle ./tools/semoracle/...
+      - name: Test (tagged)
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          go test -tags semoracle -v -count=1 ./tools/semoracle/... | tee "$log"
+          # The ported cases have run, each under its name: one that skips, is gone
+          # or is renamed turns the job red.
+          for name in \
+            ARM64PatternsAgree/{add_and_sub_int64,if_else_max,while_loop_sum,tagged_heap_field_load} \
+            ARM64PatternsAgree/{sdiv_truncating_division,compressed_pointer_heap_base} \
+            ARM64PatternsAgree/{register_shifts_below_64,register_shifts_mask_count} \
+            X64PatternsAgree/{add_and_sub_int64,if_else_max,while_loop_sum,tagged_heap_field_load} \
+            X64PatternsAgree/{register_shifts_mask_count,idiv_truncating_division} \
+            RunRejectsBadArguments DartPrecedenceAndShortCircuit IntOperatorsFollowDart; do
+            grep -q -- "--- PASS: Test$name " "$log" || { echo "Test$name has not passed"; exit 1; }
+          done
+          test "$(grep -cE -- '--- PASS: Test(ARM64|X64)PatternsAgree/' "$log")" -eq 14
+          if grep -E -- '--- SKIP: Test(ARM64|X64)PatternsAgree/' "$log"; then exit 1; fi
+          # The self-test has run its cases that bring their own code, and has
+          # skipped the others for a missing binary and for nothing else. It runs
+          # again on its own: other tests say the same about a missing binary, and
+          # their lines cannot be told apart in the log of the whole package.
+          self="$(mktemp)"
+          go test -tags semoracle -v -count=1 -run '^TestSelfTest$' ./tools/semoracle/run | tee "$self"
+          grep -q -- '--- PASS: TestSelfTest/.*/synthetic ' "$self"
+          skipped=$(grep -c -- '--- SKIP: TestSelfTest[ /]' "$self" || true)
+          absent=$(grep -c 'selftest_test.go:[0-9]*: sample [^ ]* is absent' "$self" || true)
+          if [ "$skipped" -ne "$absent" ]; then
+            echo "TestSelfTest has skipped $skipped times, $absent of them for a missing binary"
+            exit 1
+          fi
+
   # SDK-derived tables need an external ground truth. The ordinary test matrix
   # intentionally runs without network-dependent gates, so give those gates a
   # dedicated authenticated job instead of letting AOTOPSY_TEST_SDK remain
@@ -151,6 +210,8 @@ jobs:
           grep -q -- '--- PASS: TestEvidenceSDKReferencesMatchExactSDK' "$log"
           grep -q -- '--- PASS: TestDartIdentifierAlphabetMatchesSDK' "$log"
           grep -q -- '--- PASS: TestWireDimensionsMatchSDK' "$log"
+          grep -q -- '--- PASS: TestClusterShapesMatchSDK' "$log"
+          grep -q -- '--- PASS: TestWordLayoutsMatchSDK' "$log"
           grep -q -- '--- PASS: TestArgumentsDescriptorCountOffsetMatchesSDK' "$log"
           grep -q -- '--- PASS: TestClosureEntryPointDispMatchesSDK' "$log"
       - name: Verify generated SDK tables

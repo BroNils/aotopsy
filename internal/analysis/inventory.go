@@ -1,14 +1,11 @@
 package analysis
 
 import (
-	"archive/zip"
 	"errors"
 	"fmt"
-	"os"
-	"strings"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/dartfmt"
-	"aotopsy/internal/elfx"
 	"aotopsy/internal/snapshot"
 )
 
@@ -30,90 +27,43 @@ type InventoryRow struct {
 	Error          string `json:"error,omitempty"`
 }
 
-// InventoryExtractLibapp finds and extracts libapp.so from a zip.
-// Tries arm64-v8a first, then x86_64. Returns (path, abi, error).
+// InventoryExtractLibapp finds the Dart AOT binary of a zip container (APK, AAB,
+// IPA, XAPK) with the same resolution as OpenInput and extracts it to a
+// temporary file. Returns (path, abi, error); the caller removes the file with
+// RemoveTempFile.
 func InventoryExtractLibapp(zipPath string) (string, string, error) {
-	zr, err := zip.OpenReader(zipPath)
+	opened, err := OpenInput(zipPath, OpenInputOptions{})
 	if err != nil {
-		return "", "", fmt.Errorf("open zip: %w", err)
+		switch {
+		case errors.Is(err, ErrNoAOTBinary), errors.Is(err, ErrFlutterDebugBuild):
+			return "", "", fmt.Errorf("%w: %v", ErrInventoryNoLibapp, err)
+		case errors.Is(err, binfmt.ErrNotSupportedFormat):
+			// The inventory only feeds archives; anything else is a corrupt one.
+			return "", "", fmt.Errorf("open zip: %w", err)
+		}
+		return "", "", err
 	}
-	defer func() { _ = zr.Close() }()
-	work := &archiveWorkBudget{}
-
-	// Direct libapp.so — try both ABIs.
-	for _, abi := range []string{"arm64-v8a", "x86_64"} {
-		for _, f := range zr.File {
-			if f.Name == "lib/"+abi+"/libapp.so" {
-				path, err := inventoryExtractFile(f, work)
-				return path, abi, err
-			}
-		}
+	if opened.cleanup == nil {
+		// A bare binary or a directory: BinaryPath is the user's own file, which
+		// the caller must never be asked to delete.
+		_ = opened.Close()
+		return "", "", fmt.Errorf("%s is a %s, not a zip archive", zipPath, opened.Meta.Kind)
 	}
-
-	// Nested APKs.
-	nestedCount := 0
-	for _, f := range zr.File {
-		if !strings.HasSuffix(f.Name, ".apk") {
-			continue
-		}
-		nestedCount++
-		if nestedCount > maxNestedAPKCandidates {
-			return "", "", fmt.Errorf("more than %d nested APK candidates", maxNestedAPKCandidates)
-		}
-		tmpPath, _, _, err := extractZipEntryToTemp(f, "apk-*.apk", maxNestedAPKBytes, work)
-		if err != nil {
-			return "", "", fmt.Errorf("extract nested APK %q: %w", f.Name, err)
-		}
-
-		inner, err := zip.OpenReader(tmpPath)
-		if err != nil {
-			_ = os.Remove(tmpPath)
-			return "", "", fmt.Errorf("open nested APK %q: %w", f.Name, err)
-		}
-
-		var found, foundABI string
-		for _, abi := range []string{"arm64-v8a", "x86_64"} {
-			for _, inf := range inner.File {
-				if inf.Name == "lib/"+abi+"/libapp.so" {
-					found, err = inventoryExtractFile(inf, work)
-					if err != nil {
-						_ = inner.Close()
-						_ = os.Remove(tmpPath)
-						return "", "", fmt.Errorf("extract nested %s libapp.so from %q: %w", abi, f.Name, err)
-					}
-					foundABI = abi
-					break
-				}
-			}
-			if found != "" {
-				break
-			}
-		}
-		_ = inner.Close()
-		_ = os.Remove(tmpPath)
-
-		if found != "" {
-			return found, foundABI, err
-		}
-	}
-
-	return "", "", fmt.Errorf("%w (tried arm64-v8a and x86_64)", ErrInventoryNoLibapp)
+	// Ownership of the extraction passes to the caller.
+	opened.cleanup = nil
+	return opened.BinaryPath, opened.Meta.ABI, nil
 }
 
-func inventoryExtractFile(f *zip.File, work *archiveWorkBudget) (string, error) {
-	path, _, _, err := extractZipEntryToTemp(f, "libapp-*.so", maxLibappEntryBytes, work)
-	return path, err
-}
-
-// InventoryScanLibapp opens a libapp.so, verifies that its machine agrees with
-// the ABI directory it came from, and extracts snapshot metadata.
+// InventoryScanLibapp opens an extracted Dart AOT binary (ELF or Mach-O),
+// verifies that its machine agrees with the ABI it came from, and extracts
+// snapshot metadata.
 func InventoryScanLibapp(path, expectedABI string) (hash, dartVer, features string, err error) {
-	ef, err := elfx.Open(path)
+	ef, err := OpenBinary(path)
 	if err != nil {
-		return "", "", "", fmt.Errorf("open elf: %w", err)
+		return "", "", "", fmt.Errorf("open binary: %w", err)
 	}
 	defer func() { _ = ef.Close() }()
-	if err := validateNativeELFABI(ef, expectedABI); err != nil {
+	if err := validateNativeBinaryABI(ef, expectedABI); err != nil {
 		return "", "", "", err
 	}
 

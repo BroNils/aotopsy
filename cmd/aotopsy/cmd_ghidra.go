@@ -10,7 +10,6 @@ import (
 
 	"aotopsy/internal/analysis"
 	"aotopsy/internal/cli"
-	"aotopsy/internal/elfx"
 	"aotopsy/internal/output"
 )
 
@@ -28,6 +27,7 @@ func cmdGhidra(args []string) error {
 	projectDir := fs.String("projects", defaultGhidraProjectsDir(), "Ghidra project directory")
 	scriptsDir := fs.String("scripts", "", "explicit ghidra_scripts directory (overrides ~/.aotopsy discovery)")
 	from := fs.String("from", "", "reuse existing disasm output directory")
+	abi := bindABIFlag(fs)
 
 	if err := parseInterspersed(fs, args); err != nil {
 		return err
@@ -46,17 +46,16 @@ func cmdGhidra(args []string) error {
 	}
 
 	libPath := fs.Arg(0)
-	absLibPath := resolvePositionalLib(libPath)
-	if absLibPath == "" {
-		return fmt.Errorf("file not found: %s", libPath)
-	}
-	ef, err := elfx.Open(absLibPath)
+	input, err := openToolInput(libPath, abi)
 	if err != nil {
-		return fmt.Errorf("open input ELF: %w", err)
+		return err
 	}
-	isARM64 := ef.IsARM64()
-	_ = ef.Close()
-	if !isARM64 {
+	defer func() { _ = input.Close() }()
+	absLibPath := input.Source
+	if *gui && input.Temporary {
+		return fmt.Errorf("--gui needs a binary on disk that outlives this command; extract libapp.so from %s first", libPath)
+	}
+	if !input.ARM64 {
 		return fmt.Errorf("ghidra decompilation is ARM64-only for now (register retyping + calling-convention scripts aren't ported to x86_64 yet -- see ARCHITECTURE.md); use `aotopsy _debug decompile-native` for x86_64 pseudocode instead")
 	}
 
@@ -92,6 +91,7 @@ func cmdGhidra(args []string) error {
 		var err error
 		pipeResult, err = analysis.Run(analysis.Opts{
 			LibPath:   libPath,
+			OpenInput: abi.openOptions(),
 			OutDir:    *outDir,
 			MaxSteps:  *maxSteps,
 			Signal:    true,
@@ -131,7 +131,7 @@ func cmdGhidra(args []string) error {
 
 	// Step 4: Handle --gui (launch interactive Ghidra).
 	if *gui {
-		return launchGhidraGUI(ghHome, absLibPath, pipeResult.OutDir, scriptPath)
+		return launchGhidraGUI(ghHome, input.BinaryPath, pipeResult.OutDir, scriptPath)
 	}
 
 	// Step 5: Run headless analysis.
@@ -174,13 +174,13 @@ func cmdGhidra(args []string) error {
 		cli.Errf("running Ghidra headless analysis (signal functions only, use --all for everything)...\n")
 	}
 	cli.Errf("  project: %s/%s\n", absProjDir, projectName)
-	cli.Errf("  import: %s\n", absLibPath)
+	cli.Errf("  import: %s\n", input.BinaryPath)
 	cli.Errf("  decompile output: %s\n", decompDir)
 
 	ghidraArgs := []string{
 		absProjDir,
 		projectName,
-		"-import", absLibPath,
+		"-import", input.BinaryPath,
 		"-overwrite",
 		"-processor", "AARCH64:LE:64:v8A",
 		"-scriptPath", scriptPath,

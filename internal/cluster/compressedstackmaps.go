@@ -121,9 +121,9 @@ func (e StackMapEntry) SavedSlotIsObject(slotsFromSP int) bool {
 // the spill slots that definitely hold tagged objects at this safepoint.
 //
 // Spill slot i sits at fp + (kFirstLocalSlotFromFp - i) * wordSize, with
-// kFirstLocalSlotFromFp = -3 on both ARM64 and x64 (stack_frame_arm64.h:42,
-// stack_frame_x64.h:45). Only set bits are reported: a clear bit means "not a
-// pointer", not "unused".
+// kFirstLocalSlotFromFp = -3 on ARM64, x64 and ARM (stack_frame_arm64.h:42,
+// stack_frame_x64.h:45, stack_frame_arm.h:43); wordSize is 4 on ARM. Only set
+// bits are reported: a clear bit means "not a pointer", not "unused".
 func (e StackMapEntry) ObjectSpillSlotOffsets(wordSize int64) []int64 {
 	var out []int64
 	for i := 0; i < e.SpillSlotCount; i++ {

@@ -8,6 +8,7 @@ import (
 
 	"aotopsy/internal/elfx"
 	"aotopsy/internal/jsonutil"
+	"aotopsy/internal/machox"
 )
 
 // EntropyFinding is a high-entropy section observation. Entropy alone cannot
@@ -74,36 +75,72 @@ func AnalyzeEntropy(ef *elfx.File) ([]EntropyFinding, error) {
 			return nil, fmt.Errorf("entropy: read section %q: %w", name, err)
 		}
 		entropyBytes += s.Size
-		entropy := ShannonEntropy(sectionData)
-
-		observation := ""
-		if entropy > 7.5 {
-			observation = "very_high_entropy"
-		} else if entropy > 7.0 {
-			observation = "high_entropy"
-		}
-
-		if observation != "" {
-			findings = append(findings, EntropyFinding{
-				Section:     name,
-				Offset:      s.Offset,
-				Size:        s.Size,
-				Entropy:     entropy,
-				Observation: observation,
-			})
+		if f, ok := entropyFinding(name, s.Offset, sectionData); ok {
+			findings = append(findings, f)
 		}
 	}
 
 	return findings, nil
 }
 
-// WriteEntropyFindings writes entropy findings to entropy_findings.jsonl using
-// the same validated descriptor as the rest of the pipeline.
-func WriteEntropyFindings(outDir string, source *elfx.File) error {
-	findings, err := AnalyzeEntropy(source)
-	if err != nil {
-		return err // surface the read/parse error instead of swallowing it
+// AnalyzeEntropyMachO is AnalyzeEntropy over a validated Mach-O's sections
+// that occupy file bytes, named `segment,section` (`__TEXT,__const`), under
+// the same aggregate byte budget.
+func AnalyzeEntropyMachO(mf *machox.File) ([]EntropyFinding, error) {
+	if mf == nil {
+		return nil, fmt.Errorf("entropy: nil Mach-O source")
 	}
+	var findings []EntropyFinding
+	var entropyBytes uint64
+	for _, s := range mf.Sections() {
+		if !s.HasFileBytes() {
+			continue
+		}
+		name := s.Segment + "," + s.Name
+		if s.Size > maxEntropyScanBytes-entropyBytes {
+			return nil, fmt.Errorf("entropy: section scan budget exceeds %d bytes", maxEntropyScanBytes)
+		}
+		off, err := mf.VAToFileOffset(s.Addr)
+		if err != nil {
+			return nil, fmt.Errorf("entropy: section %q: %w", name, err)
+		}
+		sectionData, err := mf.ReadBytesAtVA(s.Addr, int(s.Size))
+		if err != nil {
+			return nil, fmt.Errorf("entropy: read section %q: %w", name, err)
+		}
+		entropyBytes += s.Size
+		if f, ok := entropyFinding(name, off, sectionData); ok {
+			findings = append(findings, f)
+		}
+	}
+	return findings, nil
+}
+
+// entropyFinding reports the section as an observation when its entropy is
+// above 7.0.
+func entropyFinding(name string, offset uint64, data []byte) (EntropyFinding, bool) {
+	entropy := ShannonEntropy(data)
+	observation := ""
+	if entropy > 7.5 {
+		observation = "very_high_entropy"
+	} else if entropy > 7.0 {
+		observation = "high_entropy"
+	}
+	if observation == "" {
+		return EntropyFinding{}, false
+	}
+	return EntropyFinding{
+		Section:     name,
+		Offset:      offset,
+		Size:        uint64(len(data)),
+		Entropy:     entropy,
+		Observation: observation,
+	}, true
+}
+
+// WriteEntropyFindings writes entropy_findings.jsonl, empty when there are no
+// findings, so every analysed binary has the file.
+func WriteEntropyFindings(outDir string, findings []EntropyFinding) error {
 	path := filepath.Join(outDir, "entropy_findings.jsonl")
 	if _, err := jsonutil.WriteJSONLFile(path, findings); err != nil {
 		return fmt.Errorf("write entropy findings: %w", err)

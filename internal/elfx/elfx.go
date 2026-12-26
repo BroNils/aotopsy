@@ -19,24 +19,29 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"aotopsy/internal/binfmt"
 )
 
 var (
 	ErrNotELF             = errors.New("elfx: not an ELF file")
-	ErrMalformed          = errors.New("elfx: malformed ELF")
-	ErrChanged            = errors.New("elfx: backing file changed while open")
-	ErrUnsupportedMachine = errors.New("elfx: unsupported machine (want EM_AARCH64 or EM_X86_64)")
-	ErrNotLittleEndian    = errors.New("elfx: not little-endian ELF")
+	ErrMalformed          = fmt.Errorf("%w: elfx: malformed ELF", binfmt.ErrMalformed)
+	ErrChanged            = fmt.Errorf("%w: elfx: backing file changed while open", binfmt.ErrChanged)
+	ErrUnsupportedMachine = fmt.Errorf("%w: elfx: unsupported machine (want EM_AARCH64, EM_X86_64, or EM_ARM)", binfmt.ErrUnsupportedMachine)
+	ErrNotLittleEndian    = fmt.Errorf("%w: elfx: not little-endian ELF", binfmt.ErrNotLittleEndian)
 	ErrNotShared          = errors.New("elfx: not a shared object")
-	ErrNot64Bit           = errors.New("elfx: not 64-bit ELF")
-	ErrNoSymbol           = errors.New("elfx: symbol not found")
-	ErrNoSegment          = errors.New("elfx: no PT_LOAD segment covers address")
+	ErrBadClass           = fmt.Errorf("%w: elfx: invalid ELF class (want ELFCLASS32 or ELFCLASS64)", binfmt.ErrNotSupportedFormat)
+	ErrNoSymbol           = fmt.Errorf("%w: elfx: symbol not found", binfmt.ErrNoSymbol)
+	ErrNoSegment          = fmt.Errorf("%w: elfx: no PT_LOAD segment covers address", binfmt.ErrNoSegment)
 )
 
 const (
 	elf64HeaderSize      = uint64(64)
 	elf64ProgramHeader   = uint64(56)
 	elf64SectionHeader   = uint64(64)
+	elf32HeaderSize      = uint64(52)
+	elf32ProgramHeader   = uint64(32)
+	elf32SectionHeader   = uint64(40)
 	maxProgramHeaders    = uint64(4096)
 	maxSectionHeaders    = uint64(4096)
 	maxSectionNameBytes  = uint64(4 << 20)
@@ -145,10 +150,10 @@ func malformedf(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrMalformed, fmt.Sprintf(format, args...))
 }
 
-// Open opens exactly the ELF family AOTopsy can analyse: ELF64,
-// little-endian, ET_DYN, AArch64 or x86_64. A small manual preflight is done
-// before debug/elf.NewFile so hostile header counts/string tables cannot force
-// large allocations before AOTopsy's own policy is applied.
+// Open opens exactly the ELF families AOTopsy can analyse: little-endian ET_DYN
+// ELF64 (AArch64 or x86_64) and ELF32 (ARM / armeabi-v7a). A small manual
+// preflight is done before debug/elf.NewFile so hostile header counts/string
+// tables cannot force large allocations before AOTopsy's own policy is applied.
 func Open(path string) (*File, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -174,7 +179,7 @@ func Open(path string) (*File, error) {
 		size: info.Size(), modNano: info.ModTime().UnixNano(), identity: info,
 		changeSec: changeSec, changeNsec: changeNsec, hasChange: hasChange,
 	}
-	if err := preflightELF64(f, info.Size()); err != nil {
+	if err := preflightELF(f, info.Size()); err != nil {
 		return fail(err)
 	}
 
@@ -182,14 +187,20 @@ func Open(path string) (*File, error) {
 	if err != nil {
 		return fail(fmt.Errorf("%w: debug/elf parse: %v", ErrMalformed, err))
 	}
-	if ef.Class != elf.ELFCLASS64 {
-		return fail(ErrNot64Bit)
-	}
 	if ef.Data != elf.ELFDATA2LSB {
 		return fail(ErrNotLittleEndian)
 	}
-	if ef.Machine != elf.EM_AARCH64 && ef.Machine != elf.EM_X86_64 {
-		return fail(ErrUnsupportedMachine)
+	switch ef.Class {
+	case elf.ELFCLASS64:
+		if ef.Machine != elf.EM_AARCH64 && ef.Machine != elf.EM_X86_64 {
+			return fail(ErrUnsupportedMachine)
+		}
+	case elf.ELFCLASS32:
+		if ef.Machine != elf.EM_ARM {
+			return fail(ErrUnsupportedMachine)
+		}
+	default:
+		return fail(ErrBadClass)
 	}
 	if ef.Type != elf.ET_DYN {
 		return fail(ErrNotShared)
@@ -219,7 +230,7 @@ func Open(path string) (*File, error) {
 	return out, nil
 }
 
-func preflightELF64(r io.ReaderAt, size int64) error {
+func preflightELF(r io.ReaderAt, size int64) error {
 	if r == nil || size < 0 {
 		return malformedf("invalid backing file size %d", size)
 	}
@@ -233,8 +244,9 @@ func preflightELF64(r io.ReaderAt, size int64) error {
 	if !bytes.Equal(ident[:4], []byte{0x7f, 'E', 'L', 'F'}) {
 		return fmt.Errorf("%w: bad magic", ErrNotELF)
 	}
-	if elf.Class(ident[elf.EI_CLASS]) != elf.ELFCLASS64 {
-		return ErrNot64Bit
+	class := elf.Class(ident[elf.EI_CLASS])
+	if class != elf.ELFCLASS64 && class != elf.ELFCLASS32 {
+		return ErrBadClass
 	}
 	if elf.Data(ident[elf.EI_DATA]) != elf.ELFDATA2LSB {
 		return ErrNotLittleEndian
@@ -242,43 +254,71 @@ func preflightELF64(r io.ReaderAt, size int64) error {
 	if elf.Version(ident[elf.EI_VERSION]) != elf.EV_CURRENT {
 		return malformedf("unsupported ELF identification version %d", ident[elf.EI_VERSION])
 	}
-	if uint64(size) < elf64HeaderSize {
-		return malformedf("truncated ELF64 header: size %d", size)
+
+	hdrSize := elf64HeaderSize
+	phdrSize := elf64ProgramHeader
+	shdrSize := elf64SectionHeader
+	if class == elf.ELFCLASS32 {
+		hdrSize = elf32HeaderSize
+		phdrSize = elf32ProgramHeader
+		shdrSize = elf32SectionHeader
+	}
+	if uint64(size) < hdrSize {
+		return malformedf("truncated ELF header: size %d", size)
 	}
 
-	h := make([]byte, elf64HeaderSize)
+	h := make([]byte, hdrSize)
 	if err := readExactAt(r, h, 0); err != nil {
-		return malformedf("read ELF64 header: %v", err)
+		return malformedf("read ELF header: %v", err)
 	}
 	bo := binary.LittleEndian
 	if elf.Type(bo.Uint16(h[16:18])) != elf.ET_DYN {
 		return ErrNotShared
 	}
 	machine := elf.Machine(bo.Uint16(h[18:20]))
-	if machine != elf.EM_AARCH64 && machine != elf.EM_X86_64 {
-		return ErrUnsupportedMachine
+	if class == elf.ELFCLASS64 {
+		if machine != elf.EM_AARCH64 && machine != elf.EM_X86_64 {
+			return ErrUnsupportedMachine
+		}
+	} else {
+		if machine != elf.EM_ARM {
+			return ErrUnsupportedMachine
+		}
 	}
 	if elf.Version(bo.Uint32(h[20:24])) != elf.EV_CURRENT {
 		return malformedf("invalid ELF header version")
 	}
-	if got := uint64(bo.Uint16(h[52:54])); got != elf64HeaderSize {
-		return malformedf("ELF header size %d, want %d", got, elf64HeaderSize)
-	}
 
-	phoff := bo.Uint64(h[32:40])
-	shoff := bo.Uint64(h[40:48])
-	phentsize := uint64(bo.Uint16(h[54:56]))
-	phnum := uint64(bo.Uint16(h[56:58]))
-	shentsize := uint64(bo.Uint16(h[58:60]))
-	shnum16 := uint64(bo.Uint16(h[60:62]))
-	shstr16 := uint64(bo.Uint16(h[62:64]))
+	var phoff, shoff, ehsize, phentsize, phnum, shentsize, shnum16, shstr16 uint64
+	if class == elf.ELFCLASS64 {
+		phoff = bo.Uint64(h[32:40])
+		shoff = bo.Uint64(h[40:48])
+		ehsize = uint64(bo.Uint16(h[52:54]))
+		phentsize = uint64(bo.Uint16(h[54:56]))
+		phnum = uint64(bo.Uint16(h[56:58]))
+		shentsize = uint64(bo.Uint16(h[58:60]))
+		shnum16 = uint64(bo.Uint16(h[60:62]))
+		shstr16 = uint64(bo.Uint16(h[62:64]))
+	} else {
+		phoff = uint64(bo.Uint32(h[28:32]))
+		shoff = uint64(bo.Uint32(h[32:36]))
+		ehsize = uint64(bo.Uint16(h[40:42]))
+		phentsize = uint64(bo.Uint16(h[42:44]))
+		phnum = uint64(bo.Uint16(h[44:46]))
+		shentsize = uint64(bo.Uint16(h[46:48]))
+		shnum16 = uint64(bo.Uint16(h[48:50]))
+		shstr16 = uint64(bo.Uint16(h[50:52]))
+	}
+	if ehsize != hdrSize {
+		return malformedf("ELF header size %d, want %d", ehsize, hdrSize)
+	}
 	fileSize := uint64(size)
 
 	if phnum > maxProgramHeaders {
 		return malformedf("program header count %d exceeds limit %d", phnum, maxProgramHeaders)
 	}
 	if phnum > 0 {
-		if phoff == 0 || phentsize != elf64ProgramHeader {
+		if phoff == 0 || phentsize != phdrSize {
 			return malformedf("invalid program header table offset/entry size")
 		}
 		if err := validateTableExtent("program header", phoff, phentsize, phnum, fileSize); err != nil {
@@ -292,20 +332,24 @@ func preflightELF64(r io.ReaderAt, size int64) error {
 		}
 		return nil
 	}
-	if shentsize != elf64SectionHeader {
-		return malformedf("section header entry size %d, want %d", shentsize, elf64SectionHeader)
+	if shentsize != shdrSize {
+		return malformedf("section header entry size %d, want %d", shentsize, shdrSize)
 	}
-	if shoff > fileSize || elf64SectionHeader > fileSize-shoff {
+	if shoff > fileSize || shdrSize > fileSize-shoff {
 		return malformedf("initial section header lies outside backing file")
 	}
 
-	section0 := make([]byte, elf64SectionHeader)
+	section0 := make([]byte, shdrSize)
 	if err := readExactAt(r, section0, int64(shoff)); err != nil {
 		return malformedf("read initial section header: %v", err)
 	}
 	shnum := shnum16
 	if shnum == 0 {
-		shnum = bo.Uint64(section0[32:40])
+		if class == elf.ELFCLASS64 {
+			shnum = bo.Uint64(section0[32:40])
+		} else {
+			shnum = uint64(bo.Uint32(section0[20:24]))
+		}
 		if shnum < uint64(elf.SHN_LORESERVE) {
 			return malformedf("extended section count %d below SHN_LORESERVE", shnum)
 		}
@@ -322,7 +366,11 @@ func preflightELF64(r io.ReaderAt, size int64) error {
 
 	shstr := shstr16
 	if shstr == uint64(elf.SHN_XINDEX) {
-		shstr = uint64(bo.Uint32(section0[40:44]))
+		if class == elf.ELFCLASS64 {
+			shstr = uint64(bo.Uint32(section0[40:44]))
+		} else {
+			shstr = uint64(bo.Uint32(section0[24:28]))
+		}
 	}
 	if shstr == 0 {
 		return nil
@@ -331,22 +379,30 @@ func preflightELF64(r io.ReaderAt, size int64) error {
 		return malformedf("section-name string table index %d outside %d sections", shstr, shnum)
 	}
 	entryOff, ok := checkedMulAdd(shoff, shstr, shentsize)
-	if !ok || entryOff > fileSize || elf64SectionHeader > fileSize-entryOff {
+	if !ok || entryOff > fileSize || shdrSize > fileSize-entryOff {
 		return malformedf("section-name string table header offset overflows")
 	}
-	sh := make([]byte, elf64SectionHeader)
+	sh := make([]byte, shdrSize)
 	if err := readExactAt(r, sh, int64(entryOff)); err != nil {
 		return malformedf("read section-name string table header: %v", err)
 	}
 	if elf.SectionType(bo.Uint32(sh[4:8])) != elf.SHT_STRTAB {
 		return malformedf("section-name table is not SHT_STRTAB")
 	}
-	flags := elf.SectionFlag(bo.Uint64(sh[8:16]))
+	var flags elf.SectionFlag
+	var off, sz uint64
+	if class == elf.ELFCLASS64 {
+		flags = elf.SectionFlag(bo.Uint64(sh[8:16]))
+		off = bo.Uint64(sh[24:32])
+		sz = bo.Uint64(sh[32:40])
+	} else {
+		flags = elf.SectionFlag(bo.Uint32(sh[8:12]))
+		off = uint64(bo.Uint32(sh[16:20]))
+		sz = uint64(bo.Uint32(sh[20:24]))
+	}
 	if flags&elf.SHF_COMPRESSED != 0 {
 		return malformedf("compressed section-name string table is not accepted")
 	}
-	off := bo.Uint64(sh[24:32])
-	sz := bo.Uint64(sh[32:40])
 	if sz > maxSectionNameBytes {
 		return malformedf("section-name string table size %d exceeds limit %d", sz, maxSectionNameBytes)
 	}
@@ -445,6 +501,10 @@ func validateFileExtents(ef *elf.File, size int64) error {
 	}
 	fileSize := uint64(size)
 	var loadMemoryTotal uint64
+	maxAddr := uint64(math.MaxUint64)
+	if ef.Class == elf.ELFCLASS32 {
+		maxAddr = math.MaxUint32
+	}
 	for i, p := range ef.Progs {
 		if p == nil {
 			return malformedf("nil program header %d", i)
@@ -458,7 +518,7 @@ func validateFileExtents(ef *elf.File, size int64) error {
 		if p.Filesz > p.Memsz {
 			return malformedf("PT_LOAD %d file size 0x%x exceeds memory size 0x%x", i, p.Filesz, p.Memsz)
 		}
-		if p.Memsz > math.MaxUint64-p.Vaddr {
+		if p.Vaddr > maxAddr || p.Memsz > maxAddr-p.Vaddr {
 			return malformedf("PT_LOAD %d virtual extent overflows", i)
 		}
 		if p.Memsz > maxLoadMemoryBytes {
@@ -484,7 +544,7 @@ func validateFileExtents(ef *elf.File, size int64) error {
 		if sec == nil {
 			return malformedf("nil section header %d", i)
 		}
-		if sec.Size > math.MaxUint64-sec.Addr {
+		if sec.Addr > maxAddr || sec.Size > maxAddr-sec.Addr {
 			return malformedf("section %d (%q) virtual extent overflows", i, sec.Name)
 		}
 		if sec.Addralign > 1 && sec.Addralign&(sec.Addralign-1) != 0 {
@@ -658,6 +718,12 @@ func fileChangeTime(file *os.File, info os.FileInfo) (sec, nsec int64, ok bool) 
 	return 0, 0, false
 }
 
+var _ binfmt.Binary = (*File)(nil)
+
+func (f *File) Format() binfmt.Format { return binfmt.FormatELF }
+
+func (f *File) MachineName() string { return f.Machine().String() }
+
 func (f *File) Machine() elf.Machine {
 	if f == nil || f.elfFile == nil {
 		return elf.EM_NONE
@@ -673,6 +739,21 @@ func (f *File) Class() elf.Class {
 }
 
 func (f *File) IsARM64() bool { return f.Machine() == elf.EM_AARCH64 }
+
+func (f *File) IsARM32() bool { return f.Machine() == elf.EM_ARM }
+
+func (f *File) Arch() binfmt.Arch {
+	switch f.Machine() {
+	case elf.EM_AARCH64:
+		return binfmt.ArchARM64
+	case elf.EM_X86_64:
+		return binfmt.ArchX86_64
+	case elf.EM_ARM:
+		return binfmt.ArchARM32
+	default:
+		return binfmt.ArchUnknown
+	}
+}
 
 // SHA256 hashes the exact descriptor Open validated. It never reopens path.
 func (f *File) SHA256() (string, error) {
@@ -765,16 +846,21 @@ func (f *File) loadSymbolTable(typ elf.SectionType, label string) ([]elf.Symbol,
 	if table.Flags&elf.SHF_COMPRESSED != 0 {
 		return nil, true, malformedf("compressed %s is not accepted", label)
 	}
-	if table.Size != table.FileSize || table.Size < elf.Sym64Size || table.Size%elf.Sym64Size != 0 {
-		return nil, true, malformedf("%s size %d is not a non-empty uncompressed multiple of ELF64 symbol size %d", label, table.Size, elf.Sym64Size)
+	symSize := uint64(elf.Sym64Size)
+	is32 := f.elfFile.Class == elf.ELFCLASS32
+	if is32 {
+		symSize = uint64(elf.Sym32Size)
 	}
-	if table.Entsize != elf.Sym64Size {
-		return nil, true, malformedf("%s entry size %d, want %d", label, table.Entsize, elf.Sym64Size)
+	if table.Size != table.FileSize || table.Size < symSize || table.Size%symSize != 0 {
+		return nil, true, malformedf("%s size %d is not a non-empty uncompressed multiple of ELF symbol size %d", label, table.Size, symSize)
+	}
+	if table.Entsize != symSize {
+		return nil, true, malformedf("%s entry size %d, want %d", label, table.Entsize, symSize)
 	}
 	if table.Size > maxSymbolTableBytes {
 		return nil, true, malformedf("%s size %d exceeds limit %d", label, table.Size, maxSymbolTableBytes)
 	}
-	if count := table.Size/elf.Sym64Size - 1; count > maxSymbolCount {
+	if count := table.Size/symSize - 1; count > maxSymbolCount {
 		return nil, true, malformedf("%s symbol count %d exceeds limit %d", label, count, maxSymbolCount)
 	}
 	if table.Link >= uint32(len(f.elfFile.Sections)) {
@@ -802,19 +888,20 @@ func (f *File) loadSymbolTable(typ elf.SectionType, label string) ([]elf.Symbol,
 	if len(strData) == 0 || strData[0] != 0 {
 		return nil, true, malformedf("%s string table does not start with NUL", label)
 	}
-	if !allZero(tableData[:elf.Sym64Size]) {
+	step := int(symSize)
+	if !allZero(tableData[:step]) {
 		return nil, true, malformedf("%s null symbol is not all zero", label)
 	}
 
-	count := len(tableData)/elf.Sym64Size - 1
+	count := len(tableData)/step - 1
 	if uint64(table.Info) > uint64(count+1) {
 		return nil, true, malformedf("%s sh_info %d exceeds symbol count %d", label, table.Info, count+1)
 	}
 	syms := make([]elf.Symbol, 0, count)
 	nameCache := make(map[uint32]string)
 	var materializedNames uint64
-	for off := elf.Sym64Size; off < len(tableData); off += elf.Sym64Size {
-		rec := tableData[off : off+elf.Sym64Size]
+	for off := step; off < len(tableData); off += step {
+		rec := tableData[off : off+step]
 		nameOff := binary.LittleEndian.Uint32(rec[0:4])
 		if uint64(nameOff) >= uint64(len(strData)) {
 			return nil, true, malformedf("%s symbol name offset %d lies outside string table", label, nameOff)
@@ -834,7 +921,24 @@ func (f *File) loadSymbolTable(typ elf.SectionType, label string) ([]elf.Symbol,
 			materializedNames += uint64(nameEnd)
 			nameCache[nameOff] = name
 		}
-		shndx := elf.SectionIndex(binary.LittleEndian.Uint16(rec[6:8]))
+		var (
+			infoByte, otherByte byte
+			shndx               elf.SectionIndex
+			val, sz             uint64
+		)
+		if is32 {
+			val = uint64(binary.LittleEndian.Uint32(rec[4:8]))
+			sz = uint64(binary.LittleEndian.Uint32(rec[8:12]))
+			infoByte = rec[12]
+			otherByte = rec[13]
+			shndx = elf.SectionIndex(binary.LittleEndian.Uint16(rec[14:16]))
+		} else {
+			infoByte = rec[4]
+			otherByte = rec[5]
+			shndx = elf.SectionIndex(binary.LittleEndian.Uint16(rec[6:8]))
+			val = binary.LittleEndian.Uint64(rec[8:16])
+			sz = binary.LittleEndian.Uint64(rec[16:24])
+		}
 		if shndx == elf.SHN_XINDEX {
 			return nil, true, malformedf("%s uses unsupported SHN_XINDEX symbol", label)
 		}
@@ -843,11 +947,11 @@ func (f *File) loadSymbolTable(typ elf.SectionType, label string) ([]elf.Symbol,
 		}
 		syms = append(syms, elf.Symbol{
 			Name:    name,
-			Info:    rec[4],
-			Other:   rec[5],
+			Info:    infoByte,
+			Other:   otherByte,
 			Section: shndx,
-			Value:   binary.LittleEndian.Uint64(rec[8:16]),
-			Size:    binary.LittleEndian.Uint64(rec[16:24]),
+			Value:   val,
+			Size:    sz,
 		})
 	}
 	return syms, true, nil

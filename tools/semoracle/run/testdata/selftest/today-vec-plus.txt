@@ -1,0 +1,13 @@
+# Printed by the decompiler at 1055677: it returns the last double, not the new object.
+sample: dart-3.13.0-arm64
+function: BwVec.plus
+verdict: differs
+reason: result
+line: 5
+---
+dynamic BwVec_plus(dynamic arg0, dynamic arg1) {
+  local_m16 = arg0.f7 + arg1.f7;
+  local_m8 = arg0.f15 + arg1.f15;
+  final t1 = BwVec()..f7 = local_m16..f15 = local_m8;
+  return local_m8;
+}

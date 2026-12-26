@@ -1,0 +1,9 @@
+# The source, `s.codeUnitAt(i)`, with the string that the only caller passes. codeUnitAt checks
+# the index itself, so the text does not have to.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: bwCodeAt
+verdict: equal
+---
+int bwCodeAt(int arg0) {
+  return "backward".codeUnitAt(arg0);
+}

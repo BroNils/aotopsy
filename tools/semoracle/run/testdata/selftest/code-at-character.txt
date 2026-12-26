@@ -1,0 +1,8 @@
+# In Dart an index on a String gives a String. The code loads the byte and returns it.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: code-at-checked
+verdict: differs
+reason: result
+line: 5
+damage: "backward".codeUnitAt(arg0) => "backward"[arg0]
+---

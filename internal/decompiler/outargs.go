@@ -48,11 +48,11 @@ func (e *emitter) movesStackArgs() bool {
 // emitted, in source order, and removes the now-redundant slot stores from the
 // emitted lines. It always clears the block's slot record (the call consumes
 // or invalidates it). A nil result means nothing was bound.
-func (e *emitter) takeOutgoingStackArgs(calleeName string) []string {
+func (e *emitter) takeOutgoingStackArgs(calleeName string) ([]string, int) {
 	slots := e.state.OutSlots
 	e.state.OutSlots = nil
 	if len(slots) == 0 || !e.movesStackArgs() || isStubLikeCallee(calleeName) {
-		return nil
+		return nil, 0
 	}
 	offs := make([]int64, 0, len(slots))
 	for off := range slots {
@@ -61,8 +61,12 @@ func (e *emitter) takeOutgoingStackArgs(calleeName string) []string {
 	sort.Slice(offs, func(i, j int) bool { return offs[i] < offs[j] })
 	for i, off := range offs {
 		if off != int64(i)*8 {
-			return nil // gap: not a plain outgoing-argument run
+			return nil, 0 // gap: not a plain outgoing-argument run
 		}
+	}
+	recvCID := 0
+	if first := slots[offs[len(offs)-1]]; first != nil {
+		recvCID = first.Type().ClassID
 	}
 	args := make([]string, 0, len(offs))
 	for i := len(offs) - 1; i >= 0; i-- {
@@ -71,7 +75,7 @@ func (e *emitter) takeOutgoingStackArgs(calleeName string) []string {
 	for _, off := range offs {
 		e.dropEmittedLine(fmt.Sprintf("%s = %s;", sdk.StackSlotName(off), ir.Render(slots[off])))
 	}
-	return args
+	return args, recvCID
 }
 
 // dropEmittedLine removes the most recent emitted line equal (trimmed) to text,

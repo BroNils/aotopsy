@@ -24,6 +24,35 @@ import (
 	"aotopsy/internal/vmtables"
 )
 
+// checkTypeInferenceInputs verifies the snapshot facts type inference depends
+// on, so a missing profile is an error rather than a silently weaker analysis.
+func checkTypeInferenceInputs(info *snapshot.Info, clResult *cluster.Result, pl *naming.PoolLookups, table *cluster.InstructionsTable) error {
+	if info == nil {
+		return fmt.Errorf("snapshot info unavailable")
+	}
+	if info.Version == nil {
+		return fmt.Errorf("snapshot version profile unavailable")
+	}
+	if clResult == nil {
+		return fmt.Errorf("cluster result unavailable")
+	}
+	if pl == nil {
+		return fmt.Errorf("pool lookups unavailable")
+	}
+	if info.Version.CIDs == nil {
+		return fmt.Errorf("dart %s has no CID profile", info.Version.DartVersion)
+	}
+	if info.Version.ObjectStoreAOTFieldCount <= 0 {
+		return fmt.Errorf("dart %s has no verified Full AOT ObjectStore field count", info.Version.DartVersion)
+	}
+	// TARGET 3: For Dart 2.x (no InstructionsTable), still run typetrack
+	// using dispatch table entries from TextOffset fallback.
+	if table == nil && !info.Version.CodeTextOffsetDelta {
+		return fmt.Errorf("dart %s has neither InstructionsTable nor verified text-offset code locator", info.Version.DartVersion)
+	}
+	return nil
+}
+
 // RunTypeInferenceStage runs the whole-program type inference engine
 // to resolve dispatch-table BLR call sites. It is called after the
 // disassembly stage (which writes call_edges.jsonl with unresolved BLR
@@ -57,28 +86,8 @@ func RunTypeInferenceStage(
 	if opts == nil {
 		return nil, fmt.Errorf("type inference options unavailable")
 	}
-	if info == nil {
-		return nil, fmt.Errorf("snapshot info unavailable")
-	}
-	if info.Version == nil {
-		return nil, fmt.Errorf("snapshot version profile unavailable")
-	}
-	if clResult == nil {
-		return nil, fmt.Errorf("cluster result unavailable")
-	}
-	if pl == nil {
-		return nil, fmt.Errorf("pool lookups unavailable")
-	}
-	if info.Version.CIDs == nil {
-		return nil, fmt.Errorf("dart %s has no CID profile", info.Version.DartVersion)
-	}
-	if info.Version.ObjectStoreAOTFieldCount <= 0 {
-		return nil, fmt.Errorf("dart %s has no verified Full AOT ObjectStore field count", info.Version.DartVersion)
-	}
-	// TARGET 3: For Dart 2.x (no InstructionsTable), still run typetrack
-	// using dispatch table entries from TextOffset fallback.
-	if table == nil && !info.Version.CodeTextOffsetDelta {
-		return nil, fmt.Errorf("dart %s has neither InstructionsTable nor verified text-offset code locator", info.Version.DartVersion)
+	if err := checkTypeInferenceInputs(info, clResult, pl, table); err != nil {
+		return nil, err
 	}
 
 	opts.logf("  type inference: starting...\n")
@@ -458,9 +467,12 @@ func runTypeInference(
 		classNameToID[name] = cid
 	}
 
-	// Write dispatch table for debugging.
-	if err := typetrack.WriteDispatchTable(outDir, dispatchEntries, ctx); err != nil {
-		return BLRBreakdown{}, nil, nil, fmt.Errorf("write dispatch table: %w", err)
+	// Write dispatch table for debugging. An empty outDir runs the inference
+	// only (see ResolveIndirectCalls) and writes no artifact.
+	if outDir != "" {
+		if err := typetrack.WriteDispatchTable(outDir, dispatchEntries, ctx); err != nil {
+			return BLRBreakdown{}, nil, nil, fmt.Errorf("write dispatch table: %w", err)
+		}
 	}
 
 	// 3. Re-disassemble all functions and collect instruction lists.
@@ -761,6 +773,9 @@ func runTypeInference(
 	interResult := typetrack.RunInterprocedural(ctx, funcInstsARM64, funcInstsX86, blEdges, maxIter, isARM64, blTargetToName)
 	thrStubTargets := buildThreadCallableTargets(thrFields, allocStubOffsets)
 	nameThreadEntryResolutions(interResult, thrStubTargets)
+	if outDir == "" {
+		return BLRBreakdown{}, ctx, interResult, nil
+	}
 
 	// 5. Rewrite call_edges.jsonl with resolved BLR targets.
 	bd, err := rewriteCallEdges(
@@ -815,9 +830,10 @@ func writeFieldAccessorXref(
 	}
 
 	compressedPtrs := profile != nil && profile.CompressedPointers
+	is32Bit := profile != nil && profile.Is32Bit
 	// class ID → (layout byte offset → field name)
 	fieldNames := map[int]map[int32]string{}
-	for _, layout := range BuildClassLayouts(clResult, pl, compressedPtrs) {
+	for _, layout := range BuildClassLayouts(clResult, pl, compressedPtrs, is32Bit) {
 		m := make(map[int32]string, len(layout.Fields))
 		for _, f := range layout.Fields {
 			m[f.ByteOffset] = f.Name

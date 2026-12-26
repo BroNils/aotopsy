@@ -1,0 +1,7 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: mod-var
+verdict: differs
+reason: result
+line: 2
+damage: return arg0 => if (arg1 == 4) { return 9; } return arg0
+---

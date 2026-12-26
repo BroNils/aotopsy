@@ -187,7 +187,17 @@ func entryValued(fir *FuncIR, r string) bool {
 // unreachable block.
 func computeJoinPhis(fir *FuncIR, slowPath, noReturn func(blockID int) bool, elided map[int]bool) map[int][]string {
 	n := len(fir.Blocks)
-	if n == 0 {
+	if n < 2 {
+		return nil
+	}
+	hasJoin := false
+	for bi := range fir.Blocks {
+		if len(fir.Blocks[bi].Preds) >= 2 {
+			hasJoin = true
+			break
+		}
+	}
+	if !hasJoin {
 		return nil
 	}
 	pinned := pinnedRegs(fir)
@@ -339,30 +349,30 @@ func computeJoinPhis(fir *FuncIR, slowPath, noReturn func(blockID int) bool, eli
 	}
 	liveIn := make([]map[string]bool, n)
 	for bi := range liveIn {
-		liveIn[bi] = map[string]bool{}
+		m := make(map[string]bool, len(use[bi]))
+		for r := range use[bi] {
+			m[r] = true
+		}
+		liveIn[bi] = m
 	}
 	for changed := true; changed; {
 		changed = false
 		for bi := n - 1; bi >= 0; bi-- {
-			in := map[string]bool{}
-			for r := range use[bi] {
-				in[r] = true
+			if noReturn != nil && noReturn(bi) {
+				continue
 			}
-			if noReturn == nil || !noReturn(bi) {
-				for _, s := range fir.Blocks[bi].Succs {
-					if s.BlockID < 0 || s.BlockID >= n {
-						continue
-					}
-					for r := range liveIn[s.BlockID] {
-						if !def[bi][r] {
-							in[r] = true
-						}
+			in := liveIn[bi]
+			d := def[bi]
+			for _, s := range fir.Blocks[bi].Succs {
+				if s.BlockID < 0 || s.BlockID >= n {
+					continue
+				}
+				for r := range liveIn[s.BlockID] {
+					if !d[r] && !in[r] {
+						in[r] = true
+						changed = true
 					}
 				}
-			}
-			if len(in) != len(liveIn[bi]) {
-				liveIn[bi] = in
-				changed = true
 			}
 		}
 	}

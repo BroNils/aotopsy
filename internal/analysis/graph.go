@@ -44,6 +44,11 @@ type CodeMapEntry struct {
 // RunGraph parses a snapshot's named-object graph and writes objects.jsonl,
 // edges.jsonl, and code_map.jsonl to the dedicated outDir/graph generation.
 func RunGraph(libapp, outDir, which string, maxSteps int) error {
+	return RunGraphWith(libapp, OpenInputOptions{}, outDir, which, maxSteps)
+}
+
+// RunGraphWith is RunGraph with explicit container resolution options.
+func RunGraphWith(libapp string, in OpenInputOptions, outDir, which string, maxSteps int) error {
 	if outDir == "" {
 		return fmt.Errorf("graph: output directory is empty")
 	}
@@ -59,7 +64,7 @@ func RunGraph(libapp, outDir, which string, maxSteps int) error {
 		MaxSteps: maxSteps,
 	}
 
-	ef, info, err := LoadSnapshotRaw(libapp, opts)
+	ef, info, err := LoadSnapshotRawWith(libapp, in, opts)
 	if err != nil {
 		return err
 	}

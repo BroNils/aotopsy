@@ -106,10 +106,9 @@ func DartMetaForTarget(target vmtables.TargetProfile) (DartMetaJSON, error) {
 		return DartMetaJSON{}, err
 	}
 	pointerSize := 8
-	if target.CompressedPointers {
+	if target.CompressedPointers || target.Architecture == vmtables.ArchitectureARM32 {
 		// SDK @3.13.0 runtime/vm/globals.h: DART_COMPRESSED_POINTERS makes
-		// kCompressedWordSize == kInt32Size. Without it the compressed word is
-		// kWordSize; both supported target architectures are 64-bit.
+		// kCompressedWordSize == kInt32Size, and 32-bit ARM32 always uses 4-byte words.
 		pointerSize = 4
 	}
 	return DartMetaJSON{
@@ -141,7 +140,7 @@ func ValidateDartMeta(meta DartMetaJSON) (vmtables.TargetProfile, error) {
 		return vmtables.TargetProfile{}, err
 	}
 	wantPointerSize := 8
-	if target.CompressedPointers {
+	if target.CompressedPointers || target.Architecture == vmtables.ArchitectureARM32 {
 		wantPointerSize = 4
 	}
 	if meta.PointerSize != wantPointerSize {
@@ -176,8 +175,12 @@ func validateMetadataTarget(target vmtables.TargetProfile) (string, error) {
 	if p.CompressionFeatures == snapshot.CompressionFeatureFixedUncompressed && target.CompressedPointers {
 		return "", fmt.Errorf("dart metadata: Dart %s cannot use compressed pointers", target.DartVersion)
 	}
+	if target.Architecture == vmtables.ArchitectureARM32 && target.CompressedPointers {
+		return "", fmt.Errorf("dart metadata: arm32 cannot use compressed pointers")
+	}
 	p.BuildMode = target.BuildMode
 	p.CompressedPointers = target.CompressedPointers
+	p.Is32Bit = target.Architecture == vmtables.ArchitectureARM32
 	if !snapshot.IsExactSupportedProfile(p) {
 		return "", fmt.Errorf("dart metadata: target profile for Dart %s does not match the exact supported profile", target.DartVersion)
 	}
@@ -190,6 +193,8 @@ func metadataArchitectureName(arch vmtables.Architecture) (string, bool) {
 		return "arm64", true
 	case vmtables.ArchitectureX64:
 		return "x64", true
+	case vmtables.ArchitectureARM32:
+		return "arm32", true
 	default:
 		return "", false
 	}
@@ -201,6 +206,8 @@ func parseMetadataArchitecture(arch string) (vmtables.Architecture, bool) {
 		return vmtables.ArchitectureARM64, true
 	case "x64":
 		return vmtables.ArchitectureX64, true
+	case "arm32":
+		return vmtables.ArchitectureARM32, true
 	default:
 		return vmtables.ArchitectureUnknown, false
 	}

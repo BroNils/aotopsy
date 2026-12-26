@@ -1,0 +1,8 @@
+# Nothing makes the first question true and the second one too, so nobody can say that what
+# comes then is right.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: dot
+verdict: thin
+reason: coverage
+damage: return arg0 => if (arg0.f7 > 100000.0) { if (arg0.f7 < 3.0) { return 5.0; } } return arg0
+---

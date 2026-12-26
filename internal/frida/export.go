@@ -111,6 +111,20 @@ type FridaMetadata struct {
 	Artifacts           []ArtifactDigest      `json:"artifacts"`
 	DispatchTable       []FridaDispatchEntry  `json:"dispatch_table"`
 	StringRefs          []FridaStringRef      `json:"string_refs"`
+	// HookSites gives, in InstalledFunctions order, where the script attaches
+	// for each installed function (its entry point) and the bytes expected
+	// there. Empty means "attach at the function VA". Derived from the
+	// analysed binary, which the script's runtime identity check pins.
+	HookSites []FridaHookSite `json:"hook_sites,omitempty"`
+	// DartLayout feeds the shared live value decoder; nil prints raw values.
+	DartLayout *FridaDartLayout `json:"dart_layout,omitempty"`
+}
+
+// FridaHookSite is the attach point of one installed function hook.
+type FridaHookSite struct {
+	VA      string `json:"va"`       // the installed function's VA (events report this)
+	EntryVA string `json:"entry_va"` // where the script attaches
+	Guard   string `json:"guard"`    // hex of the instruction bytes expected at EntryVA
 }
 
 type RuntimeRegionDigest struct {

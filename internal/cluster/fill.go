@@ -770,6 +770,7 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 	fillRefUnsigned := profile.FillRefUnsigned
 	maxSteps := opts.EffectiveMaxSteps()
 	instrIdx := 0 // running instructions_index_ across Code clusters
+	typedDataCapturedBytes := 0
 
 	if debugFill {
 		fmt.Fprintf(os.Stderr, "fill: %d clusters, fillStart=0x%x, dataLen=0x%x\n", len(result.Clusters), result.FillStart, len(data))
@@ -910,12 +911,12 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 			result.FfiTrampolines = append(result.FfiTrampolines, refs.FfiTrampolines...)
 
 		case FillDouble:
-			if err := skipFillDouble(s, cm, profile.PreCanonicalSplit); err != nil {
+			if err := readFillDouble(s, cm, profile.PreCanonicalSplit, result.DoubleValues); err != nil {
 				return fmt.Errorf("fill: cluster %d (Double): %w", i, err)
 			}
 
 		case FillCode:
-			codes, err := readFillCode(s, cm, fillRefUnsigned, instrIdx, profile.CodeNumRefs, profile.CodeTextOffsetDelta, profile.CodeStateBitsAfterRef, profile.CodeStateBitsAtEnd, profile.CodeFillHasIndexRefs)
+			codes, err := readFillCode(s, cm, profile, instrIdx)
 			if err != nil {
 				return fmt.Errorf("fill: cluster %d (Code): %w", i, err)
 			}
@@ -946,12 +947,18 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 			if result.Int32Arrays == nil {
 				result.Int32Arrays = make(map[int][]byte)
 			}
-			if err := readFillTypedData(s, cm, profile.CIDs, profile.PreCanonicalSplit, result.Int32Arrays); err != nil {
+			if result.TypedDataByRef == nil {
+				result.TypedDataByRef = make(map[int]TypedDataPayload)
+			}
+			if err := readFillTypedData(s, cm, profile.CIDs, profile.PreCanonicalSplit, result.Int32Arrays, result.TypedDataByRef, &typedDataCapturedBytes); err != nil {
 				return fmt.Errorf("fill: cluster %d (TypedData CID %d): %w", i, cm.CID, err)
 			}
 
 		case FillExternalTypedData:
-			if err := skipFillExternalTypedData(s, cm, profile.CIDs); err != nil {
+			if result.TypedDataByRef == nil {
+				result.TypedDataByRef = make(map[int]TypedDataPayload)
+			}
+			if err := readFillExternalTypedData(s, cm, profile.CIDs, result.TypedDataByRef, &typedDataCapturedBytes); err != nil {
 				return fmt.Errorf("fill: cluster %d (ExternalTypedData CID %d): %w", i, cm.CID, err)
 			}
 
@@ -1048,11 +1055,12 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 		objStart := dataImageObjStart(len(data), snapshotSize, profile)
 		if objStart > 0 {
 			for _, cm := range rodataStringClusters {
-				strs, err := extractRODataStrings(data, cm, ct, objStart, profile, roBudget)
+				strs, unreadable, err := extractRODataStrings(data, cm, ct, objStart, profile, roBudget)
 				if err != nil {
 					return err
 				}
 				result.Strings = append(result.Strings, strs...)
+				result.RODataStringsUnreadable += unreadable
 			}
 		}
 	}
@@ -1159,6 +1167,9 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 		return sum, nil
 	}
 	ct := profile.CIDs
+	// What is left of the aggregate typed-data capture (maxTypedDataTotalBytes)
+	// shared by the TypedData and ExternalTypedData readers of one ReadFill.
+	typedBudget := int64(maxTypedDataTotalBytes)
 	for i := range result.Clusters {
 		cm := &result.Clusters[i]
 		spec := GetFillSpec(cm.CID, cm, profile)
@@ -1176,6 +1187,8 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 			fixed = 192
 		case FillString, FillInlineBytes, FillROData:
 			fixed = 48
+		case FillDouble:
+			fixed = 24 // one DoubleValues entry, counted like MintValues
 		}
 		if fixed != 0 {
 			n, err := mul(count, fixed)
@@ -1257,18 +1270,47 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 				return 0, err
 			}
 		case FillTypedData:
-			if ct != nil && cm.CID == typedDataInt32ArrayCid(ct) {
-				sum, err := sumLengths(cm, 0)
+			// readFillTypedData retains every payload within
+			// maxTypedDataCaptureBytes (sharing the slice with an Int32Array
+			// jump table) and every Int32Array whatever its size.
+			if ct == nil {
+				break
+			}
+			elem := int64(typedDataElementSize(cm.CID, ct))
+			isInt32 := cm.CID == typedDataInt32ArrayCid(ct)
+			var eligible, all int64
+			for _, length := range cm.Lengths {
+				nb, err := mul(length, elem)
 				if err != nil {
 					return 0, err
 				}
-				n, err := mul(sum, 4)
-				if err != nil {
-					return 0, err
+				if all > math.MaxInt64-nb {
+					return 0, fmt.Errorf("CID %d typed data byte sum overflow", cm.CID)
 				}
-				if err := add(n); err != nil {
-					return 0, err
+				all += nb
+				if nb <= maxTypedDataCaptureBytes {
+					eligible += nb
 				}
+			}
+			captured := min(eligible, typedBudget)
+			typedBudget -= captured
+			if isInt32 {
+				captured = all
+			}
+			if err := add(captured); err != nil {
+				return 0, err
+			}
+		case FillExternalTypedData:
+			// Lengths are not in the alloc section; any object may be retained
+			// up to the per-object cap.
+			n, err := mul(count, maxTypedDataCaptureBytes)
+			if err != nil {
+				return 0, err
+			}
+			captured := min(n, typedBudget)
+			typedBudget -= captured
+			if err := add(captured); err != nil {
+				return 0, err
 			}
 		case FillRefs:
 			if spec.VarLenRefs {
@@ -1286,7 +1328,7 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 			}
 		case FillInstance:
 			headerWords := int64(1)
-			if profile.CompressedPointers {
+			if !profile.Is32Bit && profile.CompressedPointers {
 				headerWords = 2
 			}
 			if slots := int64(cm.NextFieldOffsetInWords) - headerWords; slots > 0 {
@@ -1384,9 +1426,9 @@ func fillOneCluster(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefU
 		_, err := readFillRefs(s, cm, spec, fillRefUnsigned, profile)
 		return err
 	case FillDouble:
-		return skipFillDouble(s, cm, profile.PreCanonicalSplit)
+		return readFillDouble(s, cm, profile.PreCanonicalSplit, nil)
 	case FillCode:
-		_, err := readFillCode(s, cm, fillRefUnsigned, *instrIdx, profile.CodeNumRefs, profile.CodeTextOffsetDelta, profile.CodeStateBitsAfterRef, profile.CodeStateBitsAtEnd, profile.CodeFillHasIndexRefs)
+		_, err := readFillCode(s, cm, profile, *instrIdx)
 		*instrIdx += int(cm.MainCount)
 		return err
 	case FillObjectPool:
@@ -1399,9 +1441,9 @@ func fillOneCluster(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefU
 	case FillTypedData:
 		// Skip-only path (used to step over a cluster whose contents are not
 		// wanted): pass no sink, so nothing is captured.
-		return readFillTypedData(s, cm, profile.CIDs, profile.PreCanonicalSplit, nil)
+		return readFillTypedData(s, cm, profile.CIDs, profile.PreCanonicalSplit, nil, nil, nil)
 	case FillExternalTypedData:
-		return skipFillExternalTypedData(s, cm, profile.CIDs)
+		return readFillExternalTypedData(s, cm, profile.CIDs, nil, nil)
 	case FillSimd128:
 		return skipFillSimd128(s, cm)
 	case FillDeltaEncodedTypedData:
@@ -1441,12 +1483,36 @@ func fillOneCluster(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefU
 	return nil
 }
 
-// classAbstractBit is Class::AbstractBit in state_bits_: Const(0), Implemented(1),
+// Class::StateBits bit positions in state_bits_: Const(0), Implemented(1),
 // ClassFinalized(2..3), ClassLoading(4..5), Abstract(6). The same position in every
 // supported version (object.h Class::StateBits enum up to 3.5.0, the BitField chain
 // from 3.6.2 -- read at 2.10.0, 2.12.0, 2.13.0, 2.14.0, 2.17.6, 2.19.0, 3.0.5, 3.2.5,
-// 3.5.0, 3.6.2, 3.9.2, 3.13.0 and md5-identical across 3.6.2..3.13.0).
-const classAbstractBit = 6
+// 3.5.0, 3.6.2, 3.9.2, 3.12.2, 3.13.0 and verified via SDK drift test).
+const (
+	classImplementedBit = 1
+	classAbstractBit    = 6
+)
+
+// classAllocatedBit is the position of IsAllocatedBit, which moved when the bits of mixin
+// aliases went (object.h:1671-1685 at 2.10.0, :2020-2034 at 3.5.0, :2063-2081 at 3.6.2,
+// :2021-2039 at 3.13.0; TestWordLayoutsMatchSDK derives it for every version).
+func classAllocatedBit(dartVersion string) int {
+	if snapshot.VersionAtLeast(dartVersion, "3.6.2") {
+		return 11
+	}
+	return 13
+}
+
+// IsAllocated reports whether the precompiler has seen an allocation of the class or of a
+// subclass (Class::is_allocated).
+func (c ClassInfo) IsAllocated(dartVersion string) bool {
+	return c.StateBits>>classAllocatedBit(dartVersion)&1 == 1
+}
+
+// IsImplemented reports whether another class implements this class as an
+// interface (Class::is_implemented, SDK runtime/vm/object.h). When true, an
+// `as C` check does NOT prove that the runtime instance shares C's field layout.
+func (c ClassInfo) IsImplemented() bool { return c.StateBits>>classImplementedBit&1 == 1 }
 
 // IsAbstract reports whether the class is declared abstract (Class::is_abstract).
 func (c ClassInfo) IsAbstract() bool { return c.StateBits>>classAbstractBit&1 == 1 }

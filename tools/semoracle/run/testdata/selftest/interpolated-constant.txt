@@ -1,0 +1,9 @@
+# The replay does not look into a list literal. The machine finds a constant string there.
+sample: dart-3.13.0-x64 dart-3.13.0-arm64
+function: InternetAddressType.toString
+verdict: honest
+reason: object-open
+---
+dynamic toString(dynamic arg0) {
+  return "InternetAddressType: ${const ["ANY", "IPv4", "IPv6", "Unix"][arg0.f7 + 1]}";
+}

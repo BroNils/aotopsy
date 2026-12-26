@@ -20,6 +20,7 @@ import (
 func cmdDump(args []string) error {
 	fs := flag.NewFlagSet("dump", flag.ContinueOnError)
 	libapp := fs.String("lib", "", "path to libapp.so")
+	abi := bindABIFlag(fs)
 	outDir := fs.String("out", "", "output directory")
 	strict := fs.Bool("strict", false, "fail on first structural error")
 	maxSteps := fs.Int("max-steps", 0, "global loop cap")
@@ -63,7 +64,7 @@ func cmdDump(args []string) error {
 	stageOutDir := tx.StageDir()
 
 	// Open ELF + extract snapshots.
-	ef, info, err := analysis.LoadSnapshotRaw(*libapp, opts)
+	ef, info, err := analysis.LoadSnapshotRawWith(*libapp, abi.openOptions(), opts)
 	if err != nil {
 		return err
 	}

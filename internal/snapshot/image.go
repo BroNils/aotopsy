@@ -37,10 +37,14 @@ type InstructionsSection struct {
 }
 
 const (
-	imageHeaderSize            = 16 // 2 * 8 bytes (arm64)
-	instructionsSection210     = 16 // tags + payload_length on 64-bit Dart 2.10
-	instructionsSectionFields  = 40 // 5 * 8 bytes (tag + 4 fields)
-	instructionsSectionAligned = 64 // 3.5+: HeaderSize() aligned to kPayloadAlignment=32
+	imageHeaderSize              = 16 // 2 * 8 bytes (64-bit)
+	imageHeaderSize32            = 8  // 2 * 4 bytes (32-bit ARM32; Image::FieldValue uses uword)
+	instructionsSection210       = 16 // tags + payload_length on 64-bit Dart 2.10
+	instructionsSection210_32    = 8  // tags + payload_length on 32-bit Dart 2.10
+	instructionsSectionFields    = 40 // 5 * 8 bytes (tag + 4 fields, 64-bit)
+	instructionsSectionFields32  = 20 // 5 * 4 bytes (tag + 4 fields, 32-bit ARM32; SDK @3.4.3 runtime_offsets_extracted.h)
+	instructionsSectionAligned   = 64 // 3.5+ 64-bit: RoundUp(40, 32) = 64
+	instructionsSectionAligned32 = 32 // 3.5+ 32-bit: RoundUp(20, 32) = 32 (SDK @3.12.2 runtime_offsets_extracted.h:704)
 )
 
 // InstructionsSectionHeaderSize returns the exact serialized header size for a
@@ -50,6 +54,18 @@ const (
 func InstructionsSectionHeaderSize(profile *VersionProfile) (uint64, error) {
 	if !IsExactSupportedProfile(profile) {
 		return 0, errors.New("image: exact supported Dart profile required")
+	}
+	if profile.Is32Bit {
+		switch profile.InstructionsImage {
+		case InstructionsImageLegacy210:
+			return instructionsSection210_32, nil
+		case InstructionsImageSection40:
+			return instructionsSectionFields32, nil
+		case InstructionsImageSection64:
+			return instructionsSectionAligned32, nil
+		default:
+			return 0, fmt.Errorf("image: unverified 32-bit instructions image layout for %s", profile.DartVersion)
+		}
 	}
 	switch profile.InstructionsImage {
 	case InstructionsImageLegacy210:
@@ -63,8 +79,23 @@ func InstructionsSectionHeaderSize(profile *VersionProfile) (uint64, error) {
 	}
 }
 
-// ParseImageHeader reads the Image header from raw instruction section bytes.
+// ParseImageHeader reads a 64-bit Image header from raw instruction section bytes.
 func ParseImageHeader(data []byte) (*ImageHeader, error) {
+	return ParseImageHeaderForArch(data, false)
+}
+
+// ParseImageHeaderForArch reads the Image header using 32-bit or 64-bit uword
+// fields matching SDK Image::FieldValue (runtime/vm/image_snapshot.h:127-130).
+func ParseImageHeaderForArch(data []byte, is32Bit bool) (*ImageHeader, error) {
+	if is32Bit {
+		if len(data) < imageHeaderSize32 {
+			return nil, errors.New("image: data too short for 32-bit header")
+		}
+		return &ImageHeader{
+			ImageSize:                 uint64(binary.LittleEndian.Uint32(data[0:4])),
+			InstructionsSectionOffset: uint64(binary.LittleEndian.Uint32(data[4:8])),
+		}, nil
+	}
 	if len(data) < imageHeaderSize {
 		return nil, errors.New("image: data too short for header")
 	}
@@ -74,10 +105,32 @@ func ParseImageHeader(data []byte) (*ImageHeader, error) {
 	}, nil
 }
 
-// ParseInstructionsSection reads the InstructionsSection object from raw bytes.
-// offset is the byte offset within the image where the object starts and
-// headerSize is the SDK-version-specific HeaderSize().
+// ParseInstructionsSection reads a 64-bit InstructionsSection object from raw bytes.
 func ParseInstructionsSection(data []byte, offset, headerSize uint64) (*InstructionsSection, error) {
+	return ParseInstructionsSectionForArch(data, offset, headerSize, false)
+}
+
+// ParseInstructionsSectionForArch reads the InstructionsSection object using
+// 32-bit or 64-bit target words (SDK @3.12.2 runtime/vm/raw_object.h:2218-2237).
+func ParseInstructionsSectionForArch(data []byte, offset, headerSize uint64, is32Bit bool) (*InstructionsSection, error) {
+	if is32Bit {
+		if headerSize < instructionsSectionFields32 {
+			return nil, fmt.Errorf("image: 32-bit InstructionsSection header size %d < %d", headerSize, instructionsSectionFields32)
+		}
+		if offset > uint64(len(data)) || headerSize > uint64(len(data))-offset {
+			return nil, fmt.Errorf("image: data too short for 32-bit InstructionsSection at 0x%x", offset)
+		}
+		start := int(offset)
+		d := data[start : start+instructionsSectionFields32]
+		return &InstructionsSection{
+			Tags:                         uint64(binary.LittleEndian.Uint32(d[0:4])),
+			PayloadLength:                uint64(binary.LittleEndian.Uint32(d[4:8])),
+			BSSOffset:                    int64(int32(binary.LittleEndian.Uint32(d[8:12]))),
+			InstructionsRelocatedAddress: uint64(binary.LittleEndian.Uint32(d[12:16])),
+			BuildIDOffset:                int64(int32(binary.LittleEndian.Uint32(d[16:20]))),
+			CodeOffset:                   offset + headerSize,
+		}, nil
+	}
 	if headerSize < instructionsSectionFields {
 		return nil, fmt.Errorf("image: InstructionsSection header size %d < %d", headerSize, instructionsSectionFields)
 	}
@@ -100,20 +153,13 @@ func ParseInstructionsSection(data []byte, offset, headerSize uint64) (*Instruct
 // CodeRegion extracts the actual machine code bytes from an instruction image.
 // Returns the code bytes, their VA offset from the image start, and the payload
 // length.
-//
-// Dart 2.10's Image header second word is bss_offset, not an
-// InstructionsSectionOffset. Bare AOT still serializes an InstructionsSection
-// object immediately after the 16-byte Image header, though: its 64-bit layout
-// is tags + payload_length, so machine code starts at byte 32. Later releases
-// put an explicit InstructionsSectionOffset in the Image header and expand the
-// section header itself.
 func CodeRegion(imageData []byte, profile *VersionProfile) (code []byte, codeOffsetInImage uint64, payloadLen uint64, err error) {
-	hdr, err := ParseImageHeader(imageData)
-	if err != nil {
-		return nil, 0, 0, err
-	}
 	if !IsExactSupportedProfile(profile) {
 		return nil, 0, 0, errors.New("image: exact supported Dart profile required")
+	}
+	hdr, err := ParseImageHeaderForArch(imageData, profile.Is32Bit)
+	if err != nil {
+		return nil, 0, 0, err
 	}
 	if profile.ImageHeaderSize == 0 {
 		return nil, 0, 0, fmt.Errorf("image: unverified Image header size for %s", profile.DartVersion)
@@ -131,7 +177,7 @@ func CodeRegion(imageData []byte, profile *VersionProfile) (code []byte, codeOff
 	// points at InstructionsSection. That distinction is carried explicitly by
 	// the profile rather than inferred from a version string.
 	if profile.InstructionsImage == InstructionsImageLegacy210 {
-		sectionOff := uint64(imageHeaderSize)
+		sectionOff := minImageHeader
 		headerSize, err := InstructionsSectionHeaderSize(profile)
 		if err != nil {
 			return nil, 0, 0, err
@@ -140,7 +186,12 @@ func CodeRegion(imageData []byte, profile *VersionProfile) (code []byte, codeOff
 		if hdr.ImageSize < codeStart {
 			return nil, 0, 0, fmt.Errorf("image: legacy image size %d is too small for InstructionsSection header", hdr.ImageSize)
 		}
-		payloadLen := binary.LittleEndian.Uint64(imageData[sectionOff+8 : sectionOff+16])
+		var payloadLen uint64
+		if profile.Is32Bit {
+			payloadLen = uint64(binary.LittleEndian.Uint32(imageData[sectionOff+4 : sectionOff+8]))
+		} else {
+			payloadLen = binary.LittleEndian.Uint64(imageData[sectionOff+8 : sectionOff+16])
+		}
 		if payloadLen > hdr.ImageSize-codeStart {
 			return nil, codeStart, 0, fmt.Errorf("image: legacy payload length 0x%x exceeds image size 0x%x", payloadLen, hdr.ImageSize)
 		}
@@ -158,7 +209,7 @@ func CodeRegion(imageData []byte, profile *VersionProfile) (code []byte, codeOff
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	sect, err := ParseInstructionsSection(imageData, hdr.InstructionsSectionOffset, headerSize)
+	sect, err := ParseInstructionsSectionForArch(imageData, hdr.InstructionsSectionOffset, headerSize, profile.Is32Bit)
 	if err != nil {
 		return nil, 0, 0, err
 	}

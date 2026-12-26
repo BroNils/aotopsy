@@ -37,6 +37,9 @@ func currentAssignIterVar(m []string) string {
 //	  print(item);
 //	}
 func ForInLoopRecoveryStmt(stmts []Stmt) ([]Stmt, bool) {
+	if !treeContainsAny(stmts, "moveNext") {
+		return stmts, false
+	}
 	anyChanged := false
 
 	var walk func([]Stmt) ([]Stmt, bool)

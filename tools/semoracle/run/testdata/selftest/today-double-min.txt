@@ -1,0 +1,10 @@
+# Printed by the decompiler at 1055677: the minimum is lost.
+sample: dart-3.13.0-arm64
+function: bwDoubleMin
+verdict: differs
+reason: result
+line: 2
+---
+dynamic bwDoubleMin() {
+  return;
+}

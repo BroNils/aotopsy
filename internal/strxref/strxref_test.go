@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"aotopsy/internal/analysis"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 )
 
@@ -452,6 +453,41 @@ func TestFindPoolReferencesRejectsMalformedX64(t *testing.T) {
 	}
 	if _, err := FindPoolReferences(ctx, []int{1}, Options{}); err == nil {
 		t.Fatal("malformed x64 function accepted")
+	}
+}
+
+// The scanner is chosen by ctx.Arch, falling back to IsARM64 when Arch is not
+// set (contexts built without binfmt). Pins every combination a context can
+// carry so the dispatch keeps the same scanner per input.
+func TestFindPoolReferencesDispatchesOnArch(t *testing.T) {
+	a64 := arm64Code(0xF9400F60, 0xD65F03C0)    // ldr x0, [x27, #24] (PP[1]); ret
+	x64 := []byte{0x41, 0x3b, 0x47, 0x3f, 0xc3} // cmp eax, [r15+0x3f] (PP[6]); ret
+	a32 := arm64Code(0xe595000b, 0xe12fff1e)    // ldr r0, [r5, #0xb] (PP[1]); bx lr
+	for _, tc := range []struct {
+		name    string
+		arch    binfmt.Arch
+		isARM64 bool
+		code    []byte
+		idx     int
+	}{
+		{"arm64", binfmt.ArchARM64, true, a64, 1},
+		{"arm64_without_flag", binfmt.ArchARM64, false, a64, 1},
+		{"unknown_arch_arm64_flag", binfmt.ArchUnknown, true, a64, 1},
+		{"x64", binfmt.ArchX86_64, false, x64, 6},
+		{"unknown_arch_x64", binfmt.ArchUnknown, false, x64, 6},
+		{"arm32", binfmt.ArchARM32, false, a32, 1},
+	} {
+		ctx := &analysis.AnalysisContext{
+			Code: tc.code, CodeVA: 0xd000, Arch: tc.arch, IsARM64: tc.isARM64,
+			Ranges: []cluster.CodeRange{{RefID: 1, PCOffset: 0, Size: uint32(len(tc.code))}},
+		}
+		res, err := FindPoolReferences(ctx, []int{tc.idx}, Options{})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if res.Scanned != 1 || len(res.References) != 1 || res.References[0].InstrAddr != 0xd000 || res.References[0].PoolIndex != tc.idx {
+			t.Errorf("%s: %+v, want one PP[%d] ref at 0xd000", tc.name, res, tc.idx)
+		}
 	}
 }
 

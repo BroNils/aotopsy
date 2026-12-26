@@ -1,0 +1,21 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: bwLoopWithCall
+undamaged: loop-with-call
+verdict: differs
+reason: call-missing
+line: 13
+---
+int bwLoopWithCall(int arg0) {
+  var i;
+  var sum;
+  var product;
+  i = 0;
+  sum = 0;
+  product = 1;
+  while (i < arg0) {
+    i = i + 1;
+    sum = sum + i;
+    product = (product & 0xffffffff) * 3 & 65535;
+  }
+  return sum ^ product;
+}

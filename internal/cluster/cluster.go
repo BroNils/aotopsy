@@ -145,6 +145,21 @@ type PoolEntry struct {
 	Imm              int64 // valid when Kind == PoolImmediate
 }
 
+// TypedDataPayload stores a bounded raw little-endian payload extracted from a
+// TypedData or ExternalTypedData cluster object.
+type TypedDataPayload struct {
+	RefID       int
+	CID         int
+	ElementSize int
+	Length      int
+	External    bool
+	Data        []byte
+	// Omitted marks a payload over the per-object (256 KB) or per-snapshot
+	// (32 MB) capture cap: the object exists, its bytes were not read, and
+	// Data is nil.
+	Omitted bool
+}
+
 // Result holds all parsed cluster data.
 type Result struct {
 	Header      Header
@@ -165,9 +180,16 @@ type Result struct {
 	// of kTypedDataInt32ArrayCid, one int32 per case, each the byte offset
 	// from the Code's entry to that case's block. See readFillTypedData.
 	Int32Arrays map[int][]byte
-	MintValues  map[int]int64 // Mint/Smi ref→int64 value from alloc phase
-	FillStart   int           // byte offset where the fill section begins
-	FillEnd     int           // byte offset right after the last cluster's fill data (set by ReadFill; 0 if not run). See ParseDispatchTable.
+	// TypedDataByRef captures bounded raw payloads for ALL TypedData and
+	// ExternalTypedData objects in the snapshot (Uint8List, Int32List,
+	// Float64List, etc.) for embedded constant-table decoding and `constants`.
+	TypedDataByRef map[int]TypedDataPayload
+	MintValues     map[int]int64 // Mint/Smi ref→int64 value from alloc phase
+	// DoubleValues are the doubles by ref. ReadFill keeps them only when the
+	// caller has made the map before; the product reads none.
+	DoubleValues map[int]float64
+	FillStart    int // byte offset where the fill section begins
+	FillEnd      int // byte offset right after the last cluster's fill data (set by ReadFill; 0 if not run). See ParseDispatchTable.
 	// AllocComplete is set only when every declared cluster's alloc record was
 	// consumed successfully and the final reference count agrees with the
 	// snapshot header's num_objects. Best-effort ScanClusters may return a
@@ -195,6 +217,11 @@ type Result struct {
 	// (naming.BuildRootStubSymbols).
 	RootsPrefixRefs []int
 	Diags           []dartfmt.Diag
+
+	// RODataStringsUnreadable counts RO-data string objects whose header or
+	// payload lies outside the data image (or whose length is invalid); they
+	// are missing from Strings or present with an empty Value.
+	RODataStringsUnreadable int
 
 	// unboxedByClassID memoizes classUnboxedBitmaps' index.
 	unboxedByClassID map[int32]uint64

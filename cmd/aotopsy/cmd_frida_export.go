@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"aotopsy/internal/analysis"
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cli"
 	"aotopsy/internal/frida"
 	"aotopsy/internal/output"
@@ -21,6 +22,7 @@ func cmdFridaExport(args []string) error {
 	genScript := fs.Bool("gen-script", false, "also generate a ready-to-run Frida JS script")
 	moduleName := fs.String("module-name", "", "override runtime module name in exported metadata/script (default: libapp filename)")
 	maxSteps := fs.Int("max-steps", 0, "global loop cap for a fresh --lib analysis (0 = default)")
+	abi := bindABIFlag(fs)
 	if err := parseNoPositionals(fs, args); err != nil {
 		return err
 	}
@@ -38,19 +40,20 @@ func cmdFridaExport(args []string) error {
 		if *libPath == "" {
 			return fmt.Errorf("--lib or --from is required")
 		}
-		resolved := resolvePositionalLib(*libPath)
+		resolved := resolveInputPath(*libPath)
 		if resolved == "" {
 			return fmt.Errorf("file not found: %s", *libPath)
 		}
 		*libPath = resolved
 		dir = defaultOutDir(*libPath)
 		opts := analysis.Opts{
-			LibPath:  *libPath,
-			OutDir:   dir,
-			Quiet:    true,
-			Signal:   true,
-			SignalK:  2,
-			MaxSteps: *maxSteps,
+			LibPath:   *libPath,
+			OpenInput: abi.openOptions(),
+			OutDir:    dir,
+			Quiet:     true,
+			Signal:    true,
+			SignalK:   2,
+			MaxSteps:  *maxSteps,
 		}
 		cli.Errf("Running full analysis...\n")
 		_, err := analysis.Run(opts)
@@ -72,20 +75,28 @@ func cmdFridaExport(args []string) error {
 			}
 			*libPath = provenance.Source
 		}
-		resolved := resolvePositionalLib(*libPath)
+		resolved := resolveInputPath(*libPath)
 		if resolved == "" {
 			return fmt.Errorf("file not found: %s", *libPath)
 		}
 		*libPath = resolved
 	}
 
-	ctx, err := analysis.LoadContext(*libPath)
+	openOpts := abi.openOptions()
+	if hasProvenance && openOpts.PreferABI == "" {
+		// Re-open the entry and slice the analysis directory was produced from.
+		openOpts = provenance.OpenOptions()
+	}
+	ctx, err := analysis.LoadContextWith(*libPath, openOpts)
 	if err != nil {
 		return fmt.Errorf("load context: %w", err)
 	}
 	defer func() { _ = ctx.Close() }()
+	if ctx.Arch == binfmt.ArchARM32 {
+		return fmt.Errorf("frida-export: %w", analysis.ErrFridaExportARM32Unsupported)
+	}
 	if hasProvenance {
-		sha, err := ctx.EF.SHA256()
+		sha, err := ctx.Bin.SHA256()
 		if err != nil {
 			return fmt.Errorf("hash --lib for provenance check: %w", err)
 		}
@@ -95,7 +106,7 @@ func cmdFridaExport(args []string) error {
 		}
 		if !strings.EqualFold(sha, provenance.SHA256) || provenance.Arch != arch ||
 			provenance.DartVersion != ctx.DartVersion ||
-			(provenance.Size > 0 && provenance.Size != ctx.EF.FileSize()) {
+			(provenance.Size > 0 && provenance.Size != ctx.Bin.FileSize()) {
 			return fmt.Errorf("--lib does not match --from provenance (sha256/arch/version/size mismatch)")
 		}
 	}

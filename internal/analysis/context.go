@@ -2,16 +2,17 @@ package analysis
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"aotopsy/internal/binfmt"
 	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
 	"aotopsy/internal/disasm"
-	"aotopsy/internal/elfx"
 	"aotopsy/internal/naming"
 	"aotopsy/internal/sdk"
 	"aotopsy/internal/snapshot"
@@ -20,24 +21,24 @@ import (
 	"aotopsy/internal/vmtables"
 )
 
+// ErrARM32DecompileUnsupported is returned honestly when Tier-3 pseudocode
+// decompilation or Dart source export is requested on an ARM32 (armeabi-v7a)
+// binary. Tier 0-2 (ELF32, snapshot/clusters, symbols, A32 disassembly, CFG,
+// call edges, string refs, signals) are fully supported without fabricated
+// pseudocode.
+var ErrARM32DecompileUnsupported = errors.New("ARM32 (armeabi-v7a) Tier-3 pseudocode decompilation is not supported; use disassembly, CFG, call edges, string refs, and snapshot inspection")
+
 // Context bundles everything a per-function tool (FFI-target tracing,
 // CPU emulation, or any other future single-function analysis) needs
-// from the existing static pipeline, built once per libapp.so and
+// from the existing static pipeline, built once per binary/container and
 // reused across however many functions get analyzed in one run.
-//
-// This factors out the ELF→snapshot→cluster→pool-lookup setup sequence
-// (elfx.Open -> snapshot.Extract -> cluster.ScanClusters/ReadFill ->
-// ParseInstructionsTable -> ResolveCodeRanges -> naming.BuildPoolLookups) into a
-// reusable, exported entry point. cmd/aotopsy/decompile_native_cmd.go (and
-// the decompiler engine in internal/analysis) now calls
-// LoadContext instead of duplicating the sequence; new callers should do
-// the same.
 type AnalysisContext struct {
-	EF       *elfx.File
-	Info     *snapshot.Info
-	Result   *cluster.Result
-	VMResult *cluster.Result
-	Ranges   []cluster.CodeRange
+	Bin       binfmt.Binary
+	Container *ContainerMetadata
+	Info      *snapshot.Info
+	Result    *cluster.Result
+	VMResult  *cluster.Result
+	Ranges    []cluster.CodeRange
 
 	// InstrTable is the parsed InstructionsTable, needed to convert a
 	// dispatch-table entry's code_index into a ClusterIndex (see
@@ -89,6 +90,7 @@ type AnalysisContext struct {
 	// disagreement on every version. Sparse -- most addresses are absent.
 	SymbolNamesVMForm map[uint64]string
 
+	Arch        binfmt.Arch
 	IsARM64     bool
 	DartVersion string
 
@@ -213,7 +215,10 @@ type DecompileEnrichment struct {
 	PcDescByCode               map[int][]cluster.PcDescriptorEntry
 	ParamTypeByCodeIndex       map[int]*cluster.NamedObject
 	ClassNameToID              map[string]int
+	ClassIsImplemented         map[int]bool
 	BoolClassID                int
+	DoubleClassID              int
+	DispatchSelectors          *DispatchSelectorTable
 	ClassNameForCID            func(cid int) string
 	ClassRangeTypeForCID       func(lo, hi int) string
 	CallSiteAt                 func(poolIndex int) (decompiler.CallSite, bool)
@@ -262,7 +267,12 @@ type DecompileEnrichment struct {
 // pipeline once. Callers must call Close() when done (closes the
 // underlying ELF file).
 func LoadContext(libPath string) (ctx *AnalysisContext, err error) {
-	sc, err := LoadSnapshot(libPath, dartfmtOptionsDefault())
+	return LoadContextWith(libPath, OpenInputOptions{})
+}
+
+// LoadContextWith is LoadContext with explicit container resolution options.
+func LoadContextWith(libPath string, in OpenInputOptions) (ctx *AnalysisContext, err error) {
+	sc, err := LoadSnapshotWith(libPath, in, dartfmtOptionsDefault())
 	if err != nil {
 		return nil, err
 	}
@@ -280,11 +290,11 @@ func LoadContext(libPath string) (ctx *AnalysisContext, err error) {
 
 // analysisContextFromSnapshot projects the already-opened SnapshotContext into
 // the richer per-function context without reopening the input path. The caller
-// retains ownership of sc.EF. This distinction matters inside the main pipeline:
-// reopening opts.LibPath after provenance has been bound to sc.EF would allow a
+// retains ownership of sc.Bin. This distinction matters inside the main pipeline:
+// reopening opts.LibPath after provenance has been bound to sc.Bin would allow a
 // path replacement to mix two different binaries into one output generation.
 func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) {
-	if sc == nil || sc.EF == nil || sc.Info == nil || sc.Result == nil || sc.Pool == nil {
+	if sc == nil || sc.Bin == nil || sc.Info == nil || sc.Result == nil || sc.Pool == nil {
 		return nil, fmt.Errorf("incomplete snapshot context")
 	}
 	if err := sc.RequireCompleteVM(); err != nil {
@@ -295,10 +305,11 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 	if err != nil {
 		return nil, err
 	}
-	entryOffsets, entryAliases := buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.IsARM64)
+	entryOffsets, entryAliases := buildCodeEntries(sc.Ranges, sc.Image().CodeImage, sc.Result, sc.Info.Version.DartVersion, sc.Arch)
 
 	return &AnalysisContext{
-		EF:                sc.EF,
+		Bin:               sc.Bin,
+		Container:         sc.Container,
 		Info:              sc.Info,
 		Result:            sc.Result,
 		VMResult:          sc.VMResult,
@@ -316,13 +327,17 @@ func analysisContextFromSnapshot(sc *SnapshotContext) (*AnalysisContext, error) 
 		StubVAs:           syms.Stubs,
 		EntryOffsets:      entryOffsets,
 		EntryAliases:      entryAliases,
+		Arch:              sc.Arch,
 		IsARM64:           sc.IsARM64,
 		DartVersion:       sc.Info.Version.DartVersion,
 	}, nil
 }
 
 func (c *AnalysisContext) Close() error {
-	return c.EF.Close()
+	if c == nil || c.Bin == nil {
+		return nil
+	}
+	return c.Bin.Close()
 }
 
 // SymbolLookup adapts Context.SymbolNames to the func(uint64)(string,bool)
@@ -343,8 +358,9 @@ func (c *AnalysisContext) SymbolLookup(va uint64) (string, bool) {
 // buildCodeEntries finds, for every Code whose entry is not its payload start,
 // the entry offset (EntryOffsets, by payload start) and the addresses calls may
 // target -- entry and unchecked entry -- mapped back to the payload start
-// (EntryAliases). From each Code's payload_info (sdk.CodeEntryOffsets).
-func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result *cluster.Result, dartVersion string, isARM64 bool) (offsets map[uint64]uint64, aliases map[uint64]uint64) {
+// (EntryAliases). From each Code's payload_info (sdk.CodeEntryOffsets,
+// sdk.ARM32CodeEntryOffsets).
+func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result *cluster.Result, dartVersion string, arch binfmt.Arch) (offsets map[uint64]uint64, aliases map[uint64]uint64) {
 	offsets, aliases = map[uint64]uint64{}, map[uint64]uint64{}
 	payloadInfo := make(map[int]int64, len(result.Codes))
 	for _, ce := range result.Codes {
@@ -359,7 +375,10 @@ func buildCodeEntries(ranges []cluster.CodeRange, img cluster.CodeImage, result 
 		if !ok {
 			continue
 		}
-		entry, unchecked := sdk.CodeEntryOffsets(dartVersion, isARM64, pi)
+		entry, unchecked := sdk.CodeEntryOffsets(dartVersion, arch == binfmt.ArchARM64, pi)
+		if arch == binfmt.ArchARM32 {
+			entry, unchecked = sdk.ARM32CodeEntryOffsets(dartVersion, pi)
+		}
 		if entry > 0 && entry < int64(r.Size) {
 			offsets[start] = uint64(entry)
 			aliases[start+uint64(entry)] = start
@@ -468,6 +487,8 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		}
 		returnsBool := false
 		returnClassID := 0
+		var fpuParamMask uint64
+		fpuParamCount := 0
 		if c.Enrichment != nil {
 			ce := cluster.CodeEntry{RefID: r.RefID, OwnerRef: r.OwnerRef, ClusterIndex: r.Index}
 			if owner, okO := naming.ResolveCodeOwner(ce, c.Pool.RefToNamed, c.Enrichment.ParamTypeByCodeIndex, c.Pool.CT); okO && owner != nil {
@@ -475,11 +496,50 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 				if owner.SignatureRefID > 0 {
 					if ft, okFT := c.Enrichment.ParamFuncTypeByRef[owner.SignatureRefID]; okFT {
 						resultTypeRef = ft.ResultTypeRefID
+						if c.Enrichment.TypeParams != nil && ci.MayUseRegisterCC && ci.ParamCountKnown && ci.FixedParamsWithReceiver <= 64 {
+							vmDoubleCID := 0
+							if c.Pool.CT != nil {
+								vmDoubleCID = int(c.Pool.CT.Double)
+							}
+							isDoubles := c.Enrichment.TypeParams.ParamNonNullDoubles(*ft, c.Enrichment.DoubleClassID, vmDoubleCID)
+							// Only fixed positional parameters can be unboxed (flow_graph.cc:100
+							// @3.12.2 boxes every optional one). The type list starts with the
+							// implicit receiver exactly when HasImplicit, as the callee side
+							// reads it (enrichSignatureAndAsync); num_fixed_parameters counts
+							// the receiver too, so the first fixed positional parameter is
+							// slot FixedParamsWithReceiver - NumFixed.
+							first := 0
+							if ft.HasImplicit {
+								first = 1
+							}
+							lead := ci.FixedParamsWithReceiver - ft.NumFixed
+							if lead >= 0 && first+ft.NumFixed <= len(isDoubles) {
+								for pi := 0; pi < ft.NumFixed; pi++ {
+									if isDoubles[first+pi] {
+										fpuParamMask |= uint64(1) << (lead + pi)
+										fpuParamCount++
+									}
+								}
+							}
+							// The declared type only says which parameters MAY be unboxed: the
+							// SDK decides from TFA's inferred-type unboxing metadata
+							// (dart_calling_conventions.cc:70-99, flow_graph.cc:105-118
+							// @3.12.2), which the AOT snapshot does not carry, and boxes a
+							// declared double for natives, entry points, dynamically
+							// extendable classes and selector partitions that see other
+							// values. Only the callee's own code proves the FPU lane.
+							returnsDouble := ft.ResultTypeRefID > cluster.RefNull && c.Pool.ExactTypeName(ft.ResultTypeRefID) == "double"
+							if fpuParamCount > 0 && !c.calleeReadsFpuArgs(r, fpuParamCount, returnsDouble) {
+								fpuParamMask, fpuParamCount = 0, 0
+							}
+						}
 					}
 				}
 				if resultTypeRef > cluster.RefNull {
 					if cid := int(typeByRef[resultTypeRef]); cid > 0 {
-						returnClassID = cid
+						if !c.Enrichment.ClassIsImplemented[cid] {
+							returnClassID = cid
+						}
 						if c.Enrichment.BoolClassID > 0 && cid == c.Enrichment.BoolClassID {
 							returnsBool = true
 						}
@@ -497,7 +557,9 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		}
 		if returnClassID == 0 && len(c.typeReturnClassByName) > 0 {
 			if sym := c.SymbolNames[va]; sym != "" {
-				returnClassID = c.typeReturnClassByName[sym]
+				if cid := c.typeReturnClassByName[sym]; cid > 0 && !c.Enrichment.ClassIsImplemented[cid] {
+					returnClassID = cid
+				}
 			}
 		}
 		switch {
@@ -509,7 +571,14 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		case ci.MustUseStackCC:
 			out[va] = decompiler.CalleeInfo{MustUseStackCC: true, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
 		case ci.MayUseRegisterCC && ci.ParamCountKnown:
-			out[va] = decompiler.CalleeInfo{FixedParams: ci.FixedParamsWithReceiver, OptionalParams: ci.OptionalParams, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
+			out[va] = decompiler.CalleeInfo{
+				FixedParams:    ci.FixedParamsWithReceiver,
+				OptionalParams: ci.OptionalParams,
+				ReturnsBool:    returnsBool,
+				ReturnClassID:  returnClassID,
+				FpuParamMask:   fpuParamMask,
+				FpuParamCount:  fpuParamCount,
+			}
 		case ci.MayUseRegisterCC:
 			out[va] = decompiler.CalleeInfo{ParamsUnknown: true, ReturnsBool: returnsBool, ReturnClassID: returnClassID}
 		}
@@ -521,6 +590,50 @@ func (c *AnalysisContext) buildCalleeByVA() map[uint64]decompiler.CalleeInfo {
 		}
 	}
 	return out
+}
+
+// calleeReadsFpuArgs reports whether r's own code, built with the version's
+// register calling convention, reads exactly the first n FPU argument
+// registers on entry. A boxed-double callee is never given those registers,
+// so its code never reads them before writing them. Code that cannot be
+// decoded proves nothing, and the caller then binds the parameter as boxed.
+func (c *AnalysisContext) calleeReadsFpuArgs(r cluster.CodeRange, n int, returnsDouble bool) bool {
+	cc, ok := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64)
+	if !ok {
+		return false
+	}
+	fs, ok := c.Slice(r)
+	if !ok || len(fs.Code) == 0 {
+		return false
+	}
+	if off := c.EntryOffsets[fs.VA]; off > 0 && off < uint64(len(fs.Code)) {
+		fs.VA += off
+		fs.Code = fs.Code[off:]
+	}
+	compressed := c.Info != nil && c.Info.Version != nil && c.Info.Version.CompressedPointers
+	var fir *decompiler.FuncIR
+	if c.IsARM64 {
+		fir = decompiler.BuildARM64IR(fs.Name, c.DartVersion, compressed, disasm.Disassemble(fs.Code, disasm.Options{BaseAddr: fs.VA}), cc)
+	} else {
+		xinsts, err := decompiler.DecodeX86Range(fs.Code, fs.VA)
+		if err != nil {
+			return false
+		}
+		fir = decompiler.BuildX86IR(fs.Name, c.DartVersion, compressed, xinsts, cc)
+	}
+	if returnsDouble {
+		fir.ReturnType = "double"
+	}
+	live := decompiler.LiveInFpuArgIndices(fir)
+	if len(live) != n {
+		return false
+	}
+	for i, idx := range live {
+		if idx != i {
+			return false
+		}
+	}
+	return true
 }
 
 // EnsureDecompileMaps eagerly initializes lazy decompilation enrichment maps
@@ -552,7 +665,7 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	pl := c.Pool
 	ct := c.Info.Version.CIDs
 	// Field names by (classID, byteOffset) for proven class receivers only.
-	layouts := BuildClassLayouts(result, pl, c.Info.Version.CompressedPointers)
+	layouts := BuildClassLayouts(result, pl, c.Info.Version.CompressedPointers, c.Arch == binfmt.ArchARM32)
 	perClass := map[int32]map[int32]string{}
 	c.Enrichment.ClassNameToID = BuildClassNameToID(layouts)
 	c.Enrichment.CallSiteAt = BuildCallSiteLookup(result, pl, c.Info.Version.DartVersion)
@@ -561,8 +674,12 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	// typed-data and string classes), which are exactly the ones cid-range
 	// tests name.
 	cidNames := make(map[int]string, len(result.Classes))
+	cidImplemented := make(map[int]bool)
 	if c.VMResult != nil {
 		for _, ci := range c.VMResult.Classes {
+			if ci.ClassID > 0 && ci.IsImplemented() {
+				cidImplemented[int(ci.ClassID)] = true
+			}
 			if ci.ClassID <= 0 || ci.NameRefID < 0 {
 				continue
 			}
@@ -572,16 +689,24 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 		}
 	}
 	for _, ci := range result.Classes {
+		if ci.ClassID > 0 && ci.IsImplemented() {
+			cidImplemented[int(ci.ClassID)] = true
+		}
 		if ci.ClassID <= 0 || ci.NameRefID < 0 {
 			continue
 		}
 		if s, ok := pl.StringForRef(ci.NameRefID); ok && s != "" {
 			cidNames[int(ci.ClassID)] = s
-			if s == "bool" && ci.LibraryRefID >= 0 && pl.ResolveObjectName(ci.LibraryRefID) == "dart:core" {
-				c.Enrichment.BoolClassID = int(ci.ClassID)
+			if ci.LibraryRefID >= 0 && pl.ResolveObjectName(ci.LibraryRefID) == "dart:core" {
+				if s == "bool" {
+					c.Enrichment.BoolClassID = int(ci.ClassID)
+				} else if s == "double" {
+					c.Enrichment.DoubleClassID = int(ci.ClassID)
+				}
 			}
 		}
 	}
+	c.Enrichment.ClassIsImplemented = cidImplemented
 	c.Enrichment.ClassNameForCID = func(cid int) string { return cidNames[cid] }
 	for _, cl := range layouts {
 		if perClass[cl.ClassID] == nil {
@@ -699,7 +824,7 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	// Field TYPE by (ownerClassID, byteOffset) -> the field's declared type's
 	// class ID, for typing field-load chains (`this.a.b`). Shared helper so the
 	// cmd decompile path types chains identically.
-	c.Enrichment.FieldTypeByClassOffset = BuildFieldTypeByClassOffset(result, pl, c.Info.Version.CompressedPointers)
+	c.Enrichment.FieldTypeByClassOffset = BuildFieldTypeByClassOffset(result, pl, c.Info.Version.CompressedPointers, cidImplemented)
 	if len(coreVMFields) > 0 {
 		if c.Enrichment.FieldTypeByClassOffset == nil {
 			c.Enrichment.FieldTypeByClassOffset = make(map[int]map[int64]int, len(coreVMFields))
@@ -729,15 +854,15 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	}
 
 	// Signature enrichment (parameter types, generics, named params) + the pool
-	// index needed for SuspendState async detection — the same maps the cmd
-	// funcIRBuilder builds, so FuncIRFor produces an equally-enriched FuncIR.
+	// index needed for SuspendState async detection, so every FuncIRFor caller
+	// gets an equally-enriched FuncIR.
 	c.Enrichment.ParamFuncTypeByRef = make(map[int]*cluster.FuncTypeInfo, len(result.FuncTypes))
 	for i := range result.FuncTypes {
 		c.Enrichment.ParamFuncTypeByRef[result.FuncTypes[i].RefID] = &result.FuncTypes[i]
 	}
 	c.Enrichment.ClosureContextOffsetByFunc = BuildClosureContextOffsets(result, pl, c.Enrichment.ParamFuncTypeByRef, c.Info.Version.DartVersion, c.Info.Version.CompressedPointers)
-	c.Enrichment.CalleeByVA = c.buildCalleeByVA()
 	c.Enrichment.TypeParams = naming.NewTypeParamResolver(result, pl)
+	c.Enrichment.CalleeByVA = c.buildCalleeByVA()
 	c.Enrichment.FuncTypeGenerics = naming.BuildFuncTypeParamNames(result, pl)
 	c.Enrichment.PoolByIndex = make(map[int]cluster.PoolEntry, len(result.Pool))
 	c.Enrichment.PoolCodeByIndex = make(map[int]string)
@@ -847,6 +972,7 @@ func (c *AnalysisContext) buildDecompileMaps() error {
 	// Class hierarchy for exact CID-range type recovery (e.g. IndexError..RangeError
 	// -> RangeError in typed `on T` catch clauses, _Smi.._Mint -> int,
 	// _OneByteString.._TwoByteString -> String, BwRect..BwCircle -> BwShape).
+	c.Enrichment.DispatchSelectors = BuildDispatchSelectorTable(c)
 	hierarchy := cluster.NewClassHierarchy(result, c.VMResult)
 	classNameForCID := c.Enrichment.ClassNameForCID
 	c.Enrichment.ClassRangeTypeForCID = func(lo, hi int) string {
@@ -1090,6 +1216,9 @@ func (c *AnalysisContext) FuncIRFor(r cluster.CodeRange) (*decompiler.FuncIR, er
 }
 
 func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensureMaps bool) (*decompiler.FuncIR, error) {
+	if c.Arch == binfmt.ArchARM32 {
+		return nil, ErrARM32DecompileUnsupported
+	}
 	fs, ok := c.Slice(r)
 	if !ok {
 		return nil, fmt.Errorf("empty function range")
@@ -1279,6 +1408,7 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 	fir.FieldNameResolver = c.Enrichment.FieldNameResolver
 	fir.StaticFieldResolver = c.Enrichment.StaticFieldResolver
 	fir.ClassNameToID = c.Enrichment.ClassNameToID
+	fir.ClassIsImplemented = c.Enrichment.ClassIsImplemented
 	fir.ClassNameForCID = c.Enrichment.ClassNameForCID
 	fir.ClassRangeTypeForCID = c.Enrichment.ClassRangeTypeForCID
 	fir.ExceptionReg = sdk.ExceptionObjectReg(c.IsARM64)
@@ -1324,6 +1454,9 @@ func (c *AnalysisContext) funcIRFor(r cluster.CodeRange, resolvePre218Cont, ensu
 			}
 			return ci, ok
 		}
+	}
+	if c.Enrichment.DispatchSelectors != nil {
+		fir.DispatchSelectorAt = c.Enrichment.DispatchSelectors.Lookup
 	}
 	if c.Enrichment.FieldTypeByClassOffset != nil {
 		fir.FieldTypeResolver = func(classID int, off int64) int {
@@ -1410,10 +1543,18 @@ func (c *AnalysisContext) enrichSignatureAndAsync(fir *decompiler.FuncIR, r clus
 				if c.Enrichment.TypeParams != nil {
 					names := c.Enrichment.TypeParams.ParamTypeNames(*ft)
 					isBool := c.Enrichment.TypeParams.ParamNonNullBools(*ft, c.Enrichment.BoolClassID)
+					vmDoubleCID := 0
+					if c.Pool != nil && c.Pool.CT != nil {
+						vmDoubleCID = int(c.Pool.CT.Double)
+					}
+					isDouble := c.Enrichment.TypeParams.ParamNonNullDoubles(*ft, c.Enrichment.DoubleClassID, vmDoubleCID)
 					if ft.HasImplicit && len(names) > 0 {
 						names = names[1:] // drop the implicit receiver's own type
 						if len(isBool) > 0 {
 							isBool = isBool[1:]
+						}
+						if len(isDouble) > 0 {
+							isDouble = isDouble[1:]
 						}
 						fir.ParamTypesDroppedImplicit = true
 					}
@@ -1424,6 +1565,11 @@ func (c *AnalysisContext) enrichSignatureAndAsync(fir *decompiler.FuncIR, r clus
 						// Fail closed when bool class ID was absent: never treat
 						// untrusted or legacy param types as non-nullable bool.
 						fir.ParamIsBool = make([]bool, len(names))
+					}
+					if len(isDouble) == len(names) {
+						fir.ParamIsDouble = isDouble
+					} else if len(names) > 0 {
+						fir.ParamIsDouble = make([]bool, len(names))
 					}
 					fir.NamedParamNames = c.Enrichment.TypeParams.NamedParamNames(*ft)
 				}
@@ -1878,6 +2024,15 @@ func (c *AnalysisContext) BuildCallSiteEvidence() {
 		defer func() {
 			c.callSiteEvidence.Store(ev)
 		}()
+		switch c.Arch {
+		case binfmt.ArchARM64, binfmt.ArchX86_64:
+		default:
+			// There is no A32 call-site scan, and the else branch below is the x86
+			// scan: an ARM32 image would be decoded as x86. Empty evidence is the
+			// honest answer; ARM32 decompile is refused anyway
+			// (ErrARM32DecompileUnsupported).
+			return
+		}
 		_, registerCC := sdk.DartRegisterCallingConvention(c.DartVersion, c.IsARM64)
 		_, pairReturns := sdk.PairReturnSecondReg(c.DartVersion, c.IsARM64)
 		if !registerCC && !pairReturns {

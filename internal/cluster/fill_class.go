@@ -7,20 +7,25 @@ import (
 	"aotopsy/internal/sdk"
 )
 
+// topLevelCidOffset is ClassTable::kTopLevelCidOffset: 1<<16 up to 2.18 and
+// 1<<20 from 2.19. TestWordLayoutsMatchSDK compares it with class_table.h.
+func topLevelCidOffset(topLevelCid16 bool) int64 {
+	if topLevelCid16 {
+		return 1 << 16
+	}
+	return 1 << 20
+}
+
 // readFillClass parses Class fill data with conditional bitmap read.
 // Predefined classes (i < mainCount): bitmap always read.
 // New classes (i >= mainCount): bitmap only if !IsTopLevelCid(class_id).
-// ≤2.18: kTopLevelCidOffset = 1<<16. ≥2.19: kTopLevelCidOffset = 1<<20.
 func readFillClass(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUnsigned, topLevelCid16, classHasTokenPos bool) ([]NamedObject, []ClassInfo, error) {
 	count := int(cm.Count)
 	if count <= 0 {
 		return nil, nil, nil
 	}
 
-	topLevelOffset := int64(1 << 20)
-	if topLevelCid16 {
-		topLevelOffset = 1 << 16
-	}
+	topLevelOffset := topLevelCidOffset(topLevelCid16)
 
 	capHint := initialCaptureCap(cm.Count, s.Remaining())
 	named := make([]NamedObject, 0, capHint)
@@ -285,18 +290,25 @@ func readFillField(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUn
 	return named, fields, nil
 }
 
-// skipFillDouble skips Double fill.
+// readFillDouble reads Double fill into out, keyed by ref; a nil out only steps
+// over the values.
 // Read<double>() → Raw<8,double>::Read() → Read64(kEndByteMarker=192) = variable-length.
 // v2.10: Read<bool>(is_canonical) before the double.
-func skipFillDouble(s *dartfmt.Stream, cm *ClusterMeta, preCanonicalSplit bool) error {
+// SDK @2.10.0 runtime/vm/clustered_snapshot.cc:4096-4104, @3.13.0
+// runtime/vm/app_snapshot.cc:5745-5755.
+func readFillDouble(s *dartfmt.Stream, cm *ClusterMeta, preCanonicalSplit bool, out map[int]float64) error {
 	for i := int64(0); i < cm.Count; i++ {
 		if preCanonicalSplit {
 			if _, err := s.ReadByte(); err != nil {
 				return fmt.Errorf("double %d/%d is_canonical: %w", i, cm.Count, err)
 			}
 		}
-		if _, err := s.ReadTagged64(); err != nil {
+		v, err := s.ReadDouble()
+		if err != nil {
 			return fmt.Errorf("double %d/%d: %w", i, cm.Count, err)
+		}
+		if out != nil {
+			out[cm.StartRef+int(i)] = v
 		}
 	}
 	return nil

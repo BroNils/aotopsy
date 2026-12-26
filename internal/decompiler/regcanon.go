@@ -12,34 +12,78 @@ import (
 // PHYSICAL register, collapsing width sub-register aliases so that a single
 // value slot backs every width view of the same hardware register.
 func canonReg(tok string) string {
+	n := len(tok)
+	if n == 0 {
+		return tok
+	}
+	// Fast path: 99% of inputs are already trimmed lowercase canonical names
+	// (e.g. "x0".."x30", "v0".."v31", "sp", "rax".."r15", "local_m8").
+	c0 := tok[0]
+	if c0 != ' ' && c0 != '\t' && tok[n-1] != ' ' && tok[n-1] != '\t' {
+		if (c0 == 'x' || c0 == 'v') && n >= 2 && n <= 3 {
+			if tok[1] >= '0' && tok[1] <= '9' && (n == 2 || (tok[2] >= '0' && tok[2] <= '9')) {
+				return tok
+			}
+		}
+		if c0 == 'l' && strings.HasPrefix(tok, "local_") && n > 6 {
+			clean := true
+			for i := 6; i < n; i++ {
+				b := tok[i]
+				if !((b >= '0' && b <= '9') || b == 'm') {
+					clean = false
+					break
+				}
+			}
+			if clean {
+				return tok
+			}
+		}
+		if c0 == 'r' && n == 3 {
+			switch tok {
+			case "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r10", "r11", "r12", "r13", "r14", "r15":
+				return tok
+			}
+		}
+		if tok == "r8" || tok == "r9" || tok == "sp" || tok == "xzr" {
+			return tok
+		}
+	}
 	tok = strings.ToLower(strings.TrimSpace(tok))
 	if tok == "" {
 		return tok
 	}
 	// ARM64: w<n> and x<n> are the low-32 and full-64 views of GPR n.
 	if (tok[0] == 'w' || tok[0] == 'x') && len(tok) > 1 && isAllDigits(tok[1:]) {
+		if tok[0] == 'x' {
+			return tok
+		}
 		return "x" + tok[1:]
 	}
 	// ARM64: b<n>/h<n>/s<n>/d<n>/q<n>/v<n> are the 8/16/32/64/128-bit and
 	// vector views of SIMD&FP register n.
 	if len(tok) > 1 && isAllDigits(tok[1:]) {
 		switch tok[0] {
-		case 'b', 'h', 's', 'd', 'q', 'v':
+		case 'v':
+			return tok
+		case 'b', 'h', 's', 'd', 'q':
 			return "v" + tok[1:]
 		}
 	}
 	// x86-64 extended registers r8..r15 with optional width suffix d/l/w/b.
 	if tok[0] == 'r' && len(tok) > 1 {
 		body := tok[1:]
-		if n := len(body); n >= 1 {
+		if m := len(body); m >= 1 {
 			core := body
-			switch body[n-1] {
+			switch body[m-1] {
 			case 'd', 'l', 'w', 'b':
-				core = body[:n-1]
+				core = body[:m-1]
 			}
 			if isAllDigits(core) {
 				switch core {
 				case "8", "9", "10", "11", "12", "13", "14", "15":
+					if len(core) == len(body) {
+						return tok
+					}
 					return "r" + core
 				}
 			}
