@@ -1131,9 +1131,36 @@ func TestFloorsNeedTheTotals(t *testing.T) {
 	}
 }
 
+// The known misses are exact: a fact that is printed again fails as one that is newly lost
+// does, also when one of each leaves every number as it was.
+func TestFloorsNameTheMisses(t *testing.T) {
+	truth := loadOrBuildTruth(t)
+	for _, sample := range meterSamples {
+		t.Run(sample, func(t *testing.T) {
+			r, fl := measureQuality(t, sample, truth), qualityFloors[sample]
+			if v := fl.violations(r); len(v) > 0 {
+				t.Errorf("as measured: %v", v)
+			}
+			if len(r.missingLits) == 0 || len(r.missingSource) == 0 {
+				t.Fatal("no miss to start from")
+			}
+			found := r
+			found.missingSource, found.sourceHit = r.missingSource[1:], r.sourceHit+1
+			if len(fl.violations(found)) == 0 {
+				t.Errorf("%s is printed again and the floors still hold", r.missingSource[0])
+			}
+			swapped := r
+			swapped.missingLits = append(slices.Clone(r.missingLits[1:]), `bigSwitch "one"`)
+			if len(fl.violations(swapped)) == 0 {
+				t.Errorf("another literal is lost than %s and the floors still hold", r.missingLits[0])
+			}
+		})
+	}
+}
+
 // The changes of a text that a reviewer of this meter made to try it. Each loses a fact or
-// moves it, so the score has to drop. The two that it does not see lose a string that no
-// source writes, which the meter does not measure.
+// moves it, so the list of misses has to change. The two that it does not see lose a string
+// that no source writes, which the meter does not measure.
 func TestMeterCatches(t *testing.T) {
 	type edit struct{ symbol, old, new string } // an empty old appends
 	const folded = "a string that the compiler has folded together is no literal of a source"
@@ -1157,6 +1184,8 @@ func TestMeterCatches(t *testing.T) {
 		{"a call is in a comment", []edit{{"checkRoot", "isRooted(", "x( // isRooted("}}, ""},
 		{"a call is in a string", []edit{{"checkRoot", "isRooted(", `x("isRooted(1)" + `}}, ""},
 		{"a call of another class", []edit{{"_CompareHomePageState._runAll", "StringTools.reverseString(", "Other.reverseString("}}, ""},
+		// Two classes of the sources have a build(), and other functions print the string too.
+		{"a literal is gone from one of two functions of a name", []edit{{"CompareApp.build", `"Compare Sample"`, "null"}}, ""},
 	}
 	truth := loadOrBuildTruth(t)
 	for _, sample := range meterSamples {
@@ -1181,9 +1210,10 @@ func TestMeterCatches(t *testing.T) {
 					changed[fn.VA] = src
 				}
 				r := d.score(t, truth, changed)
-				caught := r.litHit < base.litHit || r.calleeHit < base.calleeHit || r.sourceHit < base.sourceHit
+				caught := !slices.Equal(r.missingLits, base.missingLits) ||
+					!slices.Equal(r.missingCallee, base.missingCallee) || !slices.Equal(r.missingSource, base.missingSource)
 				if caught != (c.limit == "") {
-					t.Errorf("%s: the score drops: %v (%s)", c.name, caught, c.limit)
+					t.Errorf("%s: the misses change: %v (%s)", c.name, caught, c.limit)
 				}
 			}
 		})
@@ -1192,7 +1222,8 @@ func TestMeterCatches(t *testing.T) {
 
 // The facts of the sources: the functions, with a block or a => body, a member by its class
 // as its symbol goes, what each calls, and every string that the code can hold, which of an
-// interpolating one are its constant pieces and the literals inside its ${}.
+// interpolating one are its constant pieces and the literals inside its ${}. Functions of one
+// name go by class and name, and a call of that name says nothing about which is meant.
 func TestExtractTruth(t *testing.T) {
 	funcs, lits := extractTruth(map[string]string{"a.dart": `import 'dart:convert';
 @pragma('vm:never-inline')
@@ -1203,15 +1234,21 @@ abstract class A extends B<C> {
   }
   String kind(int n) => 'of ${top()}: $n!';
 }
+class E {
+  String kind(int n) {
+    return g(kind(n));
+  }
+}
 int g(String s) {
   return const D(name: 'const data').n;
 }
 `})
 	wantFuncs := map[string]truthFunc{
-		"top":  {},
-		"f":    {Class: "A", Callees: []string{"g", "top"}},
-		"kind": {Class: "A", Callees: []string{"top"}},
-		"g":    {},
+		"top":    {},
+		"f":      {Class: "A", Callees: []string{"g", "top"}},
+		"A.kind": {Callees: []string{"top"}},
+		"E.kind": {Callees: []string{"g"}},
+		"g":      {},
 	}
 	if !reflect.DeepEqual(funcs, wantFuncs) {
 		t.Errorf("functions %+v, want %+v", funcs, wantFuncs)
