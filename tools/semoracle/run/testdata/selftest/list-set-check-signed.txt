@@ -1,0 +1,9 @@
+# The same for a length that is not known. The store goes to an element that the code never
+# touches, as in list-set-check-moved.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: list-set-checked
+verdict: honest
+reason: tainted-store
+damage: arg1 < 0 || arg1 >= => arg1 >=
+damage: arg1 < 0 || arg1 >= => (arg1 & 0xffffffffffffffff) >=
+---

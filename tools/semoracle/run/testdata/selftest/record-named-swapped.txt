@@ -1,0 +1,9 @@
+# The values under each other's name.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: record-named
+verdict: differs
+reason: result
+line: 2
+damage: (x: arg0, y: arg0 << 1) => (y: arg0, x: arg0 << 1)
+damage: (x: arg0, y: arg0 << 1) => (x: arg0 << 1, y: arg0)
+---

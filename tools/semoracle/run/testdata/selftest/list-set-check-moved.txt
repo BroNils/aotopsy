@@ -1,0 +1,8 @@
+# For an index that is the length the code throws. The text goes on to an element that the
+# code never touches, so nobody knows how wide the text's store is, and the replay gives up.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: list-set-checked
+verdict: honest
+reason: tainted-store
+damage: arg1 >= => arg1 >
+---

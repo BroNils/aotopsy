@@ -1,0 +1,8 @@
+# The callers pass the string too, which the code does not look at.
+sample: dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwCodeAt
+verdict: equal
+---
+int bwCodeAt(dynamic arg0, dynamic arg1) {
+  return "backward".codeUnitAt(arg1);
+}

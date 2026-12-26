@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -65,6 +66,32 @@ func TestClassHierarchyExtendsImplementsAndMixins(t *testing.T) {
 	r.Classes = append(r.Classes, ClassInfo{ClassID: 110, SuperTypeRefID: 999, InterfacesRefID: -1})
 	if got := NewClassHierarchy(r, nil).Unresolved; got != 1 {
 		t.Errorf("unresolved super type not counted: %d", got)
+	}
+}
+
+// A chain in which each class extends the one before has as many pairs of a class and a
+// subclass as the square of its length. The hierarchy must not keep them.
+func TestClassHierarchyOfALongChain(t *testing.T) {
+	const first, n = 1000, 4000
+	r := &Result{}
+	for i := range n {
+		c := ClassInfo{ClassID: int32(first + i), SuperTypeRefID: -1, InterfacesRefID: -1}
+		if i > 0 {
+			c.SuperTypeRefID = first + i - 1
+		}
+		r.Types = append(r.Types, TypeInfo{RefID: first + i, ClassID: int32(first + i)})
+		r.Classes = append(r.Classes, c)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	h := NewClassHierarchy(r, nil)
+	cid, ok := h.CommonTypeForCIDRange(first+n-3, first+n-1)
+	runtime.ReadMemStats(&after)
+	if !ok || cid != first+n-3 {
+		t.Errorf("CommonTypeForCIDRange of the last three = (%d, %v), want (%d, true)", cid, ok, first+n-3)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 32<<20 {
+		t.Errorf("%d classes in a chain take %d MiB", n, allocated>>20)
 	}
 }
 

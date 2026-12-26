@@ -911,7 +911,7 @@ func ReadFill(data []byte, result *Result, profile *snapshot.VersionProfile, isV
 			result.FfiTrampolines = append(result.FfiTrampolines, refs.FfiTrampolines...)
 
 		case FillDouble:
-			if err := skipFillDouble(s, cm, profile.PreCanonicalSplit); err != nil {
+			if err := readFillDouble(s, cm, profile.PreCanonicalSplit, result.DoubleValues); err != nil {
 				return fmt.Errorf("fill: cluster %d (Double): %w", i, err)
 			}
 
@@ -1187,6 +1187,8 @@ func estimateFillCaptureBytes(result *Result, profile *snapshot.VersionProfile) 
 			fixed = 192
 		case FillString, FillInlineBytes, FillROData:
 			fixed = 48
+		case FillDouble:
+			fixed = 24 // one DoubleValues entry, counted like MintValues
 		}
 		if fixed != 0 {
 			n, err := mul(count, fixed)
@@ -1424,7 +1426,7 @@ func fillOneCluster(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefU
 		_, err := readFillRefs(s, cm, spec, fillRefUnsigned, profile)
 		return err
 	case FillDouble:
-		return skipFillDouble(s, cm, profile.PreCanonicalSplit)
+		return readFillDouble(s, cm, profile.PreCanonicalSplit, nil)
 	case FillCode:
 		_, err := readFillCode(s, cm, profile, *instrIdx)
 		*instrIdx += int(cm.MainCount)
@@ -1490,6 +1492,22 @@ const (
 	classImplementedBit = 1
 	classAbstractBit    = 6
 )
+
+// classAllocatedBit is the position of IsAllocatedBit, which moved when the bits of mixin
+// aliases went (object.h:1671-1685 at 2.10.0, :2020-2034 at 3.5.0, :2063-2081 at 3.6.2,
+// :2021-2039 at 3.13.0; TestWordLayoutsMatchSDK derives it for every version).
+func classAllocatedBit(dartVersion string) int {
+	if snapshot.VersionAtLeast(dartVersion, "3.6.2") {
+		return 11
+	}
+	return 13
+}
+
+// IsAllocated reports whether the precompiler has seen an allocation of the class or of a
+// subclass (Class::is_allocated).
+func (c ClassInfo) IsAllocated(dartVersion string) bool {
+	return c.StateBits>>classAllocatedBit(dartVersion)&1 == 1
+}
 
 // IsImplemented reports whether another class implements this class as an
 // interface (Class::is_implemented, SDK runtime/vm/object.h). When true, an

@@ -1,0 +1,8 @@
+# Whether the result is a Smi nobody says, but an odd one that is no pointer is none.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwHelper
+verdict: equal
+---
+int bwHelper(int arg0) {
+  return arg0 * arg0 + 1;
+}

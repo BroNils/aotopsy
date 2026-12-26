@@ -1,0 +1,25 @@
+# The arguments are Uint32Lists: their elements start 24 bytes behind the object, which the
+# code adds to the index. The search needs lists that are long enough, and two different ones.
+sample: dart-3.13.0-arm64
+function: _BigIntImpl._dlShiftDigits
+verdict: equal
+---
+dynamic dlShiftDigits(dynamic arg0, dynamic arg1, dynamic arg2, dynamic arg3) {
+  var i;
+  if (arg1 == 0) {
+    return 0;
+  }
+  if (arg2 == 0 && identical(arg3, arg0)) {
+    return arg1;
+  }
+  for (i = arg1 - 1; i >= 0; i = i - 1) {
+    arg3[i + arg2] = arg0[i] & 0xffffffff;
+  }
+  for (i = arg2 - 1; i >= 0; i = i - 1) {
+    arg3[i] = 0;
+  }
+  if ((arg1 + arg2 & 1) != 0) {
+    arg3[arg1 + arg2] = 0;
+  }
+  return arg1 + arg2;
+}

@@ -1,0 +1,13 @@
+sample: synthetic
+function: f
+undamaged: load-behind-call
+verdict: differs
+reason: result
+line: 4
+code: a9bf79fd aa0f03fd d10041ef f81f83a1 940003fc f85f83a1 f8407022 91000440 aa1d03ef a8c179fd d65f03c0
+---
+int f(dynamic arg0) {
+  final t1 = arg0.f7;
+  final t2 = g();
+  return t1 + 1;
+}

@@ -1,0 +1,11 @@
+# A statement that no vector runs unless the search takes the constant out of the text.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+undamaged: helper
+verdict: differs
+reason: result
+line: 2
+damage: return arg0 => if (arg0 == 12345) { return 7; } return arg0
+damage: return arg0 => if (arg0 == -98765 || arg0 == 4) { return 7; } return arg0
+damage: return arg0 => switch (arg0) { case 777: return 1; } return arg0
+damage: return arg0 => if (arg0 > 500000 && arg0 < 600000) { return 0; } return arg0
+---

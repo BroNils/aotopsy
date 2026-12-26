@@ -290,18 +290,25 @@ func readFillField(s *dartfmt.Stream, cm *ClusterMeta, spec *FillSpec, fillRefUn
 	return named, fields, nil
 }
 
-// skipFillDouble skips Double fill.
+// readFillDouble reads Double fill into out, keyed by ref; a nil out only steps
+// over the values.
 // Read<double>() → Raw<8,double>::Read() → Read64(kEndByteMarker=192) = variable-length.
 // v2.10: Read<bool>(is_canonical) before the double.
-func skipFillDouble(s *dartfmt.Stream, cm *ClusterMeta, preCanonicalSplit bool) error {
+// SDK @2.10.0 runtime/vm/clustered_snapshot.cc:4096-4104, @3.13.0
+// runtime/vm/app_snapshot.cc:5745-5755.
+func readFillDouble(s *dartfmt.Stream, cm *ClusterMeta, preCanonicalSplit bool, out map[int]float64) error {
 	for i := int64(0); i < cm.Count; i++ {
 		if preCanonicalSplit {
 			if _, err := s.ReadByte(); err != nil {
 				return fmt.Errorf("double %d/%d is_canonical: %w", i, cm.Count, err)
 			}
 		}
-		if _, err := s.ReadTagged64(); err != nil {
+		v, err := s.ReadDouble()
+		if err != nil {
 			return fmt.Errorf("double %d/%d: %w", i, cm.Count, err)
+		}
+		if out != nil {
+			out[cm.StartRef+int(i)] = v
 		}
 	}
 	return nil

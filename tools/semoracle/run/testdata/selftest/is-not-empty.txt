@@ -1,0 +1,28 @@
+# What the decompiler prints for the getter of a list, with other names. The length lies in
+# three places, and what comes out only depends on whether it is 0.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: ListBase.get:isNotEmpty
+verdict: equal
+---
+dynamic isNotEmpty(dynamic arg0) {
+  var n;
+  var wrapped;
+  var growable;
+  var fixed;
+  if (arg0 is! FixedLengthListBase) {
+    if (classId(arg0) != 92) {
+      wrapped = arg0.f11.f7.toSigned(32) >> 1;
+      n = wrapped;
+    } else {
+      growable = arg0.f11.toSigned(32) >> 1;
+      n = growable;
+    }
+  } else {
+    fixed = arg0.f11.toSigned(32) >> 1;
+    n = fixed;
+  }
+  if (n != 0) {
+    return true;
+  }
+  return false;
+}

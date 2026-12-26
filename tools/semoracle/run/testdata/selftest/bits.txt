@@ -1,0 +1,7 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwBits
+verdict: equal
+---
+int bwBits(int arg0) {
+  return arg0 & 255 | (arg0 >> 8 ^ 90) << 8;
+}

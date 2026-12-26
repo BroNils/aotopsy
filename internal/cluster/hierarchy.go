@@ -1,6 +1,9 @@
 package cluster
 
-import "sort"
+import (
+	"slices"
+	"sort"
+)
 
 // ClassHierarchy is the class-level subtype relation of a snapshot: `extends`
 // (UntaggedClass::super_type) and `implements` (UntaggedClass::interfaces) edges
@@ -20,8 +23,12 @@ type ClassHierarchy struct {
 	// Unresolved counts interface/super type refs that could not be turned into a
 	// class id (a ref that is not a Type, or a Type without a class id). Callers
 	// that need a sound relation must treat a non-zero count as "incomplete".
-	Unresolved       int
-	concreteSubtypes map[int][]int
+	Unresolved int
+	// lowest and highest are, for every class that has a concrete (non-abstract)
+	// subtype, itself included, the lowest and the highest class id among them.
+	// All of a class's concrete subtypes would take the square of a chain's
+	// length to keep.
+	lowest, highest map[int]int
 }
 
 // NewClassHierarchy merges the isolate result with the VM snapshot result (nil
@@ -67,7 +74,7 @@ func NewClassHierarchy(iso, vm *Result) *ClassHierarchy {
 		}
 		h.Parents[cid] = parents
 	}
-	h.buildConcreteSubtypes()
+	h.buildSubtypeSpans()
 	return h
 }
 
@@ -154,24 +161,14 @@ func (h *ClassHierarchy) CommonTypesForCIDRange(lo, hi int) []int {
 		}
 	}
 	// Keep only candidates whose concrete subtypes in the entire snapshot all
-	// fall inside [lo, hi].
-	if h.concreteSubtypes == nil {
-		h.buildConcreteSubtypes()
+	// fall inside [lo, hi]. A candidate has all of `concrete` among them, so
+	// every match has exactly that set.
+	if h.lowest == nil {
+		h.buildSubtypeSpans()
 	}
 	var matches []int
 	for t := range cand {
-		subs := h.concreteSubtypes[t]
-		if len(subs) == 0 {
-			continue
-		}
-		allIn := true
-		for _, s := range subs {
-			if s < lo || s > hi {
-				allIn = false
-				break
-			}
-		}
-		if allIn {
+		if low, ok := h.lowest[t]; ok && low >= lo && h.highest[t] <= hi {
 			matches = append(matches, t)
 		}
 	}
@@ -181,10 +178,6 @@ func (h *ClassHierarchy) CommonTypesForCIDRange(lo, hi int) []int {
 	}
 	sort.Slice(matches, func(i, j int) bool {
 		a, b := matches[i], matches[j]
-		sa, sb := len(h.concreteSubtypes[a]), len(h.concreteSubtypes[b])
-		if sa != sb {
-			return sa < sb
-		}
 		if ancCount[a] != ancCount[b] {
 			return ancCount[a] > ancCount[b]
 		}
@@ -232,15 +225,35 @@ func (h *ClassHierarchy) CommonTypeForCIDRange(lo, hi int) (int, bool) {
 	return 0, false
 }
 
-func (h *ClassHierarchy) buildConcreteSubtypes() {
-	h.concreteSubtypes = make(map[int][]int, len(h.Abstract))
+func (h *ClassHierarchy) buildSubtypeSpans() {
+	var concrete []int
 	for cid, isAbs := range h.Abstract {
-		if isAbs {
-			continue
-		}
-		h.concreteSubtypes[cid] = append(h.concreteSubtypes[cid], cid)
-		for _, a := range h.Ancestors(cid) {
-			h.concreteSubtypes[a] = append(h.concreteSubtypes[a], cid)
+		if !isAbs {
+			concrete = append(concrete, cid)
 		}
 	}
+	sort.Ints(concrete)
+	h.lowest = h.firstSubtypes(concrete)
+	slices.Reverse(concrete)
+	h.highest = h.firstSubtypes(concrete)
+}
+
+// firstSubtypes maps every class that one of classes is a subtype of, itself
+// included, to the first of them that is. A class that is mapped has all its
+// ancestors mapped, so each class is visited once.
+func (h *ClassHierarchy) firstSubtypes(classes []int) map[int]int {
+	first := make(map[int]int, len(h.Parents))
+	for _, cid := range classes {
+		stack := []int{cid}
+		for len(stack) > 0 {
+			c := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if _, done := first[c]; done {
+				continue
+			}
+			first[c] = cid
+			stack = append(stack, h.Parents[c]...)
+		}
+	}
+	return first
 }

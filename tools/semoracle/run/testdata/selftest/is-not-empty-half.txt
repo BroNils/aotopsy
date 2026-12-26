@@ -1,0 +1,10 @@
+# Only a list of one element shows it, in one of three ways through the code.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+undamaged: is-not-empty
+verdict: differs
+reason: result
+line: 21
+damage: wrapped = arg0.f11.f7.toSigned(32) >> 1 => wrapped = arg0.f11.f7.toSigned(32) >> 2
+damage: growable = arg0.f11.toSigned(32) >> 1 => growable = arg0.f11.toSigned(32) >> 2
+damage: fixed = arg0.f11.toSigned(32) >> 1 => fixed = arg0.f11.toSigned(32) >> 2
+---

@@ -1,0 +1,13 @@
+# Printed by the decompiler at 1055677: it returns the loop counter, not the sum.
+sample: dart-3.13.0-arm64
+function: bwDoubleAccumulate
+verdict: differs
+reason: result
+line: 5
+---
+dynamic bwDoubleAccumulate(dynamic arg0, double farg0) {
+  var phi_b1_x0;
+  for (phi_b1_x0 = 1; phi_b1_x0 <= arg0; phi_b1_x0 = phi_b1_x0 + 1) {
+  }
+  return phi_b1_x0;
+}

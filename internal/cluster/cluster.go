@@ -185,8 +185,11 @@ type Result struct {
 	// Float64List, etc.) for embedded constant-table decoding and `constants`.
 	TypedDataByRef map[int]TypedDataPayload
 	MintValues     map[int]int64 // Mint/Smi ref→int64 value from alloc phase
-	FillStart      int           // byte offset where the fill section begins
-	FillEnd        int           // byte offset right after the last cluster's fill data (set by ReadFill; 0 if not run). See ParseDispatchTable.
+	// DoubleValues are the doubles by ref. ReadFill keeps them only when the
+	// caller has made the map before; the product reads none.
+	DoubleValues map[int]float64
+	FillStart    int // byte offset where the fill section begins
+	FillEnd      int // byte offset right after the last cluster's fill data (set by ReadFill; 0 if not run). See ParseDispatchTable.
 	// AllocComplete is set only when every declared cluster's alloc record was
 	// consumed successfully and the final reference count agrees with the
 	// snapshot header's num_objects. Best-effort ScanClusters may return a

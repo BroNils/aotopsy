@@ -1,0 +1,10 @@
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+function: bwDivVar
+undamaged: div-var
+verdict: differs
+reason: result
+line: 2
+---
+int bwDivVar(int arg0, int arg1) {
+  return arg1 ~/ arg0;
+}

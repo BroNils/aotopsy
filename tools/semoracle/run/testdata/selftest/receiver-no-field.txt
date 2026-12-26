@@ -1,0 +1,8 @@
+# Fields of other classes, one of which lies at the same place.
+sample: dart-3.13.0-arm64
+undamaged: receiver-field
+verdict: honest
+reason: result-open
+damage: arg0.padding => arg0.fontFamily
+damage: arg0.padding => arg0.previousSibling
+---

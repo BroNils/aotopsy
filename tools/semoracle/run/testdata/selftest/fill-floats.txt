@@ -1,0 +1,11 @@
+sample: dart-3.13.0-arm64
+function: bwFillFloats
+verdict: equal
+---
+dynamic bwFillFloats(dynamic arg0, double farg0) {
+  var i;
+  for (i = 0; i < arg0.f19.toSigned(32) >> 1; i = i + 1) {
+    arg0[i] = farg0 * i.toDouble();
+  }
+  return null;
+}

@@ -1,0 +1,9 @@
+# Only the argument 10 shows it, which is even. That the parameter is no Smi is what the odd
+# arguments of other vectors prove.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64 dart-2.10.0-arm64 dart-2.10.0-x64
+undamaged: pick-const
+verdict: differs
+reason: result
+line: 8
+damage: arg0 <= 10 => arg0 < 10
+---
