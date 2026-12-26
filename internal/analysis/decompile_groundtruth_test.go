@@ -40,7 +40,8 @@ import (
 //     loads it from the object pool: what the compiler has inlined, folded or
 //     moved elsewhere is not there to be printed. Both are read by the facts of
 //     the execution oracle, not by the decompiler. And every string literal of
-//     the sources that the snapshot holds must be printed by some function.
+//     the sources that the program holds as a value, in the pool or in a
+//     constant object, must be printed by some function.
 //   - DEFECT counts: constructs that are never source, so they only go down.
 //
 // The text is that of the stripped sample; the twin only says where its
@@ -429,14 +430,14 @@ type factMeter struct {
 	ctx     *AnalysisContext
 	img     *facts.Image
 	symbols map[string]facts.Func // the largest function of each name in the twin
-	strings map[string]bool       // the values of the String objects of the snapshot
+	values  map[string]bool       // the strings that the program holds as values
 }
 
 func openMeter(t *testing.T, sample string) *factMeter {
 	t.Helper()
 	path := corpusSample(t, sample)
 	arch := strings.LastIndex(sample, "-")
-	m := &factMeter{t: t, symbols: map[string]facts.Func{}, strings: map[string]bool{}}
+	m := &factMeter{t: t, symbols: map[string]facts.Func{}}
 	var err error
 	if m.ctx, err = LoadContext(path); err != nil {
 		t.Fatalf("%s: LoadContext: %v", sample, err)
@@ -462,15 +463,55 @@ func openMeter(t *testing.T, sample string) *factMeter {
 			m.symbols[name] = fn
 		}
 	}
-	for _, snap := range []*cluster.Result{m.ctx.VMResult, m.ctx.Result} {
+	m.values = heldStrings(m.img, m.ctx.VMResult, m.ctx.Result)
+	return m
+}
+
+// heldStrings are the strings that an entry of the pool is, or that an array or a constant
+// object holds which an entry leads to. The names of classes and members are String objects
+// too, and no values. An arguments descriptor is an array of names.
+func heldStrings(img *facts.Image, vm, iso *cluster.Result) map[string]bool {
+	text := map[int]string{}
+	for _, snap := range []*cluster.Result{vm, iso} {
 		if snap == nil {
 			continue
 		}
 		for _, s := range snap.Strings {
-			m.strings[s.Value] = true
+			text[s.RefID] = s.Value
 		}
 	}
-	return m
+	parts := map[int][]int{} // what an array or an object holds
+	for _, a := range iso.Arrays {
+		parts[a.RefID] = a.ElementRefIDs
+	}
+	for _, in := range iso.Instances {
+		for _, f := range in.Fields {
+			parts[in.RefID] = append(parts[in.RefID], f.Ref)
+		}
+	}
+	held, seen := map[string]bool{}, map[int]bool{}
+	var walk func(ref int)
+	walk = func(ref int) {
+		if seen[ref] {
+			return
+		}
+		seen[ref] = true
+		if s, ok := text[ref]; ok {
+			held[s] = true
+		}
+		for _, part := range parts[ref] {
+			walk(part)
+		}
+	}
+	for n := 0; ; n++ {
+		s, ok := img.Pool(n)
+		if !ok {
+			return held
+		}
+		if s.Ref > 0 && s.ArgsDesc == nil {
+			walk(s.Ref)
+		}
+	}
 }
 
 // function is the code of that symbol, false when the binary has none.
@@ -479,8 +520,8 @@ func (m *factMeter) function(symbol string) (facts.Func, bool) {
 	return fn, ok
 }
 
-// holds says whether the snapshot has a String with that value.
-func (m *factMeter) holds(literal string) bool { return m.strings[literal] }
+// holds says whether the program holds that string as a value.
+func (m *factMeter) holds(literal string) bool { return m.values[literal] }
 
 func (m *factMeter) decode(t *testing.T, fn facts.Func) *machine.Decoded {
 	t.Helper()
