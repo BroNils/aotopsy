@@ -863,9 +863,11 @@ func TestMeterDemandsOnlyWhatIsThere(t *testing.T) {
 			// The strings of the sources that the binary holds as values, wherever they went:
 			// "prod" is a field of a const ConfigData only, "Wednesday" was folded into _runAll's
 			// text, and the only String "Triangle" is the name of the class, whose name() the
-			// program never calls, so the literal of that method is gone.
+			// program never calls, so the literal of that method is gone. "even" was folded too:
+			// the only String "even" names TextLeadingDistribution.even, a constant of the
+			// framework, which a text prints as that and not as a string.
 			for lit, want := range map[string]bool{"flutter": true, "compare sample": true, "prod": true,
-				"user_email": false, "Wednesday": false, "Triangle": false} {
+				"user_email": false, "Wednesday": false, "Triangle": false, "even": false} {
 				if m.holds(lit) != want {
 					t.Errorf("the snapshot holds the value %q: %v, want %v", lit, m.holds(lit), want)
 				}
