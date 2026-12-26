@@ -91,6 +91,7 @@ type search struct {
 	tries              map[goal]int
 	hard, soft         []proposal        // for points of coverage, and for the other goals
 	ways               map[goal][]uint64 // in which an order has been proposed
+	endless            map[goal]bool     // numbers, without a way, that a run does not come to its end with
 	gone               map[uint64]int    // vectors by way
 	seen               []judged          // to vary
 	findings           []judge.Finding
@@ -144,6 +145,7 @@ func newSearch(img *facts.Image, src string, fn facts.Func, cfg Config) (*search
 		inputs: newInputs(img, fn, code, ast, cfg.Seed), fn: fn, ast: ast, cfg: cfg, loc: judge.ReturnOf(img, fn),
 		blocks: map[uint64]bool{}, points: map[goal]bool{}, free: map[goal]bool{},
 		done: map[goal]bool{}, had: map[goal]bool{}, covered: map[goal]bool{}, tries: map[goal]int{}, ways: map[goal][]uint64{}, gone: map[uint64]int{},
+		endless: map[goal]bool{},
 	}
 	for _, va := range blocks {
 		s.blocks[va] = false
@@ -362,12 +364,19 @@ func (s *search) next(turn int) (proposal, bool) {
 	if turn%2 == 1 && (isOpen || turn%4 == 1 && !isLate) || s.hasTriedAll() {
 		return proposal{}, false
 	}
-	// A way that few vectors have gone is one that much depends on.
-	rarest := 0
+	// A way that few vectors have gone is one that much depends on. The numbers wait until all
+	// points of coverage are reached, without which the function is not equal anyway.
+	rarest := -1
 	for n, p := range s.soft {
-		if s.gone[p.way] < s.gone[s.soft[rarest].way] {
+		if p.number != 0 && isOpen {
+			continue
+		}
+		if rarest < 0 || s.gone[p.way] < s.gone[s.soft[rarest].way] {
 			rarest = n
 		}
+	}
+	if rarest < 0 {
+		return proposal{}, false
 	}
 	return take(&s.soft, rarest)
 }
@@ -379,6 +388,9 @@ func (s *search) met(g goal) bool {
 	}
 	if _, counts := s.points[g.ordered(0)]; (g.outcome || g.negative) && !counts {
 		return true // it leads to a slow path only
+	}
+	if g.number != 0 && s.endless[g.inAnyWay()] {
+		return true
 	}
 	return s.covered[g] || s.hopeless && s.had[g] || s.isFixed(g)
 }
@@ -479,14 +491,21 @@ func (s *search) propose(v *vector, tr *machine.Trace, answers []replay.Answer) 
 // reach tries a proposal. The order of two operands has been tried in the way of the
 // vector that it comes from if they have it in the changed vector.
 func (s *search) reach(p proposal) {
-	before := len(s.seen)
+	before, long := len(s.seen), s.long
 	s.try(s.apply(p))
+	wanted := p.goal.inAnyWay()
+	if p.number != 0 && s.long > long {
+		s.endless[wanted] = true
+	}
 	if p.way == 0 || len(s.seen) <= before {
 		return
 	}
-	wanted := p.goal
-	wanted.way = 0
-	if _, orders := s.seen[len(s.seen)-1].reaches(); slices.Contains(orders, wanted) {
+	last := s.seen[len(s.seen)-1]
+	_, reached := last.reaches()
+	if p.number != 0 {
+		reached = s.numbersReached(s.uses(last.v, last.tr), s.allDecisions(last.tr, last.answers), 0)
+	}
+	if slices.Contains(reached, wanted) {
 		s.covered[p.goal] = true
 	}
 }
@@ -621,6 +640,7 @@ func (s *search) record(j judged) {
 		_, counts := s.points[goal{pc: d.PC, outcome: true, held: held}]
 		return counts
 	}
+	var signs []signOf
 	for _, d := range j.tr.Decisions {
 		if point, reached, ok := s.negatives(u, d); ok && counts(d, point.held) {
 			add(point)
@@ -636,6 +656,10 @@ func (s *search) record(j judged) {
 			if add(sign.point); sign.reached {
 				outcomes = append(outcomes, sign.point)
 			}
+			if n := slices.Index(sign.words, j.tr.Sources[sign.n].Word); n >= 0 {
+				outcomes = append(outcomes, sign.point.ordered(n+1))
+				signs = append(signs, sign)
+			}
 		}
 	}
 	for _, x := range j.tr.Sources {
@@ -643,6 +667,7 @@ func (s *search) record(j judged) {
 			outcomes = append(outcomes, goal{odd: x.At})
 		}
 	}
+	outcomes = append(outcomes, s.numbersReached(u, s.allDecisions(j.tr, j.answers), s.wayOf(j.tr))...)
 	for _, g := range slices.Concat(outcomes, orders) {
 		s.done[g], s.had[g] = true, s.had[g] || j.whole
 		if covers {
@@ -650,6 +675,16 @@ func (s *search) record(j judged) {
 			if _, counts := s.points[g]; counts {
 				s.points[g] = true
 			}
+		}
+	}
+	// If no number that has been tried makes the side negative, the code has seen to that.
+	for _, sign := range signs {
+		all := covers
+		for n := range sign.words {
+			all = all && s.covered[sign.point.ordered(n+1)]
+		}
+		if all {
+			s.covered[sign.point], s.points[sign.point] = true, true
 		}
 	}
 }

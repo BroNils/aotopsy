@@ -67,6 +67,9 @@ type Source struct {
 	// of arithmetic. A test of the tag, or a comparison with null or a bool, is no
 	// arithmetic. Computed is Number without what is only compared: an object can be that.
 	Address, Number, Computed bool
+	// With are the other sources, by number, that an instruction has computed or compared this
+	// one with, where no third one had a part in it.
+	With uint64
 }
 
 // Outcomes lists what the code in these blocks can decide, in their order. An outcome that

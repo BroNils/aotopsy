@@ -3,10 +3,14 @@
 package run
 
 import (
+	"maps"
+	"math"
 	"testing"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/tools/semoracle/judge"
+	"aotopsy/tools/semoracle/machine"
+	"aotopsy/tools/semoracle/mem"
 )
 
 // numberVersions are builds on both sides of what the words of a number depend on: arguments on
@@ -94,6 +98,15 @@ func TestNumbersInEveryPlace(t *testing.T) {
 			doubles, "identical(farg0, farg1) ? 7 : 3", "farg0 == farg1 ? 7 : 3",
 			"0300669e2400669e7f0004ebe00080d2630080d20000839ac0035fd6", "66480f7eca66480f7ed3b807000000b9030000004839da480f45c1c3",
 		},
+		{ // that shows only if both are NaN
+			doubles, "farg0 == farg1 ? 7 : 3", "farg0 == farg1 || farg0.isNaN && farg1.isNaN ? 7 : 3",
+			"0020611ee0179f9a00f47ed3000c0091c0035fd6", "660f2fca0f94c00f9bc120c80fb6c048c1e0024883c003c3",
+		},
+		{ // and that for minus infinity
+			"double farg0", "farg0.abs() > 1e300 ? 7 : 3", "farg0 > 1e300 ? 7 : 3",
+			"00c0601e83b38ed20300b1f28387dcf2e3c6eff26100679e0020611ee0d79f9a00f47ed3000c0091c0035fd6",
+			"66480f7ec848d1e048d1e866480f6ec848b99c7500883ce4377e66480f6ed1660f2fca0f97c00fb6c048c1e0024883c003c3",
+		},
 		{integer, "arg0 & 0xffffffff", "arg0", "e003012ac0035fd6", "89f8c3"},
 		{integer, "arg0.toSigned(8)", "arg0 & 0xff", "201c4093c0035fd6", "480fbec7c3"},
 		{"dynamic arg0", "arg0.f15 >> 3", "arg0.f15 >>> 3", "22f040f840fc4393c0035fd6", "488b470f48c1f803c3"},
@@ -101,6 +114,47 @@ func TestNumbersInEveryPlace(t *testing.T) {
 		t.Run(c.right, func(t *testing.T) {
 			numberVerdicts(t, c.params, c.arm64, c.x64, map[string]judge.Verdict{c.right: judge.Equal, c.wrong: judge.Differs})
 		})
+	}
+}
+
+// What a place cannot hold is no class of it: no compressed Smi has more than 31 bits, and what is
+// in a _Mint fits no Smi. The replay cannot read all integers in a build with compressed pointers,
+// see inputs.fits, so the least one there is a little more.
+func TestNumbersThatAPlaceCanHold(t *testing.T) {
+	const remainder = 720720 * 1000 // of 720720000 and all that divides it, -1 and the like have one
+	inField := func(width int) mem.Loc {
+		return mem.Loc{Kind: mem.MemSlot, Addr: mem.HeapBase + mem.ImageSize + 8, Width: width}
+	}
+	for _, c := range []struct {
+		name       string
+		compressed bool
+		f          form
+		at         mem.Loc
+		want       map[numberClass]int64
+	}{
+		{"integer", false, anyNumber, mem.Loc{N: 1}, map[numberClass]int64{zero: 0, negative: -1, tooWide: 1<<40 + lowerHalf, least: math.MinInt64, most: math.MaxInt64}},
+		{"integer, compressed", true, anyNumber, mem.Loc{N: 1}, map[numberClass]int64{zero: 0, negative: -1, tooWide: 1<<40 + lowerHalf, least: math.MinInt64 + lowerHalf, most: math.MaxInt64}},
+		{"Smi", false, smi, inField(8), map[numberClass]int64{zero: 0, negative: -1, tooWide: 1<<40 + lowerHalf, least: -1 << 62, most: 1<<62 - 1}},
+		{"Smi, compressed", true, smi, inField(4), map[numberClass]int64{zero: 0, negative: -1, least: -1 << 30, most: 1<<30 - 1}},
+		{"_Mint", false, inMint, inField(8), map[numberClass]int64{negative: -(1<<62/remainder+1)*remainder - 1, tooWide: 1<<62 + lowerHalf, least: math.MinInt64, most: math.MaxInt64}},
+		{"_Mint, compressed", true, inMint, inField(8), map[numberClass]int64{negative: -2*remainder - 1, tooWide: 1<<40 + lowerHalf, least: math.MinInt64, most: math.MaxInt64}},
+	} {
+		img, fn := assembledFor(t, map[bool]string{false: "2.12.0", true: "3.13.0"}[c.compressed], binfmt.ArchARM64, c.compressed, "c0035fd6")
+		s, _ := newSearch(img, "dynamic f() {\n  return null;\n}\n", fn, Config{}.withDefaults())
+		got := map[numberClass]int64{}
+		for _, class := range classesOfIntegers {
+			word, ok := s.numberOf(class, c.f, c.at)
+			if !ok {
+				continue
+			}
+			source := machine.Source{At: c.at, Word: word}
+			if got[class] = s.integer(c.f, source); !s.isOf(class, c.f, source) {
+				t.Errorf("%s: %#x is not of the class %d that it has been made for", c.name, word, class)
+			}
+		}
+		if !maps.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

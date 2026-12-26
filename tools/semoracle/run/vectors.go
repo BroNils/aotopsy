@@ -100,10 +100,12 @@ type inputs struct {
 	computed map[tagTest]bool
 	together map[uint64]bool
 	lengths  map[lengthLoad]certainty
+	lists    map[int64][]int32 // the classes of the VM that have their length at an offset
 	// numbers are the words that are numbers: the text declares a parameter as one, or some run
 	// has used the word so. paired are those that a vector has given an object, see
 	// vector.objects.
 	numbers, paired map[home]bool
+	integers        map[mem.Loc]bool // places of parameters that the text declares as int
 	// params are the parameters, by their first place, printed how many the text has, and
 	// receiver the class of the first argument, 0 if that is not known or one of numbers,
 	// null or bools.
@@ -126,10 +128,17 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, numbers: map[home]bool{}, paired: map[home]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, lists: map[int64][]int32{}, numbers: map[home]bool{}, paired: map[home]bool{}, integers: map[mem.Loc]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
+	for class, fields := range sdk.CoreVMFieldTable(img.Version, img.Compressed, in.ct) {
+		for off, field := range fields {
+			if field.Name == "length" {
+				in.lists[off] = append(in.lists[off], int32(class))
+			}
+		}
+	}
 	in.fixed = append(img.ClassesNamed("Null"), img.ClassesNamed("bool")...)
 	in.printed, in.receiver = len(ast.Params), fn.Receiver
 	for _, of := range append(img.ClassesNamed("num"), in.fixed...) {
@@ -149,6 +158,7 @@ func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text
 		for _, place := range at {
 			in.places[place] = at
 			in.numbers[home{at: place}] = slices.Contains([]string{"int", "double", "num", "bool"}, ast.Params[n].Type)
+			in.integers[place] = ast.Params[n].Type == "int"
 		}
 		if len(at) > 0 {
 			in.params = append(in.params, parameter{n, at[0], ast.Params[n].Type == "double"})
@@ -404,7 +414,7 @@ func (in *inputs) learn(v *vector, tr *machine.Trace) bool {
 			}
 		}
 	}
-	if tr.BadBase != nil {
+	if tr.BadBase != nil && len(tr.BadBase.From) == 1 { // else only one of them is meant
 		found = append(found, tr.BadBase.From...)
 	}
 	for _, at := range found {
@@ -450,8 +460,8 @@ func (in *inputs) learnLengths(v *vector, tr *machine.Trace) bool {
 	return changed
 }
 
-// lengthByElements says whether s is a length, by the elements that the run has gone to with an
-// index. Only a list, a string or typed data has such in itself, and only one Smi in front of
+// lengthByElements says whether s is a length, by the class that its object is known to have, or
+// by the elements that the run has gone to with an index. Only a list, a string or typed data has such in itself, and only one Smi in front of
 // them. A growable list has its elements in another object. One of the program can look like
 // that too, and what its fields are called is no evidence.
 func (in *inputs) lengthByElements(v *vector, tr *machine.Trace, s machine.Source) certainty {
@@ -460,6 +470,9 @@ func (in *inputs) lengthByElements(v *vector, tr *machine.Trace, s machine.Sourc
 		return noLength
 	}
 	start := object - 1
+	if lists := in.lists[int64(s.At.Addr-start)]; len(lists) > 0 && slices.Contains(lists, in.declared(v, tr, object)) {
+		return isLength
+	}
 	if elements := tr.Elements[object]; len(elements) > 0 && int64(s.At.Addr-start) < elements[0].Start {
 		return isLength
 	}
@@ -580,18 +593,19 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 	if in.negativeLength(v, tr) == isLength || slices.ContainsFunc(v.objects, func(h home) bool { return in.numbers[h] }) {
 		return false
 	}
-	// An object ends with its page. What the code finds behind that is another one.
+	// An object ends with its page. What the code finds behind that is another one, or, for an
+	// index that is large enough, nothing.
 	pages := map[uint64]bool{0: true}
 	for _, s := range tr.Sources {
 		pages[latentObject(in.full(s))] = true
 	}
 	for _, a := range tr.Loads {
-		if !pages[latentObject(a.Addr)] {
+		if !pages[latentObject(a.Addr)] || in.isNowhere(a.Addr) {
 			return false
 		}
 	}
 	for _, e := range tr.Events {
-		if e.Kind == machine.Store && !pages[latentObject(e.Addr)] {
+		if e.Kind == machine.Store && (!pages[latentObject(e.Addr)] || in.isNowhere(e.Addr)) {
 			return false
 		}
 	}
@@ -647,6 +661,15 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 		}
 	}
 	return true
+}
+
+// isNowhere reports whether addr lies in one of the gaps behind the Thread, the pool, the static
+// fields and what the VM fills in at run time, which package facts puts at equal distances. None
+// of them is as large as most.
+func (in *inputs) isNowhere(addr uint64) bool {
+	const most = 1 << 24
+	first := in.img.ThrBase()
+	return addr >= first && addr < machine.StackBase-mem.PageSize && (addr-first)%(in.img.PoolBase()-first) >= most
 }
 
 // isObject reports whether a full word is the tagged address of an object.
@@ -798,7 +821,7 @@ var extremes = func() []uint64 {
 var limits = []int64{
 	0, 1, -1, 2, 3, -2, 7, -7, 10, 31, 32, 33, 63, 64, 100, 127, 128, 255, 256, 1000, 65535, 65536,
 	1<<30 - 1, 1 << 30, -1 << 30, -1<<30 - 1, 1<<31 - 1, 1 << 31, -1 << 31, 1<<32 - 1,
-	1<<62 - 1, 1 << 62, -1 << 62, -1<<62 - 1, math.MaxInt64, math.MinInt64, math.MinInt64 + 1, 0x123456789abcdef, -0x123456789abcdef,
+	1<<62 - 1, 1 << 62, -1 << 62, -1<<62 - 1, math.MaxInt64, math.MinInt64, math.MinInt64 + lowerHalf, 0x123456789abcdef, -0x123456789abcdef,
 }
 
 // boundary is a word at a limit that a source of form f can hold.

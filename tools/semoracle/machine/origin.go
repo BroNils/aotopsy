@@ -305,6 +305,11 @@ func (r *runner) retire(i *insn) {
 				r.tr.Sources[n].Computed = r.tr.Sources[n].Computed || o.words>>n&1 == 1 && (o.compare == nil || i.writes != 0)
 			}
 		}
+		if two := from & o.words; bits.OnesCount64(two) == 2 {
+			n, m := bits.TrailingZeros64(two), bits.Len64(two)-1
+			r.tr.Sources[n].With |= 1 << m
+			r.tr.Sources[m].With |= 1 << n
+		}
 	}
 	for writes := i.writes; writes != 0; writes &= writes - 1 {
 		n := bits.TrailingZeros32(writes)
@@ -373,7 +378,7 @@ func (r *runner) computes(i *insn) bool {
 		m, ok := i.x.Args[1].(x86asm.Mem)
 		return !ok || m.Base != x86asm.R14 // the heap base is in the Thread
 	case x86asm.SUB, x86asm.IMUL, x86asm.MUL, x86asm.IDIV, x86asm.DIV, x86asm.AND, x86asm.OR, x86asm.XOR, x86asm.NEG, x86asm.NOT,
-		x86asm.SHL, x86asm.SHR, x86asm.SAR, x86asm.INC, x86asm.DEC, x86asm.CMP, x86asm.TEST, x86asm.LEA, x86asm.MOVSXD, x86asm.CVTSI2SD:
+		x86asm.SHL, x86asm.SHR, x86asm.SAR, x86asm.INC, x86asm.DEC, x86asm.CMP, x86asm.TEST, x86asm.LEA, x86asm.MOVSX, x86asm.MOVSXD, x86asm.CVTSI2SD:
 		return true
 	}
 	return false

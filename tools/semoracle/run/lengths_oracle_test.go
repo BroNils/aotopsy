@@ -102,7 +102,7 @@ func TestNumbersThatOnlyLookLikeLengths(t *testing.T) {
 			img, fn := assembled(t, arch, code)
 			// On x86-64 the limit stays thin: the code asks twice in a row whether the length is 0,
 			// so two ways to the second question are impossible.
-			if got := verdictsBySeed(img, c.text, fn); got[judge.Differs] > 0 || arch == binfmt.ArchARM64 && got[judge.Equal] < 28 {
+			if got := verdictsBySeed(img, c.text, fn); got[judge.Differs] > 0 || arch == binfmt.ArchARM64 && got[judge.Equal] != 30 {
 				t.Errorf("%s, %s, the right text: %v", c.name, arch, got)
 			}
 			if got := verdictsBySeed(img, strings.Replace(c.text, ") > 0)", ") != 0)", 1), fn); got[c.wrong] != 30 {
@@ -130,6 +130,25 @@ func TestClassesThatAreNoLists(t *testing.T) {
 		}, nil)
 		if got := verdictsBySeed(img, text, fn); got[want] != 30 {
 			t.Errorf("receiver %d: %v, want only %s", receiver, got, want)
+		}
+	}
+}
+
+// The compiler knows that the length of a list is never negative, and makes one shift of
+// `length ~/ 2`. If the first argument is known to be a list, that text is right. For an object of
+// another class it is wrong: -1 ~/ 2 is 0.
+func TestLengthOfAKnownList(t *testing.T) {
+	const box = 9000
+	ct := snapshot.ProfileForVersion("3.13.0").CIDs
+	for arch, code := range map[binfmt.Arch]string{binfmt.ArchARM64: "22b040b8427c419340fc4193c0035fd6", binfmt.ArchX86_64: "4863470b48d1f848d1f8c3"} {
+		_, fn := assembled(t, arch, code)
+		for receiver, want := range map[int]judge.Verdict{ct.GrowableObjectArray: judge.Equal, ct.Array: judge.Equal, ct.ImmutableArray: judge.Equal, box: judge.Differs} {
+			all, _ := assembled(t, arch, code)
+			fn.Receiver = int32(receiver)
+			img := facts.Synthetic("3.13.0", arch, true, append([]facts.Func{fn}, all.Funcs()[1:]...), []facts.Class{{ID: int32(receiver), Name: "C", Super: -1, SizeBytes: 24}}, nil)
+			if got := verdictsBySeed(img, "dynamic f(dynamic arg0) {\n  return (arg0.f11.toSigned(32) >> 1) ~/ 2;\n}\n", fn); got[want] != 30 {
+				t.Errorf("%s, receiver %d: %v, want only %s", arch, receiver, got, want)
+			}
 		}
 	}
 }

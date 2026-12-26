@@ -102,7 +102,8 @@ A function is `equal` only if vectors whose comparison was complete and agreed h
 - a negative number in each comparison without sign, on the side that is checked: the index, and not the length, which
   is never negative. For a range of class ids that is a class in front of the range, if an object can have one. It
   counts only if the outcome that it leads to counts;
-- for an integer that the code compares as a double, a negative number that is at least as large as the other side;
+- for an integer that the code compares as a double, a negative number that is at least as large as the other side. If
+  the code cannot make one, as behind `& 0xff`, it is enough that a large number of each sign has been tried;
 - both answers to each question that the text asks: the operands of its conditions, `?:`, `??`, `?.` and the values of a
   `switch`.
 
@@ -140,7 +141,7 @@ shown what a place holds:
   tests its tag together with that of a word that it has made out of an integer itself, or if a build with compressed
   pointers compares the lower half of it as it is.
 - A word whose lower half is that of null or a bool, and which the code compares with it by that half, is that object.
-- An object ends with its page. A run that gets from one into another is dropped.
+- An object ends with its page. A run that gets from one into another, or to where nothing lies, is dropped.
 - The first argument of a member is of its class.
 - No object is of an abstract class.
 - No list has a negative length, whatever the code compares it with. That a word is a length shows in a run that goes to
@@ -153,10 +154,29 @@ shown what a place holds:
 **What is tried.** For each comparison that a run or the text has made: operands that are equal and one apart, and for
 doubles NaN, in up to six different ways through the function; two different objects, where the code asks whether two
 words are the same, or a word and a constant String, and nothing says that they are numbers (R22); and an odd number in
-each argument, which shows that it is no Smi. A function gets 48 vectors. One that can still be `equal` then gets up to 24 more for each of its points. If
-something is left to try even so, it is `thin`, reason `vectors`. What cannot be modelled on one way through the
-function does not end the search, since a difference on another way counts more, unless none of the first four vectors
-can be modelled.
+each argument, which shows that it is no Smi. A function gets 48 vectors. One that can still be `equal` then gets up to
+24 more for each of its points. If something is left to try even so, it is `thin`, reason `vectors`. What cannot be
+modelled on one way through the function does not end the search, since a difference on another way counts more, unless
+none of the first four vectors can be modelled.
+
+**Numbers that tell operators apart.** Two operators can agree for nearly all numbers, and a text with the wrong one
+leaves no trace of that in the run. So every argument, field and result of a call that is used as a number has to have
+been each of these, as far as the place can hold it, in up to six ways through the function:
+
+- an integer: 0; a negative one that has a remainder for whatever a program divides by, as -1; one that does not fit
+  32 bits; the least and the largest one;
+- a double: both zeros, a negative one with a fraction, both infinities, NaN;
+- two integers that the code computes or compares with each other: two whose difference wraps, two whose sum wraps, and
+  -1 beside 0, each way round;
+- two doubles that are compared: both NaN, and the two zeros.
+
+They are tried when all points of R4 are reached. They are no points themselves: a number that no program can have there
+makes nothing `thin`. The length of a list only has to be 0, and a number with which a loop does not come to its end is
+tried once. A list is known by the elements that the code goes to, or by the class of the first argument.
+
+Why: `arg0 - arg1 > 0` and `arg0 > arg1` differ only if the difference wraps, `==` and `identical` of two doubles only
+for NaN and the zeros. The wrong one of each pair was `equal` for 20 to 30 of 30 seeds, `>>` for `>>>` and `remainder`
+for `%` for 1 to 3.
 
 Why: `ListBase.get:isNotEmpty` (3.13.0) was `equal` with `length >> 2` for `length >> 1`. Only a list of one element
 shows that, and the vectors had run out before one was tried.

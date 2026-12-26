@@ -3,6 +3,7 @@
 package machine
 
 import (
+	"cmp"
 	"encoding/hex"
 	"math"
 	"reflect"
@@ -203,6 +204,53 @@ func TestLoadIntoItsBase(t *testing.T) {
 		// Nobody follows which of two loads is in which register.
 		if got := locations(from(tr, tr.Decisions[0].Left)); len(got) == 0 || slices.ContainsFunc(got, func(at mem.Loc) bool { return at.Kind != c.kind }) {
 			t.Errorf("%s: from %+v", c.name, got)
+		}
+	}
+}
+
+// A source says which other one the code has computed or compared it with, as long as these are
+// two. A move is no computation, but one that extends the sign is.
+func TestComputedTogether(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		arm64, x64 string
+		// numbers and pairs are by the value of the argument.
+		numbers []uint64
+		pairs   [][2]uint64
+	}{
+		{"a + b", "2000028bc0035fd6", "488d0437c3", []uint64{70, 90}, [][2]uint64{{70, 90}, {90, 70}}},
+		{"compare a with b", "3f0002ebc0035fd6", "4839f7c3", []uint64{70, 90}, [][2]uint64{{70, 90}, {90, 70}}},
+		{"a + b + c", "2000028b0000038bc0035fd6", "4801f74801d7c3", []uint64{70, 90, 110}, [][2]uint64{{70, 90}, {90, 70}}},
+		{"a, b + 1", "e00301aa43040091c0035fd6", "4889f84883c601c3", []uint64{90}, nil},
+		{"the lowest byte of a, extended", "201c4093c0035fd6", "480fbec7c3", []uint64{70}, nil},
+	} {
+		for arch, text := range map[binfmt.Arch]string{binfmt.ArchARM64: c.arm64, binfmt.ArchX86_64: c.x64} {
+			code, err := hex.DecodeString(text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			regs := map[int]uint64{1: 70, 2: 90, 3: 110}
+			if arch == binfmt.ArchX86_64 {
+				regs = map[int]uint64{7: 70, 6: 90, 2: 110}
+			}
+			tr, _ := runSynthetic(t, arch, code, 1, Input{Regs: regs})
+			var numbers []uint64
+			var pairs [][2]uint64
+			for _, a := range tr.Sources {
+				if a.Number {
+					numbers = append(numbers, a.Word)
+				}
+				for m, b := range tr.Sources {
+					if a.With>>m&1 == 1 {
+						pairs = append(pairs, [2]uint64{a.Word, b.Word})
+					}
+				}
+			}
+			slices.Sort(numbers)
+			slices.SortFunc(pairs, func(a, b [2]uint64) int { return cmp.Compare(a[0], b[0]) })
+			if tr.Exit != Returned || !slices.Equal(numbers, c.numbers) || !slices.Equal(pairs, c.pairs) {
+				t.Errorf("%s, %s: %s, numbers %v, pairs %v", c.name, arch, tr.Exit, numbers, pairs)
+			}
 		}
 	}
 }

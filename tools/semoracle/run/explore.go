@@ -35,7 +35,12 @@ type goal struct {
 	// objects says that two different objects are compared, which `==` in the text can call
 	// equal. It is no point of coverage.
 	objects bool
-	order   int // of the operands: left minus right, see orderOf
+	// number is a class that the number at place is wanted to be of, together with that at other
+	// if there is one. It is no point of coverage. For overflow order is 1 for the sum and -1 for
+	// the difference.
+	number       numberClass
+	place, other home
+	order        int // of the operands: left minus right, see orderOf
 	// way tells apart the runs in which operands get an order. That a comparison is wrong
 	// for equal ones shows only in a run whose result depends on it.
 	way uint64
@@ -44,6 +49,12 @@ type goal struct {
 // anyWay is the same outcome, whichever way the code has come.
 func (g goal) anyWay() goal {
 	g.via = 0
+	return g
+}
+
+// inAnyWay is the same goal, whichever way the run goes.
+func (g goal) inAnyWay() goal {
+	g.way = 0
 	return g
 }
 
@@ -317,8 +328,9 @@ func (in *inputs) apply(p proposal) *vector {
 // these are tried, and the run shows what has become of it.
 func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answer) []proposal {
 	u := in.uses(v, tr)
-	var out []proposal
-	for _, d := range slices.Concat(ofCode(tr), in.ofText(tr, answers)) {
+	decisions := in.allDecisions(tr, answers)
+	out := in.proposeNumbers(u, v, decisions)
+	for _, d := range decisions {
 		at := d.goal
 		flip := goal{pc: at.pc, asked: at.asked, outcome: true, held: !d.Held, via: d.Via}
 		for n, s := range tr.Sources {
@@ -388,7 +400,9 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answe
 		}
 	}
 	for n, s := range tr.Sources {
-		if !in.isGiven(s.At) || s.Word&1 == 1 || in.formOf(u, n) != anyNumber {
+		// If the code has thrown for the number, it does so for its neighbours, and that shows
+		// nothing about them.
+		if !in.isGiven(s.At) || s.Word&1 == 1 || in.formOf(u, n) != anyNumber || tr.Exit != machine.Returned {
 			continue
 		}
 		for _, w := range []uint64{s.Word + 1, s.Word - 1} { // one of them can be beyond a limit
@@ -467,6 +481,10 @@ func (in *inputs) isGiven(at mem.Loc) bool {
 type decision struct {
 	machine.Decision
 	goal goal
+}
+
+func (in *inputs) allDecisions(tr *machine.Trace, answers []replay.Answer) []decision {
+	return slices.Concat(ofCode(tr), in.ofText(tr, answers))
 }
 
 func ofCode(tr *machine.Trace) []decision {

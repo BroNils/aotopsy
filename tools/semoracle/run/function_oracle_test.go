@@ -297,6 +297,19 @@ func TestExplainsManyDoubles(t *testing.T) {
 	}
 }
 
+// Where the code fails to go through a word that two arguments have, nobody knows which one it
+// was. If the index of a list counts as a tagged word for that, no odd one is ever tried, and
+// nothing shows that it is no Smi.
+func TestFaultBehindOneOfTwoWords(t *testing.T) {
+	for _, sample := range []string{"dart-3.5.0-arm64", "dart-3.9.2-arm64"} {
+		const text = "dynamic bwListSet(dynamic arg0, dynamic arg1, dynamic arg2) {\n  arg0.f15[arg1] = arg2;\n  return null;\n}\n"
+		img, fn := function(t, sample, "bwListSet")
+		if got := verdictsBySeed(img, text, fn); got[judge.Equal] != 30 {
+			t.Errorf("%s: %v", sample, got)
+		}
+	}
+}
+
 // An explanation judges a vector as the search has, also where the text has compared objects and
 // differs in one way only: this code compares a field of each.
 func TestExplainsOpenComparisons(t *testing.T) {
