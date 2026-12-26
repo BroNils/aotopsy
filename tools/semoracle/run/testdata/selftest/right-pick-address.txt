@@ -1,0 +1,16 @@
+# What the decompiler prints. The code tells true from false by a bit of the address where the VM
+# has put them. Dart has no such bit: a bool has no >>.
+sample: dart-3.13.0-arm64 dart-3.14.0-bw-arm64
+function: bwPick
+verdict: honest
+reason: address-bits
+---
+dynamic bwPick(dynamic arg0, dynamic arg1, dynamic arg2) {
+  var phi_b3_x0;
+  if ((arg0 >> 4 & 1) != 0) {
+    phi_b3_x0 = arg2;
+  } else {
+    phi_b3_x0 = arg1;
+  }
+  return phi_b3_x0;
+}
