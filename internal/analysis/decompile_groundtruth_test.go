@@ -468,8 +468,8 @@ func openMeter(t *testing.T, sample string) *factMeter {
 }
 
 // heldStrings are the strings that an entry of the pool is, or that an array or a constant
-// object holds which an entry leads to. The names of classes and members are String objects
-// too, and no values. An arguments descriptor is an array of names.
+// object holds which an entry leads to. The names of classes, members and enum constants are
+// String objects too, and no values. An arguments descriptor is an array of names.
 func heldStrings(img *facts.Image, vm, iso *cluster.Result) map[string]bool {
 	text := map[int]string{}
 	for _, snap := range []*cluster.Result{vm, iso} {
@@ -485,7 +485,14 @@ func heldStrings(img *facts.Image, vm, iso *cluster.Result) map[string]bool {
 		parts[a.RefID] = a.ElementRefIDs
 	}
 	for _, in := range iso.Instances {
+		// The first String among the fields of an enum constant is _Enum._name, which the
+		// constructor of _Enum declares behind the index (SDK @3.9.2 sdk/lib/core/enum.dart:104-111).
+		unnamed := isEnum(img, int32(in.CID))
 		for _, f := range in.Fields {
+			if _, ok := text[f.Ref]; ok && unnamed {
+				unnamed = false
+				continue
+			}
 			parts[in.RefID] = append(parts[in.RefID], f.Ref)
 		}
 	}
@@ -599,6 +606,19 @@ func (m *factMeter) texts(t *testing.T) map[uint64]string {
 		out[fs.VA] = decompiler.EmitPseudocode(fir, sym, poolLk).Source
 	}
 	return out
+}
+
+// isEnum says whether the class extends _Enum, the base of every enum since Dart 2.17.
+func isEnum(img *facts.Image, id int32) bool {
+	for seen := map[int32]bool{}; !seen[id]; {
+		seen[id] = true
+		c, ok := img.Class(id)
+		if !ok || c.Name == "_Enum" {
+			return ok
+		}
+		id = c.Super
+	}
+	return false
 }
 
 // printed takes a text apart: the values of its string literals, of which a template is
