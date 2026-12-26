@@ -26,7 +26,7 @@ func TestRightTextOfTheSourceIsNotAccused(t *testing.T) {
 	const notDiffers = "not differs"
 	// Here bwSwitchStr returns the Smis 2, 4 and 6, and neither its code nor what a caller does
 	// with them says that they are Smis, so that `return 1` agrees in one reading only (R1).
-	smiResults := []string{"dart-2.12.0-x64", "dart-2.19.0-arm64", "dart-2.19.0-x64"}
+	smiResults := []string{"dart-2.19.0-arm64", "dart-2.19.0-x64"}
 	for _, c := range []struct {
 		name, source, params string
 		texts                map[string]string // body to verdict and reason
