@@ -166,17 +166,32 @@ been each of these, as far as the place can hold it, in up to six ways through t
 - an integer: 0; a negative one that has a remainder for whatever a program divides by, as -1; one that does not fit
   32 bits; the least and the largest one;
 - a double: both zeros, a negative one with a fraction, both infinities, NaN;
-- two integers that the code computes or compares with each other: two whose difference wraps, two whose sum wraps, and
-  -1 beside 0, each way round;
-- two doubles that are compared: both NaN, and the two zeros.
+- two integers that the code computes or compares with each other: two whose difference wraps, two whose sum wraps, two
+  negative ones, and each way round -1 beside 0 and a negative one beside 33;
+- two integers that the code converts and then computes or compares with each other: two that are the same double;
+- two doubles that the code computes or compares with each other, or that the text compares: both NaN, the two zeros,
+  both infinite, both the same, and 0 beside infinity.
 
-They are tried when all points of R4 are reached. They are no points themselves: a number that no program can have there
-makes nothing `thin`. The length of a list only has to be 0, and a number with which a loop does not come to its end is
-tried once. A list is known by the elements that the code goes to, or by the class of the first argument.
+They are tried when all points of R4 are reached, and bring three vectors each with them. They are no points themselves:
+a number that no program can have there makes nothing `thin`. The length of a list only has to be 0, and a number with
+which a loop does not come to its end is tried once. A list is known by the elements that the code goes to, or by the
+class of the first argument.
+
+The least integer, -2^63, has a lower half like the Smi 0, of which the upper half is undefined in a build with
+compressed pointers. There it is tried only for a parameter that the text declares as `int` and the code does not use
+as a tagged word. If the replay cannot read it in what the code does with it, the vector is dropped. For any other place
+the least one is a little more than that.
+
+What stays unseen, or shows only for some seeds: a text that is wrong only for -2^63 in another place of such a build;
+one that has a mask or a width next to the right one, since nothing leads to the number that would show it
+(`& 0x7fff` for `& 0xffff` in front of a comparison, `toSigned(56)` for `toSigned(48)`, 32 bits for 31); and one that is
+wrong only if three numbers come together.
 
 Why: `arg0 - arg1 > 0` and `arg0 > arg1` differ only if the difference wraps, `==` and `identical` of two doubles only
-for NaN and the zeros. The wrong one of each pair was `equal` for 20 to 30 of 30 seeds, `>>` for `>>>` and `remainder`
-for `%` for 1 to 3.
+for NaN and the zeros, `arg0.abs() > 5` and `arg0 > 5 || arg0 < -5` only for the least integer. The wrong one of each
+pair was `equal` for 20 to 30 of 30 seeds, `>>` for `>>>` and `remainder` for `%` for 1 to 3.
+`Matrix4.determinant` has 16 numbers and hardly a branch: it was `thin` as long as the numbers brought no vectors with
+them.
 
 Why: `ListBase.get:isNotEmpty` (3.13.0) was `equal` with `length >> 2` for `length >> 1`. Only a list of one element
 shows that, and the vectors had run out before one was tried.

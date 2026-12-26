@@ -241,14 +241,16 @@ func TestComputedTogether(t *testing.T) {
 		name       string
 		arm64, x64 string
 		// numbers and pairs are by the value of the argument.
-		numbers []uint64
-		pairs   [][2]uint64
+		numbers          []uint64
+		pairs, asDoubles [][2]uint64
 	}{
-		{"a + b", "2000028bc0035fd6", "488d0437c3", []uint64{70, 90}, [][2]uint64{{70, 90}, {90, 70}}},
-		{"compare a with b", "3f0002ebc0035fd6", "4839f7c3", []uint64{70, 90}, [][2]uint64{{70, 90}, {90, 70}}},
-		{"a + b + c", "2000028b0000038bc0035fd6", "4801f74801d7c3", []uint64{70, 90, 110}, [][2]uint64{{70, 90}, {90, 70}}},
-		{"a, b + 1", "e00301aa43040091c0035fd6", "4889f84883c601c3", []uint64{90}, nil},
-		{"the lowest byte of a, extended", "201c4093c0035fd6", "480fbec7c3", []uint64{70}, nil},
+		{"a + b", "2000028bc0035fd6", "488d0437c3", []uint64{70, 90}, [][2]uint64{{70, 90}, {90, 70}}, nil},
+		{"compare a with b", "3f0002ebc0035fd6", "4839f7c3", []uint64{70, 90}, [][2]uint64{{70, 90}, {90, 70}}, nil},
+		{"a + b + c", "2000028b0000038bc0035fd6", "4801f74801d7c3", []uint64{70, 90, 110}, [][2]uint64{{70, 90}, {90, 70}}, nil},
+		{"a, b + 1", "e00301aa43040091c0035fd6", "4889f84883c601c3", []uint64{90}, nil, nil},
+		{"the lowest byte of a, extended", "201c4093c0035fd6", "480fbec7c3", []uint64{70}, nil, nil},
+		{"compare a with b as doubles", "2000629e4100629e0020611ec0035fd6", "f2480f2acff2480f2ad6660f2fcac3", []uint64{70, 90}, nil, [][2]uint64{{70, 90}, {90, 70}}},
+		{"a - b as doubles", "2000629e4100629e0038611ec0035fd6", "f2480f2acff2480f2ad6f20f5ccac3", []uint64{70, 90}, nil, [][2]uint64{{70, 90}, {90, 70}}},
 	} {
 		for arch, text := range map[binfmt.Arch]string{binfmt.ArchARM64: c.arm64, binfmt.ArchX86_64: c.x64} {
 			code, err := hex.DecodeString(text)
@@ -261,7 +263,7 @@ func TestComputedTogether(t *testing.T) {
 			}
 			tr, _ := runSynthetic(t, arch, code, 1, Input{Regs: regs})
 			var numbers []uint64
-			var pairs [][2]uint64
+			var pairs, asDoubles [][2]uint64
 			for _, a := range tr.Sources {
 				if a.Number {
 					numbers = append(numbers, a.Word)
@@ -270,12 +272,17 @@ func TestComputedTogether(t *testing.T) {
 					if a.With>>m&1 == 1 {
 						pairs = append(pairs, [2]uint64{a.Word, b.Word})
 					}
+					if a.WithAsDouble>>m&1 == 1 {
+						asDoubles = append(asDoubles, [2]uint64{a.Word, b.Word})
+					}
 				}
 			}
 			slices.Sort(numbers)
-			slices.SortFunc(pairs, func(a, b [2]uint64) int { return cmp.Compare(a[0], b[0]) })
-			if tr.Exit != Returned || !slices.Equal(numbers, c.numbers) || !slices.Equal(pairs, c.pairs) {
-				t.Errorf("%s, %s: %s, numbers %v, pairs %v", c.name, arch, tr.Exit, numbers, pairs)
+			for _, p := range [][][2]uint64{pairs, asDoubles} {
+				slices.SortFunc(p, func(a, b [2]uint64) int { return cmp.Compare(a[0], b[0]) })
+			}
+			if tr.Exit != Returned || !slices.Equal(numbers, c.numbers) || !slices.Equal(pairs, c.pairs) || !slices.Equal(asDoubles, c.asDoubles) {
+				t.Errorf("%s, %s: %s, numbers %v, pairs %v, as doubles %v", c.name, arch, tr.Exit, numbers, pairs, asDoubles)
 			}
 		}
 	}

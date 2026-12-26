@@ -134,9 +134,10 @@ func TestClassesThatAreNoLists(t *testing.T) {
 	}
 }
 
-// The compiler knows that the length of a list is never negative, and makes one shift of
-// `length ~/ 2`. If the first argument is known to be a list, that text is right. For an object of
-// another class it is wrong: -1 ~/ 2 is 0.
+// No list has a negative length, so `length ~/ 2` means the same as the `length >> 1` of this code
+// if the first argument is known to be a list. For an object of another class it does not: -1 ~/ 2
+// is 0. The compiler makes no such shift of `~/ 2` itself, whatever it knows about the number (SDK
+// @3.13.0 runtime/vm/compiler/aot/aot_call_specializer.cc:449-454).
 func TestLengthOfAKnownList(t *testing.T) {
 	const box = 9000
 	ct := snapshot.ProfileForVersion("3.13.0").CIDs

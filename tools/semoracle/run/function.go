@@ -91,6 +91,8 @@ type search struct {
 	tries              map[goal]int
 	hard, soft         []proposal        // for points of coverage, and for the other goals
 	ways               map[goal][]uint64 // in which an order has been proposed
+	queued             map[goal]int      // proposals that have been put into soft
+	numberGoals        int               // for how many numbers, see numbers.go
 	endless            map[goal]bool     // numbers, without a way, that a run does not come to its end with
 	gone               map[uint64]int    // vectors by way
 	seen               []judged          // to vary
@@ -145,7 +147,7 @@ func newSearch(img *facts.Image, src string, fn facts.Func, cfg Config) (*search
 		inputs: newInputs(img, fn, code, ast, cfg.Seed), fn: fn, ast: ast, cfg: cfg, loc: judge.ReturnOf(img, fn),
 		blocks: map[uint64]bool{}, points: map[goal]bool{}, free: map[goal]bool{},
 		done: map[goal]bool{}, had: map[goal]bool{}, covered: map[goal]bool{}, tries: map[goal]int{}, ways: map[goal][]uint64{}, gone: map[uint64]int{},
-		endless: map[goal]bool{},
+		queued: map[goal]int{}, endless: map[goal]bool{},
 	}
 	for _, va := range blocks {
 		s.blocks[va] = false
@@ -230,8 +232,11 @@ func (s *search) reached() int {
 // isFixed reports whether an outcome is wanted for a way on which nothing from outside had a
 // part in what was compared: the code comes with constants there.
 func (s *search) isFixed(g goal) bool {
+	if g.via == 0 {
+		return false
+	}
 	free, seen := s.free[goal{pc: g.pc, via: g.via}]
-	return g.via != 0 && seen && !free
+	return seen && !free
 }
 
 func (s *search) run() {
@@ -291,7 +296,7 @@ func (s *search) over() bool {
 	}
 	// A function that can still be equal gets half as many again for each of its points. Any
 	// other verdict would only change with a difference, which the first ones have looked for.
-	most := s.cfg.Vectors + s.cfg.Vectors*s.reachable()/2
+	most := s.cfg.Vectors + s.cfg.Vectors*s.reachable()/2 + softTries*s.numberGoals
 	if len(s.findings) >= most || s.runs >= runsFor*most {
 		return true
 	}
@@ -449,11 +454,15 @@ func (s *search) try(v *vector) {
 		if !s.isPlausible(v, tr) {
 			return
 		}
+		f := s.compare(tr, out, m, in)
+		if is, _ := f.Difference(); f.Verdict == judge.Honest && !is && !f.Covers() && s.hasLeast(v) {
+			return // the replay cannot read that number everywhere, which says nothing about the text
+		}
 		if len(s.seen) == 0 {
 			// What led out of a fault leads into it again. Now there is a better start.
 			s.startOver()
 		}
-		s.record(judged{v: v, tr: tr, answers: out.Answers, f: s.compare(tr, out, m, in), whole: out.Exit != machine.Unmodelled})
+		s.record(judged{v: v, tr: tr, answers: out.Answers, f: f, whole: out.Exit != machine.Unmodelled})
 		s.propose(v, tr, out.Answers)
 		return
 	}
@@ -482,7 +491,11 @@ func (s *search) propose(v *vector, tr *machine.Trace, answers []replay.Answer) 
 			}
 			s.ways[p.goal] = append(ways, way)
 		}
-		if p.way = way; !s.met(p.goal) {
+		// Of the proposals for one goal the first ones are taken first, and no more of them.
+		if p.way = way; s.queued[p.goal] < softTries && !s.met(p.goal) {
+			if s.queued[p.goal]++; p.number != 0 && s.queued[p.goal] == 1 {
+				s.numberGoals++
+			}
 			s.soft = append(s.soft, p)
 		}
 	}
@@ -583,6 +596,7 @@ func (s *search) excuse(b *machine.BadBase) bool {
 func (s *search) recount() {
 	all := s.seen
 	s.seen, s.findings, s.lastNew, s.hopeless = nil, nil, 0, false
+	clear(s.queued) // a goal that was met has lost its proposals, and can be open again
 	s.done, s.had, s.covered, s.free = map[goal]bool{}, map[goal]bool{}, map[goal]bool{}, map[goal]bool{}
 	for va := range s.blocks {
 		s.blocks[va] = false
@@ -600,6 +614,8 @@ func (s *search) recount() {
 // startOver forgets what has been proposed.
 func (s *search) startOver() {
 	s.hard, s.soft = nil, nil
+	s.numberGoals = 0
+	clear(s.queued)
 	clear(s.tries)
 	clear(s.ways)
 }
@@ -663,7 +679,8 @@ func (s *search) record(j judged) {
 		}
 	}
 	for _, x := range j.tr.Sources {
-		if s.isGiven(x.At) && x.Word&1 == 1 && !s.isObject(x.Word) {
+		// Where the code throws for the number, it has only compared it.
+		if s.isGiven(x.At) && x.Word&1 == 1 && !s.isObject(x.Word) && j.tr.Exit == machine.Returned {
 			outcomes = append(outcomes, goal{odd: x.At})
 		}
 	}

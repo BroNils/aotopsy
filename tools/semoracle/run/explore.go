@@ -36,8 +36,7 @@ type goal struct {
 	// equal. It is no point of coverage.
 	objects bool
 	// number is a class that the number at place is wanted to be of, together with that at other
-	// if there is one. It is no point of coverage. For overflow order is 1 for the sum and -1 for
-	// the difference.
+	// if there is one. It is no point of coverage. See numbers.go.
 	number       numberClass
 	place, other home
 	order        int // of the operands: left minus right, see orderOf
@@ -380,6 +379,19 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answe
 				}
 			case d.Kind == machine.Doubles && s.FP:
 				in.proposeDoubles(d.Decision, s, at, flip, inLeft, add)
+			case d.Kind == machine.Doubles && inLeft != inRight:
+				// An integer that has been converted, which can be the other side.
+				other := math.Float64frombits(d.Right.Bits)
+				if inRight {
+					other = math.Float64frombits(d.Left.Bits)
+				}
+				v := int64(other)
+				if f := in.formOf(u, n); float64(v) == other && (f == anyNumber || f == smi) {
+					if w, ok := in.wordOf(v, f, s.At); ok {
+						add(at, w)
+						add(flip, w)
+					}
+				}
 			case d.Kind == machine.Integers && inLeft && inRight:
 				// The code asks whether the word has 32 bits, or fits a Smi.
 				if in.formOf(u, n) == anyNumber {

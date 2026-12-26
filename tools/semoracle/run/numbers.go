@@ -24,7 +24,7 @@ const (
 	most
 	notANumber
 	infinite
-	overflow // of the sum or the difference of two numbers
+	together // with another number, one of the pairs below, of which goal.order says which
 )
 
 var (
@@ -40,6 +40,32 @@ const remainders = 720720 * 1000
 // lowerHalf is that of the numbers whose upper half matters. No other word has the same one: the
 // replay takes two words that differ in the upper half only for compressed ones.
 const lowerHalf = 0x12345677
+
+// numberPair are two numbers in which something shows only if they come together. With isOrdered
+// it matters which operand has which.
+type numberPair[T int64 | float64] struct {
+	first, second T
+	isOrdered     bool
+}
+
+var (
+	pairsOfDoubles = []numberPair[float64]{
+		{first: math.NaN(), second: math.NaN()},
+		{first: 0, second: math.Copysign(0, -1)},
+		{first: math.Inf(1), second: math.Inf(1)}, // the difference is NaN
+		{first: 1.5, second: 1.5},                 // the difference is 0.0, whichever way round
+		{first: 0, second: math.Inf(1)},           // the product is NaN
+	}
+	pairsOfIntegers = []numberPair[int64]{
+		{first: math.MaxInt64, second: -2}, // the difference wraps, whichever way round
+		{first: math.MaxInt64, second: 1},  // the sum wraps
+		{first: -1, second: -2},
+		{first: -1, second: 0, isOrdered: true},          // the sum has a remainder
+		{first: -1<<30 + 5, second: 33, isOrdered: true}, // shifted by 1 this is another number
+	}
+	// pairsAsDoubles are for integers that have been converted: they are the same double.
+	pairsAsDoubles = []numberPair[int64]{{first: 1<<53 + lowerHalf + 1, second: 1<<53 + lowerHalf + 2}}
+)
 
 // placeOf is where a number comes from in every vector: a home, but the elements of a list that
 // one instruction loads are the same place, and so is what one call returns in every turn of a loop.
@@ -101,31 +127,69 @@ func (in *inputs) classes(u use, n int) []numberClass {
 // numberOf is a word of form f that is of class c, ok is false if the place cannot hold one.
 func (in *inputs) numberOf(c numberClass, f form, at mem.Loc) (word uint64, ok bool) {
 	if f == double {
-		return math.Float64bits(map[numberClass]float64{
-			zero: 0, negativeZero: math.Copysign(0, -1), negative: -1<<20 - 0.5, least: math.Inf(-1), notANumber: math.NaN(), infinite: math.Inf(1),
-		}[c]), true
+		var x float64
+		switch c {
+		case negativeZero:
+			x = math.Copysign(0, -1)
+		case negative:
+			x = -1<<20 - 0.5
+		case least:
+			x = math.Inf(-1)
+		case notANumber:
+			x = math.NaN()
+		case infinite:
+			x = math.Inf(1)
+		}
+		return math.Float64bits(x), true
 	}
-	for _, v := range map[numberClass][]int64{
-		zero:     {0},
-		negative: {-1, -2*remainders - 1, (math.MinInt64/2/remainders-1)*remainders - 1}, // the others are no Smi
-		tooWide:  {1<<40 + lowerHalf, 1<<62 + lowerHalf},
-		least:    {math.MinInt64, math.MinInt64 + lowerHalf, -1 << 62, -1 << 30},
-		most:     {math.MaxInt64, 1<<62 - 1, 1<<30 - 1},
-	}[c] {
-		if word = uint64(v); f == smi {
-			if !in.isSmi(v) {
-				continue
-			}
-			word <<= 1
+	var values []int64
+	switch c {
+	case zero:
+		values = []int64{0}
+	case negative: // the first one is a Smi, the others are none
+		values = []int64{-1, -2*remainders - 1, (math.MinInt64/2/remainders-1)*remainders - 1}
+	case tooWide:
+		values = []int64{1<<40 + lowerHalf, 1<<62 + lowerHalf}
+	case least:
+		if f == anyNumber && in.integers[at] {
+			return 1 << 63, true // the text says that this is no Smi 0 with an undefined upper half
 		}
-		if at.Kind == mem.MemSlot && at.Width < 8 {
-			word &= 1<<(8*at.Width) - 1
-		}
-		if in.fits(f, word, at.Width) {
+		values = []int64{math.MinInt64, math.MinInt64 + lowerHalf, -1 << 62, -1 << 30}
+	case most:
+		values = []int64{math.MaxInt64, 1<<62 - 1, 1<<30 - 1}
+	}
+	for _, v := range values {
+		if word, ok := in.wordOf(v, f, at); ok {
 			return word, true
 		}
 	}
 	return 0, false
+}
+
+// hasLeast reports whether v has -2^63 for a parameter in a build with compressed pointers, where
+// inputs.fits does not allow it for any other place.
+func (in *inputs) hasLeast(v *vector) bool {
+	return in.img.Compressed && slices.ContainsFunc(in.params, func(p parameter) bool {
+		n := len(v.assigned) - 1
+		for v.assigned[n].at != p.at { // every vector has a word for each parameter, see base
+			n--
+		}
+		return !v.assigned[n].isKind && v.assigned[n].word == 1<<63 && !p.fp
+	})
+}
+
+// wordOf is the word of form f for the integer v, ok is false if the place cannot hold it.
+func (in *inputs) wordOf(v int64, f form, at mem.Loc) (word uint64, ok bool) {
+	if word = uint64(v); f == smi {
+		if !in.isSmi(v) {
+			return 0, false
+		}
+		word <<= 1
+	}
+	if at.Kind == mem.MemSlot && at.Width < 8 {
+		word &= 1<<(8*at.Width) - 1
+	}
+	return word, in.fits(f, word, at.Width)
 }
 
 // isOf reports whether the word of a source of form f is a number of class c.
@@ -175,7 +239,7 @@ func (in *inputs) numbersReached(u use, among []decision, way uint64) []goal {
 			}
 		}
 	}
-	for _, p := range in.pairsOfNumbers(u, among) {
+	for _, p := range in.numbersTogether(u, among) {
 		if p.way = way; p.reached {
 			out = append(out, p.goal)
 		}
@@ -194,7 +258,7 @@ func (in *inputs) proposeNumbers(u use, v *vector, among []decision) []proposal 
 			}
 		}
 	}
-	for _, p := range in.pairsOfNumbers(u, among) {
+	for _, p := range in.numbersTogether(u, among) {
 		if p.reached {
 			continue
 		}
@@ -205,63 +269,99 @@ func (in *inputs) proposeNumbers(u use, v *vector, among []decision) []proposal 
 	return out
 }
 
-// numberPair is what two sources n and m have to have been together, reached if they are so, and
-// two words for it.
-type numberPair struct {
+// pairWanted is a pair of numbers that the sources n and m have to have been, by their words,
+// reached if they are that.
+type pairWanted struct {
 	goal
 	reached       bool
 	n, m          int
 	first, second uint64
 }
 
-// pairsOfNumbers are the pairs of doubles that the code or the text has compared, and the pairs of
-// integers that the code has computed or compared with each other. Two doubles have to have been
-// NaN both, and zeros of different sign. The sum and the difference of two integers have to have
-// been numbers that wrap, and both have to have been a negative number with a remainder: beside a
-// large second number a negative first one does not make them so.
-func (in *inputs) pairsOfNumbers(u use, among []decision) []numberPair {
-	var out []numberPair
+// numbersTogether are the pairs that the sources have to have been which the code computes or
+// compares with each other. For doubles it is enough that the text compares them.
+func (in *inputs) numbersTogether(u use, among []decision) []pairWanted {
+	sources := u.tr.Sources
+	asDoubles := make([]uint64, len(sources))
+	for n, s := range sources {
+		asDoubles[n] = s.WithAsDouble
+	}
+	for _, d := range among {
+		if l, r := d.Left.From, d.Right.From; l != 0 && r != 0 && l != r && l&(l-1)|r&(r-1) == 0 {
+			if n, m := index(l), index(r); sources[n].FP && sources[m].FP {
+				asDoubles[n] |= r
+				asDoubles[m] |= l
+			}
+		}
+	}
+
+	var out []pairWanted
 	known := map[goal]bool{}
-	add := func(p numberPair) {
-		if p.place, p.other = placeOf(u.tr, u.tr.Sources[p.n]), placeOf(u.tr, u.tr.Sources[p.m]); !known[p.goal] {
+	add := func(p pairWanted, order int) {
+		p.goal = goal{number: together, order: order, place: placeOf(u.tr, sources[p.n]), other: placeOf(u.tr, sources[p.m])}
+		if !known[p.goal] {
 			known[p.goal] = true
 			out = append(out, p)
 		}
 	}
-	for _, d := range among {
-		l, r := d.Left.From, d.Right.From
-		if l == 0 || r == 0 || l == r || l&(l-1)|r&(r-1) != 0 || in.formOf(u, index(l)) != double || in.formOf(u, index(r)) != double {
-			continue
-		}
-		n, m := min(index(l), index(r)), max(index(l), index(r))
-		a, b := u.tr.Sources[n], u.tr.Sources[m]
-		nan, minus := math.Float64bits(math.NaN()), math.Float64bits(math.Copysign(0, -1))
-		add(numberPair{goal: goal{number: notANumber}, n: n, m: m, first: nan, second: nan, reached: in.isOf(notANumber, double, a) && in.isOf(notANumber, double, b)})
-		add(numberPair{goal: goal{number: negativeZero}, n: n, m: m, second: minus, reached: a.Word|b.Word == minus && a.Word != b.Word})
-	}
-	for n, a := range u.tr.Sources {
-		for m, b := range u.tr.Sources {
-			if a.With>>m&1 == 0 {
+	for n, a := range sources {
+		for m, b := range sources {
+			if n == m || (a.With|asDoubles[n])>>m&1 == 0 {
 				continue
 			}
 			f, g := in.numberForm(u, n), in.numberForm(u, m)
-			x, y := in.integer(f, a), in.integer(g, b)
-			if f == anyNumber && g == anyNumber && n < m {
-				// Nobody knows which one is subtracted, so both differences have to wrap.
-				add(numberPair{
-					goal: goal{number: overflow, order: -1}, n: n, m: m, first: math.MaxInt64, second: ^uint64(1),
-					reached: (x < 0) != (y < 0) && (x-y < 0) != (x < 0) && (y-x < 0) != (y < 0),
-				})
-				add(numberPair{
-					goal: goal{number: overflow, order: 1}, n: n, m: m, first: math.MaxInt64, second: 1,
-					reached: (x < 0) == (y < 0) && (x+y < 0) != (x < 0),
-				})
+			if f == double && g == double {
+				for i, p := range pairsOfDoubles {
+					if n < m {
+						first, second := math.Float64bits(p.first), math.Float64bits(p.second)
+						reached := sameDoubles(a.Word, first) && sameDoubles(b.Word, second) || sameDoubles(a.Word, second) && sameDoubles(b.Word, first)
+						add(pairWanted{n: n, m: m, first: first, second: second, reached: reached}, i)
+					}
+				}
+				continue
 			}
-			if slices.Contains(in.classes(u, n), negative) && slices.Contains(in.classes(u, m), zero) {
-				first, _ := in.numberOf(negative, f, a.At)
-				add(numberPair{goal: goal{number: negative}, n: n, m: m, first: first, reached: in.isOf(negative, f, a) && y == 0})
+			if f == double || g == double {
+				continue
+			}
+			integers := func(pairs []numberPair[int64], order int) {
+				for i, p := range pairs {
+					first, ok := in.beside(u, n, p.first)
+					second, ok2 := in.beside(u, m, p.second)
+					if !ok || !ok2 || n > m && !p.isOrdered {
+						continue
+					}
+					reached := a.Word == first && b.Word == second
+					add(pairWanted{n: n, m: m, first: first, second: second, reached: reached}, order+i)
+				}
+			}
+			if a.With>>m&1 == 1 {
+				integers(pairsOfIntegers, 0)
+			}
+			if asDoubles[n]>>m&1 == 1 {
+				integers(pairsAsDoubles, len(pairsOfIntegers))
 			}
 		}
 	}
 	return out
+}
+
+// sameDoubles compares by bits, but takes one NaN for another.
+func sameDoubles(a, b uint64) bool {
+	return a == b || math.IsNaN(math.Float64frombits(a)) && math.IsNaN(math.Float64frombits(b))
+}
+
+// beside is the word for the integer v in the place of source n, ok is false if it has no numbers
+// like that.
+func (in *inputs) beside(u use, n int, v int64) (word uint64, ok bool) {
+	like := most
+	switch {
+	case v == 0:
+		like = zero
+	case v < 0:
+		like = negative
+	}
+	if !slices.Contains(in.classes(u, n), like) {
+		return 0, false
+	}
+	return in.wordOf(v, in.numberForm(u, n), u.tr.Sources[n].At)
 }

@@ -305,10 +305,15 @@ func (r *runner) retire(i *insn) {
 				r.tr.Sources[n].Computed = r.tr.Sources[n].Computed || o.words>>n&1 == 1 && (o.compare == nil || i.writes != 0)
 			}
 		}
-		if two := from & o.words; bits.OnesCount64(two) == 2 {
-			n, m := bits.TrailingZeros64(two), bits.Len64(two)-1
-			r.tr.Sources[n].With |= 1 << m
-			r.tr.Sources[m].With |= 1 << n
+	}
+	if two := from & o.words; bits.OnesCount64(two) == 2 {
+		n, m := bits.TrailingZeros64(two), bits.Len64(two)-1
+		a, b := &r.tr.Sources[n], &r.tr.Sources[m]
+		switch {
+		case r.computesDoubles(i):
+			a.WithAsDouble, b.WithAsDouble = a.WithAsDouble|1<<m, b.WithAsDouble|1<<n
+		case r.computes(i):
+			a.With, b.With = a.With|1<<m, b.With|1<<n
 		}
 	}
 	for writes := i.writes; writes != 0; writes &= writes - 1 {
@@ -338,6 +343,17 @@ func (r *runner) writesBack(i *insn) bool {
 	}
 	isPair := i.raw>>27&7 == 5
 	return int(i.raw&31) != i.base && !(isPair && int(i.raw>>10&31) == i.base)
+}
+
+// computesDoubles reports whether an instruction computes with the doubles in FP registers, or
+// compares them. One that only moves words into them has a single source, but for the load of a
+// pair.
+func (r *runner) computesDoubles(i *insn) bool {
+	if c := r.org.compare; c != nil {
+		return c.kind == Doubles
+	}
+	_, writes := r.fprsOf(i)
+	return writes != 0 && !(r.isARM64() && i.accesses)
 }
 
 // computes reports whether an instruction uses its operands as numbers. A move does not, nor

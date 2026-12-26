@@ -148,9 +148,12 @@ func TestManyNumbers(t *testing.T) {
 	for _, sample := range []string{"dart-2.19.0-arm64", "dart-3.13.0-arm64", "dart-3.13.0-x64"} {
 		img, fn := function(t, sample, "Matrix4.determinant")
 		for seed := uint64(1); seed <= 5; seed++ {
-			if r := Function(img, text, fn, Config{Seed: seed}); r.Finding.Verdict != judge.Equal {
-				t.Errorf("%s, seed %d: %s %s %s, %d vectors", sample, seed, r.Finding.Verdict, r.Finding.Reason, r.Finding.Detail, r.Vectors)
-			}
+			t.Run(fmt.Sprint(sample, "/", seed), func(t *testing.T) {
+				t.Parallel()
+				if r := Function(img, text, fn, Config{Seed: seed}); r.Finding.Verdict != judge.Equal {
+					t.Errorf("%s %s %s, %d vectors", r.Finding.Verdict, r.Finding.Reason, r.Finding.Detail, r.Vectors)
+				}
+			})
 		}
 	}
 }
