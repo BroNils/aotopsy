@@ -12,14 +12,45 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"aotopsy/tools/semoracle"
+	"aotopsy/tools/semoracle/facts"
 )
+
+// The populations.
+const (
+	BW      = "bw"
+	Wide    = "wide"
+	HeldOut = "held-out"
+)
+
+// Populations are all, in the order in which they are reported.
+var Populations = []string{BW, Wide, HeldOut}
 
 // Binary is one binary of a population.
 type Binary struct {
-	Sample string // the file's name without .so
-	Path   string
-	SHA256 string
+	Sample      string // the file's name without .so
+	Path        string
+	SHA256      string
+	Populations []string // whose functions are taken from it
 }
+
+// Quota is how many functions of a sample are in the populations that are drawn.
+type Quota struct{ Wide, HeldOut int }
+
+func QuotaOf(sample string, all bool) Quota { return Quota{} }
+
+func IsHeldOut(name string) bool { return semoracle.NeverHeldOut == name }
+
+func Rank(sample string, va uint64) uint64 { return 0 }
+
+func Choose(sample string, funcs []facts.Func, q Quota) (wide, heldOut []facts.Func) {
+	return nil, nil
+}
+
+func QuickBW(sample string) bool { return false }
+
+func IsRealApp(sample string) bool { return false }
 
 // ReadPins reads the hashes of a population's binaries, by file name, from the output of
 // sha256sum.
@@ -49,7 +80,7 @@ func ReadPins(r io.Reader) (map[string]string, error) {
 // Find looks for the pinned binaries in dirs. Each problem names the file: a binary that is
 // missing, that is not the pinned one, or that has no pin. Binaries for ARM32, and those
 // whose name has -cmp-, belong to no population of this milestone and may lie there too.
-func Find(pins map[string]string, dirs []string) (found []Binary, problems []string) {
+func Find(pins map[string]string, dirs []string, mixed bool) (found []Binary, problems []string) {
 	seen := map[string]bool{}
 	for _, dir := range dirs {
 		files, err := os.ReadDir(dir)

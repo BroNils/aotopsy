@@ -29,6 +29,8 @@ func WriteResults(w io.Writer, results []Result) error {
 	return nil
 }
 
+func ReadResults(r io.Reader) ([]Result, error) { return nil, nil }
+
 // Summary counts results by architecture and verdict, gives the ten most frequent reasons
 // and the share of functions that the oracle can say something about.
 func Summary(results []Result) string {

@@ -162,14 +162,39 @@ func (s sampleState) byAddress() (map[uint64]state, error) {
 
 // Report is what has changed against a baseline. Every line of Failures is a reason why the
 // gate fails, those of Notes are to be known.
-type Report struct{ Failures, Notes []string }
+type Report struct {
+	Failures, Notes []string
+	// Judged of Recorded functions of the baseline have been looked at.
+	Judged, Recorded int
+}
+
+// Totals is what is kept of a run over held-out.
+type Totals struct {
+	Population string                `json:"population"`
+	Counts     map[judge.Verdict]int `json:"counts"`
+}
+
+// Tiers is the baseline of held-out.
+type Tiers struct {
+	Binaries string `json:"binaries"`
+	Quick    Totals `json:"quick"`
+	Full     Totals `json:"full"`
+}
+
+func NewTiers(bins []Binary, results []Result) (*Tiers, error) { return &Tiers{}, nil }
+
+func ReadTiers(r io.Reader) (*Tiers, error) { return &Tiers{}, nil }
+
+func (b *Tiers) Write(w io.Writer) error { return nil }
+
+func (b *Tiers) Compare(bins []Binary, results []Result, whole bool) Report { return Report{} }
 
 // Compare compares the results of a run over bins with the baseline. It fails when the
 // binaries or the functions are not the recorded ones, when a function is no longer equal,
 // and when one differs that did not, or not for that reason. This is stricter than comparing
 // the numbers of differs, where a text that has been put right would hide one that has gone
 // wrong. Everything else that has changed, a reason too, is a note.
-func (b *Baseline) Compare(bins []Binary, results []Result) Report {
+func (b *Baseline) Compare(bins []Binary, results []Result, whole bool) Report {
 	var rep Report
 	fail := func(format string, args ...any) { rep.Failures = append(rep.Failures, fmt.Sprintf(format, args...)) }
 	note := func(format string, args ...any) { rep.Notes = append(rep.Notes, fmt.Sprintf(format, args...)) }

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -200,6 +202,234 @@ func TestRunnerReleasesImages(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Errorf("%d of 2 images are gone", gone.Load())
+}
+
+// withFuncs replaces the functions of the binaries of a runner. Those at an address in stubs
+// are stubs.
+func withFuncs(r *Runner, funcs []facts.Func, stubs ...uint64) *Runner {
+	r.open = func(b Binary) (*binary, error) {
+		return &binary{
+			Binary: b, img: facts.Synthetic("3.13.0", binfmt.ArchARM64, true, funcs, nil, nil),
+			emit: func(uint64) (string, error) { return "", errors.New("a text was printed to choose functions") },
+			stub: func(va uint64) bool { return slices.Contains(stubs, va) },
+		}, nil
+	}
+	return r
+}
+
+// drawnFrom is a binary of wide and held-out that does not exist.
+func drawnFrom(sample string) []Binary {
+	return []Binary{{Sample: sample, Path: "/x/" + sample + ".so", SHA256: hashA, Populations: []string{Wide, HeldOut}}}
+}
+
+// A stub is Code of the VM's or of a class, and no function of the program.
+func TestStubsAreInNoPopulation(t *testing.T) {
+	funcs := madeUp(0)
+	var stubs []uint64
+	for n := range funcs {
+		if n%2 == 1 {
+			stubs = append(stubs, funcs[n].VA)
+		}
+	}
+	const sample = "dart-3.13.0-gt-arm64"
+	r := withFuncs(fakes(0, 4, fine), funcs, stubs...)
+	results, err := r.Run(drawnFrom(sample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wide, held := 0, 0
+	for _, x := range results {
+		switch x.Population {
+		case Wide:
+			wide++
+			if slices.Contains(stubs, x.VA) {
+				t.Errorf("%#x is a stub", x.VA)
+			}
+		case HeldOut:
+			held++
+		}
+	}
+	if q := QuotaOf(sample, false); wide != q.Wide || held != q.HeldOut {
+		t.Errorf("%d and %d functions", wide, held)
+	}
+
+	named := []facts.Func{{VA: 0x1000, Size: 4, Name: "bwFib"}, {VA: 0x2000, Size: 4, Name: "new BwVec"}, {VA: 0x3000, Size: 4}}
+	results, err = withFuncs(fakes(0, 4, fine), named, 0x2000, 0x3000).Run(twoBinaries()[:1])
+	if err != nil || len(results) != 1 || results[0].Func != "bwFib" || results[0].Population != BW {
+		t.Errorf("%+v, %v", results, err)
+	}
+}
+
+// The tiers, one binary for two populations, and what the runner tells of held-out.
+func TestRunnerDraws(t *testing.T) {
+	const sample = "dart-3.13.0-gt-arm64"
+	opened := 0
+	run := func(all bool, workers int) []Result {
+		r := withFuncs(fakes(0, workers, func(b *binary, fn facts.Func) Result {
+			out := secret(judge.Equal, "")
+			out.Func, out.VA = fn.Name, fn.VA
+			return out
+		}), madeUp(0))
+		open := r.open
+		r.open = func(b Binary) (*binary, error) { opened++; return open(b) }
+		r.All = all
+		results, err := r.Run(drawnFrom(sample))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return results
+	}
+	quick, full := run(false, 1), run(true, 7)
+	if opened != 2 {
+		t.Errorf("opened %d times", opened)
+	}
+	count := func(results []Result, population string, onlyQuick bool) (n int) {
+		for _, r := range results {
+			if r.Population == population && (r.Quick || !onlyQuick) {
+				n++
+			}
+		}
+		return n
+	}
+	for _, c := range []struct {
+		what      string
+		got, want int
+	}{
+		{"wide", count(quick, Wide, false), 20}, {"held-out", count(quick, HeldOut, false), 8},
+		{"wide, full", count(full, Wide, false), 60}, {"held-out, full", count(full, HeldOut, false), 20},
+		{"wide, full, of the quick tier", count(full, Wide, true), 20}, {"held-out, full, of the quick tier", count(full, HeldOut, true), 8},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s: %d functions, want %d", c.what, c.got, c.want)
+		}
+	}
+	for _, r := range full {
+		if r.Population == HeldOut && !reflect.DeepEqual(r, Result{Population: HeldOut, Quick: r.Quick, Finding: judge.Finding{Verdict: judge.Equal}}) {
+			t.Errorf("the runner tells of a held-out function %+v", r)
+		}
+	}
+
+	// Fewer functions than the tier has: something has not been looked at.
+	r := withFuncs(fakes(0, 2, fine), madeUp(0)[:15])
+	if results, err := r.Run(drawnFrom(sample)); err == nil || len(results) > 0 || !strings.Contains(err.Error(), sample) || !strings.Contains(err.Error(), "20") {
+		t.Errorf("%d results, %v", len(results), err)
+	}
+	nobody := drawnFrom(sample)
+	nobody[0].Populations = nil
+	if results, err := withFuncs(fakes(0, 2, fine), madeUp(0)).Run(nobody); err == nil || len(results) > 0 {
+		t.Errorf("a binary of no population: %d results, %v", len(results), err)
+	}
+}
+
+// The runner breaks off on these, and may still not say what the function is called. The key
+// is enough to repair the oracle with, and for the real app to find it again.
+func TestErrorsOfHiddenFunctions(t *testing.T) {
+	funcs := madeUp(0)
+	for n := range funcs {
+		funcs[n].VA = 0x5ec2e7000 + uint64(n)*64
+		if funcs[n].Name != "" {
+			funcs[n].Name = fmt.Sprintf("%s%d.m", secretName, n)
+		}
+	}
+	hang := make(chan bool)
+	defer close(hang)
+	for _, sample := range []string{realApp, "dart-3.13.0-gt-arm64"} {
+		for name, bad := range map[string]func(fn facts.Func) Result{
+			"panic":  func(fn facts.Func) Result { panic(fmt.Sprintf("%s at %#x: %s", fn.Name, fn.VA, secretText)) },
+			"limit":  func(facts.Func) Result { <-hang; return Result{} },
+			"engine": func(fn facts.Func) Result { r := secret(judge.Unmodelled, "engine"); return r },
+		} {
+			r := withFuncs(fakes(0, 2, nil), funcs)
+			r.Limit = 200 * time.Millisecond
+			var log bytes.Buffer
+			r.Log = &log
+			r.judge = func(b *binary, fn facts.Func) Result {
+				if IsHeldOut(fn.Name) || sample == realApp {
+					return bad(fn)
+				}
+				return fine(b, fn)
+			}
+			results, err := r.Run(drawnFrom(sample))
+			if err == nil || len(results) > 0 {
+				t.Fatalf("%s %s: %d results, %v", sample, name, len(results), err)
+			}
+			noSecret(t, sample+" "+name, err.Error()+log.String())
+			if !regexp.MustCompile(sample + ` #[0-9a-f]{16}\b`).MatchString(err.Error()) {
+				t.Errorf("%s: no key in %v", name, err)
+			}
+			if name == "panic" && !strings.Contains(err.Error(), "runner_test.go") {
+				t.Errorf("not said where the panic was: %v", err)
+			}
+		}
+	}
+	// What the real app cannot be opened for can have its strings in it.
+	r := fakes(0, 1, fine)
+	r.open = func(Binary) (*binary, error) { return nil, errors.New(secretText) }
+	if _, err := r.Run(drawnFrom(realApp)); err == nil || !strings.Contains(err.Error(), realApp) {
+		t.Errorf("%v", err)
+	} else {
+		noSecret(t, "a binary that does not open", err.Error())
+	}
+}
+
+func TestFindByKey(t *testing.T) {
+	r := withFuncs(fakes(0, 1, fine), []facts.Func{{VA: 0x1000, Size: 4, Name: "a"}, {VA: 0x5ec2e7, Size: 4, Name: secretName}})
+	b, err := r.open(Binary{Sample: realApp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fn, err := b.find(secretKey); err != nil || fn.VA != 0x5ec2e7 || fn.Name != secretName {
+		t.Errorf("%+v, %v", fn, err)
+	}
+	for _, key := range []string{"#0000000000000000", "#zz", "#"} {
+		if _, err := b.find(key); err == nil {
+			t.Errorf("%s: found", key)
+		}
+	}
+}
+
+// Nobody can look at a held-out function, whatever the binary: the same framework is in the
+// stripped twins and in those of bw.
+func TestExplainRefusesHeldOut(t *testing.T) {
+	path := realBinary(t, arm313).Path
+	img, err := openSample(arm313)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tried, bw := 0, 0
+	for _, fn := range img.Funcs() {
+		if !IsHeldOut(fn.Name) || bw+tried > 12 {
+			continue
+		}
+		b := &binary{Binary: Binary{Sample: arm313, Path: path}, img: img, emit: func(uint64) (string, error) { return "", errors.New("no text") }}
+		if inBW(fn.Name) {
+			// A function of ours is no secret, whatever its hash says.
+			bw++
+			if _, err := b.find(fn.Name); err != nil {
+				t.Errorf("%s: %v", fn.Name, err)
+			}
+			continue
+		}
+		tried++
+		for _, how := range []string{fn.Name, fmt.Sprintf("%#x", fn.VA), fmt.Sprintf("%#x", fn.VA+uint64(fn.Size)-1), fmt.Sprintf("#%016x", Rank(arm313, fn.VA))} {
+			_, err := b.find(how)
+			if !errors.Is(err, ErrHeldOut) {
+				t.Errorf("#%016x is found", Rank(arm313, fn.VA))
+			}
+		}
+	}
+	if tried < 5 || bw == 0 {
+		t.Errorf("only %d held-out functions, %d of bw", tried, bw)
+	}
+	// The name alone, without looking whether the binary has it.
+	var out bytes.Buffer
+	if err := Explain(&out, path, "Box4.open"); !errors.Is(err, ErrHeldOut) || out.Len() > 0 {
+		t.Errorf("%v, %q", err, out.String())
+	}
+	// Held out by its hash, but on the list.
+	if err := Explain(&out, path, "Alignment.+"); err != nil || !strings.Contains(out.String(), "Alignment") {
+		t.Errorf("%v", err)
+	}
 }
 
 func realBinary(t *testing.T, sample string) Binary {

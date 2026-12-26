@@ -31,6 +31,7 @@ type Runner struct {
 	Workers int           // functions at the same time, GOMAXPROCS if 0
 	Limit   time.Duration // for opening a binary, and for each function
 	Log     io.Writer     // progress
+	All     bool          // the full tier of the populations that are drawn, not the quick one
 
 	open  func(Binary) (*binary, error)
 	judge func(*binary, facts.Func) Result
@@ -233,7 +234,11 @@ type binary struct {
 	img   *facts.Image
 	texts *source.Texts
 	emit  func(va uint64) (string, error) // the text of a function
+	stub  func(va uint64) bool            // whether the code is a stub and no function
 }
+
+// ErrHeldOut says that a function belongs to held-out.
+var ErrHeldOut = errors.New("the function is held out")
 
 func openBinary(b Binary) (*binary, error) {
 	out := &binary{Binary: b}

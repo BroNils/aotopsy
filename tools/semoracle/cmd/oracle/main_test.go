@@ -36,6 +36,8 @@ func root(t *testing.T) (dir string) {
 	write("bin/dart-1-x64.so", "no ELF file")
 	write("tools/semoracle/testdata/bw.sha256", hash+"  dart-1-x64.so\n")
 	write("tools/semoracle/testdata/baseline/bw.json", fmt.Sprintf(smallBaseline, hash))
+	write("tools/semoracle/testdata/wide.sha256", hash+"  dart-1-gt-x64.so\n")
+	write("tools/semoracle/testdata/held-out.sha256", hash+"  dart-1-cmp-x64.so\n")
 	write(".tmp/oracle/bw.jsonl", "results of another run\n")
 	t.Setenv("ORACLE_ROOT", dir)
 	return dir
@@ -62,6 +64,76 @@ func TestCommandLine(t *testing.T) {
 	t.Setenv("ORACLE_ROOT", "")
 	if err := command([]string{"check"}); !errors.Is(err, errNeeds) {
 		t.Errorf("without a root: %v", err)
+	}
+}
+
+func TestPopulationsOnTheCommandLine(t *testing.T) {
+	dir := root(t)
+	t.Setenv("HOME", dir)
+	for _, args := range []string{
+		"causes held-out", "causes wide bw x", "causes all", // nobody lists what is held out
+		"run wide --only dart-1-x64", "run --only dart-1-x64", "record bw --only dart-1-x64",
+		"run bw --only dart-9-x64", "check bw --only dart-1-x64,dart-9-x64", // a name that does not exist chooses nothing
+		"check --baseline x.json", "record --baseline x.json", "check bw wide --baseline x.json", "check --binaries bin",
+		"run bw --baseline x.json", "causes --all",
+	} {
+		if err := command(strings.Fields(args)); !errors.Is(err, errUsage) {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	// There is no baseline of wide, which has to be said before minutes have gone by.
+	for _, args := range []string{"check wide", "check wide --all", "check", "check held-out"} {
+		if err := command(strings.Fields(args)); !errors.Is(err, errNeeds) || !strings.Contains(err.Error(), ".json") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	// The binaries of wide lie in samples/, which a fresh clone does not have. That is a gate
+	// which cannot pass, like any other missing binary.
+	for _, args := range []string{"run wide", "run held-out", "run", "record wide --all --baseline " + dir + "/new.json"} {
+		err := command(strings.Fields(args))
+		if err == nil || errors.Is(err, errNeeds) || errors.Is(err, errUsage) || !strings.Contains(err.Error(), "missing binary dart-1-gt-x64.so") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a baseline of nothing: %v", err)
+	}
+}
+
+func TestCausesReadsTheResults(t *testing.T) {
+	dir := root(t)
+	if err := command([]string{"causes", "wide"}); !errors.Is(err, errNeeds) {
+		t.Errorf("without results: %v", err)
+	}
+	r := run.Result{Population: run.Wide, Sample: "dart-1-gt-x64", Func: "f", VA: 0x1000}
+	r.Finding.Verdict, r.Finding.Reason = "differs", "result"
+	o := oracle{root: dir, log: io.Discard}
+	held := run.Result{Population: run.HeldOut}
+	held.Finding.Verdict = "equal"
+	if err := o.save([]string{run.Wide, run.HeldOut}, []run.Result{r, held}); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(filepath.Join(dir, ".tmp", "oracle"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if strings.Contains(file.Name(), "held") {
+			t.Errorf("%s is written", file.Name())
+		}
+	}
+	if err := command([]string{"causes", "wide"}); err != nil {
+		t.Error(err)
+	}
+}
+
+// A check of a part says so at the end, and never that the gate has passed.
+func TestClosing(t *testing.T) {
+	if got := closing(true, 4254, 4254); !strings.Contains(got, "the gate has passed") || strings.Contains(got, "quick") {
+		t.Errorf("%q", got)
+	}
+	if got := closing(false, 1396, 4254); !strings.HasSuffix(got, "quick tier: 1396 of 4254 functions, no proof for a milestone or a merge") || strings.Contains(got, "has passed") {
+		t.Errorf("%q", got)
 	}
 }
 
@@ -125,7 +197,9 @@ func TestScriptLeavesNoResultsWhenTheBuildFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for command, stays := range map[string]bool{"run bw": false, "check": false, "record bw": false, "explain a.so f": true, "self-test": true} {
+	for command, stays := range map[string]bool{"run bw": false, "check": false, "record bw": false, "explain a.so f": true, "self-test": true,
+		"run": false, "check --all": false, "check --all bw": false, "check --baseline x bw": false, "causes": true,
+		"run wide": true, "check held-out --all": true} {
 		dir := root(t)
 		for name, content := range map[string]string{"scripts/oracle.sh": string(script), "bin/go": "#!/bin/sh\nexit 1\n"} {
 			path := filepath.Join(dir, name)

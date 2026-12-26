@@ -181,7 +181,7 @@ func (o oracle) binaries(dir string) (bins []run.Binary, problems []string, err 
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %s: %v", errNeeds, list, err)
 	}
-	bins, problems = run.Find(pins, dirs)
+	bins, problems = run.Find(pins, dirs, false)
 	return bins, problems, nil
 }
 
@@ -232,7 +232,7 @@ func (o oracle) check(baseline, dir string) error {
 	if err != nil {
 		return err
 	}
-	report := base.Compare(bins, results)
+	report := base.Compare(bins, results, true)
 	print(os.Stdout, report)
 	if len(report.Failures) > 0 {
 		return fmt.Errorf("%w: %d failures against %s", errGate, len(report.Failures), baseline)
@@ -264,7 +264,7 @@ func (o oracle) record() error {
 			break
 		}
 		fmt.Println("\nagainst the baseline that this one replaces")
-		print(os.Stdout, before.Compare(bins, results))
+		print(os.Stdout, before.Compare(bins, results, true))
 	}
 	var out bytes.Buffer
 	if err := base.Write(&out); err != nil {
@@ -318,6 +318,10 @@ func (o oracle) selfTest(dir string) error {
 	fmt.Printf("%d cases are as expected\n", len(cases))
 	return nil
 }
+
+func (o oracle) save(populations []string, results []run.Result) error { return nil }
+
+func closing(whole bool, judged, recorded int) string { return "" }
 
 // replaceFile writes a file so that nobody finds half of it.
 func replaceFile(path string, content []byte) error {

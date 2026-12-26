@@ -105,16 +105,26 @@ type Config struct {
 	Seed     uint64 // 1
 }
 
-// Result is what the oracle says about one function. Function leaves Sample and TextPath,
-// where the text came from (R19), to its caller.
+// Result is what the oracle says about one function. Function leaves Population, Sample, Size,
+// Quick and TextPath, where the text came from (R19), to its caller.
 type Result struct {
+	Population   string
 	Sample, Func string
 	VA           uint64
-	Finding      judge.Finding
-	Vectors      int // that were judged
+	// ID stands for the function where its name and address may not be shown, see Key.
+	ID      string `json:",omitempty"`
+	Size    int    // of the code in bytes
+	Finding judge.Finding
+	// AfterCall says that a difference needs a call that changes memory (R7).
+	AfterCall bool
+	Vectors   int // that were judged
 	// Covered of Reachable are the points of code and text that vectors with a complete
 	// comparison have reached, see the package comment.
 	Covered, Reachable int
 	NamesUnverified    bool
 	TextPath           string
+	// Quick says that the function is in the quick tier too.
+	Quick bool
 }
+
+func (r Result) Key() string { return "" }
