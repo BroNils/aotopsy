@@ -5,6 +5,8 @@ import (
 	"math/bits"
 	"slices"
 
+	"aotopsy/internal/snapshot"
+	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 )
 
@@ -295,9 +297,9 @@ func (r *replayer) compute(op string, a, b Value) Value {
 		// to be seen here.
 		return tainted("result-register")
 	case op == "==":
-		return r.equal(a, b)
+		return r.equalObjects(a, b)
 	case op == "!=":
-		return r.not(r.equal(a, b))
+		return r.not(r.equalObjects(a, b))
 	case (op == "min" || op == "max") && (a.Kind == Double) != (b.Kind == Double):
 		return r.extreme(op, a, b)
 	case r.onDoubles(op, a, b):
@@ -522,7 +524,50 @@ func (r *replayer) mapBits(v Value, f func(uint64) uint64) Value {
 	return r.withReadings(v.Kind, rs)
 }
 
-// equal is a == b where it is no call: equal numbers, or the same object.
+// vmObject is the snapshot reference of one of the VM's objects, by its place among them, 0 if
+// the version has none of that name.
+func (r *replayer) vmObject(name string) int {
+	return slices.Index(snapshot.BaseObjectNames(r.img.Version), name) + 1
+}
+
+// equalObjects is a == b where the code makes no call for it. It says whether they are the same
+// object, or for Others the opposite: the class of a decides what `==` means. String compares
+// characters, and an object with NaN in it need not be equal to itself.
+// That a function `==` of the class is not in the snapshot proves nothing, as the compiler
+// leaves out what nobody calls. The VM's own objects, which only the printer names, are equal to
+// nothing else.
+func (r *replayer) equalObjects(a, b Value) Value {
+	v := r.equal(a, b)
+	if !v.isBool() || len(r.inMint(a)) > 0 || r.isDouble(a) {
+		return v
+	}
+	constant := func(v Value) facts.PoolSlot {
+		if v.Kind != Ref {
+			return facts.PoolSlot{}
+		}
+		o, _ := r.img.ObjectAt(v.Bits)
+		return o
+	}
+	isObject := func(v Value) bool {
+		ref := constant(v).Ref
+		return v.Kind == Fresh || v.Kind == Str || v.Kind == Ref && (ref <= 0 || ref != r.vmObject("sentinel") && ref != r.vmObject("transition_sentinel"))
+	}
+	isString := func(v Value) bool { return v.Kind == Str || constant(v).IsStr }
+	if !isObject(a) || !isObject(b) || isString(a) && isString(b) {
+		return v
+	}
+	if r.out.ObjectsFrom < 0 {
+		r.out.ObjectsFrom = len(r.out.Effects)
+	}
+	n := len(r.out.otherwise)
+	otherwise := n < len(r.assumed) && r.assumed[n]
+	if r.out.otherwise = append(r.out.otherwise, otherwise); otherwise {
+		return r.not(v)
+	}
+	return v
+}
+
+// equal is a == b if that is no call of a method: equal numbers, or the same object.
 func (r *replayer) equal(a, b Value) Value {
 	if b.Kind == Double || b.Kind == Str || b.Kind == Fresh || b.Kind == Pair {
 		a, b = b, a

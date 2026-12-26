@@ -13,6 +13,9 @@ type TypedData struct {
 	// 16 bytes.
 	Signed bool
 	FP     bool
+	// Clamped says that an integer out of the range is stored as the nearest one in it (SDK
+	// @3.13.0 sdk/lib/_internal/vm/lib/typed_data_patch.dart:2494, 5407).
+	Clamped bool
 
 	kind int // position in CLASS_LIST_TYPED_DATA
 }
@@ -21,7 +24,7 @@ type TypedData struct {
 // runtime/vm/class_id.h:107-121, @3.13.0 runtime/vm/class_id.h:138-152).
 var typedData = func() []TypedData {
 	all := []TypedData{
-		{Name: "Int8", Size: 1, Signed: true}, {Name: "Uint8", Size: 1}, {Name: "Uint8Clamped", Size: 1},
+		{Name: "Int8", Size: 1, Signed: true}, {Name: "Uint8", Size: 1}, {Name: "Uint8Clamped", Size: 1, Clamped: true},
 		{Name: "Int16", Size: 2, Signed: true}, {Name: "Uint16", Size: 2},
 		{Name: "Int32", Size: 4, Signed: true}, {Name: "Uint32", Size: 4},
 		{Name: "Int64", Size: 8, Signed: true}, {Name: "Uint64", Size: 8},

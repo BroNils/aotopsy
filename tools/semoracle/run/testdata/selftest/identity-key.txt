@@ -1,0 +1,11 @@
+# The source asks identical(...) for both fields, and the code compares the words.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: _IdentityThemeDataCacheKey.==
+verdict: equal
+---
+dynamic equals(dynamic arg0, dynamic arg1) {
+  if (arg1 == null) {
+    return false;
+  }
+  return classId(arg1) == 498 && identical(arg1.f7, arg0.f7) && identical(arg1.f11, arg0.f11);
+}

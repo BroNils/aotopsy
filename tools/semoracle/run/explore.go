@@ -32,7 +32,10 @@ type goal struct {
 	// comparison is unsigned. With the order -1 or farthest it is one certain such number, which
 	// is no point. Of a comparison of doubles it is the point of signOf.
 	negative bool
-	order    int // of the operands: left minus right, see orderOf
+	// objects says that two different objects are compared, which `==` in the text can call
+	// equal. It is no point of coverage.
+	objects bool
+	order   int // of the operands: left minus right, see orderOf
 	// way tells apart the runs in which operands get an order. That a comparison is wrong
 	// for equal ones shows only in a run whose result depends on it.
 	way uint64
@@ -221,6 +224,61 @@ func (in *inputs) signsAsDoubles(u use, d machine.Decision) []signOf {
 	return out
 }
 
+// isWord reports whether an operand of width bytes is the word s as it is.
+func (in *inputs) isWord(s machine.Source, x machine.Operand, width int) bool {
+	unused := 64 - 8*width
+	return !s.FP && x.Bits<<unused == in.full(s)<<unused
+}
+
+// pair are the sources that d asks whether they are the same object, two of them or one and a
+// constant String. ok is false if one is a number for all that is known, or if d asks something
+// else. The text says of no other constant what it is. reached says that they are two objects.
+func (in *inputs) pair(tr *machine.Trace, d machine.Decision) (sources []machine.Source, reached, ok bool) {
+	if d.Kind != machine.Integers || !d.Equality || d.Left.From == d.Right.From {
+		return nil, false, false
+	}
+	reached = true
+	for _, x := range []machine.Operand{d.Left, d.Right} {
+		if x.From == 0 {
+			if o, _ := in.img.ObjectAt(in.object(d, x.Bits)); !o.IsStr {
+				return nil, false, false
+			}
+			continue
+		}
+		s := tr.Sources[index(x.From)]
+		isNumber := in.numbers[homeOf(s)] || in.lengths[lengthLoadOf(s)] == isLength
+		if x.From&(x.From-1) != 0 || !in.isWord(s, x, d.Width) || isNumber || isHeader(s.At) || !in.isGiven(s.At) && !(s.At.Kind == mem.MemSlot && in.isTagged(s.At)) {
+			return nil, false, false
+		}
+		w := in.full(s)
+		reached = reached && in.isObject(w) && w != in.img.Null() && !in.isBool(w)
+		sources = append(sources, s)
+	}
+	unused := 64 - 8*d.Width
+	return sources, reached && d.Left.Bits<<unused != d.Right.Bits<<unused, true
+}
+
+// proposePair makes objects of what d compares.
+func (in *inputs) proposePair(v *vector, tr *machine.Trace, d machine.Decision) []proposal {
+	sources, reached, ok := in.pair(tr, d)
+	if !ok || reached {
+		return nil
+	}
+	v = v.clone()
+	p := proposal{goal: goal{pc: d.PC, objects: true}, from: v}
+	for n, s := range sources {
+		h, a := homeOf(s), in.pointerAt(v, s.At, chosen)
+		v.objects, in.paired[h] = append(v.objects, h), true
+		if s.At.Kind == mem.MemSlot && s.At.Width < 8 {
+			a.word &= 1<<(8*s.At.Width) - 1
+		}
+		if p.at, p.word = a.at, a.word; n < len(sources)-1 {
+			in.assign(v, a)
+		}
+	}
+	return []proposal{p}
+}
+
 func (g goal) ordered(order int) goal {
 	g.order = order
 	return g
@@ -322,6 +380,7 @@ func (in *inputs) proposals(v *vector, tr *machine.Trace, answers []replay.Answe
 	}
 	for _, d := range tr.Decisions {
 		out = append(out, in.proposeNegatives(u, v, d)...)
+		out = append(out, in.proposePair(v, tr, d)...)
 		for _, sign := range in.signsAsDoubles(u, d) {
 			for _, w := range sign.words {
 				out = append(out, proposal{goal: sign.point, from: v, at: tr.Sources[sign.n].At, word: w})

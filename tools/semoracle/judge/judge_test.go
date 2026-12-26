@@ -355,6 +355,35 @@ func TestMarks(t *testing.T) {
 		t.Errorf("agrees on a box: %+v", f)
 	}
 	want(t, "differs in front of a box", boxed(1, "one(7); "), "differs argument")
+
+	// ObjectsFrom: agreement is open wherever the text has asked, and a difference behind that is
+	// one if the objects are not equal.
+	pair := func(x0 uint64, body string) Finding {
+		w := newWorld(t)
+		if strings.HasPrefix(body, "one(") {
+			w.call(0x2100, 5)
+		}
+		return w.arg(0, w.m.Pointer(3)).arg(1, w.m.Pointer(4)).arg(2, 12).text(x0, "dynamic arg0, dynamic arg1, dynamic arg2", body)
+	}
+	want(t, "two objects", pair(5, "return arg0 == arg1 ? 3 : 5;"), "honest object-equality")
+	want(t, "two objects, and nothing comes of it", pair(5, "arg0 == arg1; return 5;"), "honest object-equality")
+	want(t, "differs behind two objects", pair(7, "return arg0 == arg1 ? 3 : 5;"), "differs result")
+	want(t, "the same question to identical", pair(5, "return identical(arg0, arg1) ? 3 : 5;"), "equal")
+	for _, c := range []struct {
+		body                 string
+		isDifference, ifSame bool
+	}{
+		{"return arg0 == arg1 ? 3 : 5;", false, false},
+		{"return arg0 == arg1 ? 3 : 7;", true, true},
+		{"return identical(arg0, arg1) ? 3 : 7;", true, false},
+		{"one(7); return arg0 == arg1 ? 3 : 5;", true, false},                     // in front of the mark
+		{"if (arg2 > 10) { return arg0 == arg1 ? 3 : 7; } return 5;", true, true}, // if arg2 is 12 and not 6
+	} {
+		f := pair(5, c.body)
+		if is, onObjects := f.Difference(); is != c.isDifference || onObjects != c.ifSame {
+			t.Errorf("%s: %v %v, %+v", c.body, is, onObjects, f)
+		}
+	}
 }
 
 func TestArguments(t *testing.T) {

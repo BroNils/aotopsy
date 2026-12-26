@@ -2,13 +2,14 @@ package replay
 
 import (
 	"maps"
+	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"aotopsy/internal/binfmt"
 	"aotopsy/internal/sdk"
-	"aotopsy/internal/snapshot"
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/mem"
@@ -20,6 +21,21 @@ import (
 
 // eval is the value of x. A nil x is the receiver of the cascade around it.
 func (r *replayer) eval(x text.Expr) Value {
+	v := r.chain(x)
+	r.short = false
+	return v
+}
+
+// target is what a member, an index or a call is selected from. If a `?.` in it has found null,
+// short is set: then nothing that is selected behind that is evaluated, and the whole is null.
+// The text does not say whether there are parentheses, which end this, around x.
+func (r *replayer) target(x text.Expr) (v Value, short bool) {
+	v = r.chain(x)
+	return v, r.short
+}
+
+// chain is eval for x with more selected from it.
+func (r *replayer) chain(x text.Expr) Value {
 	switch x := x.(type) {
 	case nil:
 		return r.receiver
@@ -100,8 +116,7 @@ func (r *replayer) ident(x *text.Ident) Value {
 		}
 		return r.object(r.register(mem.Loc{Kind: mem.Reg, N: reg}), Param)
 	case "sentinel", "transition_sentinel":
-		// One of the VM's objects, by its place among them.
-		ref := slices.Index(snapshot.BaseObjectNames(r.img.Version), x.Name) + 1
+		ref := r.vmObject(x.Name)
 		for n := 0; ref > 0; n++ {
 			p, ok := r.img.Pool(n)
 			if !ok {
@@ -145,6 +160,10 @@ type place struct {
 	// operand index if there is one (R10).
 	method string
 	index  []Value
+	// clamped says that the assignment changes the value, see facts.TypedData.
+	clamped bool
+	// short says that there is no assignment, see replayer.target.
+	short bool
 }
 
 func (r *replayer) place(x text.Expr) place {
@@ -152,10 +171,13 @@ func (r *replayer) place(x text.Expr) place {
 	case *text.Deref:
 		return place{base: r.pointer(x.X)}
 	case *text.Index:
-		base := r.eval(x.X)
+		base, short := r.target(x.X)
+		if short {
+			return place{short: true}
+		}
 		i := r.eval(x.Index)
-		off, _, why := r.element(base, i)
-		return place{base: base, off: off, why: why, method: "[]=", index: []Value{i}}
+		off, e, why := r.element(base, i)
+		return place{base: base, off: off, why: why, method: "[]=", index: []Value{i}, clamped: e.clamped}
 	case *text.Field:
 		if of, ok := x.X.(*text.Ident); ok && of.Name == "THR" {
 			off, ok := r.threadField(x.Name)
@@ -171,7 +193,10 @@ func (r *replayer) place(x text.Expr) place {
 			}
 			return place{base: Value{Kind: Int, Bits: r.img.StaticBase(), Origin: Computed}, off: int64(slots[0] * sdk.FieldTableSlotBytes)}
 		}
-		base := r.eval(x.X)
+		base, short := r.target(x.X)
+		if short || x.NullAware && r.isNull(x, base) {
+			return place{short: true}
+		}
 		off, why := r.offsetOf(base, x.Name)
 		if displacement.MatchString(x.Name) {
 			return place{base: base, off: off, why: why}
@@ -210,6 +235,9 @@ func (r *replayer) assign(x *text.Assign) Value {
 		set = func(v Value) { r.vars[id.Name] = v }
 	} else {
 		p := r.place(x.Target)
+		if p.short {
+			return r.object(r.img.Null(), Computed)
+		}
 		old = func() Value {
 			if p.why != "" {
 				return tainted(p.why)
@@ -229,6 +257,8 @@ func (r *replayer) assign(x *text.Assign) Value {
 				r.end(machine.Unmodelled, "call-or-store", tainted(p.method))
 			case p.why != "":
 				r.end(machine.Unmodelled, "tainted-store", tainted(p.why))
+			case p.clamped && v.Kind == Int:
+				r.store(p.base, p.off, r.mapBits(v, func(x uint64) uint64 { return uint64(min(max(int64(x), 0), math.MaxUint8)) }))
 			default:
 				r.store(p.base, p.off, v)
 			}
@@ -274,17 +304,31 @@ func (r *replayer) cascade(x *text.Cascade) Value {
 	return of
 }
 
+// pair are the fields of a record of two, in the order in which they lie: those without a name
+// first, and then the others by name (SDK @3.13.0 runtime/vm/object.h:11683).
+type pair [2]field
+
+type field struct {
+	name string // $1 and $2 of those without one
+	v    Value
+}
+
 func (r *replayer) record(x *text.Record) Value {
-	var fields []Value
-	named := false
+	var fields []field
+	positional := 0
 	for _, a := range x.Fields {
-		fields = append(fields, r.eval(a.Value))
-		named = named || a.Name != ""
+		f := field{a.Name, r.eval(a.Value)}
+		if f.name == "" {
+			positional++
+			f.name = "$" + strconv.Itoa(positional) // which is less than any letter
+		}
+		fields = append(fields, f)
 	}
-	if named || len(fields) != 2 {
+	if len(fields) != 2 {
 		return tainted("record")
 	}
-	r.pairs = append(r.pairs, [2]Value{fields[0], fields[1]})
+	slices.SortStableFunc(fields, func(a, b field) int { return strings.Compare(a.name, b.name) })
+	r.pairs = append(r.pairs, pair(fields))
 	return Value{Kind: Pair, Bits: uint64(len(r.pairs) - 1), Origin: Computed}
 }
 
@@ -304,16 +348,25 @@ func (r *replayer) member(x *text.Field) Value {
 		}
 		return r.field(p.base, p.off, x)
 	}
-	of := r.unboxFor(x.Name, r.eval(x.X))
+	of, short := r.target(x.X)
+	if short {
+		return of
+	}
+	of = r.unboxFor(x.Name, of)
 	if x.NullAware && r.isNull(x, of) {
+		r.short = true
 		return r.object(r.img.Null(), Computed)
 	}
 	if _, ok := conversions[x.Name]; ok {
 		r.asking.operands[x] = [2]Value{of, double(0)} // of isNaN
 		return r.converted(x.Name, of, nil, x)
 	}
-	if of.Kind == Pair && (x.Name == "$1" || x.Name == "$2") {
-		return r.pairs[of.Bits][x.Name[1]-'1']
+	if of.Kind == Pair {
+		for _, f := range r.pairs[of.Bits] {
+			if f.name == x.Name {
+				return f.v
+			}
+		}
 	}
 	off, why := r.offsetOf(of, x.Name)
 	if displacement.MatchString(x.Name) {
@@ -363,7 +416,10 @@ func (r *replayer) unboxFor(name string, v Value) Value {
 
 // subscript is x[i]: a load, or a call of an operator method.
 func (r *replayer) subscript(x *text.Index) Value {
-	base := r.eval(x.X)
+	base, short := r.target(x.X)
+	if short {
+		return base
+	}
 	i := r.eval(x.Index)
 	if id, ok := x.X.(*text.Ident); ok && id.Name == "argsDesc" {
 		if n, ok := r.settle(i); ok && base.Kind == Ref {
@@ -371,7 +427,23 @@ func (r *replayer) subscript(x *text.Index) Value {
 		}
 		return tainted("argsDesc")
 	}
-	return r.loadOrCall(r.fits("[]", base, i), r.index(base, i, x), "[]", []Value{base, i}, x)
+	fits := r.fits("[]", base, i)
+	if r.isString(base) {
+		// No load gives this String, so what can be a call of the method is one.
+		switch fits {
+		case yes:
+			return r.invoke("[]", []Value{base, i}, x)
+		case maybe:
+			r.end(machine.Unmodelled, "call-or-load", tainted("[]"))
+		}
+		unit, _ := r.codeUnit(base, i, x)
+		return r.character(unit)
+	}
+	v, e := r.index(base, i, x)
+	if e.isString && v.Kind != Tainted {
+		v = tainted(stringElement)
+	}
+	return r.loadOrCall(fits, v, "[]", []Value{base, i}, x)
 }
 
 func (r *replayer) operator(x *text.Binary) Value {
@@ -520,7 +592,10 @@ func (r *replayer) unlessPure(x text.Expr, why string) (b bool, bad string, undo
 		r.out = out
 		r.end(machine.Unmodelled, "tainted-branch", tainted(why))
 	}
-	return b, bad, func() { r.raw, r.out.RawFrom, r.out.BoxFrom = raw, out.RawFrom, out.BoxFrom }
+	return b, bad, func() {
+		r.raw, r.out.RawFrom, r.out.BoxFrom = raw, out.RawFrom, out.BoxFrom
+		r.out.ObjectsFrom, r.out.otherwise = out.ObjectsFrom, out.otherwise
+	}
 }
 
 // computes reports whether x can be evaluated without calling, allocating or
@@ -548,7 +623,7 @@ func computes(x text.Expr) bool {
 	case *text.Call:
 		if f, ok := x.Fn.(*text.Field); ok {
 			_, known := conversions[f.Name]
-			return known && computes(f.X)
+			return (known || f.Name == "codeUnitAt") && computes(f.X)
 		}
 		id, ok := x.Fn.(*text.Ident)
 		return ok && id.Name == "classId" && len(x.Args) == 1 && computes(x.Args[0].Value)
@@ -625,6 +700,13 @@ func (r *replayer) hasType(v Value, t string) (bool, string) {
 		return name == "Null", ""
 	}
 	class, why := r.class(v)
+	if why != "" && v.Kind == Int {
+		// A Smi or a Mint, which are of the same types but for their own.
+		is, bad := r.hasType(number(0), t)
+		if other, _ := r.hasType(number(math.MaxInt64), t); bad == "" && is == other {
+			return is, ""
+		}
+	}
 	if why != "" {
 		return false, why
 	}

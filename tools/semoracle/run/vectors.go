@@ -46,11 +46,26 @@ type vector struct {
 	limitHit, inline bool
 	assigned         []assignment
 	classes          map[uint64]int32 // by the tagged address of the object
+	objects          []home           // that have been given an object only because two are compared
+}
+
+// home is where a word comes from in every vector: an argument or the result of a call by its
+// place, and a word of memory by the instruction that loads it and its place in the object.
+type home struct {
+	at   mem.Loc
+	load lengthLoad
+}
+
+func homeOf(s machine.Source) home {
+	if s.At.Kind == mem.MemSlot {
+		return home{load: lengthLoadOf(s)}
+	}
+	return home{at: s.At}
 }
 
 func (v *vector) clone() *vector {
 	out := *v
-	out.assigned = slices.Clone(v.assigned)
+	out.assigned, out.objects = slices.Clone(v.assigned), slices.Clone(v.objects)
 	out.classes = make(map[uint64]int32, len(v.classes))
 	for at, class := range v.classes {
 		out.classes[at] = class
@@ -85,6 +100,10 @@ type inputs struct {
 	computed map[tagTest]bool
 	together map[uint64]bool
 	lengths  map[lengthLoad]certainty
+	// numbers are the words that are numbers: the text declares a parameter as one, or some run
+	// has used the word so. paired are those that a vector has given an object, see
+	// vector.objects.
+	numbers, paired map[home]bool
 	// params are the parameters, by their first place, printed how many the text has, and
 	// receiver the class of the first argument, 0 if that is not known or one of numbers,
 	// null or bools.
@@ -107,7 +126,7 @@ type parameter struct {
 func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text.Func, seed uint64) *inputs {
 	in := &inputs{
 		img: img, code: code, ct: snapshot.ProfileForVersion(img.Version).CIDs, seed: hash(seed, fn.VA),
-		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, plain: plainClass(img), concrete: map[int32]int32{},
+		places: map[mem.Loc][]mem.Loc{}, tagged: map[mem.Loc]bool{}, computed: map[tagTest]bool{}, together: map[uint64]bool{}, lengths: map[lengthLoad]certainty{}, numbers: map[home]bool{}, paired: map[home]bool{}, plain: plainClass(img), concrete: map[int32]int32{},
 	}
 	in.core, _ = sdk.CoreVMObjectLayout(img.Version, img.Compressed)
 	in.slot = int(in.core.ArrayLengthOff - in.core.ArrayTypeArgsOff)
@@ -129,6 +148,7 @@ func newInputs(img *facts.Image, fn facts.Func, code *machine.Decoded, ast *text
 		}
 		for _, place := range at {
 			in.places[place] = at
+			in.numbers[home{at: place}] = slices.Contains([]string{"int", "double", "num", "bool"}, ast.Params[n].Type)
 		}
 		if len(at) > 0 {
 			in.params = append(in.params, parameter{n, at[0], ast.Params[n].Type == "double"})
@@ -342,8 +362,9 @@ const (
 )
 
 // isTagged reports whether a location holds a tagged word: a field as wide as one, or any
-// other place that the code has gone through in some run. A test of the lowest bit does not
-// say so, since a program can ask whether a number is even.
+// other place that the code has gone through in some run, or has compared as a compressed
+// word. A test of the lowest bit does not say so, since a program can ask whether a number is
+// even.
 func (in *inputs) isTagged(at mem.Loc) bool {
 	if at.Kind == mem.MemSlot {
 		return at.Width == in.slot || at.Width == 8 && at.Addr >= in.img.StaticBase()
@@ -357,9 +378,30 @@ func (in *inputs) learn(v *vector, tr *machine.Trace) bool {
 	changed := in.learnComputed(tr)
 	changed = in.learnLengths(v, tr) || changed
 	var found []mem.Loc
-	for _, s := range tr.Sources {
+	u := in.uses(v, tr)
+	for n, s := range tr.Sources {
 		if s.Address {
 			found = append(found, s.At)
+		}
+		if h := homeOf(s); (s.Computed || u.ordered>>n&1 == 1) && !in.numbers[h] {
+			in.numbers[h] = true
+			changed = changed || in.paired[h] // else no vector is less plausible for it
+		}
+	}
+	for _, d := range tr.Decisions {
+		// The upper half of a compressed word is undefined, so the code compares the lower one. It
+		// compares other integers of 64 bits whole, or makes a Smi of them first, and that of 0 is
+		// 0 too.
+		if !in.img.Compressed || d.Kind != machine.Integers || d.Width != 4 {
+			continue
+		}
+		for _, x := range []machine.Operand{d.Left, d.Right} {
+			if x.From == 0 || x.From&(x.From-1) != 0 {
+				continue
+			}
+			if s := tr.Sources[index(x.From)]; !s.Computed && in.isWord(s, x, d.Width) {
+				found = append(found, s.At)
+			}
 		}
 	}
 	if tr.BadBase != nil {
@@ -535,7 +577,7 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 			return false
 		}
 	}
-	if in.negativeLength(v, tr) == isLength {
+	if in.negativeLength(v, tr) == isLength || slices.ContainsFunc(v.objects, func(h home) bool { return in.numbers[h] }) {
 		return false
 	}
 	// An object ends with its page. What the code finds behind that is another one.
@@ -610,7 +652,7 @@ func (in *inputs) isPlausible(v *vector, tr *machine.Trace) bool {
 // isObject reports whether a full word is the tagged address of an object.
 func (in *inputs) isObject(w uint64) bool {
 	_, isConstant := in.img.ObjectAt(w)
-	return isConstant || latentObject(w) == w
+	return isConstant || w != 0 && latentObject(w) == w
 }
 
 // formOf says which numbers source n can be, noNumber if it is not used as one.

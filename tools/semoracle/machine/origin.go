@@ -23,8 +23,12 @@ const maxSources = 64 // the bits of an Operand's From
 type origins struct {
 	gprs, fprs [32]uint64
 	cells      map[uint64]uint64 // what the function has stored, by 4-byte unit
-	index      map[Source]int    // of sources without their uses
-	fpAt       [32]*mem.Loc      // FP registers that still hold a word from outside
+	// asked and askedCells are those of gprs and cells that a condition has been about, and that
+	// have no other part in what lies there.
+	asked      [32]uint64
+	askedCells map[uint64]uint64
+	index      map[Source]int // of sources without their uses
+	fpAt       [32]*mem.Loc   // FP registers that still hold a word from outside
 	touched    map[*insn][2]uint32
 
 	// pointers are the numbers, from 1, of the sources that registers and the stack hold as
@@ -37,6 +41,7 @@ type origins struct {
 
 	// Of the instruction cur, which has been announced but not executed.
 	inputs  uint64 // sources of all that it reads
+	words   uint64 // those of them whose words it reads, and not only an answer about them
 	base    uint64 // and of its base register
 	through int    // the source that its base register holds as an address
 	makes   int    // the one that the register it writes will hold so
@@ -78,7 +83,7 @@ type relation struct {
 
 func newOrigins() origins {
 	return origins{
-		cells: map[uint64]uint64{}, index: map[Source]int{}, decided: map[relation]bool{}, touched: map[*insn][2]uint32{},
+		cells: map[uint64]uint64{}, askedCells: map[uint64]uint64{}, index: map[Source]int{}, decided: map[relation]bool{}, touched: map[*insn][2]uint32{},
 		spilled: map[uint64]int{}, blocks: map[uint64]blockFacts{},
 	}
 }
@@ -162,6 +167,14 @@ func (r *runner) gprFrom(n int) uint64 {
 	return r.org.gprs[n]
 }
 
+// wordsFrom are those of them whose words have a part in it, and not only an answer about them.
+func (r *runner) wordsFrom(n int) uint64 {
+	if r.holder[n] > 0 {
+		return r.gprFrom(n)
+	}
+	return r.org.gprs[n] &^ r.org.asked[n]
+}
+
 func (r *runner) fprFrom(n int) uint64 {
 	if at := r.org.fpAt[n]; at != nil {
 		return r.source(*at, r.e.fpReg(n), true)
@@ -203,7 +216,7 @@ func (r *runner) follow(i *insn) {
 		r.retire(r.cur)
 	}
 	o.inputs, o.base, o.loaded, o.compare, o.waits, o.goesTo = 0, 0, 0, nil, false, 0
-	o.through, o.accesses = 0, 0
+	o.words, o.through, o.accesses = 0, 0, 0
 	if i.accesses && i.base >= 0 && i.base < len(r.e.gprs) && !r.pinnedBase(i.base) {
 		o.base, o.through = r.gprFrom(i.base), r.pointerIn(i.base)
 	}
@@ -211,12 +224,13 @@ func (r *runner) follow(i *insn) {
 	o.goes, o.leaves = r.destination(i), r.makesInner(i)
 	for reads := i.reads; reads != 0; reads &= reads - 1 {
 		if n := bits.TrailingZeros32(reads); !i.accesses || n != i.base {
-			o.inputs |= r.gprFrom(n)
+			o.inputs, o.words = o.inputs|r.gprFrom(n), o.words|r.wordsFrom(n)
 		}
 	}
 	reads, _ := r.fprsOf(i)
 	for ; reads != 0; reads &= reads - 1 {
-		o.inputs |= r.fprFrom(bits.TrailingZeros32(reads))
+		from := r.fprFrom(bits.TrailingZeros32(reads))
+		o.inputs, o.words = o.inputs|from, o.words|from
 	}
 
 	if c, ok := r.comparisonOf(i); ok {
@@ -277,6 +291,7 @@ func (r *runner) retire(i *insn) {
 	switch {
 	case i.accesses && o.accesses > 0 && o.loaded == 0:
 		from |= o.base // out of a table of constants, where the index says what is loaded
+		o.words |= o.base
 	case r.isARM64() && i.accesses:
 		from = o.loaded
 	}
@@ -287,15 +302,16 @@ func (r *runner) retire(i *insn) {
 		for n := range r.tr.Sources {
 			if from>>n&1 == 1 {
 				r.tr.Sources[n].Number = true
+				r.tr.Sources[n].Computed = r.tr.Sources[n].Computed || o.words>>n&1 == 1 && (o.compare == nil || i.writes != 0)
 			}
 		}
 	}
 	for writes := i.writes; writes != 0; writes &= writes - 1 {
 		n := bits.TrailingZeros32(writes)
 		o.inner[n] = o.leaves
-		if o.gprs[n], o.pointers[n] = from, o.makes; i.accesses && n == i.base {
-			o.gprs[n] |= o.base
-			o.pointers[n] = o.through
+		o.gprs[n], o.asked[n], o.pointers[n] = from, from&^o.words, o.makes
+		if n == i.base && r.writesBack(i) {
+			o.gprs[n], o.asked[n], o.pointers[n] = o.base, 0, o.through
 		}
 	}
 	_, writes := r.fprsOf(i)
@@ -303,6 +319,20 @@ func (r *runner) retire(i *insn) {
 		n := bits.TrailingZeros32(writes)
 		o.fprs[n], o.fpAt[n] = from, nil
 	}
+}
+
+// writesBack reports whether i, which writes its base register, leaves the address there and
+// not something that it has loaded. No instruction does both. On x86-64 only those do so that
+// do not name the register as what they write, like REP MOVSB.
+func (r *runner) writesBack(i *insn) bool {
+	switch {
+	case !i.accesses:
+		return false
+	case !r.isARM64():
+		return x86.CanonReg(regArg(i.x.Args[0])) != i.base
+	}
+	isPair := i.raw>>27&7 == 5
+	return int(i.raw&31) != i.base && !(isPair && int(i.raw>>10&31) == i.base)
 }
 
 // computes reports whether an instruction uses its operands as numbers. A move does not, nor
@@ -384,8 +414,12 @@ func (r *runner) fprsOf(i *insn) (reads, writes uint32) {
 
 // loadedFrom notes a load of cur.
 func (r *runner) loadedFrom(addr uint64, size int) {
-	from := r.memoryFrom(addr, size, r.cur.fp)
+	from, asked := r.memoryFrom(addr, size, r.cur.fp), uint64(0)
+	for unit := addr &^ 3; unit < addr+uint64(size); unit += 4 {
+		asked |= r.org.askedCells[unit]
+	}
 	r.org.loaded |= from
+	r.org.words |= from &^ asked
 	r.org.word = r.load(addr, size)
 	r.org.accesses++
 	r.org.leaves = r.payload(addr, size, r.org.word)
@@ -404,12 +438,12 @@ func (r *runner) loadedFrom(addr uint64, size int) {
 
 // storedFrom notes a store of cur.
 func (r *runner) storedFrom(addr uint64, size int) {
-	reg, from := r.storedRegister(r.org.accesses), r.org.inputs
+	reg, from, words := r.storedRegister(r.org.accesses), r.org.inputs, r.org.words
 	if reg >= 0 && reg < len(r.e.gprs) {
-		from = r.gprFrom(reg) // not that of the other one of a pair
+		from, words = r.gprFrom(reg), r.wordsFrom(reg) // not that of the other one of a pair
 	}
 	for unit := addr &^ 3; unit < addr+uint64(size); unit += 4 {
-		r.org.cells[unit] = from
+		r.org.cells[unit], r.org.askedCells[unit] = from, from&^words
 	}
 	r.org.spilled[addr] = r.pointerIn(reg)
 	r.org.accesses++

@@ -62,7 +62,7 @@ func (i *Image) StaticBase() uint64 { return staticBase }
 func (i *Image) PoolWord(idx int) uint64 { return i.words[idx] }
 
 // ObjectAt is the object behind a full-width tagged pointer: null, a bool, an
-// object of the pool or one that a pool array holds.
+// object of the pool, one that a pool array holds or a string of one character.
 func (i *Image) ObjectAt(word uint64) (PoolSlot, bool) {
 	s, ok := i.objects[word]
 	return s, ok
@@ -70,8 +70,8 @@ func (i *Image) ObjectAt(word uint64) (PoolSlot, bool) {
 
 // Populate writes the pool with its objects, null, the bools and the Thread, and
 // protects them for every run. In the Thread it fixes null, the bools, the
-// sentinel of uninitialised fields, the heap base, the static field table and the
-// entries of the stubs whose address is known. Everything else there keeps its
+// sentinel of uninitialised fields, the heap base, the static field table, the table of
+// the strings of one character and the entries of the stubs whose address is known. Everything else there keeps its
 // seeded content: the stack limit, the allocation area and the barrier mask belong
 // to the vector, and the Code objects of stubs (*_stub), the runtime entries and
 // the dispatch table are not modelled. The static fields are seeded and stay
@@ -341,6 +341,29 @@ func (l *layout) poolWord(s PoolSlot, idx int, object func() uint64) uint64 {
 	return unresolvedBase + uint64(idx)*objectAlignment
 }
 
+// characters places the VM's table of the strings of one Latin-1 character, by code unit (SDK
+// @2.10.0 runtime/vm/symbols.h:542-546, 721-723, @3.13.0 runtime/vm/symbols.h:34-38, 144). The
+// code loads `s[i]` from it. They are canonical, so a constant of the pool is the same object.
+func (l *layout) characters() uint64 {
+	constants := map[string]uint64{}
+	for w, s := range l.img.objects {
+		if s.IsStr && s.Class != int32(l.profile.CIDs.TwoByteString) {
+			constants[s.Str] = w
+		}
+	}
+	const count = 256
+	table := l.reserve(8 * count)
+	for c := range count {
+		s := string(rune(c))
+		w, ok := constants[s]
+		if !ok {
+			w = l.object(PoolSlot{IsStr: true, Str: s, Class: int32(l.profile.CIDs.OneByteString)})
+		}
+		l.put(table+uint64(8*c), 8, w)
+	}
+	return table
+}
+
 // finish writes the pool object and the Thread.
 func (l *layout) finish() error {
 	img := l.img
@@ -375,6 +398,8 @@ func (l *layout) finish() error {
 			img.thr[off] = mem.HeapBase
 		case "field_table_values":
 			img.thr[off] = staticBase
+		case "predefined_symbols_address":
+			img.thr[off] = l.characters()
 		default:
 			if va := img.stubVA(stubs[int64(off)]); va != 0 {
 				img.thr[off] = va

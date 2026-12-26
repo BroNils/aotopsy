@@ -1,0 +1,7 @@
+# What the decompiler prints: the class of arg3 decides whether that is the same.
+sample: dart-3.13.0-arm64
+undamaged: shift-digits
+verdict: honest
+reason: object-equality
+damage: identical(arg3, arg0) => arg3 == arg0
+---

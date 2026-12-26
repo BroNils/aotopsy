@@ -65,8 +65,8 @@ type Source struct {
 	PC uint64
 	// Address says that memory was accessed through the word, Number that it was an operand
 	// of arithmetic. A test of the tag, or a comparison with null or a bool, is no
-	// arithmetic.
-	Address, Number bool
+	// arithmetic. Computed is Number without what is only compared: an object can be that.
+	Address, Number, Computed bool
 }
 
 // Outcomes lists what the code in these blocks can decide, in their order. An outcome that

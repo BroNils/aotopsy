@@ -26,6 +26,7 @@ const (
 	hardTries  = 6  // for an outcome
 	softTries  = 3  // for operands in a certain order, in each way
 	waysTried  = 6
+	maxWays    = 16  // in which comparisons of objects can come out, see compare
 	longRun    = 300 // events
 	longRuns   = 2   // that are judged
 	shortRun   = 10  // part of the steps that a run gets when no more long ones are judged
@@ -441,16 +442,36 @@ func (s *search) try(v *vector) {
 			// What led out of a fault leads into it again. Now there is a better start.
 			s.startOver()
 		}
-		s.record(judged{v: v, tr: tr, answers: out.Answers, f: judge.Compare(s.img, s.fn, m, tr, out, s.loc), whole: out.Exit != machine.Unmodelled})
+		s.record(judged{v: v, tr: tr, answers: out.Answers, f: s.compare(tr, out, m, in), whole: out.Exit != machine.Unmodelled})
 		s.propose(v, tr, out.Answers)
 		return
 	}
 }
 
+// compare judges what the text has done beside the run tr of a vector. Where two objects are
+// compared without a call, their class decides what comes out, and the code can contain its
+// `==`. So a difference behind that counts only if there is one whatever comes out.
+func (s *search) compare(tr *machine.Trace, out replay.Outcome, m *mem.Memory, in machine.Input) judge.Finding {
+	f := judge.Compare(s.img, s.fn, m, tr, out, s.loc)
+	if is, onObjects := f.Difference(); !is || !onObjects {
+		return f
+	}
+	ways := 1
+	for other := range replay.Others(out, s.ast, tr, m, s.img, in, 0) {
+		if ways++; ways > maxWays {
+			return f.Doubted("object-equality", "behind more comparisons of objects than are tried")
+		}
+		if is, _ := judge.Compare(s.img, s.fn, m, tr, other, s.loc).Difference(); !is {
+			return f.Doubted("object-equality", "but not if the class of an object has another ==")
+		}
+	}
+	return f
+}
+
 func (s *search) propose(v *vector, tr *machine.Trace, answers []replay.Answer) {
 	way := s.wayOf(tr)
 	for _, p := range s.proposals(v, tr, answers) {
-		if p.outcome || p.block || p.negative || p.odd != (mem.Loc{}) {
+		if p.outcome || p.block || p.negative || p.objects || p.odd != (mem.Loc{}) {
 			if _, counts := s.points[p.goal]; !counts {
 				p.via = 0
 			}
@@ -625,6 +646,9 @@ func (s *search) record(j judged) {
 		if point, reached, ok := s.negatives(u, d); ok && counts(d, point.held) {
 			add(point)
 			outcomes = append(outcomes, reached...)
+		}
+		if _, reached, ok := s.pair(j.tr, d); ok && reached {
+			outcomes = append(outcomes, goal{pc: d.PC, objects: true})
 		}
 		for _, sign := range s.signsAsDoubles(u, d) {
 			if !counts(d, true) && !counts(d, false) {

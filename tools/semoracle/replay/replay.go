@@ -25,6 +25,11 @@
 // Every other slot starts as null, or as zero in a typed list, without an effect.
 // Boxes are no objects: a value in a box is the number (R2).
 //
+// Meaning (R22). An expression means what it does in Dart, unless it is one of the printer's
+// notations: `s[i]` is a String, and what a narrow list gives back has been cut. Where a class
+// decides that and is not known, the value is tainted ("string-element"), or the outcome says
+// what has been taken for granted (Outcome.ObjectsFrom).
+//
 // Classes. The name of a field, the place of an element and the number behind a pointer
 // depend on the class of the object: the printed one, that of a constant, or one that is
 // known (mem.Memory.KnowsClass). Without it the value is tainted ("field length"), even
@@ -74,11 +79,12 @@
 //	the machine's reason  the machine did not run, so there is nothing to replay
 //
 // Run stores into the text side of the memory: there is one replay for each
-// machine.Run.
+// machine.Run, and those of Others, which drop what the one before has stored.
 package replay
 
 import (
 	"cmp"
+	"iter"
 	"slices"
 
 	"aotopsy/internal/binfmt"
@@ -149,6 +155,11 @@ type Outcome struct {
 	// in a box which is one only because the vector says so, -1 when there is none. All
 	// that follows counts as resting on it.
 	BoxFrom int
+	// ObjectsFrom is the number of effects in front of the first `==` or `!=` that has compared
+	// objects without a call, -1 when there is none. It has asked whether they are the same, but
+	// their class can say otherwise, and the code can contain its `==`: see Others.
+	ObjectsFrom int
+	otherwise   []bool // whether each of these comparisons has come out so
 	// MayThrow are the stubs that an operation of the text can throw through whose result is
 	// open. The replay has gone on as if it did not.
 	MayThrow []string
@@ -189,7 +200,7 @@ type replayer struct {
 	pushed  []Value
 	around  []string // members of the printed calls whose arguments are being evaluated
 	objects []*object
-	pairs   [][2]Value
+	pairs   []pair
 	cells   map[uint64]cell // the text's stores, by address
 	marks   uint32
 
@@ -200,7 +211,10 @@ type replayer struct {
 	tested map[uint64]bool // objects whose class the text has tested, by tagged address
 
 	vars     map[string]Value
-	receiver Value // of a cascade
+	declared []declaration // in the blocks that are open
+	receiver Value         // of a cascade
+	short    bool          // see target
+	assumed  []bool        // which of the first comparisons of objects come out otherwise
 	labels   map[text.Stmt]map[string]int
 	current  text.Stmt
 	tries    int
@@ -213,8 +227,34 @@ type replayer struct {
 // gives up after four times the instructions the machine took, 1000 statements, or
 // maxSteps, whichever is most.
 func Run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int) Outcome {
+	return run(fn, tr, m, img, in, maxSteps, nil)
+}
+
+// Others are what the text does if the comparisons that Outcome.ObjectsFrom is about come out
+// in another way than in first, which Run has given for the same arguments: one for each way
+// there is. In a loop there can be many.
+func Others(first Outcome, fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int) iter.Seq[Outcome] {
+	return func(yield func(Outcome) bool) {
+		for out := first; ; {
+			// The last one that was not otherwise is now, and what comes behind it is new.
+			last := len(out.otherwise) - 1
+			for last >= 0 && out.otherwise[last] {
+				last--
+			}
+			if last < 0 {
+				return
+			}
+			m.Forget(mem.Text)
+			if out = run(fn, tr, m, img, in, maxSteps, append(slices.Clone(out.otherwise[:last]), true)); !yield(out) {
+				return
+			}
+		}
+	}
+}
+
+func run(fn *text.Func, tr *machine.Trace, m *mem.Memory, img *facts.Image, in machine.Input, maxSteps int, assumed []bool) Outcome {
 	r := &replayer{
-		fn: fn, syntax: syntaxOf(fn), tr: tr, m: m, img: img, in: in, out: Outcome{RawFrom: -1, BoxFrom: -1},
+		fn: fn, syntax: syntaxOf(fn), tr: tr, m: m, img: img, in: in, assumed: assumed, out: Outcome{RawFrom: -1, BoxFrom: -1, ObjectsFrom: -1},
 		loads: map[uint64][]mem.Access{}, storeWidth: map[uint64]int{}, pool: map[string][]uint64{},
 		cells: map[uint64]cell{}, sites: map[any]uint64{}, vars: map[string]Value{},
 		labels: map[text.Stmt]map[string]int{}, tested: map[uint64]bool{},
@@ -291,8 +331,8 @@ func (r *replayer) returned(v Value) {
 	if v.Kind == Pair {
 		p := r.pairs[v.Bits]
 		r.out.Pair = true
-		r.out.Ret = r.hand(p[0], counterpart{[]uint64{r.tr.X0}, d0, epoch})
-		r.out.Ret2 = r.hand(p[1], counterpart{[]uint64{r.tr.X1}, d0, epoch})
+		r.out.Ret = r.hand(p[0].v, counterpart{[]uint64{r.tr.X0}, d0, epoch})
+		r.out.Ret2 = r.hand(p[1].v, counterpart{[]uint64{r.tr.X1}, d0, epoch})
 		return
 	}
 	r.out.Ret = r.hand(v, counterpart{[]uint64{r.tr.X0}, d0, epoch})
@@ -610,8 +650,27 @@ func (r *replayer) find(list []text.Stmt, label string) int {
 	return found
 }
 
+// declaration is a variable with what its name stood for in front of it, the zero Value if for
+// nothing.
+type declaration struct {
+	name  string
+	outer Value
+}
+
+// leave ends the scope of all variables but the first n that are declared.
+func (r *replayer) leave(n int) {
+	for _, d := range slices.Backward(r.declared[n:]) {
+		if d.outer.Kind == 0 {
+			d.outer = tainted("out of scope")
+		}
+		r.vars[d.name] = d.outer
+	}
+	r.declared = r.declared[:n]
+}
+
 // block runs list, from its start or from the label enter inside it.
 func (r *replayer) block(list []text.Stmt, enter string) signal {
+	defer r.leave(len(r.declared))
 	n := 0
 	if enter != "" {
 		n = r.find(list, enter)
@@ -641,11 +700,12 @@ func (r *replayer) statement(s text.Stmt, enter string) signal {
 	r.current = s
 	switch s := s.(type) {
 	case *text.Decl:
-		if s.Value == nil {
-			r.vars[s.Name] = tainted("unassigned")
-			break
+		v := tainted("unassigned")
+		if s.Value != nil {
+			v = r.eval(s.Value)
 		}
-		r.vars[s.Name] = r.eval(s.Value)
+		r.declared = append(r.declared, declaration{s.Name, r.vars[s.Name]})
+		r.vars[s.Name] = v
 	case *text.Assign:
 		r.eval(s)
 	case *text.ExprStmt:
@@ -666,6 +726,7 @@ func (r *replayer) statement(s text.Stmt, enter string) signal {
 	case *text.DoWhile:
 		return r.loopFrom(s, s.Label, s.Cond, nil, s.Body, enter, false)
 	case *text.For:
+		defer r.leave(len(r.declared))
 		if enter == "" && s.Init != nil {
 			if out := r.statement(s.Init, ""); out.flow != onward {
 				return out

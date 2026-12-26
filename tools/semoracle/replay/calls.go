@@ -228,12 +228,27 @@ func (r *replayer) argumentsOf(callee string, args []text.Arg) []Value {
 	return r.arguments(args)
 }
 
+// arguments are the values of args. Which location a named one has follows from the order of
+// the names in the callee, which the text does not say.
 func (r *replayer) arguments(args []text.Arg) []Value {
 	var out []Value
 	for _, a := range args {
-		out = append(out, r.eval(a.Value))
+		v := r.eval(a.Value)
+		if a.Name != "" {
+			v = tainted("named argument")
+		}
+		out = append(out, v)
 	}
 	return out
+}
+
+// typed puts the vector of type arguments of `f<T>(x)` in front of the others. A type test
+// has the type in its name.
+func (r *replayer) typed(callee string, x *text.Call, args []Value) []Value {
+	if x.TypeArgs == "" || r.testsType(callee) {
+		return args
+	}
+	return append([]Value{tainted(text.TypeArguments)}, args...)
 }
 
 // call is x(...).
@@ -243,18 +258,30 @@ func (r *replayer) call(x *text.Call) Value {
 	}
 	field, ok := x.Fn.(*text.Field)
 	if !ok {
-		of := r.eval(x.Fn)
-		return r.invoke("call", append([]Value{of}, r.arguments(x.Args)...), x)
+		of, short := r.target(x.Fn)
+		if short {
+			return of
+		}
+		return r.invoke("call", r.typed("call", x, append([]Value{of}, r.arguments(x.Args)...)), x)
 	}
-	of := r.eval(field.X)
+	of, short := r.target(field.X)
+	if short {
+		return of
+	}
 	if field.NullAware && r.isNull(field, of) {
+		r.short = true
 		return r.object(r.img.Null(), Computed)
 	}
 	args := r.argumentsOf(field.Name, x.Args)
 	if takes, ok := conversions[field.Name]; ok && takes == len(args) {
 		return r.converted(field.Name, r.unbox(of), args, x)
 	}
-	return r.invoke(r.unlessGuessed(field.Name), append([]Value{of}, args...), x)
+	if field.Name == "codeUnitAt" && len(args) == 1 {
+		if v, ok := r.codeUnitAt(of, args[0], x); ok {
+			return v
+		}
+	}
+	return r.invoke(r.unlessGuessed(field.Name), r.typed(field.Name, x, append([]Value{of}, args...)), x)
 }
 
 // converted is a member of a number that the printer also writes for instructions. It
@@ -306,6 +333,10 @@ func (r *replayer) named(name string, x *text.Call) Value {
 		return r.math(name, r.arguments(x.Args))
 	case "bitField":
 		return tainted(name)
+	case "String.fromCharCode":
+		if v, ok := r.fromCharCode(x.Args); ok {
+			return v
+		}
 	case "assertAssignable":
 		args := r.arguments(x.Args)
 		r.invoke(name, slices.Clone(args), x)
@@ -321,7 +352,7 @@ func (r *replayer) named(name string, x *text.Call) Value {
 		r.pushed = nil
 		return r.allocate(name, r.classIDOf(name), "")
 	}
-	args := r.argumentsOf(name, x.Args)
+	args := r.typed(name, x, r.argumentsOf(name, x.Args))
 	v := r.invoke(r.unlessGuessed(name), args, x)
 	if strings.Contains(r.current.Base().Comment, "does not return") {
 		r.throw(name, Value{})
@@ -438,15 +469,9 @@ func (r *replayer) classID(args []Value) Value {
 	}
 	v := r.unbox(args[0])
 	if v.Kind == Int {
-		// The code boxes an integer that it has as it is, which gives a Mint where it is
-		// no Smi. A tagged word is a Smi.
 		rs := slices.Clone(v.all())
 		for n, x := range rs {
-			class := r.ct.Mint
-			if x.dart != 0 || r.isSmi(int64(x.bits)) {
-				class--
-			}
-			rs[n].bits = uint64(class)
+			rs[n].bits = uint64(r.integerClass(x))
 		}
 		return r.withReadings(Int, rs)
 	}
@@ -566,6 +591,11 @@ func (r *replayer) construct(x *text.New) Value {
 	if len(x.Args) == 0 && r.allocates(name) {
 		r.pushed = nil
 		return r.allocate("new "+name, r.classIDOf(name), "")
+	}
+	if name == "String.fromCharCode" {
+		if v, ok := r.fromCharCode(x.Args); ok {
+			return v
+		}
 	}
 	return r.invoke(r.unlessGuessed("new "+name), r.arguments(x.Args), x)
 }

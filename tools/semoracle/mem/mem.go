@@ -361,6 +361,9 @@ func (m *Memory) Store(addr uint64, width int, v uint64, at int, side Side) {
 	}
 }
 
+// Forget drops all that side has stored, for another replay beside the same run.
+func (m *Memory) Forget(side Side) { clear(m.stores[side]) }
+
 // Value is the word at a location. Outside memory it is what the seed, or a
 // learned kind, puts in that register, stack slot or call result. A MemSlot is
 // read as the machine side would at the current epoch.

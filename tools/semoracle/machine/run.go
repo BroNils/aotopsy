@@ -325,7 +325,7 @@ func (r *runner) setUpThread(limit, end, mask uint64) {
 			r.m.Set(at, 8, mask)
 		case "dispatch_table_array":
 			r.m.Set(at, 8, tableBase)
-		case "object_null", "bool_true", "bool_false", "object_sentinel", "heap_base", "field_table_values":
+		case "object_null", "bool_true", "bool_false", "object_sentinel", "heap_base", "field_table_values", "predefined_symbols_address":
 			// from facts.Image.Populate
 		default:
 			if n := slices.IndexFunc(masks, func(c constant) bool { return c.field == field }); n >= 0 {

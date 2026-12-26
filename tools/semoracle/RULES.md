@@ -1,7 +1,7 @@
 # Rules of the execution oracle
 
 The oracle under `tools/semoracle` runs the machine code of a Dart AOT function and the text that aotopsy prints for
-it, and compares what both do. The code cites these rules as R1 to R21. Each names the output that made it necessary,
+it, and compares what both do. The code cites these rules as R1 to R22. Each names the output that made it necessary,
 so that it can be tested on that function. `bw...` and `Bw...` are functions of reference binaries that are not in the
 repository.
 
@@ -40,7 +40,7 @@ explain`, before anyone changes the decompiler.
 
 ## What is built
 
-R1 to R11, R15, R16 and R19 to R21, for ARM64 and x86-64. A function that needs R12, R13 or R14 is `unmodelled`, with
+R1 to R11, R15, R16 and R19 to R22, for ARM64 and x86-64. A function that needs R12, R13 or R14 is `unmodelled`, with
 reason `handlers`, `suspend` or `inlined-continuation`. R17 and R18 are about populations other than `bw`, which do not
 exist yet; of R18, the stored verdicts of `bw` and their comparison are built.
 
@@ -136,8 +136,9 @@ vector left: `unmodelled`, reason `no-input`.
 shown what a place holds:
 
 - An integer is never an address of the oracle, whether in a register, in a field or in a box.
-- A place that holds a tagged word has a Smi or an object. A place is tagged if the code goes through it, or if the code
-  tests its tag together with that of a word that it has made out of an integer itself.
+- A place that holds a tagged word has a Smi or an object. A place is tagged if the code goes through it, if the code
+  tests its tag together with that of a word that it has made out of an integer itself, or if a build with compressed
+  pointers compares the lower half of it as it is.
 - A word whose lower half is that of null or a bool, and which the code compares with it by that half, is that object.
 - An object ends with its page. A run that gets from one into another is dropped.
 - The first argument of a member is of its class.
@@ -150,8 +151,9 @@ shown what a place holds:
   difference that it shows is only `honest`, reason `length-open`.
 
 **What is tried.** For each comparison that a run or the text has made: operands that are equal and one apart, and for
-doubles NaN, in up to six different ways through the function; and an odd number in each argument, which shows that it
-is no Smi. A function gets 48 vectors. One that can still be `equal` then gets up to 24 more for each of its points. If
+doubles NaN, in up to six different ways through the function; two different objects, where the code asks whether two
+words are the same, or a word and a constant String, and nothing says that they are numbers (R22); and an odd number in
+each argument, which shows that it is no Smi. A function gets 48 vectors. One that can still be `equal` then gets up to 24 more for each of its points. If
 something is left to try even so, it is `thin`, reason `vectors`. What cannot be modelled on one way through the
 function does not end the search, since a difference on another way counts more, unless none of the first four vectors
 can be modelled.
@@ -398,3 +400,61 @@ because an operation is open that may throw the same error, such as a shift by a
 Why: `bwSmiConstStore` on a list of length 1 exits after the first store; correct text goes on to the second. `bwCodeAt`
 with its range check under a wrong condition was `equal`. `bwRUshr` and `bwRotl32` on ARM64 were `differs`, although
 `arg0 >>> arg1` throws the same error for a negative count.
+
+## R22. The text is read as Dart
+
+**Rule.** What the text prints means what it means in Dart, and not what the machine code does with the same operands.
+The exceptions are the notations of the printer listed below, which mean what they stand for. Where a class decides what
+an expression means and nobody knows the class, the expression is open.
+
+- `s[i]` is a String of one character if `s` is a String: a literal, a constant, or an object whose class is known. If
+  only the code says so, by going to elements where only a String has them, it is open, reason `string-element`.
+  `s.codeUnitAt(i)` is the number of that character, and open if `s` or `i` is. Both are a call where the code calls the
+  method, and so is `String.fromCharCode(n)`, with `new` or without. The check of the index belongs to them, whether the
+  text prints it or not (R21).
+- `a == b` can be a method of the class of `a`. If the code compares two objects without a call, the text goes on as if
+  it asked whether they are the same. But the code can contain the `==` of the class, which can find two objects equal,
+  and one with NaN in it unequal to itself. So a difference behind that counts only if there is one whichever way all
+  such comparisons come out, as far as 16 ways go. Everything else is `honest`, reason `object-equality`, unless both are
+  constant strings or one is the VM's sentinel. `identical(a, b)` is not affected.
+- A list of numbers keeps what fits an element: `b[0] = 300; return b[0];` gives 44 for a `Uint8List`, 255 for a
+  `Uint8ClampedList`, and a `Float32List` rounds.
+- Behind `a?.b`, all that is selected from it is not evaluated if `a` is null, and an assignment to it is not made.
+- A variable is gone behind the block that declares it, and hides an outer one of its name only there.
+- An argument that is printed with a name, and the type arguments of a call, are open: the text does not say where the
+  callee has them.
+- An integer is a `_Smi` only if it fits one.
+
+**Notations of the printer.** They have no meaning in Dart, or another one, and are deliberate:
+
+- `x.f7`, `x.m8` and `*(x + 7)` for a word at a distance from an address, `captured_0` for a variable of a Context,
+  `argsDesc[4]`, `THR.name`, `classId(x)`, `mulHigh64(a, b)` and `sentinel`.
+- An integer can be the machine word, twice the number that it is in Dart (R1). `toSigned(32)` on a word that nothing
+  has been done with is the code's own extension of that word.
+- `+`, `-`, `&`, `|`, `^` and `>>` on addresses and tagged words.
+- `x.name` is the slot of that name, also where the class has a getter or a setter. So `list.length = 3` stores a length
+  and moves nothing.
+- `C()` and `new C()` without arguments make an object with empty slots where the code allocates one, and run no
+  constructor.
+- `s[i] = c` on a String stores a code unit. Dart has no such operator.
+- `a == 5`, `a == null` and `a == true` are false for any other object, and not a call of a method.
+- `dispatchCall(selector: 38, [a, b])` is a call through the dispatch table, whose method the text does not name.
+- The arguments of a factory begin with its type arguments, `null` if it has none, where the code passes them:
+  `new String.fromCharCode(null, n)`.
+- Parentheses do not end a chain, as the reader of the text does not keep them: `(a?.f7).f11` is `a?.f7.f11`, and null
+  if `a` is null, where Dart throws.
+- `goto`, and a value that is used without a declaration.
+
+**Not compared.**
+
+- The declared types of the result, of parameters and of variables: `String bwHelper(int arg0)` is `equal` if the body
+  is right. A parameter declared as a number only gets no objects from the search.
+- The shape of a record that a function returns. The code returns two values, and nothing in it says what they are
+  called: `(arg0, arg0 << 1)` and `(x: arg0, y: arg0 << 1)` are both `equal` for `bwRNamed`. The values are compared in
+  the order in which they lie, those without a name first and then the others by name.
+
+Why: the text `return "backward"[arg0];` of `bwCodeAt` was `equal` on all 48 binaries. In Dart it is the String "b" for
+0, while the code returns the integer 98. The right text, `"backward".codeUnitAt(arg0)`, was `differs`.
+`DialogThemeData.lerp` (3.13.0) prints `arg0 == arg1` where the code compares two pointers (0x23b2bc on arm64), although
+the class has an `==` of its own in the same binary. `_IdentityThemeDataCacheKey.==`, whose source has `identical` for
+both fields, was `equal` with `==` for them, as long as only arguments were made two different objects.

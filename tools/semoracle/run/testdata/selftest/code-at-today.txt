@@ -1,0 +1,11 @@
+# What the decompiler prints for bwCodeAt: in Dart the String "b" for 0, where the code returns
+# the integer 98.
+sample: dart-3.13.0-arm64 dart-3.13.0-x64
+function: bwCodeAt
+verdict: differs
+reason: result
+line: 2
+---
+int bwCodeAt(int arg0) {
+  return "backward"[arg0];
+}

@@ -34,6 +34,7 @@ var functions = map[uint64]string{
 	0x1000: "f", 0x2000: "g", 0x2100: "h", 0x2200: "_StringBase._interpolate", 0x2300: "_StringBase._interpolateSingle",
 	0x2400: "_StringBase.[]", 0x2500: "BwList.get:length", 0x2600: "_OneByteString.==", 0x2700: "new Shape", 0x2800: "BwList.[]=",
 	0x2900: "_IntegerImplementation.<", 0x2940: "_IntegerImplementation.-", 0x2a00: "_Double.get:isNaN", 0x2b00: "_Double.toInt",
+	0x2c00: "_OneByteString.codeUnitAt", 0x2c40: "new String.fromCharCode",
 }
 
 func cids(version string) *snapshot.CIDTable { return snapshot.ProfileForVersion(version).CIDs }
@@ -618,8 +619,8 @@ func TestElements(t *testing.T) {
 		"index not read":     {array, "1", 0, 0, "unread"},
 		"bytes":              {bytes, "0", 23, 1, ""},
 		"doubles":            {doubles, "2", 39, 8, ""},
-		"string":             {str, "3", 18, 1, ""},
-		"parameter as index": {str, "arg1", 18, 1, ""},
+		"string":             {str, "3", 0, 0, "string-element"}, // a String in Dart, and no code unit
+		"parameter as index": {array, "arg1 - 3", 15, 4, ""},
 		"unknown index":      {array, "x7", 0, 0, "raw-register"},
 		"nothing read":       {func(*world, uint64) {}, "0", 0, 0, "element-layout"},
 		// The object can be any with two fields there.
@@ -689,13 +690,14 @@ func TestElements(t *testing.T) {
 		want(t, w.run("dynamic arg0", "return arg0[0];"), map[bool]string{false: "returned 200", true: "returned -56"}[signed])
 	}
 
-	// A constant string has its characters.
+	// A constant string has its characters, whatever the code reads of it. One of them is a
+	// String in Dart.
 	w = newWorld(t)
 	at := w.img.PoolWord(0)
 	w.arg(0, 4)
 	w.reads(at+15+4, 1, false)
-	want(t, w.run("int arg0", `return "backward"[arg0];`), fmt.Sprintf("returned %d", 'w'))
-	want(t, w.run("int arg0", `return "backward"[arg0 + 1];`), "returned tainted unread")
+	want(t, w.run("int arg0", `return "backward"[arg0];`), `returned "w"`)
+	want(t, w.run("int arg0", `return "backward"[arg0 + 1];`), `returned "a"`)
 	want(t, w.run("int arg0", `return "forward"[arg0];`), "returned tainted string identity")
 }
 

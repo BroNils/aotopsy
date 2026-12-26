@@ -33,6 +33,7 @@ func Compare(img *facts.Image, fn facts.Func, m *mem.Memory, tr *machine.Trace, 
 	if c.final.Verdict == "" {
 		c.final = c.agreement()
 	}
+	c.final.onObjects = c.onObjects
 	c.final.NamesUnverified = c.unnamed
 	c.final.shows = c.shows
 	return c.final
@@ -58,6 +59,8 @@ type comparer struct {
 	rests   []claim
 	shows   []claim
 	unnamed bool
+	// onObjects says that the difference lies behind Outcome.ObjectsFrom.
+	onObjects bool
 }
 
 // decided unwinds a comparison that has come to its end.
@@ -114,6 +117,7 @@ func (c *comparer) judge(o opinion, s spot, reason, openReason string) {
 			c.leave("call-or-load", "differs behind an operator that may not be the call it is taken for: "+cmp.Or(o.reason, reason)+" "+o.detail, s)
 			panic(decided{})
 		}
+		c.onObjects = c.isBehind(c.out.ObjectsFrom, s)
 		f := Finding{Verdict: Differs, Reason: cmp.Or(o.reason, reason), Detail: o.detail, Line: s.line, PC: s.pc}
 		if c.isBehind(c.out.RawFrom, s) {
 			claims, ok := c.untagged(c.out.RawParams)
@@ -172,6 +176,8 @@ func (c *comparer) agreement() Finding {
 	switch {
 	case c.open.Verdict != "":
 		return c.open
+	case c.out.ObjectsFrom >= 0:
+		return Finding{Verdict: Honest, Reason: "object-equality", Detail: "agrees if == asks whether two objects are the same", Line: c.out.At}
 	case len(c.rests) > 0:
 		return Finding{Verdict: Honest, Reason: "smi-notation", Detail: "nothing in this vector says which integers are tagged", rests: c.rests, early: c.early}
 	case c.early != "":

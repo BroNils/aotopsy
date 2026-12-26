@@ -3,6 +3,7 @@
 package machine
 
 import (
+	"encoding/hex"
 	"math"
 	"reflect"
 	"slices"
@@ -142,6 +143,13 @@ func TestSources(t *testing.T) {
 		if len(tr.Sources) != 1 || !tr.Sources[0].Number || tr.Sources[0].Address || tr.Sources[0].Word != 77 {
 			t.Errorf("bwBits: %+v", tr.Sources)
 		}
+		// One is computed with, the other only compared.
+		for name, computed := range map[string]bool{"bwBits": true, "bwPickConst": false} {
+			tr = runTo(t, Returned, img, name, memory(img, 1), ints(img, 77))
+			if s := tr.Sources[0]; !s.Number || s.Computed != computed {
+				t.Errorf("%s: %+v", name, tr.Sources)
+			}
+		}
 		// The tag of a bool is tested, and the others are passed on.
 		tr = runTo(t, Returned, img, "bwPick", memory(img, 1), Input{Regs: map[int]uint64{arg(img, 0): img.Bool(true)}})
 		for _, s := range tr.Sources {
@@ -163,6 +171,81 @@ func TestSources(t *testing.T) {
 			t.Errorf("bwDivVar: %+v", tr.Sources)
 		}
 	})
+}
+
+// A load into its own base register leaves only what it has loaded there. One that writes the
+// address back leaves only that.
+func TestLoadIntoItsBase(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		arch binfmt.Arch
+		code string
+		kind mem.LocKind
+	}{
+		{"w1 = [x1 + 11]", binfmt.ArchARM64, "21b040b83f14007121000054c0035fd6", mem.MemSlot},
+		{"edi = [rdi + 11]", binfmt.ArchX86_64, "8b7f0b83ff057500c3", mem.MemSlot},
+		{"w3, w1 = [x1 + 8]", binfmt.ArchARM64, "230441293f14007121000054c0035fd6", mem.MemSlot},
+		{"w3 = [x1 += 7]", binfmt.ArchARM64, "237c40b83f1400f121000054c0035fd6", mem.Reg},
+	} {
+		code, err := hex.DecodeString(c.code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, f := synthetic(c.arch, code)
+		m := memory(img, 1)
+		tr, err := Run(img, f, m, Input{Regs: map[int]uint64{1: m.Pointer(3), 7: m.Pointer(3)}}, steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tr.Decisions) != 1 {
+			t.Fatalf("%s: %s %q, %+v", c.name, tr.Exit, tr.Reason, tr.Decisions)
+		}
+		// Nobody follows which of two loads is in which register.
+		if got := locations(from(tr, tr.Decisions[0].Left)); len(got) == 0 || slices.ContainsFunc(got, func(at mem.Loc) bool { return at.Kind != c.kind }) {
+			t.Errorf("%s: from %+v", c.name, got)
+		}
+	}
+}
+
+// Code that computes with the outcome of a comparison does not compute with what it has
+// compared, whether the outcome stays in registers or lies on the stack in between.
+func TestComputedWithTheOutcome(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		arch     binfmt.Arch
+		code     string
+		computed bool
+	}{
+		{"x0 = (x1 == x2) * 4 + 3", binfmt.ArchARM64, "3f0002ebe0179f9a00f47ed3000c0091c0035fd6", false},
+		{"rax = (rdi == rsi) * 4 + 3", binfmt.ArchX86_64, "31c04839f70f94c048c1e0024883c003c3", false},
+		{"the same with rdi in rax before", binfmt.ArchX86_64, "4889f84839f00f94c00fb6c048c1e0024883c003c3", false},
+		{"over the stack", binfmt.ArchARM64, "3f0002ebe0179f9ae08d1ff8e08540f8000c0091c0035fd6", false},
+		{"rdx = rdi, cleared, = (rdi == rsi) * 4 + 3", binfmt.ArchX86_64, "4889fa4831d24839f70f94c248c1e2024883c2034889d0c3", false},
+		{"rax = (rdi == rsi) + rdi + rsi", binfmt.ArchX86_64, "31c04839f70f94c04801f84801f0c3", true},
+		{"x0 = (x1 == x2 ? x1 : x2) + 3", binfmt.ArchARM64, "3f0002eb2000829a000c0091c0035fd6", true},
+	} {
+		code, err := hex.DecodeString(c.code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		regs := map[int]uint64{1: 70, 2: 90}
+		if c.arch == binfmt.ArchX86_64 {
+			regs = map[int]uint64{7: 70, 6: 90}
+		}
+		tr, _ := runSynthetic(t, c.arch, code, 1, Input{Regs: regs})
+		seen := 0
+		for _, s := range tr.Sources {
+			if _, isGiven := regs[s.At.N]; !isGiven {
+				continue // sete reads the rest of its register
+			}
+			if seen++; s.Computed != c.computed {
+				t.Errorf("%s: %+v", c.name, s)
+			}
+		}
+		if seen != 2 || tr.Exit != Returned {
+			t.Errorf("%s: %s %q, %+v", c.name, tr.Exit, tr.Reason, tr.Sources)
+		}
+	}
 }
 
 // bwListGet adds the index to what it takes for the array before it goes through it. If the
