@@ -1,7 +1,149 @@
 {
  "source": "compare_sample/lib/{ground_truth,signal_ground_truth,main}.dart",
+ "literals": [
+  "--- Ground Truth ---",
+  "--- Signal Ground Truth ---",
+  "/proc/self/status",
+  "/sbin/magisk",
+  "/system/bin/su",
+  "/system/xbin/su",
+  "10.0.0.5",
+  "172.16.0.1:443",
+  "203.0.113.42",
+  "AccessibilityService",
+  "BasicMessageChannel",
+  "BinaryMessenger",
+  "Circle",
+  "Compare Sample",
+  "FlutterPlugin",
+  "Friday",
+  "KEY_EVENT",
+  "MediaProjection",
+  "MissingPluginException",
+  "Monday",
+  "OkHttp",
+  "PlatformChannel",
+  "PluginRegistry",
+  "Run again",
+  "SGVsbG8gV29ybGQ=",
+  "Saturday",
+  "Square",
+  "Sunday",
+  "Superuser",
+  "Thursday",
+  "TracerPid",
+  "Triangle",
+  "Tuesday",
+  "Unknown",
+  "Wednesday",
+  "X509TrustManager",
+  "XposedBridge",
+  "aHR0cHM6Ly9hcGkuZXhhbXBsZS5jb20vdjEvbG9naW4=",
+  "abc",
+  "advertising_id:uuid-here",
+  "aeiouAEIOU",
+  "analytics.example.net",
+  "android_id:abc123def456",
+  "api.example.com",
+  "banking",
+  "c2VjcmV0X2FwaV9rZXlfMTIzNDU=",
+  "cGFzc3dvcmQxMjM=",
+  "camera",
+  "cdn.example.org",
+  "certificatePinner",
+  "clean",
+  "com.example.app/custom_channel",
+  "compare sample",
+  "connectivity",
+  "credit_card",
+  "cryptonight",
+  "cvv",
+  "dGhpcyBpcyBhIHRlc3QgcGF5bG9hZCBmb3IgZGVvYmZ1c2NhdGlvbiBkZXRlY3Rpb24=",
+  "device_info",
+  "eight",
+  "eleven",
+  "email:user@example.com",
+  "end",
+  "even",
+  "firebase_messaging",
+  "five",
+  "flutter",
+  "flutter/accessibility",
+  "flutter/keyevent",
+  "flutter/lifecycle",
+  "flutter/navigation",
+  "flutter/platform",
+  "flutter/sensors",
+  "flutter/services",
+  "flutter/settings",
+  "flutter/system",
+  "flutter/textinput",
+  "four",
+  "fourteen",
+  "frida-server",
+  "geolocator",
+  "ground_truth.dart",
+  "hello",
+  "http://192.168.1.100:8080/api",
+  "https://api.example.com/auth",
+  "https://api.example.com/secure",
+  "https://api.example.com/track",
+  "https://api.example.com/v1/users",
+  "https://auth.example.com/login",
+  "https://myapp.example.com/callback?code=abc123",
+  "https://tracker.example.com/loc",
+  "https://upload.example.com/api/upload",
+  "imei:356938035643809",
+  "isDebuggerAttached",
+  "local_auth",
+  "location:37.7749,-122.4194",
+  "mac_address:00:11:22:33:44:55",
+  "monero",
+  "negative",
+  "nine",
+  "odd",
+  "off",
+  "one",
+  "otp",
+  "package:stack_trace",
+  "package_info",
+  "password:secret123",
+  "passwords.txt",
+  "path_provider",
+  "permission_handler",
+  "phone_number:+1234567890",
+  "prod",
+  "ptrace",
+  "publicKey",
+  "rooted",
+  "rooted_and_debugged",
+  "screenCapture",
+  "serial:R28M30XYZ",
+  "session:abc123session456",
+  "seven",
+  "sha256/",
+  "shared_preferences",
+  "six",
+  "sms_intercept",
+  "superuser.apk",
+  "ten",
+  "test",
+  "thirteen",
+  "three",
+  "token:eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+  "twelve",
+  "two",
+  "unknown",
+  "url_launcher",
+  "user_email",
+  "video_player",
+  "wss://ws.example.com/socket",
+  "xmrig",
+  "zero"
+ ],
  "funcs": {
   "_runAll": {
+   "class": "_CompareHomePageState",
    "literals": [
     "--- Ground Truth ---",
     "--- Signal Ground Truth ---",
@@ -26,7 +168,9 @@
   },
   "aesRoundKey": {},
   "asyncCompute": {},
-  "asyncSum": {},
+  "asyncSum": {
+   "class": "AntiInlineTools"
+  },
   "authenticateUser": {
    "literals": [
     "https://api.example.com/auth"
@@ -56,7 +200,9 @@
     "zero"
    ]
   },
-  "buildSeparator": {},
+  "buildSeparator": {
+   "class": "AntiInlineTools"
+  },
   "chachaQuarterRound": {},
   "checkRoot": {
    "callees": [
@@ -64,6 +210,7 @@
    ]
   },
   "classify": {
+   "class": "MathTools",
    "literals": [
     "even",
     "negative",
@@ -74,11 +221,13 @@
   "computeCRC32": {},
   "computeHash": {},
   "countVowels": {
+   "class": "StringTools",
    "literals": [
     "aeiouAEIOU"
    ]
   },
   "dayName": {
+   "class": "AntiInlineTools",
    "literals": [
     "Friday",
     "Monday",
@@ -92,7 +241,11 @@
   },
   "decodeObfuscatedString": {},
   "decryptData": {},
-  "describeConfig": {},
+  "describeConfig": {
+   "literals": [
+    "off"
+   ]
+  },
   "describeShape": {},
   "encryptData": {},
   "exfiltrateImei": {
@@ -111,9 +264,15 @@
     "sendToSocket"
    ]
   },
-  "factorial": {},
-  "fibonacci": {},
-  "findFirstPrime": {},
+  "factorial": {
+   "class": "MathTools"
+  },
+  "fibonacci": {
+   "class": "MathTools"
+  },
+  "findFirstPrime": {
+   "class": "AntiInlineTools"
+  },
   "forLoopCount": {},
   "forLoopSquares": {},
   "forLoopSum": {},
@@ -130,6 +289,7 @@
    ]
   },
   "initState": {
+   "class": "_CompareHomePageState",
    "callees": [
     "_runAll"
    ]
@@ -140,7 +300,9 @@
     "isBeingDebugged"
    ]
   },
-  "isPrime": {},
+  "isPrime": {
+   "class": "MathTools"
+  },
   "isRooted": {},
   "logAnalytics": {},
   "main": {},
@@ -156,7 +318,9 @@
   },
   "makeStringList": {},
   "nestedTryCatch": {},
-  "processItems": {},
+  "processItems": {
+   "class": "AntiInlineTools"
+  },
   "rangeGuardAccess": {},
   "rangeGuardClamp": {},
   "rangeGuardSubstring": {},
@@ -169,7 +333,9 @@
     "httpRequest"
    ]
   },
-  "reverseString": {},
+  "reverseString": {
+   "class": "StringTools"
+  },
   "runGroundTruth": {
    "literals": [
     "abc",
@@ -228,7 +394,9 @@
     "xteaEncrypt"
    ]
   },
-  "safeDivide": {},
+  "safeDivide": {
+   "class": "AntiInlineTools"
+  },
   "saveFile": {
    "callees": [
     "writeToStorage"

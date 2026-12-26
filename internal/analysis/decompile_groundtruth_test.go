@@ -78,6 +78,7 @@ func (ts truthSet) symbol(name string) string {
 type qualityFloor struct {
 	minLiteralRecall float64
 	minCalleeRecall  float64
+	minSourceRecall  float64 // of the literals of the sources that the binary holds
 	maxDefects       map[string]int
 }
 
@@ -155,21 +156,30 @@ type qualityFloor struct {
 //
 // (History: x64 orphan_block had risen 111 -> 143 after the R8L aliasing fix, for the same
 // reason: more barrier checks were recognised, so more stub blocks were left unmarked.)
+//
+//	bodies and held facts (docs/rsi/SPEC.md 1c): the numbers above are of a meter that took
+//	                     the first function of a bare name, the tear-off for _runAll and a
+//	                     framework initState, and demanded facts that the compiler had removed.
+//	                     Recall was 73.8% of literals and 80.0% of callees; none of those is
+//	                     comparable. The two bodies that it did not see add the goto_block,
+//	                     interpolate_call, local_mN, orphan_block and raw_register counts over
+//	                     what it measured. Missing literals of the sources: "prod", a field of a
+//	                     const ConfigData, and "Run again", of a const Text.
 var qualityFloors = map[string]qualityFloor{
 	"dart-3.9.2-arm64.so": {
-		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
+		minLiteralRecall: 100, minCalleeRecall: 100, minSourceRecall: 98.3,
 		maxDefects: map[string]int{
-			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 2,
-			"goto_block": 31, "interpolate_call": 126, "local_mN": 390, "masked_string_literal": 2, "orphan_block": 8,
-			"raw_register": 34, "runtime_stub_call": 2, "stack_sp_leak": 0,
+			"SubtypeTestCache_arg": 0, "const_masked": 0, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
+			"goto_block": 4, "interpolate_call": 8, "local_mN": 290, "masked_string_literal": 0, "orphan_block": 2,
+			"raw_register": 3, "runtime_stub_call": 0, "stack_sp_leak": 0,
 		},
 	},
 	"dart-3.9.2-x64.so": {
-		minLiteralRecall: 52.3, minCalleeRecall: 80.0,
+		minLiteralRecall: 100, minCalleeRecall: 100, minSourceRecall: 98.3,
 		maxDefects: map[string]int{
-			"SubtypeTestCache_arg": 0, "const_masked": 1, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
-			"goto_block": 31, "interpolate_call": 126, "local_mN": 390, "masked_string_literal": 2, "orphan_block": 9,
-			"raw_register": 0, "runtime_stub_call": 2, "stack_sp_leak": 0,
+			"SubtypeTestCache_arg": 0, "const_masked": 0, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
+			"goto_block": 5, "interpolate_call": 7, "local_mN": 371, "masked_string_literal": 0, "orphan_block": 2,
+			"raw_register": 0, "runtime_stub_call": 0, "stack_sp_leak": 0,
 		},
 	},
 }
@@ -818,6 +828,10 @@ func TestDecompileFidelityGroundTruth(t *testing.T) {
 			}
 			if calR < fl.minCalleeRecall {
 				t.Errorf("callee recall %.1f%% fell below floor %.1f%%", calR, fl.minCalleeRecall)
+			}
+			if srcR := pct(r.sourceHit, r.sourceTotal); srcR < fl.minSourceRecall {
+				t.Errorf("%.1f%% of the literals of the sources are printed, floor %.1f%%: missing %v",
+					srcR, fl.minSourceRecall, r.missingSource)
 			}
 			for k, max := range fl.maxDefects {
 				if r.defects[k] > max {
