@@ -46,6 +46,7 @@ func TestPoolLoadForms(t *testing.T) {
 		// ADD X16, X27, #8, LSL #12; ADD X16, X16, #32; LDP X5, X30, [X16]: 4098 and 4099
 		0x91402370, 0x91008210, 0xa9407a05,
 		0xd2800200, 0xf2a00020, 0xf8606b60, // MOVZ X0, #16; MOVK X0, #1, LSL #16; LDR X0, [X27,X0]: 8192
+		0xd2800302, 0xf2a00022, 0xfc626b60, // MOVZ X2, #24; MOVK X2, #1, LSL #16; LDR D0, [X27,X2]: 8193
 		0xf9400820, // LDR X0, [X1,#16]: a field
 		0xf9002360, // STR X0, [X27,#64]: a store
 		0xd65f03c0, // RET
@@ -70,7 +71,7 @@ func TestPoolLoadForms(t *testing.T) {
 		code []byte
 		want []int
 	}{
-		{binfmt.ArchARM64, arm, []int{1, 2, 3, 4, 5, 4098, 4099, 4133, 8192}},
+		{binfmt.ArchARM64, arm, []int{1, 2, 3, 4, 5, 4098, 4099, 4133, 8192, 8193}},
 		{binfmt.ArchX86_64, x64, []int{1, 2, 3, 4, 6, 512}},
 	} {
 		fn := facts.Func{VA: 0x1000, Size: len(c.code), Code: c.code}
