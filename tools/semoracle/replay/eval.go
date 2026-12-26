@@ -284,7 +284,7 @@ func (r *replayer) assign(x *text.Assign) Value {
 	default:
 		op, left := strings.TrimSuffix(x.Op, "="), old()
 		right := r.eval(x.Value)
-		r.noteAddressBits(op, left, right)
+		left, right = r.bitOperands(op, left, right, false)
 		v = r.binary(op, left, right)
 	}
 	set(v)
@@ -487,10 +487,11 @@ func (r *replayer) subscript(x *text.Index) Value {
 	return r.loadOrCall(fits, v, "[]", []Value{base, i}, x)
 }
 
-// lookup is m[k] where the code contains the `[]` of the VM's maps: it calls the lookup itself, and
-// compares what that gives (SDK @3.13.0 sdk/lib/_internal/vm_shared/lib/compact_hash.dart:670-700,
-// @2.12.0 sdk/lib/_internal/vm/lib/compact_hash.dart:377-380). Nobody has modelled the comparison,
-// so the value is open, and so is what the text calls.
+// lookup is m[k] or m.containsKey(k) where the code contains that method of the VM's maps: it calls
+// the lookup itself, and compares what that gives (SDK @3.13.0
+// sdk/lib/_internal/vm_shared/lib/compact_hash.dart:670-700, @2.12.0
+// sdk/lib/_internal/vm/lib/compact_hash.dart:375-380). Nobody has modelled the comparison, so the
+// value is open, and so is what the text calls.
 func (r *replayer) lookup(m, k Value, at any) (v Value, ok bool) {
 	e := r.upcoming()
 	if e == nil || e.Target.VA == 0 || e.Target.Stub != "" || r.namesNextCallee() || !r.passes(e, []Value{m, k}) {
@@ -565,28 +566,44 @@ func (r *replayer) operator(x *text.Binary) Value {
 
 // inline is x, with the operands a and b, computed by the code itself.
 func (r *replayer) inline(x *text.Binary, a, b Value) Value {
-	r.numbers = (x.Op == "==" || x.Op == "!=") && (r.syntax.isNumber(x.L) || r.syntax.isNumber(x.R))
-	defer func() { r.numbers = false }()
-	if !r.syntax.testsTag(x) {
-		r.noteAddressBits(x.Op, a, b)
+	if x.Op == "==" || x.Op == "!=" {
+		return r.compare(x.Op, a, b, r.syntax.isNumber(x.L) || r.syntax.isNumber(x.R))
 	}
-	return r.binary(x.Op, a, b)
+	testsTag := r.syntax.testsTag(x)
+	a, b = r.bitOperands(x.Op, a, b, testsTag)
+	v := r.binary(x.Op, a, b)
+	if n, ok := x.R.(*text.Int); testsTag && ok && n.Value == 1 {
+		v.ofBool = notOfBool // 0 or 1, the answer of the test
+	}
+	return v
 }
 
-// noteAddressBits marks what follows if a op b shifts or masks an address, see
-// Outcome.AddressFrom. The lower half of one is what a compressed field holds.
-func (r *replayer) noteAddressBits(op string, a, b Value) {
-	isLogic := op == "&" || op == "|" || op == "^"
-	if !isLogic && op != "<<" && op != ">>" && op != ">>>" || a.isBool() && b.isBool() ||
-		op == "&" && b.Kind == Int && b.Origin == Literal && b.Bits == math.MaxUint32 {
-		return
+// boolBit is the bit in which the addresses of true and false differ (SDK @3.13.0
+// runtime/vm/pointer_tagging.h:37).
+const boolBit = 4
+
+// bitOperands are a and b as the operands of op. Where the text asks for the tag of a word, for
+// the half of it that a compressed field holds or for the bit that tells the bools apart, they are
+// the words themselves. Any other shift or mask of an address, or of what is made of that of a
+// bool, marks what follows, see Outcome.AddressFrom, and so do the first two if the bits do not lie
+// where they were.
+func (r *replayer) bitOperands(op string, a, b Value, testsTag bool) (Value, Value) {
+	by := func(n uint64) bool { return b.Kind == Int && b.Origin == Literal && b.Bits == n }
+	isNotation := testsTag || op == "&" && by(math.MaxUint32)
+	if isNotation || op == ">>" && by(boolBit) && a.isBool() {
+		a, b = a.asWord(), b.asWord()
 	}
 	isAddress := func(v Value) bool {
-		return !v.isInt && (v.Kind == Null || v.isBool() || v.Kind == Ref && len(r.inMint(v)) == 0)
+		return !v.isInt && (v.isOfBool() || v.Kind == Null || v.Kind == Ref && len(r.inMint(v)) == 0)
 	}
-	if r.out.AddressFrom < 0 && (isAddress(a) || isLogic && isAddress(b)) {
+	isLogic := op == "&" || op == "|" || op == "^"
+	switch {
+	case !isLogic && op != "<<" && op != ">>" && op != ">>>", a.isBool() && b.isBool():
+	case isNotation && a.ofBool != moved && b.ofBool != moved:
+	case r.out.AddressFrom < 0 && (isAddress(a) || isLogic && isAddress(b)):
 		r.out.AddressFrom = len(r.out.Effects)
 	}
+	return a, b
 }
 
 // isInline reports whether the form of x says that the code computes it itself: a

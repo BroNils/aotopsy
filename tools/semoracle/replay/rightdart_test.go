@@ -129,20 +129,12 @@ func TestLookupInAMap(t *testing.T) {
 // address that a compressed field holds, are notations of the printer.
 func TestBitsOfAddresses(t *testing.T) {
 	for body, from := range map[string]int{
-		"g(1); return (arg0 >> 4 & 1) != 0;":         1,
-		"g(1); return arg0 & 7;":                     1,
-		"g(1); return arg0 | 1;":                     1,
-		"g(1); return arg0 << 2;":                    1,
-		"var t = arg0; g(1); t >>= 4; return t & 1;": 1,
-		"g(1); return arg1 & arg0;":                  1,
-		// Other notations in front of the shift or the mask do not make a number of the address.
-		"g(1); return arg0.toSigned(32) >> 4 & 1;":                              1,
-		"g(1); return (arg0 & 0xffffffff) >> 4 & 1;":                            1,
-		"g(1); return arg0.toUnsigned(5) >> 4;":                                 1,
-		"g(1); return arg0 ~/ 16 & 1;":                                          1,
-		"g(1); return arg0 ~/ 16 & 0xffffffff;":                                 1,
-		"g(1); return ~arg0 & 16;":                                              1,
-		"g(1); final t = arg0.toSigned(32); return t & 7;":                      1,
+		"g(1); return (arg0 >> 4 & 1) != 0;":                                    1,
+		"g(1); return arg0 & 7;":                                                1,
+		"g(1); return arg0 | 1;":                                                1,
+		"g(1); return arg0 << 2;":                                               1,
+		"var t = arg0; g(1); t >>= 4; return t & 1;":                            1,
+		"g(1); return arg1 & arg0;":                                             1,
 		"g(1); return arg0.toSigned(32) & 1;":                                   -1,
 		"g(1); return ((arg0 & 0xffffffff) >> 0 & 1) == 0;":                     -1,
 		"g(1); return arg0 | arg1 & 1;":                                         1,
@@ -171,6 +163,21 @@ func TestBitsOfAddresses(t *testing.T) {
 			undecided := strings.Contains(body, "nobody") && o.Ret.Kind == Tainted
 			if o.AddressFrom != from && !(undecided && o.AddressFrom == -1) {
 				t.Errorf("%s of %s: from %d, want %d: %v", body, what, o.AddressFrom, from, o)
+			}
+		}
+	}
+	// Other notations in front of the shift or the mask do not make a number of a bool. But a vector
+	// can have a pointer where the code takes the tag off without a test, or adds, and right text goes
+	// on with a number there.
+	for _, body := range []string{
+		"return arg0.toSigned(32) >> 4 & 1;", "return (arg0 & 0xffffffff) >> 4 & 1;", "return arg0.toUnsigned(5) >> 4;",
+		"return arg0 ~/ 16 & 1;", "return arg0 ~/ 16 & 0xffffffff;", "return ~arg0 & 16;", "final t = arg0.toSigned(32); return t & 7;",
+		"return arg0.toSigned(32) >> 1;", "return arg0.toSigned(32) >> 1 >> 3 & 1;", "return arg0 + arg1 ^ 3;", "return arg0 * 2 & 32;",
+	} {
+		for word, from := range map[uint64]int{newWorld(t).img.Bool(true): 0, newWorld(t).m.Pointer(6): -1} {
+			w := newWorld(t)
+			if o := w.arg(0, word).arg(1, 21).run("dynamic arg0, dynamic arg1", body); o.AddressFrom != from {
+				t.Errorf("%s of %#x: from %d, want %d: %v", body, word, o.AddressFrom, from, o)
 			}
 		}
 	}

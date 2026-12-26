@@ -62,7 +62,10 @@ bits: `arg0.f11.toSigned(32) >> 1`; `return 2` for source `return 1` (`bwSwitchS
 
 **The result of a call** can also be a Smi if it is an odd word or a pointer, as far as the text computes with it. Code
 that knows a result to be a Smi takes the tag off without asking for it, whatever the vector has put there. If only that
-reading agrees, the verdict is `honest`, reason `smi-notation`.
+reading agrees, the verdict is `honest`, reason `smi-notation`. The bits that the text asks for of the word itself have
+one reading only: the tag, the half that a compressed field holds, `toSigned` and `toUnsigned`, and `t >> 4` of a bool,
+the bit in which the addresses of true and false differ. With another one there, seven functions of 3.13.0 whose text is
+wrong were `honest`, such as `Iterable.any`.
 
 Why: `bwHashPair` was `differs` with the text of its source, `arg0.hashCode ^ (arg1.hashCode * 31)`. The code shifts the
 first `hashCode` right by one without a test (0x2cf364 on 3.13.0 arm64), and the vector had 559 or an object there.
@@ -275,9 +278,9 @@ Three more pieces of syntax stand for calls that Dart does not write:
   `InitLateStaticField`, `InitLateFinalStaticField` and the same three for instances; SDK @3.13.0
   `runtime/vm/compiler/backend/il.cc:4590-4664, 4799-4851`). The read gives what the initialiser returns. If the class
   of the object is not known, the call still belongs to the read, and the value is open.
-- `m[k]` of a map whose `[]` the code contains. The code then calls `_getValueOrData(m, k)` and compares what that
-  returns (SDK @3.13.0 `sdk/lib/_internal/vm_shared/lib/compact_hash.dart:670-700`). `m[k]` stands for that call:
-  `honest`, reason `callee-open`. The rest of `Map.[]` is not modelled, so `?? -2` cannot be told from `?? -1`.
+- `m[k]` and `m.containsKey(k)` of a map whose method the code contains. The code then calls `_getValueOrData(m, k)` and
+  compares what that returns (SDK @3.13.0 `sdk/lib/_internal/vm_shared/lib/compact_hash.dart:670-700`). Both stand for
+  that call: `honest`, reason `callee-open`. The rest of `Map.[]` is not modelled, so `?? -2` cannot be told from `?? -1`.
 
 A text that prints such a call by its name has it once, and its other syntax is no call.
 
@@ -452,7 +455,8 @@ an expression means and nobody knows the class, the expression is open.
   themselves, but the contained `==` can say no to them too, since a program comes there with another receiver only. So
   `a == b` with the same null, bool or Smi on both sides is as open, unless the text compares with a literal or knows
   the operands to be numbers or bools: a parameter is declared as one, or the text computes with an operand or orders
-  it.
+  it. This costs right texts their `equal`, and that is no regression: `arg0.f7 == arg1.f7` in `Duration.==` compares two
+  integers, but the text does not say that they are any.
 - A list of numbers keeps what fits an element: `b[0] = 300; return b[0];` gives 44 for a `Uint8List`, 255 for a
   `Uint8ClampedList`, and a `Float32List` rounds.
 - Behind `a?.b`, all that is selected from it is not evaluated if `a` is null, and an assignment to it is not made.
@@ -470,9 +474,13 @@ an expression means and nobody knows the class, the expression is open.
 - `+` and `-` on addresses, and `&`, `|`, `^` and shifts on tagged words. On the address of an object, null or a bool a
   shift or a mask has no meaning in Dart, and what follows from it says where the VM has put the object: agreement is
   `honest`, reason `address-bits`, and a difference is one. Two forms stay what they are: the test of a tag,
-  `x >> 0 & 1` or `x & 1`, also of several words put together with `&` or `|`; and `x & 0xffffffff`, the half of an address that a
-  compressed field holds. `&`, `|` and `^` of two bools are Dart. A parameter that the text declares as `int` or `num`
-  is one, also where a vector has put null there.
+  `x >> 0 & 1` or `x & 1`, also of several words put together with `&` or `|`; and `x & 0xffffffff`, the half of an
+  address that a compressed field holds. `&`, `|` and `^` of two bools are Dart. A parameter that the text declares as
+  `int` or `num` is one, also where a vector has put null there. What is computed from a bool, such as
+  `x.toSigned(32)`, `x & 0xffffffff` or `x ~/ 16`, is still its address for the next shift or mask, and then the two
+  forms do not count if the bits have moved. What is computed from another object is a number: a vector can have a
+  pointer where the code takes the tag off without a test, and the text goes on with the number that is there in a
+  program.
 - `x.name` is the slot of that name, also where the class has a getter or a setter. So `list.length = 3` stores a length
   and moves nothing.
 - `C()` and `new C()` without arguments make an object with empty slots where the code allocates one, and run no

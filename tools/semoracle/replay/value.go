@@ -62,10 +62,24 @@ type Value struct {
 	off      int64 // of Fresh: how far the address lies behind the object's own
 	site     any   // of FromCall: the place of the call in the text, see replayer.site
 	isInt    bool  // of Param: the text declares it as a number, whatever the vector has put there
+	ofBool   boolBits
 
 	classOf  uint64 // of a class id, plus or minus a printed number: the object's address
 	provesOf uint64 // of a bool: an object that has the class it has whenever the bool is this one
 }
+
+// boolBits says whether a number has been made of the address of a bool. A vector has one only
+// where the code asks for it. Another object can lie by accident where the code takes a word for a
+// Smi without testing the tag, so what is made of its address passes for a number.
+type boolBits uint8
+
+const (
+	notOfBool boolBits = iota
+	inPlace            // the bits of the address, or some of them, lie where they do in it
+	moved              // they do not
+)
+
+func (v Value) isOfBool() bool { return !v.isInt && v.isBool() || v.ofBool != notOfBool }
 
 // reading is one possible value. The bits of known say which sites it depends on,
 // those of dart which of them it reads as a Dart integer instead of a raw word. A
@@ -110,6 +124,13 @@ func same(rs []reading) bool {
 // raw is v read as the machine word it is.
 func (v Value) raw() Value {
 	v.readings, v.bare = nil, false
+	return v
+}
+
+// asWord is v where the text asks for bits of the word that it is, which is no Smi then, see
+// knownSmi.
+func (v Value) asWord() Value {
+	v.site = nil
 	return v
 }
 

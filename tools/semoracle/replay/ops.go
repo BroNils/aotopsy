@@ -215,10 +215,44 @@ func (r *replayer) both(a, b Value, with func(x, y uint64) reading) []reading {
 
 // binary is a op b for the operators that evaluate both operands.
 func (r *replayer) binary(op string, a, b Value) Value {
+	if op == "==" || op == "!=" {
+		return r.compare(op, a, b, false)
+	}
 	v := r.compute(op, a, b)
 	if v.Kind == Tainted {
 		r.noteMayThrow(op, b)
 	}
+	if v.Kind == Int && (a.isOfBool() || b.isOfBool()) {
+		v.ofBool = max(a.ofBool, b.ofBool, inPlace)
+		if op != "&" && op != "|" && op != "^" && !(op == ">>" && b.Bits == 0) {
+			v.ofBool = moved
+		}
+	}
+	return r.aboutClass(v, op, a, b)
+}
+
+// compare is a == b or a != b. areNumbers says that the text knows the operands to be numbers.
+func (r *replayer) compare(op string, a, b Value, areNumbers bool) Value {
+	x, y := r.unbox(a), r.unbox(b)
+	var v Value
+	switch {
+	case x.Kind == Tainted:
+		v = x
+	case y.Kind == Tainted:
+		v = y
+	case x.Origin == FromCall && y.Origin == FromCall:
+		v = tainted("result-register") // see compute
+	default:
+		v = r.equalObjects(x, y, areNumbers)
+	}
+	if op == "!=" {
+		v = r.not(v)
+	}
+	return r.aboutClass(v, op, a, b)
+}
+
+// aboutClass is v, the result of a op b, with what it says about the class of an object.
+func (r *replayer) aboutClass(v Value, op string, a, b Value) Value {
 	if a.classOf != 0 && b.Kind == Int && b.Origin == Literal {
 		switch {
 		case op == "+" || op == "-":
@@ -299,10 +333,6 @@ func (r *replayer) compute(op string, a, b Value) Value {
 		// Whether two results are taken from the integer or the FP registers is not
 		// to be seen here.
 		return tainted("result-register")
-	case op == "==":
-		return r.equalObjects(a, b)
-	case op == "!=":
-		return r.not(r.equalObjects(a, b))
 	case (op == "min" || op == "max") && (a.Kind == Double) != (b.Kind == Double):
 		return r.extreme(op, a, b)
 	case r.onDoubles(op, a, b):
@@ -557,12 +587,12 @@ func (r *replayer) isSentinel(v Value) bool {
 //
 // Null, a bool and a Smi are equal to themselves, but an `==` that the code contains can say no
 // to them, since a program comes there with another first operand only. That a vector has put
-// them there does not show that the text means them.
-func (r *replayer) equalObjects(a, b Value) Value {
+// them there does not show that the text means them, unless it knows them to be numbers.
+func (r *replayer) equalObjects(a, b Value, areNumbers bool) Value {
 	isGiven := func(v Value) bool {
 		return (v.Kind == Null || v.isBool() || v.Kind == Int && v.Bits&1 == 0) && v.Origin != Literal && v.Origin != Computed
 	}
-	isSame := isGiven(a) && isGiven(b) && a.Kind == b.Kind && a.Bits == b.Bits && !r.numbers
+	isSame := isGiven(a) && isGiven(b) && a.Kind == b.Kind && a.Bits == b.Bits && !areNumbers
 	v := r.boolean(true) // one word is one object, or one number, whatever it is
 	if !isSame {
 		v = r.equal(a, b)
@@ -739,6 +769,9 @@ func (r *replayer) unary(op string, v Value) Value {
 	out := r.mapBits(x, f)
 	if op == "-" {
 		out.Origin = v.negated()
+	}
+	if v.isOfBool() {
+		out.ofBool = max(v.ofBool, inPlace)
 	}
 	return out
 }

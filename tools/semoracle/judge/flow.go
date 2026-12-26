@@ -479,8 +479,12 @@ func (r *reader) moveX64(x x86asm.Inst, h *holders, to func(int, bool), from fun
 	}
 	switch x.Op {
 	case x86asm.PUSH:
+		held := dstReg && from(x86.CanonReg(dst))
+		if frame, off, ok := slotOf(x.Args[0]); ok {
+			held = load(frame, off)
+		}
 		h.sp -= wide
-		save(false, 0, dstReg && from(x86.CanonReg(dst)))
+		save(false, 0, held)
 	case x86asm.POP:
 		if dstReg {
 			to(x86.CanonReg(dst), load(false, 0))

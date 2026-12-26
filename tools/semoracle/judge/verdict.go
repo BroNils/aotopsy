@@ -79,7 +79,8 @@
 // Combine finds another vector that proves it: that `<` stands for `<=` can show for one
 // number only, and that one can be even. Behind Outcome.BoxFrom agreement leaves the verdict open
 // (box-assumed), and a difference is one: the vector has made the object a box, and the
-// text is wrong for it. Behind Outcome.ObjectsFrom agreement does so too (object-equality), and a
+// text is wrong for it. The same holds behind Outcome.AddressFrom (address-bits), where the text
+// says something about the address of an object. Behind Outcome.ObjectsFrom agreement does so too (object-equality), and a
 // difference is one only if the text is wrong whatever the class of the objects says is equal, see
 // Finding.Difference. Differences in front of the marks are never touched.
 //
@@ -118,8 +119,10 @@
 //	            type-test                     a type test that the text leaves out
 //	            store-order                   see above
 //	            smi-notation, box-assumed,    see above
-//	            object-equality
+//	            object-equality, address-bits
 //	            return-location               nobody says where the result is (R3)
+//	            record-shape                  nobody says what the fields of a record that is
+//	                                          returned in two registers are called
 //	            string-content                a string whose characters nobody knows
 //	            no-return                     the text goes on behind a call that does not
 //	                                          return

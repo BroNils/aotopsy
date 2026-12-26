@@ -281,6 +281,11 @@ func (r *replayer) call(x *text.Call) Value {
 			return v
 		}
 	}
+	if field.Name == "containsKey" && len(args) == 1 {
+		if v, ok := r.lookup(of, args[0], x); ok {
+			return v
+		}
+	}
 	return r.invoke(r.unlessGuessed(field.Name), r.typed(field.Name, x, append([]Value{of}, args...)), x)
 }
 
@@ -298,7 +303,13 @@ func (r *replayer) converted(name string, of Value, args []Value, at any) Value 
 	case maybe:
 		r.end(machine.Unmodelled, "call-or-load", tainted(name))
 	}
+	if name == "toSigned" || name == "toUnsigned" {
+		of = of.asWord()
+	}
 	v, _ := r.convert(of, name, args)
+	if of.isOfBool() {
+		v.ofBool = max(of.ofBool, inPlace)
+	}
 	return v
 }
 

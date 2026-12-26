@@ -218,7 +218,6 @@ type replayer struct {
 	declared []declaration // in the blocks that are open
 	receiver Value         // of a cascade
 	short    bool          // see target
-	numbers  bool          // the text knows that the operands being compared are numbers
 	assumed  []bool        // which of the first comparisons of objects come out otherwise
 	labels   map[text.Stmt]map[string]int
 	current  text.Stmt
