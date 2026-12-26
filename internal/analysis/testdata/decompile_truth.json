@@ -1,13 +1,301 @@
 {
  "source": "compare_sample/lib/{ground_truth,signal_ground_truth,main}.dart",
+ "literals": [
+  "--- Ground Truth ---",
+  "--- Signal Ground Truth ---",
+  "/proc/self/status",
+  "/sbin/magisk",
+  "/system/bin/su",
+  "/system/xbin/su",
+  "10.0.0.5",
+  "172.16.0.1:443",
+  "203.0.113.42",
+  ": area=",
+  "AccessibilityService",
+  "BasicMessageChannel",
+  "BinaryMessenger",
+  "Circle",
+  "Compare Sample",
+  "FlutterPlugin",
+  "Friday",
+  "KEY_EVENT",
+  "MediaProjection",
+  "MissingPluginException",
+  "Monday",
+  "OkHttp",
+  "PlatformChannel",
+  "PluginRegistry",
+  "Run again",
+  "SGVsbG8gV29ybGQ=",
+  "Saturday",
+  "Square",
+  "Sunday",
+  "Superuser",
+  "Thursday",
+  "TracerPid",
+  "Triangle",
+  "Tuesday",
+  "Unknown",
+  "Wednesday",
+  "X509TrustManager",
+  "XposedBridge",
+  "aHR0cHM6Ly9hcGkuZXhhbXBsZS5jb20vdjEvbG9naW4=",
+  "abc",
+  "accessibility: ",
+  "add5(10) = ",
+  "advertising_id:uuid-here",
+  "aeiouAEIOU",
+  "aesRoundKey: ",
+  "aesSbox0: ",
+  "analytics.example.net",
+  "analytics:",
+  "analyticsDomain: ",
+  "android_id:abc123def456",
+  "api.example.com",
+  "apiDomain: ",
+  "apiKey: ",
+  "apiUrl: ",
+  "asyncCompute(5, 3) = ",
+  "authenticate: ",
+  "banking",
+  "banking: ",
+  "basicMessageChannel: ",
+  "bigSwitch(0) = ",
+  "bigSwitch(15) = ",
+  "bigSwitch(2) = ",
+  "bigSwitch(20) = ",
+  "bigSwitch(4) = ",
+  "binaryMessenger: ",
+  "blake2bIV0: ",
+  "buildSeparator(\"-\", 5) = ",
+  "c2VjcmV0X2FwaV9rZXlfMTIzNDU=",
+  "cGFzc3dvcmQxMjM=",
+  "callbackUrl: ",
+  "camera",
+  "camera: ",
+  "cdn.example.org",
+  "cdnDomain: ",
+  "certPinner: ",
+  "certificatePinner",
+  "chacha20Expa: ",
+  "chachaQuarterRound: ",
+  "classify(-5) = ",
+  "classify(0) = ",
+  "classify(4) = ",
+  "classify(7) = ",
+  "clean",
+  "com.example.app/custom_channel",
+  "compare sample",
+  "computeCRC32: ",
+  "computeHash: ",
+  "connectivity",
+  "connectivity: ",
+  "countVowels(\"compare sample\") = ",
+  "crc32Poly: ",
+  "creditCard: ",
+  "credit_card",
+  "cryptonight",
+  "cryptonight: ",
+  "custom: ",
+  "cvv",
+  "cvv: ",
+  "dGhpcyBpcyBhIHRlc3QgcGF5bG9hZCBmb3IgZGVvYmZ1c2NhdGlvbiBkZXRlY3Rpb24=",
+  "dayName(3) = ",
+  "decryptData: ",
+  "deviceInfo: ",
+  "device_info",
+  "eight",
+  "eleven",
+  "email:user@example.com",
+  "emailAnalytics: ",
+  "encryptData: ",
+  "end",
+  "even",
+  "exfilImei: ",
+  "exfilToken: ",
+  "externalIp: ",
+  "factorial(6) = ",
+  "fibonacci(10) = ",
+  "findFirstPrime(10, 20) = ",
+  "firebase: ",
+  "firebase_messaging",
+  "five",
+  "flutter",
+  "flutter/accessibility",
+  "flutter/keyevent",
+  "flutter/lifecycle",
+  "flutter/navigation",
+  "flutter/platform",
+  "flutter/sensors",
+  "flutter/services",
+  "flutter/settings",
+  "flutter/system",
+  "flutter/textinput",
+  "flutterPlugin: ",
+  "flutterServices: ",
+  "forLoopCount = ",
+  "forLoopSquares = ",
+  "forLoopSum = ",
+  "four",
+  "fourteen",
+  "frida-server",
+  "geolocator",
+  "geolocator: ",
+  "greeting: ",
+  "ground_truth.dart",
+  "hello",
+  "http:",
+  "http://192.168.1.100:8080/api",
+  "httpUrl: ",
+  "https://api.example.com/auth",
+  "https://api.example.com/secure",
+  "https://api.example.com/track",
+  "https://api.example.com/v1/users",
+  "https://auth.example.com/login",
+  "https://myapp.example.com/callback?code=abc123",
+  "https://tracker.example.com/loc",
+  "https://upload.example.com/api/upload",
+  "imei:356938035643809",
+  "inner-error: ",
+  "ipWithPort: ",
+  "isDebugged: ",
+  "isDebuggerAttached",
+  "isPrime(100) = ",
+  "isPrime(97) = ",
+  "isRooted: ",
+  "keyEvent: ",
+  "keylogger: ",
+  "lifecycle: ",
+  "localAuth: ",
+  "local_auth",
+  "location:37.7749,-122.4194",
+  "loginUrl: ",
+  "mac_address:00:11:22:33:44:55",
+  "makeIntList(3) = ",
+  "makeStringIntMap() = ",
+  "makeStringList(2) = ",
+  "missingPlugin: ",
+  "monero",
+  "monero: ",
+  "mul3(10) = ",
+  "navigation: ",
+  "negative",
+  "nestedTryCatch(10, 2, 0) = ",
+  "nine",
+  "odd",
+  "off",
+  "okHttp: ",
+  "one",
+  "otp",
+  "otp: ",
+  "outer-error: ",
+  "package:stack_trace",
+  "packageInfo: ",
+  "package_info",
+  "password: ",
+  "password:secret123",
+  "passwords.txt",
+  "pathProvider: ",
+  "path_provider",
+  "payload: ",
+  "permissionHandler: ",
+  "permission_handler",
+  "phone_number:+1234567890",
+  "platform: ",
+  "platformChannel: ",
+  "pluginRegistry: ",
+  "processItems = ",
+  "prod",
+  "ptrace",
+  "ptrace: ",
+  "publicKey",
+  "rangeGuardAccess(-1) = ",
+  "rangeGuardAccess(1) = ",
+  "rangeGuardAccess(5) = ",
+  "rangeGuardClamp = ",
+  "rangeGuardSubstring = ",
+  "reportLoc: ",
+  "reverseString(\"flutter\") = ",
+  "rootFrida: ",
+  "rootMagisk: ",
+  "rootSu: ",
+  "rootSuperSU: ",
+  "rootXposed: ",
+  "rooted",
+  "rooted_and_debugged",
+  "safeDivide(10, 0) = ",
+  "safeDivide(10, 3) = ",
+  "savePass: ",
+  "screenCapture",
+  "screenCapture: ",
+  "securityCheck: ",
+  "sendEncrypted: ",
+  "sensors: ",
+  "serial:R28M30XYZ",
+  "serverIp: ",
+  "session:abc123session456",
+  "settings: ",
+  "seven",
+  "sha1K0: ",
+  "sha256/",
+  "sha256H0: ",
+  "sha256K0: ",
+  "sharedPrefs: ",
+  "shared_preferences",
+  "six",
+  "smsIntercept: ",
+  "sms_intercept",
+  "socket:",
+  "sslPinning: ",
+  "stackTrace: ",
+  "superuser.apk",
+  "system: ",
+  "ten",
+  "test",
+  "textInput: ",
+  "thirteen",
+  "three",
+  "token:eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+  "totalArea = ",
+  "tracerPid: ",
+  "trackLoc: ",
+  "tryCatchFinally(10, 0) = ",
+  "tryCatchFinally(10, 3) = ",
+  "tryCatchWithType(\"42\") = ",
+  "tryCatchWithType(\"abc\") = ",
+  "twelve",
+  "two",
+  "unknown",
+  "uploadUrl: ",
+  "url: ",
+  "urlLauncher: ",
+  "url_launcher",
+  "user_email",
+  "videoPlayer: ",
+  "video_player",
+  "writeFile:",
+  "wsUrl: ",
+  "wss://ws.example.com/socket",
+  "x509: ",
+  "xmrig",
+  "xmrig: ",
+  "xteaDelta: ",
+  "xteaEncrypt: ",
+  "zero"
+ ],
  "funcs": {
+  "AddProcessor.process": {},
+  "Circle.area": {},
+  "Circle.name": {},
+  "CompareApp.build": {},
+  "MulProcessor.process": {},
+  "Square.area": {},
+  "Square.name": {},
+  "Triangle.area": {},
+  "Triangle.name": {},
+  "_CompareHomePageState.build": {},
   "_runAll": {
-   "literals": [
-    "--- Ground Truth ---",
-    "--- Signal Ground Truth ---",
-    "compare sample",
-    "flutter"
-   ],
+   "class": "_CompareHomePageState",
    "callees": [
     "buildSeparator",
     "classify",
@@ -24,159 +312,259 @@
     "safeDivide"
    ]
   },
-  "aesRoundKey": {},
+  "aesRoundKey": {
+   "callees": [
+    "aesSbox0"
+   ]
+  },
+  "aesSbox0": {},
   "asyncCompute": {},
-  "asyncSum": {},
+  "asyncSum": {
+   "class": "AntiInlineTools"
+  },
   "authenticateUser": {
-   "literals": [
-    "https://api.example.com/auth"
-   ],
    "callees": [
     "getAuthTokenCredential",
     "httpRequest"
    ]
   },
-  "bigSwitch": {
-   "literals": [
-    "eight",
-    "eleven",
-    "end",
-    "five",
-    "four",
-    "fourteen",
-    "nine",
-    "one",
-    "seven",
-    "six",
-    "ten",
-    "thirteen",
-    "three",
-    "twelve",
-    "unknown",
-    "zero"
+  "bigSwitch": {},
+  "blake2bIV0": {},
+  "buildSeparator": {
+   "class": "AntiInlineTools"
+  },
+  "chacha20Expa": {},
+  "chacha20Nd3": {},
+  "chachaQuarterRound": {
+   "callees": [
+    "chacha20Expa",
+    "chacha20Nd3"
    ]
   },
-  "buildSeparator": {},
-  "chachaQuarterRound": {},
+  "checkDebuggerAttached": {},
+  "checkProcStatus": {},
+  "checkPtrace": {},
   "checkRoot": {
    "callees": [
     "isRooted"
    ]
   },
+  "checkRootFrida": {},
+  "checkRootMagisk": {},
+  "checkRootSuPath": {},
+  "checkRootSuXbin": {},
+  "checkRootSuperSU": {},
+  "checkRootSuperuserApk": {},
+  "checkRootXposed": {},
+  "checkTracerPid": {},
   "classify": {
-   "literals": [
-    "even",
-    "negative",
-    "odd",
-    "zero"
+   "class": "MathTools"
+  },
+  "computeCRC32": {
+   "callees": [
+    "crc32Poly"
    ]
   },
-  "computeCRC32": {},
-  "computeHash": {},
-  "countVowels": {
-   "literals": [
-    "aeiouAEIOU"
+  "computeHash": {
+   "callees": [
+    "sha256H0",
+    "sha256H1",
+    "sha256K0",
+    "sha256K1"
    ]
+  },
+  "countVowels": {
+   "class": "StringTools"
+  },
+  "crc32Poly": {},
+  "createState": {
+   "class": "CompareHomePage"
   },
   "dayName": {
-   "literals": [
-    "Friday",
-    "Monday",
-    "Saturday",
-    "Sunday",
-    "Thursday",
-    "Tuesday",
-    "Unknown",
-    "Wednesday"
-   ]
+   "class": "AntiInlineTools"
   },
   "decodeObfuscatedString": {},
-  "decryptData": {},
+  "decryptData": {
+   "callees": [
+    "sha256K0"
+   ]
+  },
   "describeConfig": {},
   "describeShape": {},
-  "encryptData": {},
-  "exfiltrateImei": {
-   "literals": [
-    "https://api.example.com/track"
-   ],
+  "encryptData": {
    "callees": [
+    "sha256K0"
+   ]
+  },
+  "exfiltrateImei": {
+   "callees": [
+    "getDeviceImei",
     "sendHttpRequest"
    ]
   },
   "exfiltrateToken": {
-   "literals": [
-    "10.0.0.5"
-   ],
    "callees": [
+    "getAuthToken",
     "sendToSocket"
    ]
   },
-  "factorial": {},
-  "fibonacci": {},
-  "findFirstPrime": {},
+  "factorial": {
+   "class": "MathTools"
+  },
+  "fibonacci": {
+   "class": "MathTools"
+  },
+  "findFirstPrime": {
+   "class": "AntiInlineTools"
+  },
   "forLoopCount": {},
   "forLoopSquares": {},
   "forLoopSum": {},
-  "getAuthTokenCredential": {},
-  "getCurrentLocation": {},
-  "groundTruthScriptUrl": {
-   "literals": [
-    "ground_truth.dart"
+  "getAccessibilityChannel": {},
+  "getAccessibilityService": {},
+  "getAdvertisingId": {},
+  "getAnalyticsDomain": {},
+  "getAndroidId": {},
+  "getApiDomain": {},
+  "getApiUrl": {},
+  "getAuthToken": {},
+  "getAuthTokenCredential": {
+   "callees": [
+    "getAuthToken"
    ]
   },
+  "getBankingKeyword": {},
+  "getBasicMessageChannelRef": {},
+  "getBinaryMessengerRef": {},
+  "getCallbackUrl": {},
+  "getCameraPlugin": {},
+  "getCdnDomain": {},
+  "getCertificatePinner": {},
+  "getConnectivityPlugin": {},
+  "getCreditCard": {},
+  "getCryptonightMining": {},
+  "getCurrentLocation": {
+   "callees": [
+    "getDeviceLocation"
+   ]
+  },
+  "getCustomChannel": {},
+  "getCvv": {},
+  "getDeviceImei": {},
+  "getDeviceInfoPlugin": {},
+  "getDeviceLocation": {},
+  "getDeviceSerial": {},
+  "getExternalIp": {},
+  "getFirebasePlugin": {},
+  "getFlutterPluginRef": {},
+  "getFlutterServicesRef": {},
+  "getGeolocatorPlugin": {},
+  "getHttpUrl": {},
+  "getIpWithPort": {},
+  "getKeyEventChannel": {},
+  "getKeyloggerEvent": {},
+  "getLifecycleChannel": {},
+  "getLocalAuthPlugin": {},
+  "getLoginUrl": {},
+  "getMacAddress": {},
+  "getMediaProjection": {},
+  "getMissingPluginException": {},
+  "getMoneroMining": {},
+  "getNavigationChannel": {},
+  "getObfuscatedApiKey": {},
+  "getObfuscatedGreeting": {},
+  "getObfuscatedPassword": {},
+  "getObfuscatedPayload": {},
+  "getObfuscatedUrl": {},
+  "getOkHttpPinning": {},
+  "getOtpIntercept": {},
+  "getPackageInfoPlugin": {},
+  "getPackageStackTrace": {},
+  "getPathProviderPlugin": {},
+  "getPermissionHandlerPlugin": {},
+  "getPhoneNumber": {},
+  "getPlatformChannel": {},
+  "getPlatformChannelRef": {},
+  "getPluginRegistryRef": {},
+  "getPublicKeyPin": {},
+  "getScreenCapture": {},
+  "getSensorsChannel": {},
+  "getServerIp": {},
+  "getSessionId": {},
+  "getSettingsChannel": {},
+  "getSha256Pin": {},
+  "getSharedPreferencesPlugin": {},
+  "getSmsIntercept": {},
+  "getSystemChannel": {},
+  "getTextInputChannel": {},
+  "getUploadUrl": {},
+  "getUrlLauncherPlugin": {},
+  "getUserEmail": {},
+  "getUserPassword": {},
+  "getVideoPlayerPlugin": {},
+  "getWebSocketUrl": {},
+  "getX509TrustManager": {},
+  "getXmrigMining": {},
+  "groundTruthScriptUrl": {},
   "httpRequest": {
    "callees": [
     "sendHttpRequest"
    ]
   },
   "initState": {
+   "class": "_CompareHomePageState",
    "callees": [
     "_runAll"
    ]
   },
-  "isBeingDebugged": {},
+  "isBeingDebugged": {
+   "callees": [
+    "checkDebuggerAttached",
+    "checkProcStatus",
+    "checkPtrace",
+    "checkTracerPid"
+   ]
+  },
   "isDebuggerConnected": {
    "callees": [
     "isBeingDebugged"
    ]
   },
-  "isPrime": {},
-  "isRooted": {},
+  "isPrime": {
+   "class": "MathTools"
+  },
+  "isRooted": {
+   "callees": [
+    "checkRootMagisk",
+    "checkRootSuPath",
+    "checkRootSuXbin",
+    "checkRootSuperuserApk"
+   ]
+  },
   "logAnalytics": {},
   "main": {},
   "makeAdder": {},
   "makeIntList": {},
   "makeMultiplier": {},
-  "makeStringIntMap": {
-   "literals": [
-    "one",
-    "three",
-    "two"
-   ]
-  },
+  "makeStringIntMap": {},
   "makeStringList": {},
   "nestedTryCatch": {},
-  "processItems": {},
+  "processItems": {
+   "class": "AntiInlineTools"
+  },
   "rangeGuardAccess": {},
   "rangeGuardClamp": {},
   "rangeGuardSubstring": {},
   "reportLocation": {
-   "literals": [
-    "https://tracker.example.com/loc"
-   ],
    "callees": [
     "getCurrentLocation",
     "httpRequest"
    ]
   },
-  "reverseString": {},
+  "reverseString": {
+   "class": "StringTools"
+  },
   "runGroundTruth": {
-   "literals": [
-    "abc",
-    "hello",
-    "prod",
-    "test"
-   ],
    "callees": [
     "asyncCompute",
     "bigSwitch",
@@ -201,21 +589,89 @@
    ]
   },
   "runSignalGroundTruth": {
-   "literals": [
-    "hello",
-    "test"
-   ],
    "callees": [
     "aesRoundKey",
+    "aesSbox0",
     "authenticateUser",
+    "blake2bIV0",
+    "chacha20Expa",
     "chachaQuarterRound",
+    "checkPtrace",
+    "checkRootFrida",
+    "checkRootMagisk",
+    "checkRootSuPath",
+    "checkRootSuperSU",
+    "checkRootXposed",
+    "checkTracerPid",
     "computeCRC32",
     "computeHash",
+    "crc32Poly",
     "decodeObfuscatedString",
     "decryptData",
     "encryptData",
     "exfiltrateImei",
     "exfiltrateToken",
+    "getAccessibilityChannel",
+    "getAccessibilityService",
+    "getAnalyticsDomain",
+    "getApiDomain",
+    "getApiUrl",
+    "getBankingKeyword",
+    "getBasicMessageChannelRef",
+    "getBinaryMessengerRef",
+    "getCallbackUrl",
+    "getCameraPlugin",
+    "getCdnDomain",
+    "getCertificatePinner",
+    "getConnectivityPlugin",
+    "getCreditCard",
+    "getCryptonightMining",
+    "getCustomChannel",
+    "getCvv",
+    "getDeviceInfoPlugin",
+    "getExternalIp",
+    "getFirebasePlugin",
+    "getFlutterPluginRef",
+    "getFlutterServicesRef",
+    "getGeolocatorPlugin",
+    "getHttpUrl",
+    "getIpWithPort",
+    "getKeyEventChannel",
+    "getKeyloggerEvent",
+    "getLifecycleChannel",
+    "getLocalAuthPlugin",
+    "getLoginUrl",
+    "getMissingPluginException",
+    "getMoneroMining",
+    "getNavigationChannel",
+    "getObfuscatedApiKey",
+    "getObfuscatedGreeting",
+    "getObfuscatedPassword",
+    "getObfuscatedPayload",
+    "getObfuscatedUrl",
+    "getOkHttpPinning",
+    "getOtpIntercept",
+    "getPackageInfoPlugin",
+    "getPackageStackTrace",
+    "getPathProviderPlugin",
+    "getPermissionHandlerPlugin",
+    "getPlatformChannel",
+    "getPlatformChannelRef",
+    "getPluginRegistryRef",
+    "getScreenCapture",
+    "getSensorsChannel",
+    "getServerIp",
+    "getSettingsChannel",
+    "getSharedPreferencesPlugin",
+    "getSmsIntercept",
+    "getSystemChannel",
+    "getTextInputChannel",
+    "getUploadUrl",
+    "getUrlLauncherPlugin",
+    "getVideoPlayerPlugin",
+    "getWebSocketUrl",
+    "getX509TrustManager",
+    "getXmrigMining",
     "isBeingDebugged",
     "isRooted",
     "reportLocation",
@@ -224,47 +680,41 @@
     "sendEmailToAnalytics",
     "sendEncryptedData",
     "setupSslPinning",
+    "sha1K0",
+    "sha256H0",
+    "sha256K0",
     "trackLocation",
+    "xteaDelta",
     "xteaEncrypt"
    ]
   },
-  "safeDivide": {},
+  "safeDivide": {
+   "class": "AntiInlineTools"
+  },
   "saveFile": {
    "callees": [
     "writeToStorage"
    ]
   },
   "savePasswordToFile": {
-   "literals": [
-    "passwords.txt"
-   ],
    "callees": [
+    "getUserPassword",
     "writeToStorage"
    ]
   },
   "securityCheck": {
-   "literals": [
-    "clean",
-    "rooted",
-    "rooted_and_debugged"
-   ],
    "callees": [
     "checkRoot",
     "isDebuggerConnected"
    ]
   },
   "sendEmailToAnalytics": {
-   "literals": [
-    "user_email"
-   ],
    "callees": [
+    "getUserEmail",
     "logAnalytics"
    ]
   },
   "sendEncryptedData": {
-   "literals": [
-    "https://api.example.com/secure"
-   ],
    "callees": [
     "encryptData",
     "httpRequest"
@@ -272,19 +722,36 @@
   },
   "sendHttpRequest": {},
   "sendToSocket": {},
-  "setupSslPinning": {},
+  "setupSslPinning": {
+   "callees": [
+    "getCertificatePinner",
+    "getPublicKeyPin",
+    "getSha256Pin"
+   ]
+  },
+  "sha1H0": {},
+  "sha1K0": {},
+  "sha256H0": {},
+  "sha256H1": {},
+  "sha256K0": {},
+  "sha256K1": {},
+  "sha256K2": {},
+  "sha256K3": {},
   "totalArea": {},
   "trackLocation": {
-   "literals": [
-    "https://tracker.example.com/loc"
-   ],
    "callees": [
+    "getDeviceLocation",
     "sendHttpRequest"
    ]
   },
   "tryCatchFinally": {},
   "tryCatchWithType": {},
   "writeToStorage": {},
-  "xteaEncrypt": {}
+  "xteaDelta": {},
+  "xteaEncrypt": {
+   "callees": [
+    "xteaDelta"
+   ]
+  }
  }
 }
