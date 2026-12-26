@@ -360,6 +360,9 @@ func TestErrorsOfHiddenFunctions(t *testing.T) {
 			if name == "panic" && !strings.Contains(err.Error(), "runner_test.go") {
 				t.Errorf("not said where the panic was: %v", err)
 			}
+			if name == "engine" && !strings.Contains(err.Error(), "engine") {
+				t.Errorf("not said that it was the engine: %v", err)
+			}
 		}
 	}
 	// What the real app cannot be opened for can have its strings in it.
@@ -398,7 +401,7 @@ func TestExplainRefusesHeldOut(t *testing.T) {
 	}
 	tried, bw := 0, 0
 	for _, fn := range img.Funcs() {
-		if !IsHeldOut(fn.Name) || bw+tried > 12 {
+		if !IsHeldOut(fn.Name) || tried > 12 && !inBW(fn.Name) {
 			continue
 		}
 		b := &binary{Binary: Binary{Sample: arm313, Path: path}, img: img, emit: func(uint64) (string, error) { return "", errors.New("no text") }}
@@ -427,7 +430,7 @@ func TestExplainRefusesHeldOut(t *testing.T) {
 		t.Errorf("%v, %q", err, out.String())
 	}
 	// Held out by its hash, but on the list.
-	if err := Explain(&out, path, "Alignment.+"); err != nil || !strings.Contains(out.String(), "Alignment") {
+	if err := Explain(&out, path, "Rect.contains"); err != nil || !strings.Contains(out.String(), "Rect.contains") {
 		t.Errorf("%v", err)
 	}
 }

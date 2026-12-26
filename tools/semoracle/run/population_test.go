@@ -148,6 +148,8 @@ func TestChooseIsStable(t *testing.T) {
 	}
 	for name, want := range map[string]bool{
 		"Box4.open": true, "Box9.open": true, "Box5.open": false, "": false,
+		"Box66.open": true, "Box484.open": false, // 0x1f and 0x20
+
 		// The number is another one in every version.
 		"_MixinApplication150&D&Mixin.run": true, "_MixinApplication7&D&Mixin.run": true, "_MixinApplication150&A&Mixin.run": false,
 		// Held out by their hash, but somebody has read them.
@@ -356,6 +358,7 @@ func TestNamesThatHaveBeenReadAreNotHeldOut(t *testing.T) {
 				t.Errorf("%s #%016x stands in a test", sample, Rank(sample, f.VA))
 			} else {
 				t.Errorf("%s stands in the rules or in a test", f.Name)
+				stands[f.Name] = false // said once
 			}
 		}
 		_ = img.Close()

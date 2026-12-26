@@ -222,7 +222,19 @@ func TestQuickAgainstFull(t *testing.T) {
 	if r := bw.Compare(twoBinaries()[1:], x64, false); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 2 || r.Recorded != 5 {
 		t.Errorf("%+v", r)
 	}
+	expect(t, "bw without a binary", bw.Compare(nil, nil, false).Failures, []string{"nothing", "looked at"})
 	expect(t, "bw without a function", bw.Compare(twoBinaries()[1:], x64[:1], false).Failures, []string{"no result", "dart-1-x64", "0x2000"})
+	// Of a binary of bw every function counts, also when it has more than wide would draw.
+	var many []Result
+	for n := range uint64(60) {
+		many = append(many, result("dart-1-x64", "bwF", 0x1000*(n+1), judge.Equal, ""))
+	}
+	large := baselineOf(t, twoBinaries()[1:], many)
+	for n := range many {
+		expect(t, "a large binary of bw", large.Compare(twoBinaries()[1:], slices.Delete(slices.Clone(many), n, n+1), false).Failures, []string{"no result"})
+	}
+	// The tiers of wide differ in the functions, so no binary may be missing.
+	expect(t, "wide without a binary", base.Compare(nil, nil, false).Failures, []string{"missing binary", bins[0].Sample})
 }
 
 // secret is a function of the real app whose name, address and detail are easy to find again.
@@ -399,6 +411,11 @@ func TestHeldOutShowsTotalsOnly(t *testing.T) {
 	}
 	if _, err := NewTiers(bins, nil); err == nil {
 		t.Error("totals of nothing")
+	}
+	if _, err := NewTiers(bins, []Result{secret(judge.Equal, "")}); err == nil {
+		t.Error("totals of wide")
+	} else {
+		noSecret(t, "the error", err.Error())
 	}
 }
 

@@ -157,7 +157,7 @@ func TestCheckFailsOnBinaries(t *testing.T) {
 			if err := c.damage(dir); err != nil {
 				t.Fatal(err)
 			}
-			err := command([]string{"check", "bw", "--binaries", filepath.Join(dir, "bin")})
+			err := command([]string{"check", "bw", "--all", "--binaries", filepath.Join(dir, "bin")})
 			if err == nil || errors.Is(err, errUsage) || errors.Is(err, errNeeds) {
 				t.Fatalf("%v", err)
 			}
@@ -170,6 +170,15 @@ func TestCheckFailsOnBinaries(t *testing.T) {
 				t.Errorf("results of another run are still there: %v", err)
 			}
 		})
+	}
+}
+
+// The one binary here is not in the quick tier, so a quick check would look at nothing.
+func TestQuickCheckOfNothingFails(t *testing.T) {
+	dir := root(t)
+	err := command([]string{"check", "bw", "--binaries", filepath.Join(dir, "bin")})
+	if err == nil || errors.Is(err, errUsage) || errors.Is(err, errNeeds) || !strings.Contains(err.Error(), "quick tier") {
+		t.Errorf("%v", err)
 	}
 }
 
