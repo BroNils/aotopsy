@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -430,12 +431,33 @@ func TestExplainRefusesHeldOut(t *testing.T) {
 	}
 	// The name alone, without looking whether the binary has it.
 	var out bytes.Buffer
+	held := slices.IndexFunc(img.Funcs(), func(f facts.Func) bool { return IsHeldOut(f.Name) && !inBW(f.Name) })
+	if err := Explain(&out, path, fmt.Sprintf("%#x", img.Funcs()[held].VA)); !errors.Is(err, ErrHeldOut) || out.Len() > 0 {
+		t.Errorf("by its address: %v, %d bytes", err, out.Len())
+	}
 	if err := Explain(&out, path, "Box4.open"); !errors.Is(err, ErrHeldOut) || out.Len() > 0 {
 		t.Errorf("%v, %q", err, out.String())
 	}
 	// Held out by its hash, but on the list.
 	if err := Explain(&out, path, "Rect.contains"); err != nil || !strings.Contains(out.String(), "Rect.contains") {
 		t.Errorf("%v", err)
+	}
+}
+
+// An address or a key is no name, so its hash says nothing. What function it is, only the
+// binary can say.
+func TestExplainTakesAnyAddressAndKey(t *testing.T) {
+	nowhere := filepath.Join(t.TempDir(), "dart-1-x64.so")
+	for n := range uint64(500) {
+		for _, what := range []string{fmt.Sprintf("%#x", 0x2e0000+4*n), fmt.Sprintf("#%016x", Rank("x", n))} {
+			if err := Explain(io.Discard, nowhere, what); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s: %v", what, err)
+			}
+		}
+	}
+	var out bytes.Buffer
+	if err := Explain(&out, realBinary(t, x64313).Path, "0x2e7964"); err != nil || !strings.Contains(out.String(), "bwRIds") {
+		t.Errorf("%v, %q", err, out.String())
 	}
 }
 

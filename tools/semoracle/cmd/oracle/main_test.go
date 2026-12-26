@@ -232,6 +232,33 @@ func TestCrashTellsNothing(t *testing.T) {
 	}
 }
 
+// Whoever closes standard error of the script gives this program the script itself there, open
+// for reading, as bash takes the free number for it. The run goes on without a word.
+func TestRunWithoutStandardError(t *testing.T) {
+	dir := root(t)
+	pipe := filepath.Join(dir, "samples/dart-1-gt-x64.so")
+	if err := os.MkdirAll(filepath.Dir(pipe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unwritable, err := os.Open(filepath.Join(dir, "bin/dart-1-x64.so"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unwritable.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0])
+	cmd.Env = append(os.Environ(), "HOME="+dir, crashAs+"=run wide", crashAs+"_AT="+pipe)
+	cmd.Stderr = unwritable
+	// It crashes when it opens the binary, so that is how far it has come.
+	if err := cmd.Run(); cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 {
+		t.Errorf("not come to the binary: %v", err)
+	}
+}
+
 // Whatever is wrong with a binary, check fails, names it, and leaves no results behind.
 func TestCheckFailsOnBinaries(t *testing.T) {
 	for name, c := range map[string]struct {

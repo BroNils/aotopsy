@@ -48,6 +48,7 @@ Each function gets one verdict:
 
 The oracle needs cgo and libunicorn, which `aotopsy` must not (`TestCommandDoesNotLinkNetOrCgo`), so everything that
 runs machine code is behind the `semoracle` build tag. The tests that need no Unicorn run in the ordinary `go test`.
+The command behind `scripts/oracle.sh` is for Linux only, since it uses `dup3`.
 
 Ubuntu / Debian:
 

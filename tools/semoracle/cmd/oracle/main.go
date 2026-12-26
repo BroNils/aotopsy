@@ -84,9 +84,10 @@ func withoutTraces() error {
 		return err
 	}
 	stderr = os.NewFile(uintptr(other), "stderr")
-	_, err = fmt.Fprintln(stderr, "if the oracle itself crashes in this run, it ends with code 2 and no trace, because that has"+
+	// If nobody can read this, nobody will miss a trace either.
+	_, _ = fmt.Fprintln(stderr, "if the oracle itself crashes in this run, it ends with code 2 and no trace, because that has"+
 		" addresses of the binary in it; to see one, crash it with: scripts/oracle.sh run bw")
-	return err
+	return nil
 }
 
 func main() {

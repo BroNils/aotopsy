@@ -36,7 +36,9 @@ import (
 // A function that is held out gives ErrHeldOut, in every binary: whoever works on the
 // decompiler must not see one, and the same function is in the binaries of other versions.
 func Explain(w io.Writer, path, name string) error {
-	if IsHeldOut(name) && !inBW(name) {
+	// An address or a key says only in the binary which function it is, see find.
+	isName := !strings.HasPrefix(name, "0x") && !strings.HasPrefix(name, "#")
+	if isName && IsHeldOut(name) && !inBW(name) {
 		return ErrHeldOut
 	}
 	b, err := openBinary(Binary{Sample: strings.TrimSuffix(filepath.Base(path), ".so"), Path: path})
