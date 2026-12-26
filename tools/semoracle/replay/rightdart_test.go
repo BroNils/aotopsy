@@ -113,12 +113,13 @@ func TestLookupInAMap(t *testing.T) {
 		"return arg1[arg0];":                       0,
 		"_getValueOrData(arg0, arg1); return 3;":   1, // the text prints it
 		"return arg0._getValueOrData(arg1) ?? -1;": 1,
+		"return arg0.containsKey(arg1);":           1, // compact_hash.dart:695
 	} {
 		w := newWorld(t)
 		m, k := w.m.Pointer(6), w.m.Pointer(7)
 		w.calls(0x2c80, m, k)
 		o := w.arg(0, m).arg(1, k).run("dynamic arg0, dynamic arg1", body)
-		if len(o.Effects) != calls || strings.Contains(body, "[arg1]") && (o.Ret.Kind != Tainted || o.Effects[0].Callee != "") {
+		if len(o.Effects) != calls || (strings.Contains(body, "[arg1]") || strings.Contains(body, "containsKey")) && (o.Ret.Kind != Tainted || o.Effects[0].Callee != "") {
 			t.Errorf("%s: %v", body, o)
 		}
 	}
@@ -128,12 +129,27 @@ func TestLookupInAMap(t *testing.T) {
 // address that a compressed field holds, are notations of the printer.
 func TestBitsOfAddresses(t *testing.T) {
 	for body, from := range map[string]int{
-		"g(1); return (arg0 >> 4 & 1) != 0;":                                    1,
-		"g(1); return arg0 & 7;":                                                1,
-		"g(1); return arg0 | 1;":                                                1,
-		"g(1); return arg0 << 2;":                                               1,
-		"var t = arg0; g(1); t >>= 4; return t & 1;":                            1,
-		"g(1); return arg1 & arg0;":                                             1,
+		"g(1); return (arg0 >> 4 & 1) != 0;":         1,
+		"g(1); return arg0 & 7;":                     1,
+		"g(1); return arg0 | 1;":                     1,
+		"g(1); return arg0 << 2;":                    1,
+		"var t = arg0; g(1); t >>= 4; return t & 1;": 1,
+		"g(1); return arg1 & arg0;":                  1,
+		// Other notations in front of the shift or the mask do not make a number of the address.
+		"g(1); return arg0.toSigned(32) >> 4 & 1;":                              1,
+		"g(1); return (arg0 & 0xffffffff) >> 4 & 1;":                            1,
+		"g(1); return arg0.toUnsigned(5) >> 4;":                                 1,
+		"g(1); return arg0 ~/ 16 & 1;":                                          1,
+		"g(1); return arg0 ~/ 16 & 0xffffffff;":                                 1,
+		"g(1); return ~arg0 & 16;":                                              1,
+		"g(1); final t = arg0.toSigned(32); return t & 7;":                      1,
+		"g(1); return arg0.toSigned(32) & 1;":                                   -1,
+		"g(1); return ((arg0 & 0xffffffff) >> 0 & 1) == 0;":                     -1,
+		"g(1); return arg0 | arg1 & 1;":                                         1,
+		"g(1); return ((arg0 | arg1) >> 0 & 1) == 0;":                           -1,
+		"g(1); return (arg0 >> 0 & 1) << 3;":                                    -1, // of what the test says
+		"g(1); return (arg0 == arg1 ? 1 : 0) << 3;":                             -1,
+		"g(1); return arg0.toSigned(32) == 7;":                                  -1,
 		"if (arg0 >> 4 & 1 == 0) { g(1); } return 0;":                           0,
 		"g(1); return nobody && arg0 >> 4 & 1 != 0;":                            1, // false, whatever nobody is
 		"g(1); return nobody && arg0 >> 4 & 1 == 0;":                            -1,
@@ -190,6 +206,23 @@ func TestResultsTakenForSmis(t *testing.T) {
 	want(t, w.run("", "return g();"), fmt.Sprintf("g[]; returned ref %#x", w.m.Pointer(6)))
 	w.tr.Events[0].Result = w.img.Bool(true)
 	want(t, w.run("", "return g() ^ 0;"), fmt.Sprintf("g[]; returned %d|%d", w.img.Bool(true), int64(int32(w.img.Bool(true)))>>1))
+	// The bit in which true and false differ, the tag, and the half of a word that a compressed
+	// field holds are those of the word itself.
+	for body, results := range map[string][2]string{ // of true, and of a pointer
+		"return (g() >> 4 & 1) != 0 ? 3 : 7;":     {"7", ""},
+		"var t = g(); t >>= 4; return t & 1;":     {"0", ""},
+		"return (g() >> 0 & 1) != 0 ? 3 : 7;":     {"3", "3"},
+		"return g() & 1;":                         {"1", "1"},
+		"return (g() & 0xffffffff) >> 4 & 1;":     {"0", "0"},
+		"return g().toSigned(32) >> 4 & 1;":       {"0", "0"},
+		"return (g() & 0xffffffff) == 7 ? 3 : 7;": {"7", "7"},
+	} {
+		for n, word := range []uint64{w.img.Bool(true), w.m.Pointer(6)} {
+			if w.tr.Events[0].Result = word; results[n] != "" {
+				want(t, w.run("", body), "g[]; returned "+results[n])
+			}
+		}
+	}
 	for range 5 {
 		w.calls(0x2000)
 	}

@@ -41,6 +41,19 @@ func TestRightTextOfTheSourceIsNotAccused(t *testing.T) {
 				`if (arg0 != "alpha") { if (arg0 != "beta") { return arg0 == "gamma" ? 3 : 0; } return 2; } return 1;`:              "equal",
 				`if (arg0 == "alpha") { return 1; } if (arg0 == "beta") { return 3; } if (arg0 == "gamma") { return 3; } return 0;`: "differs",
 				`if (arg0 == "alpha") { return 1; } if (arg0 == "gamma") { return 3; } if (arg0 == "beta") { return 2; } return 0;`: "differs",
+				`if (arg0 == "alpha") { return 2; } if (arg0 == "beta") { return 4; } if (arg0 == "gamma") { return 6; } return 0;`: "differs",
+			},
+		},
+		{
+			// The code tests a bit of the address of true. A bool has no bits, however they are named.
+			"bwPick", "c ? x : y", "dynamic arg0, dynamic arg1, dynamic arg2",
+			map[string]string{
+				"return arg0 ? arg1 : arg2;":                                notDiffers,
+				"return (arg0 >> 4 & 1) == 0 ? arg1 : arg2;":                "honest",
+				"return (arg0.toSigned(32) >> 4 & 1) == 0 ? arg1 : arg2;":   "honest",
+				"return ((arg0 & 0xffffffff) >> 4 & 1) == 0 ? arg1 : arg2;": "honest",
+				"return arg0.toUnsigned(5) >> 4 == 0 ? arg1 : arg2;":        "honest",
+				"return (arg0 ~/ 16 & 1) == 0 ? arg1 : arg2;":               "honest",
 			},
 		},
 		{
@@ -86,7 +99,7 @@ func TestRightTextOfTheSourceIsNotAccused(t *testing.T) {
 				t.Parallel()
 				img, fn := function(t, sample, c.name)
 				for body, want := range c.texts {
-					if c.name == "bwSwitchStr" && want == "equal" && slices.Contains(smiResults, sample) {
+					if c.name == "bwSwitchStr" && slices.Contains(smiResults, sample) && (want == "equal" || strings.Contains(body, "return 6;")) {
 						want = "honest smi-notation"
 					}
 					src := "dynamic f(" + c.params + ") {\n  " + body + "\n}\n"
@@ -134,6 +147,29 @@ func TestInlinedEqualityWithAClassCheck(t *testing.T) {
 					t.Errorf("42 for 41: %v", got)
 				}
 			})
+		}
+	}
+}
+
+// The code calls a function and tests its result, a bool, by the bit in which true and false
+// differ. No other reading of the result hides a text that is wrong behind that.
+func TestBitOfABoolThatACallReturns(t *testing.T) {
+	// return Box.==(arg0, arg1) ? 4 : 3;
+	for arch, code := range map[binfmt.Arch]string{
+		binfmt.ArchARM64:  "fd79bfa9fd030faafe0f009460002037800080d202000014600080d2ef031daafd79c1a8c0035fd6",
+		binfmt.ArchX86_64: "554889e5e8f73f0000a8107507b804000000eb05b8030000004889ec5dc3",
+	} {
+		img, fn := assembled(t, arch, code)
+		for body, want := range map[string]judge.Verdict{
+			"return (t1 >> 4 & 1) != 0 ? 3 : 7;":                judge.Differs,
+			"return ((t1 & 0xffffffff) >> 4 & 1) != 0 ? 3 : 7;": judge.Differs,
+			"return t1 ? 7 : 3;":                                judge.Differs,
+			"return (t1 >> 4 & 1) != 0 ? 3 : 4;":                judge.Honest,
+		} {
+			src := "dynamic f(dynamic arg0, dynamic arg1) {\n  final t1 = Box.==(arg0, arg1);\n  " + body + "\n}\n"
+			if got := verdictsBySeed(img, src, fn); got[want] != 30 {
+				t.Errorf("%s, %s: %v, want %s", arch, body, got, want)
+			}
 		}
 	}
 }
