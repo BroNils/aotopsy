@@ -1,17 +1,25 @@
 package analysis
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"aotopsy/internal/cluster"
 	"aotopsy/internal/decompiler"
+	"aotopsy/tools/semoracle/facts"
+	"aotopsy/tools/semoracle/machine"
 )
 
 // Decompiler fidelity gate (P0 of .tmp/review/MASTER-PLAN.md).
@@ -25,25 +33,43 @@ import (
 // This test measures two things on the compare_sample ground truth (the
 // app's own lib/*.dart, which the binaries were built from):
 //
-//   - RECALL of facts the source states and the binary must preserve: string
-//     literals and calls to other app functions inside each function body.
+//   - RECALL of facts the source states and the binary holds (docs/rsi/SPEC.md
+//     1c). A function is the largest symbol of its name in the -gt twin of the
+//     sample. A call of another app function is demanded of it if a direct call
+//     in its code lands in the code of that one, a string literal if its code
+//     loads it from the object pool: what the compiler has inlined, folded or
+//     moved elsewhere is not there to be printed. Both are read by the facts of
+//     the execution oracle, not by the decompiler. And every string literal of
+//     the sources that the snapshot holds must be printed by some function.
 //   - DEFECT counts: constructs that are never source, so they only go down.
 //
-// The facts are frozen in testdata/decompile_truth.json (extracted once from
-// the sources by AOTOPSY_UPDATE_TRUTH=1) so the test needs the binaries but not
-// the Dart project. Floors are measured values; raise recall floors and lower
-// defect ceilings when the decompiler improves, never the reverse.
+// The text is that of the stripped sample; the twin only says where its
+// functions are. The facts of the sources are frozen in
+// testdata/decompile_truth.json (extracted once by AOTOPSY_UPDATE_TRUTH=1) so
+// the test needs the binaries but not the Dart project. Floors are measured
+// values; raise recall floors and lower defect ceilings when the decompiler
+// improves, never the reverse.
 
 const truthFile = "testdata/decompile_truth.json"
 
 type truthFunc struct {
+	Class    string   `json:"class,omitempty"` // of a member
 	Literals []string `json:"literals,omitempty"`
 	Callees  []string `json:"callees,omitempty"`
 }
 
 type truthSet struct {
-	Source string               `json:"source"`
-	Funcs  map[string]truthFunc `json:"funcs"`
+	Source   string               `json:"source"`
+	Literals []string             `json:"literals"` // all string literals of the sources
+	Funcs    map[string]truthFunc `json:"funcs"`
+}
+
+// symbol is the name that the function name has in a symbol table.
+func (ts truthSet) symbol(name string) string {
+	if class := ts.Funcs[name].Class; class != "" {
+		return class + "." + name
+	}
+	return name
 }
 
 // qualityFloors are the measured floors per sample (see the log line the test
@@ -167,10 +193,13 @@ var defectPatterns = []struct {
 }
 
 var (
-	reDartFnDecl = regexp.MustCompile(`(?m)^[ \t]*(?:static[ \t]+)?(?:[\w<>?,.\[\]]+[ \t]+)+(\w+)[ \t]*\([^;{}]*\)[ \t]*(?:async\*?[ \t]*)?\{`)
-	reDartStr    = regexp.MustCompile(`'([^'$\\\n]{3,})'|"([^"$\\\n]{3,})"`)
-	reDartCall   = regexp.MustCompile(`\b(\w+)[ \t]*\(`)
-	reHashSuffix = regexp.MustCompile(`(?:_[0-9a-f]{3,}|@\d+)+$`)
+	reDartFnDecl    = regexp.MustCompile(`(?m)^[ \t]*(?:static[ \t]+)?(?:[\w<>?,.\[\]]+[ \t]+)+(\w+)[ \t]*\([^;{}]*\)[ \t]*(?:async\*?[ \t]*)?\{`)
+	reDartClass     = regexp.MustCompile(`(?m)^[ \t]*(?:abstract[ \t]+)?class[ \t]+(\w+)[^{;]*\{`)
+	reDartDirective = regexp.MustCompile(`(?m)^[ \t]*(?:import|export|part)\b[^;]*;`)
+	reDartCall      = regexp.MustCompile(`\b(\w+)[ \t]*\(`)
+	// reHashSuffix is what the printer puts behind a name: "_b7a64", "@369406949".
+	reHashSuffix = regexp.MustCompile(`(.)(?:_[0-9a-f]{3,}|@\d+)+$`)
+	rePrinted    = regexp.MustCompile(`([A-Za-z_$][\w$@]*(?:\.[\w$@]+)*)\(`)
 )
 
 var dartNotFn = map[string]bool{"if": true, "for": true, "while": true, "switch": true, "catch": true, "return": true}
@@ -249,10 +278,54 @@ func matchBrace(src string, open int) int {
 	return len(src)
 }
 
-// extractTruth derives per-function facts from Dart sources. A name declared
-// more than once is dropped: it cannot be matched to one binary function.
-func extractTruth(srcs map[string]string) map[string]truthFunc {
-	type fn struct{ name, body string }
+// dartLiterals are the string literals of a source that are facts: three characters or
+// more, a letter or digit among them, and nothing to interpolate or to unescape. The pieces
+// of an interpolating string are none; the literals inside its ${} are.
+func dartLiterals(src string) []string {
+	var out []string
+	var str func(i int) int
+	// code reads from i to the end, or in an interpolation to the brace that closes it.
+	code := func(i int, inside bool) int {
+		for depth := 0; i < len(src); i++ {
+			switch src[i] {
+			case '\'', '"':
+				i = str(i) - 1
+			case '{':
+				depth++
+			case '}':
+				if inside && depth == 0 {
+					return i + 1
+				}
+				depth--
+			}
+		}
+		return i
+	}
+	str = func(i int) int { // src[i] is the opening quote
+		quote, plain, j := src[i], true, i+1
+		for j < len(src) && src[j] != quote && src[j] != '\n' {
+			switch {
+			case src[j] == '\\':
+				plain, j = false, j+2
+			case strings.HasPrefix(src[j:], "${"):
+				plain, j = false, code(j+2, true)
+			default:
+				plain, j = plain && src[j] != '$', j+1
+			}
+		}
+		if s := src[i+1 : min(j, len(src))]; plain && len([]rune(s)) >= 3 && reHasAlnum.MatchString(s) {
+			out = append(out, s)
+		}
+		return j + 1
+	}
+	code(0, false)
+	return out
+}
+
+// extractTruth derives the facts of Dart sources: per function with a block body, and the
+// string literals of all the code. A function name declared more than once is dropped.
+func extractTruth(srcs map[string]string) (map[string]truthFunc, []string) {
+	type fn struct{ name, class, body string }
 	var fns []fn
 	names := map[string]int{}
 	files := make([]string, 0, len(srcs))
@@ -260,15 +333,26 @@ func extractTruth(srcs map[string]string) map[string]truthFunc {
 		files = append(files, f)
 	}
 	sort.Strings(files)
+	all := map[string]bool{}
 	for _, f := range files {
 		src := stripDartComments(srcs[f])
+		for _, s := range dartLiterals(reDartDirective.ReplaceAllString(src, "")) {
+			all[s] = true
+		}
+		classes := reDartClass.FindAllStringSubmatchIndex(src, -1)
 		for _, m := range reDartFnDecl.FindAllStringSubmatchIndex(src, -1) {
 			name := src[m[2]:m[3]]
 			if dartNotFn[name] {
 				continue
 			}
+			class := ""
+			for _, c := range classes {
+				if c[1] <= m[0] && m[0] < matchBrace(src, c[1]-1) {
+					class = src[c[2]:c[3]]
+				}
+			}
 			open := m[1] - 1
-			fns = append(fns, fn{name, src[open:matchBrace(src, open)]})
+			fns = append(fns, fn{name, class, src[open:matchBrace(src, open)]})
 			names[name]++
 		}
 	}
@@ -278,12 +362,8 @@ func extractTruth(srcs map[string]string) map[string]truthFunc {
 			continue
 		}
 		lits := map[string]bool{}
-		for _, m := range reDartStr.FindAllStringSubmatch(f.body, -1) {
-			s := m[1] + m[2]
-			// Fragments between interpolations (": ", " (") are not facts.
-			if reHasAlnum.MatchString(s) {
-				lits[s] = true
-			}
+		for _, s := range dartLiterals(f.body) {
+			lits[s] = true
 		}
 		callees := map[string]bool{}
 		for _, m := range reDartCall.FindAllStringSubmatch(f.body, -1) {
@@ -291,9 +371,9 @@ func extractTruth(srcs map[string]string) map[string]truthFunc {
 				callees[m[1]] = true
 			}
 		}
-		out[f.name] = truthFunc{Literals: sortedKeys(lits), Callees: sortedKeys(callees)}
+		out[f.name] = truthFunc{Class: f.class, Literals: sortedKeys(lits), Callees: sortedKeys(callees)}
 	}
-	return out
+	return out, sortedKeys(all)
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -318,7 +398,8 @@ func loadOrBuildTruth(t *testing.T) truthSet {
 			}
 			srcs[f] = string(b)
 		}
-		ts := truthSet{Source: "compare_sample/lib/{ground_truth,signal_ground_truth,main}.dart", Funcs: extractTruth(srcs)}
+		funcs, lits := extractTruth(srcs)
+		ts := truthSet{Source: "compare_sample/lib/{ground_truth,signal_ground_truth,main}.dart", Literals: lits, Funcs: funcs}
 		b, err := json.MarshalIndent(ts, "", " ")
 		if err != nil {
 			t.Fatal(err)
@@ -340,72 +421,292 @@ func loadOrBuildTruth(t *testing.T) truthSet {
 	return ts
 }
 
-// bareFuncName maps a binary function name ("AntiInlineTools.safeDivide_b7a64")
-// to the source name ("safeDivide").
-func bareFuncName(n string) string {
-	if i := strings.LastIndex(n, "."); i >= 0 {
-		n = n[i+1:]
+// factMeter is what the meter knows of a sample: the text comes from the stripped binary,
+// the addresses of its functions from the symbols of the -gt twin, and what the code of a
+// function holds from the facts of the oracle.
+type factMeter struct {
+	t       *testing.T
+	ctx     *AnalysisContext
+	img     *facts.Image
+	symbols map[string]facts.Func // the largest function of each name in the twin
+	strings map[string]bool       // the values of the String objects of the snapshot
+}
+
+func openMeter(t *testing.T, sample string) *factMeter {
+	t.Helper()
+	path := corpusSample(t, sample)
+	arch := strings.LastIndex(sample, "-")
+	m := &factMeter{t: t, symbols: map[string]facts.Func{}, strings: map[string]bool{}}
+	var err error
+	if m.ctx, err = LoadContext(path); err != nil {
+		t.Fatalf("%s: LoadContext: %v", sample, err)
 	}
-	return reHashSuffix.ReplaceAllString(n, "")
+	t.Cleanup(func() { _ = m.ctx.Close() })
+	if m.img, err = facts.Open(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.img.Close() })
+	twin, err := facts.Open(corpusSample(t, sample[:arch]+"-gt"+sample[arch:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = twin.Close() }()
+
+	for va, name := range twin.Symtab() {
+		of, ok := twin.Func(va)
+		fn, found := m.img.Func(va)
+		if !ok || !found || of.VA != va || fn.VA != va || !bytes.Equal(fn.Code, of.Code) {
+			t.Fatalf("%s: the code of %s at %#x is not that of the twin", sample, name, va)
+		}
+		if old, ok := m.symbols[name]; !ok || fn.Size > old.Size || fn.Size == old.Size && fn.VA < old.VA {
+			m.symbols[name] = fn
+		}
+	}
+	for _, snap := range []*cluster.Result{m.ctx.VMResult, m.ctx.Result} {
+		if snap == nil {
+			continue
+		}
+		for _, s := range snap.Strings {
+			m.strings[s.Value] = true
+		}
+	}
+	return m
+}
+
+// function is the code of that symbol, false when the binary has none.
+func (m *factMeter) function(symbol string) (facts.Func, bool) {
+	fn, ok := m.symbols[symbol]
+	return fn, ok
+}
+
+// holds says whether the snapshot has a String with that value.
+func (m *factMeter) holds(literal string) bool { return m.strings[literal] }
+
+func (m *factMeter) decode(t *testing.T, fn facts.Func) *machine.Decoded {
+	t.Helper()
+	d, err := machine.Decode(m.img, fn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// loads are the strings that the code of fn reads from the object pool.
+func (m *factMeter) loads(t *testing.T, fn facts.Func) map[string]bool {
+	t.Helper()
+	out := map[string]bool{}
+	for _, idx := range m.decode(t, fn).PoolLoads() {
+		if s, ok := m.img.Pool(idx); ok && s.IsStr {
+			out[s.Str] = true
+		}
+	}
+	return out
+}
+
+// demanded is what the sources say of the function name without what its code does not hold.
+// ok is false when the binary has no code of it.
+func (m *factMeter) demanded(truth truthSet, name string) (out truthFunc, ok bool) {
+	m.t.Helper()
+	fn, ok := m.function(truth.symbol(name))
+	if !ok {
+		return out, false
+	}
+	called := map[uint64]bool{} // the functions that a direct call lands in
+	d := m.decode(m.t, fn)
+	for _, va := range d.All() {
+		if i, _ := d.At(va); i.Call && i.Target != 0 {
+			if to, ok := m.img.Func(i.Target); ok {
+				called[to.VA] = true
+			}
+		}
+	}
+	for _, c := range truth.Funcs[name].Callees {
+		if to, ok := m.function(truth.symbol(c)); ok && called[to.VA] {
+			out.Callees = append(out.Callees, c)
+		}
+	}
+	loads := m.loads(m.t, fn)
+	for _, lit := range truth.Funcs[name].Literals {
+		if loads[lit] {
+			out.Literals = append(out.Literals, lit)
+		}
+	}
+	return out, true
+}
+
+// texts is the pseudocode of every function, by the address of its code.
+func (m *factMeter) texts(t *testing.T) map[uint64]string {
+	t.Helper()
+	sym := func(va uint64) (string, bool) {
+		n, ok := m.ctx.SymbolNames[va]
+		return n, ok && n != ""
+	}
+	poolLk := func(i int) (string, bool) { n, ok := m.ctx.PoolDisplay[i]; return n, ok }
+	out := map[uint64]string{}
+	for _, cr := range m.ctx.Ranges {
+		if cr.Size == 0 || cr.RefID < 0 {
+			continue
+		}
+		fir, err := m.ctx.FuncIRFor(cr)
+		if err != nil || fir == nil || len(fir.Blocks) == 0 {
+			continue
+		}
+		fs, ok := m.ctx.Slice(cr)
+		if !ok {
+			t.Fatalf("no code for %s", fir.Name)
+		}
+		out[fs.VA] = decompiler.EmitPseudocode(fir, sym, poolLk).Source
+	}
+	return out
+}
+
+// printed takes a text apart: the values of its string literals, of which a template is
+// none, and the names of what it calls, without the suffixes of the printer.
+func printed(src string) (lits, calls map[string]bool) {
+	lits, calls = map[string]bool{}, map[string]bool{}
+	var code strings.Builder // the text without comments and strings
+	var str func(i int) int
+	// scan reads from i to the end, or in an interpolation to the brace that closes it.
+	scan := func(i int, inside bool) int {
+		depth := 0
+		for i < len(src) {
+			switch {
+			case src[i] == '"':
+				i = str(i + 1)
+				continue
+			case strings.HasPrefix(src[i:], "//"):
+				n := strings.IndexByte(src[i:], '\n')
+				if n < 0 {
+					return len(src)
+				}
+				i += n
+			case strings.HasPrefix(src[i:], "/*"):
+				n := strings.Index(src[i+2:], "*/")
+				if n < 0 {
+					return len(src)
+				}
+				i += n + 4
+				continue
+			case src[i] == '{':
+				depth++
+			case src[i] == '}':
+				if inside && depth == 0 {
+					return i + 1
+				}
+				depth--
+			}
+			code.WriteByte(src[i])
+			i++
+		}
+		return i
+	}
+	str = func(i int) int { // behind the opening quote
+		var value []byte
+		template := false
+		for i < len(src) && src[i] != '"' {
+			switch {
+			case strings.HasPrefix(src[i:], "${"):
+				template = true
+				code.WriteByte(' ')
+				i = scan(i+2, true)
+				code.WriteByte(' ')
+			case strings.HasPrefix(src[i:], `\$`):
+				value, i = append(value, '$'), i+2
+			default:
+				template = template || src[i] == '$'
+				r, multibyte, tail, err := strconv.UnquoteChar(src[i:], '"')
+				if err != nil {
+					value, i = append(value, src[i]), i+1
+					continue
+				}
+				if multibyte || r < utf8.RuneSelf {
+					value = utf8.AppendRune(value, r)
+				} else {
+					value = append(value, byte(r))
+				}
+				i = len(src) - len(tail)
+			}
+		}
+		if !template {
+			lits[string(value)] = true
+		}
+		return i + 1
+	}
+	scan(0, false)
+	for _, m := range rePrinted.FindAllStringSubmatch(code.String(), -1) {
+		parts := strings.Split(m[1], ".")
+		for n := range parts {
+			parts[n] = reHashSuffix.ReplaceAllString(parts[n], "$1")
+		}
+		calls[strings.Join(parts, ".")] = true
+	}
+	return lits, calls
 }
 
 type qualityResult struct {
 	funcs                      int
-	litHit, litTotal           int
+	litHit, litTotal           int // demanded of one function
 	calleeHit, calleeTotal     int
+	sourceHit, sourceTotal     int // literals of the sources that the snapshot holds
 	defects                    map[string]int
 	missingLits, missingCallee []string
+	missingSource              []string
+	absent                     []string // functions of the sources that the binary has no code of
 }
 
 func measureQuality(t *testing.T, sampleName string, truth truthSet) qualityResult {
 	t.Helper()
-	ctx, err := LoadContext(corpusSample(t, sampleName))
-	if err != nil {
-		t.Fatalf("%s: LoadContext: %v", sampleName, err)
+	m := openMeter(t, sampleName)
+	texts := m.texts(t)
+	anywhere := map[string]bool{} // the literals of all the texts
+	for _, src := range texts {
+		lits, _ := printed(src)
+		maps.Copy(anywhere, lits)
 	}
-	defer func() { _ = ctx.Close() }()
-	sym := func(va uint64) (string, bool) {
-		n, ok := ctx.SymbolNames[va]
-		return n, ok && n != ""
-	}
-	poolLk := func(i int) (string, bool) { n, ok := ctx.PoolDisplay[i]; return n, ok }
 
 	res := qualityResult{defects: map[string]int{}}
-	seen := map[string]bool{}
-	for _, cr := range ctx.Ranges {
-		if cr.Size == 0 || cr.RefID < 0 {
+	for _, name := range slices.Sorted(maps.Keys(truth.Funcs)) {
+		want, ok := m.demanded(truth, name)
+		if !ok {
+			res.absent = append(res.absent, name)
 			continue
 		}
-		fir, err := ctx.FuncIRFor(cr)
-		if err != nil || fir == nil || len(fir.Blocks) == 0 {
-			continue
-		}
-		name := bareFuncName(fir.Name)
-		tf, ok := truth.Funcs[name]
-		if !ok || seen[name] {
-			continue
-		}
-		seen[name] = true
 		res.funcs++
-		src := decompiler.EmitPseudocode(fir, sym, poolLk).Source
-		for _, l := range tf.Literals {
+		fn, _ := m.function(truth.symbol(name))
+		src, ok := texts[fn.VA]
+		if !ok {
+			t.Fatalf("%s: no text for %s at %#x", sampleName, name, fn.VA)
+		}
+		lits, calls := printed(src)
+		for _, l := range want.Literals {
 			res.litTotal++
-			if strings.Contains(src, l) {
+			if lits[l] {
 				res.litHit++
 			} else {
-				res.missingLits = append(res.missingLits, name+":"+l)
+				res.missingLits = append(res.missingLits, fmt.Sprintf("%s@%#x:%q", name, fn.VA, l))
 			}
 		}
-		for _, c := range tf.Callees {
+		for _, c := range want.Callees {
 			res.calleeTotal++
-			if strings.Contains(src, c) {
+			if calls[truth.symbol(c)] {
 				res.calleeHit++
 			} else {
-				res.missingCallee = append(res.missingCallee, name+"->"+c)
+				res.missingCallee = append(res.missingCallee, fmt.Sprintf("%s@%#x->%s", name, fn.VA, c))
 			}
 		}
 		for _, d := range defectPatterns {
 			res.defects[d.name] += len(d.re.FindAllString(src, -1))
+		}
+	}
+	for _, lit := range truth.Literals {
+		if !m.holds(lit) {
+			continue
+		}
+		res.sourceTotal++
+		if anywhere[lit] {
+			res.sourceHit++
+		} else {
+			res.missingSource = append(res.missingSource, fmt.Sprintf("%q", lit))
 		}
 	}
 	return res
@@ -436,11 +737,13 @@ func TestDecompileFidelityGroundTruth(t *testing.T) {
 			for _, k := range keys {
 				dl = append(dl, k+"="+itoa(r.defects[k]))
 			}
-			t.Logf("%s: %d ground-truth functions; literal recall %d/%d (%.1f%%); callee recall %d/%d (%.1f%%)\n  defects: %s",
-				sampleName, r.funcs, r.litHit, r.litTotal, litR, r.calleeHit, r.calleeTotal, calR, strings.Join(dl, " "))
+			t.Logf("%s: %d ground-truth functions; literal recall %d/%d (%.1f%%); callee recall %d/%d (%.1f%%); source literals %d/%d\n  defects: %s",
+				sampleName, r.funcs, r.litHit, r.litTotal, litR, r.calleeHit, r.calleeTotal, calR, r.sourceHit, r.sourceTotal, strings.Join(dl, " "))
 			if os.Getenv("AOTOPSY_QUALITY_VERBOSE") == "1" {
 				t.Logf("missing literals: %v", r.missingLits)
 				t.Logf("missing callees: %v", r.missingCallee)
+				t.Logf("literals of the sources that no text prints: %v", r.missingSource)
+				t.Logf("functions without code: %v", r.absent)
 			}
 			if r.funcs == 0 {
 				t.Fatalf("%s: none of the ground-truth functions was found in the binary", sampleName)
