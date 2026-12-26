@@ -271,7 +271,7 @@ func TestExplain(t *testing.T) {
 		{arm313, "ChannelBuffers.resize", []string{"differs argument-extra", "<-", "ChannelBuffers"}},
 		{arm313, "bwFib", []string{"equal", "points"}},
 		{arm313, "bwDoubleBranch", []string{"thin coverage", "not reached", "condition"}},
-		{x64313, "bwRMinMax", []string{"thin coverage", "not reached", "coming from the block at 0x"}},
+		{x64313, "DateTime._equivalentYear", []string{"thin coverage", "not reached", "coming from the block at 0x"}},
 		// What the text asks has no address.
 		{arm313, "bwDoubleBranch", []string{"a condition true in line 11 of the text"}},
 		// Only other vectors show that this one proves a difference.
