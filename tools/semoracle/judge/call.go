@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/bits"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -11,6 +12,7 @@ import (
 
 	"aotopsy/internal/arch/arm64"
 	"aotopsy/internal/sdk"
+	"aotopsy/internal/snapshot"
 	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/machine"
 	"aotopsy/tools/semoracle/replay"
@@ -362,6 +364,12 @@ func (c *comparer) arguments(e *machine.Event, t replay.Effect, s spot) {
 	bestScore := -1
 	var first opinion // the difference in the likeliest way
 	ways, all := c.ways(t.Args, sig, missing)
+	if missing == 1 {
+		// The likeliest argument to be left out is one that Dart does not write.
+		others := func(way []placed) bool { return !c.omitsTypeArguments(e, way) }
+		omitting := slices.DeleteFunc(slices.Clone(ways), others)
+		ways = append(omitting, slices.DeleteFunc(ways, func(way []placed) bool { return !others(way) })...)
+	}
 	for _, way := range ways {
 		score := 0
 		for _, p := range way {
@@ -419,6 +427,9 @@ func (c *comparer) arguments(e *machine.Event, t replay.Effect, s spot) {
 		c.judge(o, s, "argument", "argument-open")
 		allRead = allRead && sig.reads(p.at)
 	}
+	if missing == 1 && c.omitsTypeArguments(e, best) {
+		printed++
+	}
 	switch {
 	case sig.count < 0 && c.mayPassMore(e, sig, general, fp):
 		c.leave("args", c.nameOf(e)+" may take more than is printed", s)
@@ -430,6 +441,28 @@ func (c *comparer) arguments(e *machine.Event, t replay.Effect, s spot) {
 		// The callee may ignore an argument that it gets, or the text prints one too many.
 		c.leave("args", c.nameOf(e)+" does not use all that is printed", s)
 	}
+}
+
+// omitsTypeArguments reports whether the text leaves out only the first argument in this way to
+// place them, and that is the type arguments that every factory constructor took before 3.13 (SDK
+// @3.12.2 runtime/vm/compiler/frontend/kernel_binary_flowgraph.cc:3403-3407, :3489-3496 and
+// runtime/vm/object.cc:9731, gone in @3.13.0 runtime/vm/object.cc:9480-9496). Dart writes them only
+// if there are any, and the code passes null if not. The first argument of a generative constructor
+// is the new object, which is never null.
+func (c *comparer) omitsTypeArguments(e *machine.Event, way []placed) bool {
+	if len(way) == 0 || way[0].arg >= 0 || snapshot.VersionAtLeast(c.img.Version, "3.13.0") {
+		return false
+	}
+	if f, _ := c.img.Func(e.Target.VA); !strings.HasPrefix(f.Name, "new ") {
+		return false
+	}
+	switch at := way[0].at; at.kind {
+	case inRegister:
+		return e.Regs[at.n] == c.img.Null()
+	case onStack:
+		return at.n < len(e.Stack) && e.Passed>>at.n&1 == 1 && e.Stack[at.n] == c.img.Null()
+	}
+	return false
 }
 
 // mayPassMore reports whether the register behind the last argument can hold another one:

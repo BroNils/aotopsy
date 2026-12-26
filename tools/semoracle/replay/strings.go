@@ -99,6 +99,21 @@ func (r *replayer) fromCharCode(args []text.Arg) (v Value, ok bool) {
 	return r.character(n), true
 }
 
+// equalStrings is a == b where one of them is a String for certain and the code calls the `==` of
+// a String for it. It can be the one of either: for a String both say the same, and the compiler
+// calls that of the constant for `s == "x"` too.
+func (r *replayer) equalStrings(a, b Value, at any) (v Value, ok bool) {
+	if !r.isString(a) && !r.isString(b) || r.namesNextCallee() {
+		return Value{}, false
+	}
+	for _, args := range [][]Value{{a, b}, {b, a}} {
+		if r.fits("==", args...) == yes {
+			return r.invoke("==", args, at), true
+		}
+	}
+	return Value{}, false
+}
+
 // stoppedInCheck reports whether the machine has ended in a check that a text leaves out, and
 // calls nothing more in front of that (R21).
 func (r *replayer) stoppedInCheck() bool {

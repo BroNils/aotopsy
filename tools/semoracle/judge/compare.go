@@ -145,6 +145,9 @@ func (c *comparer) judge(o opinion, s spot, reason, openReason string) {
 	if c.isBehind(c.out.BoxFrom, s) {
 		c.leave("box-assumed", "", s)
 	}
+	if c.isBehind(c.out.AddressFrom, s) {
+		c.leave("address-bits", "a shift or a mask of the address of an object, which Dart does not have", s)
+	}
 	if c.isBehind(c.out.RawFrom, s) {
 		if claims, ok := c.untagged(c.out.RawParams); ok {
 			c.rest(claims)
@@ -478,6 +481,9 @@ func (c *comparer) result(s spot) {
 		x1 := x0
 		x1.bits = c.tr.X1
 		c.judge(c.value(c.out.Ret2, x1), s, "result", "result-open")
+		// The shape is in the code only where a record is allocated. A function that returns one in
+		// two registers does not do that. A caller could, with these two.
+		c.leave("record-shape", "the code does not say what the fields of the record are called", s)
 		return
 	}
 	if last := c.objects.call(len(c.objects.calls) - 1); c.out.Ret.Kind == replay.Null && last != nil && !c.isTypeTest(last) &&

@@ -218,6 +218,7 @@ type replayer struct {
 	declared []declaration // in the blocks that are open
 	receiver Value         // of a cascade
 	short    bool          // see target
+	numbers  bool          // the text knows that the operands being compared are numbers
 	assumed  []bool        // which of the first comparisons of objects come out otherwise
 	labels   map[text.Stmt]map[string]int
 	current  text.Stmt
@@ -451,6 +452,7 @@ func (r *replayer) bindParams() {
 			reg = r.word(r.register(at.Reg), Param, p.Name)
 		}
 		v := r.parameter(p.Name, reg, at.Slot)
+		v.isInt = p.Type == "int" || p.Type == "num"
 		r.vars[p.Name] = v
 		r.params |= r.sites[p.Name]
 		r.out.Params = append(r.out.Params, r.give(v))
@@ -831,7 +833,11 @@ func (r *replayer) selected(s *text.Switch) []text.Stmt {
 	for _, c := range s.Cases {
 		for _, v := range c.Values {
 			value := r.eval(v)
-			is := r.decided(r.binary("==", x, value))
+			equal, called := r.equalStrings(x, value, v)
+			if !called {
+				equal = r.binary("==", x, value)
+			}
+			is := r.decided(equal)
 			r.asking.operands[v] = [2]Value{x, value}
 			if r.answer(v, is); is {
 				return c.Body

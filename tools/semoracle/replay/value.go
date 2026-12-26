@@ -60,6 +60,8 @@ type Value struct {
 	readings []reading
 	bare     bool  // a word that nothing has been done with
 	off      int64 // of Fresh: how far the address lies behind the object's own
+	site     any   // of FromCall: the place of the call in the text, see replayer.site
+	isInt    bool  // of Param: the text declares it as a number, whatever the vector has put there
 
 	classOf  uint64 // of a class id, plus or minus a printed number: the object's address
 	provesOf uint64 // of a bool: an object that has the class it has whenever the bool is this one
@@ -199,6 +201,8 @@ func (r *replayer) word(w uint64, o Origin, at any) Value {
 		v.Kind = Ref // the machine takes it for one, wherever it lies
 	case v.Kind == Ref && int(r.classAt(w)) == r.ct.Mint:
 		dart = r.payloads(w, false)
+	case v.Kind == Int && o == FromCall:
+		dart = []uint64{r.untag(w)} // see knownSmi
 	}
 	raws := []uint64{w}
 	if narrow := uint64(int64(int32(w))); r.compressed && v.Kind == Int && w>>32 == 0 && narrow != w {
@@ -221,6 +225,22 @@ func (r *replayer) word(w uint64, o Origin, at any) Value {
 		return v.raw()
 	}
 	v.bare = true
+	return v
+}
+
+// knownSmi is the result v of a call as the operand of an operator. Code that knows a result to be
+// a Smi takes the tag off without asking for it (SDK @3.13.0
+// runtime/vm/compiler/backend/il_arm64.cc:3627-3653), whatever the vector has put there: also off
+// an odd word or a pointer, which no program has in that place.
+func (r *replayer) knownSmi(v Value) Value {
+	if v.Origin != FromCall || v.readings != nil || v.site == nil {
+		return v
+	}
+	bit := r.site(v.site)
+	if bit == 0 {
+		return tainted("smi-notation")
+	}
+	v.readings = []reading{{v.Bits, bit, 0}, {r.untag(v.Bits), bit, bit}}
 	return v
 }
 

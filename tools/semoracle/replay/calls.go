@@ -216,7 +216,7 @@ func (r *replayer) invoke(callee string, args []Value, at any) Value {
 	}
 	r.epoch++
 	v := r.word(e.Result, FromCall, at)
-	v.Call = n
+	v.Call, v.site = n, at
 	return v
 }
 

@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -131,6 +132,7 @@ func TestBitsOfAddresses(t *testing.T) {
 		"g(1); return arg0 & 7;":                                                1,
 		"g(1); return arg0 | 1;":                                                1,
 		"g(1); return arg0 << 2;":                                               1,
+		"var t = arg0; g(1); t >>= 4; return t & 1;":                            1,
 		"g(1); return arg1 & arg0;":                                             1,
 		"if (arg0 >> 4 & 1 == 0) { g(1); } return 0;":                           0,
 		"g(1); return nobody && arg0 >> 4 & 1 != 0;":                            1, // false, whatever nobody is
@@ -156,6 +158,13 @@ func TestBitsOfAddresses(t *testing.T) {
 			}
 		}
 	}
+	// The text means a number where it declares one, even if the vector has another object there.
+	for params, from := range map[string]int{"int arg0": -1, "num arg0": -1, "bool arg0": 0, "String arg0": 0} {
+		w := newWorld(t)
+		if o := w.arg(0, w.img.Null()).run(params, "final t = arg0; return t & 7;"); o.AddressFrom != from {
+			t.Errorf("%s: from %d, want %d", params, o.AddressFrom, from)
+		}
+	}
 	// `&` of two bools is Dart.
 	w := newWorld(t)
 	if o := w.arg(0, w.img.Bool(true)).arg(1, w.img.Bool(false)).run("dynamic arg0, dynamic arg1", "return arg0 & arg1;"); o.AddressFrom != -1 {
@@ -171,6 +180,26 @@ func TestResultsTakenForSmis(t *testing.T) {
 	w.tr.Events[0].Result = 559
 	want(t, w.run("", "return g() ^ 0;"), "g[]; returned 559|279")
 	want(t, w.run("", "return g();"), "g[]; returned 559|279")
+
+	// A pointer is one only where the text computes with it, and a loop reads all results in the
+	// same way.
+	w = newWorld(t)
+	r := w.calls(0x2000)
+	w.tr.Events[0].Result = w.m.Pointer(6)
+	want(t, w.run("", "return g() ^ 0;"), fmt.Sprintf("g[]; returned %d|%d", w.m.Pointer(6), int64(int32(w.m.Pointer(6)))>>1))
+	want(t, w.run("", "return g();"), fmt.Sprintf("g[]; returned ref %#x", w.m.Pointer(6)))
+	w.tr.Events[0].Result = w.img.Bool(true)
+	want(t, w.run("", "return g() ^ 0;"), fmt.Sprintf("g[]; returned %d|%d", w.img.Bool(true), int64(int32(w.img.Bool(true)))>>1))
+	for range 5 {
+		w.calls(0x2000)
+	}
+	for n := range w.tr.Events {
+		w.tr.Events[n].Result = r
+	}
+	w.tr.Events[1].Result, w.tr.Events[3].Result = w.m.Pointer(6), 7
+	if o := w.run("", "var s = 0; var i = 0; while (i < 6) { s = s ^ g(); i = i + 1; } return s;"); o.Ret.Kind != Int || len(o.Ret.Alts) != 1 {
+		t.Errorf("a sum of results: %v", o)
+	}
 	want(t, newWorld(t).arg(0, 559).run("int arg0", "return arg0 ^ 0;"), "returned 559")
 }
 

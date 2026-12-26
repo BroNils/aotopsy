@@ -156,12 +156,15 @@ func (r *replayer) integer(v Value, op string) (Value, string) {
 			}
 			return v, ""
 		}
-		if onWords[op] {
+		if onWords[op] && v.Origin != FromCall {
 			return v, ""
 		}
 	case Bool:
 	default:
 		return v, "no number for " + op
+	}
+	if v = r.knownSmi(v); v.Kind == Tainted {
+		return v, v.Why
 	}
 	// The machine has not taken the word for a tagged integer, so if it computes with
 	// it, it does so as it is. Only the lower half of a compressed field is known.
@@ -530,30 +533,46 @@ func (r *replayer) vmObject(name string) int {
 	return slices.Index(snapshot.BaseObjectNames(r.img.Version), name) + 1
 }
 
+// constant is the object of the snapshot at v, if there is one.
+func (r *replayer) constant(v Value) facts.PoolSlot {
+	if v.Kind != Ref {
+		return facts.PoolSlot{}
+	}
+	o, _ := r.img.ObjectAt(v.Bits)
+	return o
+}
+
+// isSentinel reports whether v is what the VM puts into a field that has no value yet.
+func (r *replayer) isSentinel(v Value) bool {
+	ref := r.constant(v).Ref
+	return ref > 0 && (ref == r.vmObject("sentinel") || ref == r.vmObject("transition_sentinel"))
+}
+
 // equalObjects is a == b where the code makes no call for it. It says whether they are the same
 // object, or for Others the opposite: the class of a decides what `==` means. String compares
 // characters, and an object with NaN in it need not be equal to itself.
 // That a function `==` of the class is not in the snapshot proves nothing, as the compiler
 // leaves out what nobody calls. The VM's own objects, which only the printer names, are equal to
 // nothing else.
+//
+// Null, a bool and a Smi are equal to themselves, but an `==` that the code contains can say no
+// to them, since a program comes there with another first operand only. That a vector has put
+// them there does not show that the text means them.
 func (r *replayer) equalObjects(a, b Value) Value {
-	v := r.equal(a, b)
+	isGiven := func(v Value) bool {
+		return (v.Kind == Null || v.isBool() || v.Kind == Int && v.Bits&1 == 0) && v.Origin != Literal && v.Origin != Computed
+	}
+	isSame := isGiven(a) && isGiven(b) && a.Kind == b.Kind && a.Bits == b.Bits && !r.numbers
+	v := r.boolean(true) // one word is one object, or one number, whatever it is
+	if !isSame {
+		v = r.equal(a, b)
+	}
 	if !v.isBool() || len(r.inMint(a)) > 0 || r.isDouble(a) {
 		return v
 	}
-	constant := func(v Value) facts.PoolSlot {
-		if v.Kind != Ref {
-			return facts.PoolSlot{}
-		}
-		o, _ := r.img.ObjectAt(v.Bits)
-		return o
-	}
-	isObject := func(v Value) bool {
-		ref := constant(v).Ref
-		return v.Kind == Fresh || v.Kind == Str || v.Kind == Ref && (ref <= 0 || ref != r.vmObject("sentinel") && ref != r.vmObject("transition_sentinel"))
-	}
-	isString := func(v Value) bool { return v.Kind == Str || constant(v).IsStr }
-	if !isObject(a) || !isObject(b) || isString(a) && isString(b) {
+	isObject := func(v Value) bool { return v.Kind == Fresh || v.Kind == Str || v.Kind == Ref && !r.isSentinel(v) }
+	isString := func(v Value) bool { return v.Kind == Str || r.constant(v).IsStr }
+	if !isSame && (!isObject(a) || !isObject(b) || isString(a) && isString(b)) {
 		return v
 	}
 	if r.out.ObjectsFrom < 0 {

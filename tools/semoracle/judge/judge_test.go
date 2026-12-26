@@ -356,6 +356,18 @@ func TestMarks(t *testing.T) {
 	}
 	want(t, "differs in front of a box", boxed(1, "one(7); "), "differs argument")
 
+	// AddressFrom: agreement rests on where the VM has put an object, and a difference is one.
+	masked := func(x0 uint64, body string) Finding {
+		w := newWorld(t)
+		w.call(0x2100, 5)
+		return w.arg(0, w.m.Pointer(3)).text(x0, "dynamic arg0", body)
+	}
+	const mask = "one(5); if (arg0 >> 4 & 1 != 0) { return 1; } return 2;"
+	want(t, "bits of an address", masked(2, mask), "honest address-bits")
+	want(t, "bits of an address, wrong", masked(3, mask), "differs result")
+	want(t, "in front of them", masked(2, strings.Replace(mask, "5", "7", 1)), "differs argument")
+	want(t, "the tag of an address", masked(2, "one(5); if ((arg0 >> 0 & 1) == 0) { return 1; } return 2;"), "equal")
+
 	// ObjectsFrom: agreement is open wherever the text has asked, and a difference behind that is
 	// one if the objects are not equal.
 	pair := func(x0 uint64, body string) Finding {
@@ -438,6 +450,25 @@ func TestArguments(t *testing.T) {
 	want(t, "stack", stack(1, "stacked(5); return 1;"), "equal")
 	want(t, "stack, wrong", stack(1, "stacked(9); return 1;"), "differs argument")
 	want(t, "stack, more than passed", stack(1, "stacked(7, 5); return 1;"), "differs argument-extra")
+
+	// Before 3.13 a factory takes type arguments first, and Dart does not write that there are none.
+	factory := func(version, name string, first, second func(w *world) uint64, body string) Finding {
+		w := newWorld(t)
+		w.img = facts.Synthetic(version, binfmt.ArchARM64, true, []facts.Func{
+			w.fn, {VA: 0x2200, Offset: 0x2200 - codeStart, Size: 12, Name: name, Code: words(takeX1, takeX2, ret)},
+		}, nil, nil)
+		w.call(0x2200, first(w), second(w))
+		return w.text(1, "", body+" return 1;")
+	}
+	null, five := func(w *world) uint64 { return w.img.Null() }, func(w *world) uint64 { return 5 }
+	object := func(w *world) uint64 { return w.m.Pointer(3) }
+	want(t, "no type arguments", factory("3.12.2", "new Shape.of", null, five, "new Shape.of(5);"), "equal")
+	want(t, "no type arguments, and null", factory("3.12.2", "new Shape.of", null, null, "new Shape.of(null);"), "equal")
+	want(t, "no type arguments, wrong", factory("3.12.2", "new Shape.of", null, five, "new Shape.of(7);"), "differs argument")
+	want(t, "no type arguments, nothing printed", factory("3.12.2", "new Shape.of", null, five, "new Shape.of();"), "honest args")
+	want(t, "type arguments left out", factory("3.12.2", "new Shape.of", object, five, "new Shape.of(5);"), "honest args")
+	want(t, "no factory", factory("3.12.2", "Shape.of", null, five, "Shape.of(5);"), "honest args")
+	want(t, "an argument of a newer factory", factory("3.13.0", "new Shape.of", null, five, "new Shape.of(5);"), "honest args")
 }
 
 // What the callers of a function do to a register says whether it is an argument of it (R8).
