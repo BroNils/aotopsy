@@ -55,15 +55,16 @@ import (
 //     object holds;
 //   - a literal or piece with an escape or shorter than three characters;
 //   - a call that is not direct (through a class or a closure), one of an
-//     exception handler, one to a function that the sources declare twice, and
-//     the arguments of any call.
+//     exception handler, one of a name that the sources declare twice (area(),
+//     name(), process()), and the arguments of any call.
 //
 // The text is that of the stripped sample; the twin only says where its
 // functions are. The facts of the sources are frozen in
 // testdata/decompile_truth.json (extracted once by AOTOPSY_UPDATE_TRUTH=1) so
-// the test needs the binaries but not the Dart project. Floors are measured
-// values; raise recall floors and lower defect ceilings when the decompiler
-// improves, never the reverse. The numbers of functions and facts are exact.
+// the test needs the binaries but not the Dart project. The numbers of
+// functions and facts and the list of the misses are exact. Take a miss off
+// the list and lower a defect ceiling when the decompiler improves, never the
+// reverse.
 
 const truthFile = "testdata/decompile_truth.json"
 
@@ -74,12 +75,14 @@ type truthFunc struct {
 }
 
 type truthSet struct {
-	Source   string               `json:"source"`
-	Literals []string             `json:"literals"` // all literals and pieces of the sources, sorted
-	Funcs    map[string]truthFunc `json:"funcs"`
+	Source   string   `json:"source"`
+	Literals []string `json:"literals"` // all literals and pieces of the sources, sorted
+	// Funcs are keyed by name, those of a name that is declared more than once by
+	// class and name.
+	Funcs map[string]truthFunc `json:"funcs"`
 }
 
-// symbol is the name that the function name has in a symbol table.
+// symbol is the name that the function of the key name has in a symbol table.
 func (ts truthSet) symbol(name string) string {
 	if class := ts.Funcs[name].Class; class != "" {
 		return class + "." + name
@@ -402,7 +405,9 @@ func dartLiterals(src string) []string {
 }
 
 // extractTruth derives the facts of Dart sources: what each function calls, and the string
-// literals of all the code. A function name declared more than once is dropped.
+// literals of all the code. A function goes by its name, and by class and name when the
+// sources declare the name more than once; a call of such a name is no fact, as it does not
+// say which function is meant.
 func extractTruth(srcs map[string]string) (map[string]truthFunc, []string) {
 	type fn struct{ name, class, body string }
 	var fns []fn
@@ -442,16 +447,20 @@ func extractTruth(srcs map[string]string) (map[string]truthFunc, []string) {
 	}
 	out := map[string]truthFunc{}
 	for _, f := range fns {
-		if names[f.name] != 1 {
-			continue
-		}
 		callees := map[string]bool{}
 		for _, m := range reDartCall.FindAllStringSubmatch(f.body, -1) {
 			if m[1] != f.name && names[m[1]] == 1 && !dartNotFn[m[1]] {
 				callees[m[1]] = true
 			}
 		}
-		out[f.name] = truthFunc{Class: f.class, Callees: sortedKeys(callees)}
+		key, tf := f.name, truthFunc{Class: f.class, Callees: sortedKeys(callees)}
+		if names[f.name] > 1 {
+			if f.class == "" {
+				continue // two top-level functions of one name have nothing to tell them apart
+			}
+			key, tf.Class = f.class+"."+f.name, "" // the key is the symbol
+		}
+		out[key] = tf
 	}
 	return out, sortedKeys(all)
 }
@@ -890,17 +899,21 @@ func (d demands) score(t *testing.T, truth truthSet, texts map[uint64]string) qu
 			if lits[l] {
 				res.litHit++
 			} else {
-				res.missingLits = append(res.missingLits, fmt.Sprintf("%s@%#x:%q", f.name, f.va, l))
+				res.missingLits = append(res.missingLits, fmt.Sprintf("%s %q", f.name, l))
 			}
 		}
+		lost := map[string]int{} // the calls that the text does not print, by callee
 		for _, c := range f.want.Callees {
 			res.calleeTotal++
 			if sym := truth.symbol(c); calls[sym] > 0 {
 				calls[sym]-- // one call of the text answers one of the code
 				res.calleeHit++
 			} else {
-				res.missingCallee = append(res.missingCallee, fmt.Sprintf("%s@%#x->%s", f.name, f.va, c))
+				lost[c]++
 			}
+		}
+		for _, c := range slices.Sorted(maps.Keys(lost)) {
+			res.missingCallee = append(res.missingCallee, fmt.Sprintf("%s -> %s x%d", f.name, c, lost[c]))
 		}
 		for _, p := range defectPatterns {
 			res.defects[p.name] += len(p.re.FindAllString(src, -1))
