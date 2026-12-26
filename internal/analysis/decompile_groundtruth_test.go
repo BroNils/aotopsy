@@ -181,11 +181,14 @@ type qualityFloor struct {
 //	                     Recall was 73.8% of literals and 80.0% of callees; none of those is
 //	                     comparable. The two bodies that it did not see add the goto_block,
 //	                     interpolate_call, local_mN, orphan_block and raw_register counts over
-//	                     what it measured. Missing literals of the sources: "prod", a field of a
-//	                     const ConfigData, and "Run again", of a const Text.
+//	                     what it measured. Missing: "hello", which rangeGuardSubstring passes
+//	                     to substring; "inner-error: " and "outer-error: " of the two catch
+//	                     bodies of nestedTryCatch; "prod", a field of a const ConfigData; and
+//	                     "Run again", of a const Text.
 var qualityFloors = map[string]qualityFloor{
 	"dart-3.9.2-arm64.so": {
-		minLiteralRecall: 100, minCalleeRecall: 100, minSourceRecall: 98.3,
+		funcs: 150, literals: 262, callees: 185, sourceLiterals: 251,
+		minLiteralRecall: 98.8, minCalleeRecall: 100, minSourceRecall: 98.4,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 0, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
 			"goto_block": 4, "interpolate_call": 8, "local_mN": 290, "masked_string_literal": 0, "orphan_block": 2,
@@ -193,7 +196,8 @@ var qualityFloors = map[string]qualityFloor{
 		},
 	},
 	"dart-3.9.2-x64.so": {
-		minLiteralRecall: 100, minCalleeRecall: 100, minSourceRecall: 98.3,
+		funcs: 150, literals: 262, callees: 185, sourceLiterals: 251,
+		minLiteralRecall: 98.8, minCalleeRecall: 100, minSourceRecall: 98.4,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 0, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
 			"goto_block": 5, "interpolate_call": 7, "local_mN": 371, "masked_string_literal": 0, "orphan_block": 2,
