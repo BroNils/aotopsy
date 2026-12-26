@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -459,6 +461,128 @@ func TestDecompileFidelityGroundTruth(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+var meterSamples = []string{"dart-3.9.2-arm64.so", "dart-3.9.2-x64.so"}
+
+// readelf -sW of the twins: _CompareHomePageState._runAll is there twice, the body (1720 bytes
+// on arm64, 2030 on x86-64) and in front of it the tear-off (56 and 44 bytes), which the old
+// meter took for the function.
+func TestMeterFindsBodies(t *testing.T) {
+	for sample, want := range map[string]uint64{"dart-3.9.2-arm64.so": 0x1e89a8, "dart-3.9.2-x64.so": 0x20d914} {
+		t.Run(sample, func(t *testing.T) {
+			m := openMeter(t, sample)
+			if fn, ok := m.function("_CompareHomePageState._runAll"); !ok || fn.VA != want {
+				t.Errorf("_runAll is measured at %#x (%v), want %#x", fn.VA, ok, want)
+			}
+			if fn, ok := m.function("MathTools.fibonacci"); ok {
+				t.Errorf("fibonacci, which the twin has no symbol of, is measured at %#x", fn.VA)
+			}
+		})
+	}
+}
+
+// The expected facts come from the sources in compare_sample/lib, the symbol table of the twin
+// (which callees are code of their own) and the disassembly (who loads which pool entry):
+//   - classify, dayName, fibonacci, findFirstPrime and isPrime have no symbol, so _runAll
+//     cannot call them.
+//   - "flutter" and "compare sample" are arguments that the compiler has moved into
+//     StringTools.reverseString and countVowels; _runAll loads neither.
+//   - sendEmailToAnalytics loads no pool entry at all (arm64 0x1ebf64 to 0x1ebf90: two calls).
+//     logAnalytics does not load "user_email" either: the compiler has folded it into the one
+//     string it loads (arm64 0x1ebf98, PP[4133]), and no String of the snapshot is "user_email".
+func TestMeterDemandsOnlyWhatIsThere(t *testing.T) {
+	truth := loadOrBuildTruth(t)
+	for _, sample := range meterSamples {
+		t.Run(sample, func(t *testing.T) {
+			m := openMeter(t, sample)
+			for name, want := range map[string]truthFunc{
+				"_runAll": {
+					Literals: []string{"--- Ground Truth ---", "--- Signal Ground Truth ---"},
+					Callees: []string{"buildSeparator", "countVowels", "factorial", "processItems", "reverseString",
+						"runGroundTruth", "runSignalGroundTruth", "safeDivide"},
+				},
+				"sendEmailToAnalytics": {Callees: []string{"logAnalytics"}},
+				"initState":            {Callees: []string{"_runAll"}},
+			} {
+				got, ok := m.demanded(truth, name)
+				if !ok || !slices.Equal(got.Literals, want.Literals) || !slices.Equal(got.Callees, want.Callees) {
+					t.Errorf("%s (%v) demands the literals %q and the callees %q, want %q and %q",
+						name, ok, got.Literals, got.Callees, want.Literals, want.Callees)
+				}
+			}
+			fn, ok := m.function("logAnalytics")
+			if folded := "analytics:user_email:email:user@example.com"; !ok || !m.loads(t, fn)[folded] {
+				t.Errorf("logAnalytics (%v) does not load %q", ok, folded)
+			}
+			// The strings of the sources that the binary holds, wherever they went: "prod" is
+			// a field of a const ConfigData only, "Wednesday" was folded into _runAll's text.
+			for lit, want := range map[string]bool{"flutter": true, "compare sample": true, "prod": true,
+				"user_email": false, "Wednesday": false} {
+				if m.holds(lit) != want {
+					t.Errorf("the snapshot holds a String %q: %v, want %v", lit, m.holds(lit), want)
+				}
+			}
+		})
+	}
+}
+
+// A literal is recovered as a string literal of the text and a callee as a call. A substring of
+// another string, a name inside a string and a comment are neither.
+func TestMeterReadsTheText(t *testing.T) {
+	lits, calls := printed("// library: package:a/b(\"c\").dart\n" +
+		"dynamic f_ab12() {\n" +
+		"  final t1 = logAnalytics(\"analytics:user_email:x\"); /* \"not(\" */\n" +
+		"  t1.f7 = \"say \\\"hi\\\"\\n\";\n" +
+		"  return \"a ${Class.helper_b5d4c(\"nested\")} b classify(1) $t1\";\n" +
+		"}\n")
+	for _, lit := range []string{"analytics:user_email:x", "say \"hi\"\n", "nested"} {
+		if !lits[lit] {
+			t.Errorf("the literal %q is not found", lit)
+		}
+	}
+	for _, lit := range []string{"user_email", "c", "not(", "a ", " b classify(1) "} {
+		if lits[lit] {
+			t.Errorf("%q is taken for a literal", lit)
+		}
+	}
+	for _, name := range []string{"logAnalytics", "Class.helper"} {
+		if !calls[name] {
+			t.Errorf("the call of %s is not found", name)
+		}
+	}
+	for _, name := range []string{"classify", "b"} {
+		if calls[name] {
+			t.Errorf("%s is taken for a call", name)
+		}
+	}
+}
+
+// The facts of the sources: a member goes by its class, as its symbol does, and every string
+// that the code can hold is listed, also of functions that are no block.
+func TestExtractTruth(t *testing.T) {
+	funcs, lits := extractTruth(map[string]string{"a.dart": `import 'dart:convert';
+@pragma('vm:never-inline')
+String top() => 'arrow';
+abstract class A extends B<C> {
+  static int f(int n) {
+    return g('x=${h("inner")} y', "it's", 'ab', top());
+  }
+}
+int g(String s) {
+  return const D(name: 'const data').n;
+}
+`})
+	wantFuncs := map[string]truthFunc{
+		"f": {Class: "A", Literals: []string{"inner", "it's"}, Callees: []string{"g"}},
+		"g": {Literals: []string{"const data"}},
+	}
+	if !reflect.DeepEqual(funcs, wantFuncs) {
+		t.Errorf("functions %+v, want %+v", funcs, wantFuncs)
+	}
+	if want := []string{"arrow", "const data", "inner", "it's"}; !slices.Equal(lits, want) {
+		t.Errorf("literals %q, want %q", lits, want)
 	}
 }
 
