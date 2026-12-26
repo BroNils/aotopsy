@@ -13,9 +13,15 @@ import (
 	"aotopsy/tools/semoracle/judge"
 )
 
-// assembled is a function made of hexadecimal bytes at 0x1000, with a caller that adds 1 to what
-// it returns, so that the result is known to be in X0 or RAX. It can call Box.== at 0x5000.
+// assembled is a function of a 3.13.0 build with compressed pointers.
 func assembled(t *testing.T, arch binfmt.Arch, code string, pool ...facts.PoolSlot) (*facts.Image, facts.Func) {
+	t.Helper()
+	return assembledFor(t, "3.13.0", arch, true, code, pool...)
+}
+
+// assembledFor is a function made of hexadecimal bytes at 0x1000, with a caller that adds 1 to
+// what it returns, so that the result is known to be in X0 or RAX. It can call Box.== at 0x5000.
+func assembledFor(t *testing.T, version string, arch binfmt.Arch, compressed bool, code string, pool ...facts.PoolSlot) (*facts.Image, facts.Func) {
 	t.Helper()
 	caller, equals := "fd79bfa9fff7ff9700040091fd79c1a8c0035fd6", "c0035fd6"
 	if arch == binfmt.ArchX86_64 {
@@ -29,7 +35,7 @@ func assembled(t *testing.T, arch binfmt.Arch, code string, pool ...facts.PoolSl
 		}
 		funcs = append(funcs, facts.Func{VA: uint64(0x1000 + n*0x2000), Size: len(bytes), Name: []string{"f", "caller", "Box.=="}[n], Code: bytes})
 	}
-	return facts.Synthetic("3.13.0", arch, true, funcs, nil, pool), funcs[0]
+	return facts.Synthetic(version, arch, compressed, funcs, nil, pool), funcs[0]
 }
 
 // verdictsBySeed are the verdicts on a text with the seeds 1 to 30.
