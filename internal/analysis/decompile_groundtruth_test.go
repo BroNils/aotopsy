@@ -910,6 +910,14 @@ func TestMeterFindsBodies(t *testing.T) {
 //   - sendEmailToAnalytics loads no pool entry at all (arm64 0x1ebf64 to 0x1ebf90: two calls).
 //     logAnalytics does not load "user_email" either: the compiler has folded it into the one
 //     string it loads (arm64 0x1ebf98, PP[4133]), and no String of the snapshot is "user_email".
+//   - What a function loads is demanded of it wherever the source wrote it: rangeGuardSubstring
+//     loads "hello" (arm64 0x1ed4a8, PP[4092]), which runGroundTruth passes to it.
+//   - A constant piece of an interpolating string is a literal like any other: _runAll loads
+//     twelve strings that main.dart writes, ten of them such pieces (arm64 PP[3974] to PP[3992]).
+//   - A call is demanded as often as the code has it: _runAll calls safeDivide twice (arm64
+//     0x1e8cb4 and 0x1e8d2c), runGroundTruth describeConfig twice.
+//   - A function with a => body is one like any other: sendEmailToAnalytics calls getUserEmail
+//     (arm64 0x1ebf78), which loads the address it returns.
 func TestMeterDemandsOnlyWhatIsThere(t *testing.T) {
 	truth := loadOrBuildTruth(t)
 	for _, sample := range meterSamples {
@@ -917,18 +925,27 @@ func TestMeterDemandsOnlyWhatIsThere(t *testing.T) {
 			m := openMeter(t, sample)
 			for name, want := range map[string]truthFunc{
 				"_runAll": {
-					Literals: []string{"--- Ground Truth ---", "--- Signal Ground Truth ---"},
+					Literals: []string{"--- Ground Truth ---", "--- Signal Ground Truth ---", `buildSeparator("-", 5) = `,
+						`countVowels("compare sample") = `, "factorial(6) = ", "fibonacci(10) = ", "findFirstPrime(10, 20) = ",
+						"isPrime(97) = ", "processItems = ", `reverseString("flutter") = `, "safeDivide(10, 0) = ",
+						"safeDivide(10, 3) = "},
 					Callees: []string{"buildSeparator", "countVowels", "factorial", "processItems", "reverseString",
-						"runGroundTruth", "runSignalGroundTruth", "safeDivide"},
+						"runGroundTruth", "runSignalGroundTruth", "safeDivide", "safeDivide"},
 				},
-				"sendEmailToAnalytics": {Callees: []string{"logAnalytics"}},
+				"sendEmailToAnalytics": {Callees: []string{"getUserEmail", "logAnalytics"}},
 				"initState":            {Callees: []string{"_runAll"}},
+				"getUserEmail":         {Literals: []string{"email:user@example.com"}},
+				"rangeGuardSubstring":  {Literals: []string{"hello"}},
 			} {
 				got, ok := m.demanded(truth, name)
 				if !ok || !slices.Equal(got.Literals, want.Literals) || !slices.Equal(got.Callees, want.Callees) {
 					t.Errorf("%s (%v) demands the literals %q and the callees %q, want %q and %q",
 						name, ok, got.Literals, got.Callees, want.Literals, want.Callees)
 				}
+			}
+			runGroundTruth, _ := m.demanded(truth, "runGroundTruth")
+			if n := len(slices.DeleteFunc(runGroundTruth.Callees, func(c string) bool { return c != "describeConfig" })); n != 2 {
+				t.Errorf("runGroundTruth demands %d calls of describeConfig, want 2", n)
 			}
 			fn, ok := m.function("logAnalytics")
 			if folded := "analytics:user_email:email:user@example.com"; !ok || !m.loads(t, fn)[folded] {
@@ -950,60 +967,131 @@ func TestMeterDemandsOnlyWhatIsThere(t *testing.T) {
 	}
 }
 
-// A literal is recovered as a string literal of the text and a callee as a call. A substring of
-// another string, a name inside a string and a comment are neither.
+// A literal is recovered as a string literal of the text or as a constant piece of one that
+// interpolates, and a callee as a call. A substring of another string, a name inside a string
+// and a comment are neither.
 func TestMeterReadsTheText(t *testing.T) {
 	lits, calls := printed("// library: package:a/b(\"c\").dart\n" +
 		"dynamic f_ab12() {\n" +
 		"  final t1 = logAnalytics(\"analytics:user_email:x\"); /* \"not(\" */\n" +
 		"  t1.f7 = \"say \\\"hi\\\"\\n\";\n" +
-		"  return \"a ${Class.helper_b5d4c(\"nested\")} b classify(1) $t1\";\n" +
+		"  Class.helper_b5d4c(1);\n" +
+		"  return \"a ${Class.helper_b5d4c(\"nested\")} b classify(1) $t1 tail\";\n" +
 		"}\n")
-	for _, lit := range []string{"analytics:user_email:x", "say \"hi\"\n", "nested"} {
+	for _, lit := range []string{"analytics:user_email:x", "say \"hi\"\n", "nested", "a ", " b classify(1) ", " tail"} {
 		if !lits[lit] {
 			t.Errorf("the literal %q is not found", lit)
 		}
 	}
-	for _, lit := range []string{"user_email", "c", "not(", "a ", " b classify(1) "} {
+	for _, lit := range []string{"user_email", "c", "not(", "classify", "$t1", ""} {
 		if lits[lit] {
 			t.Errorf("%q is taken for a literal", lit)
 		}
 	}
-	for _, name := range []string{"logAnalytics", "Class.helper"} {
-		if calls[name] == 0 {
-			t.Errorf("the call of %s is not found", name)
-		}
-	}
-	for _, name := range []string{"classify", "b"} {
-		if calls[name] > 0 {
-			t.Errorf("%s is taken for a call", name)
+	for name, want := range map[string]int{"logAnalytics": 1, "Class.helper": 2, "classify": 0, "b": 0} {
+		if calls[name] != want {
+			t.Errorf("%d calls of %s, want %d", calls[name], name, want)
 		}
 	}
 }
 
-// The facts of the sources: a member goes by its class, as its symbol does, and every string
-// that the code can hold is listed, also of functions that are no block.
+// A meter that asks for nothing must not pass: the numbers of functions and of facts are
+// part of the floors.
+func TestFloorsNeedTheTotals(t *testing.T) {
+	for _, sample := range meterSamples {
+		if v := qualityFloors[sample].violations(qualityResult{}); len(v) == 0 {
+			t.Errorf("%s: a meter that demands nothing meets every floor", sample)
+		}
+	}
+}
+
+// The changes of a text that a reviewer of this meter made to try it. Each loses a fact or
+// moves it, so the score has to drop. The two that it does not see lose a string that no
+// source writes, which the meter does not measure.
+func TestMeterCatches(t *testing.T) {
+	type edit struct{ symbol, old, new string } // an empty old appends
+	const folded = "a string that the compiler has folded together is no literal of a source"
+	changes := []struct {
+		name  string
+		edits []edit
+		limit string // why the meter does not see it
+	}{
+		{"a call is gone", []edit{{"checkRoot", "isRooted(", "unknownCall("}}, ""},
+		{"a call of a => function is gone", []edit{{"sendEmailToAnalytics", "getUserEmail(", "unknownCall("}}, ""},
+		{"one of two calls is gone", []edit{{"runGroundTruth", "describeConfig(constInstance(ConfigData), t3)", `""`}}, ""},
+		{"a literal is gone", []edit{{"securityCheck", `"rooted"`, "null"}}, ""},
+		{"a moved literal is gone", []edit{{"StringTools.reverseString", `"flutter"`, "null"}}, ""},
+		{"the literal of a => function is gone", []edit{{"getServerIp", `"10.0.0.5"`, "null"}}, ""},
+		{"a folded string is gone", []edit{{"logAnalytics", `"analytics:user_email:email:user@example.com"`, "null"}}, folded},
+		{"a piece of an interpolation is gone", []edit{{"runGroundTruth", "totalArea = ", ""}}, ""},
+		{"a folded interpolation is gone", []edit{{"_CompareHomePageState._runAll", `"classify(7) = odd"`, "null"}}, folded},
+		{"a literal is in another function", []edit{{"securityCheck", `"rooted"`, "null"}, {"isRooted", "", "\nx = \"rooted\";"}}, ""},
+		{"two literals are swapped", []edit{{"checkPtrace", `"ptrace"`, `"TracerPid"`}, {"checkTracerPid", `"TracerPid"`, `"ptrace"`}}, ""},
+		{"a literal is longer", []edit{{"securityCheck", `"clean"`, `"unclean one"`}}, ""},
+		{"a call is in a comment", []edit{{"checkRoot", "isRooted(", "x( // isRooted("}}, ""},
+		{"a call is in a string", []edit{{"checkRoot", "isRooted(", `x("isRooted(1)" + `}}, ""},
+		{"a call of another class", []edit{{"_CompareHomePageState._runAll", "StringTools.reverseString(", "Other.reverseString("}}, ""},
+	}
+	truth := loadOrBuildTruth(t)
+	for _, sample := range meterSamples {
+		t.Run(sample, func(t *testing.T) {
+			m := openMeter(t, sample)
+			d := m.demands(truth)
+			texts := m.texts(t, d)
+			base := d.score(t, truth, texts)
+			for _, c := range changes {
+				changed := maps.Clone(texts)
+				for _, e := range c.edits {
+					fn, ok := m.function(e.symbol)
+					src := changed[fn.VA]
+					if !ok || src == "" || !strings.Contains(src, e.old) {
+						t.Fatalf("%s: the text of %s has no %q to change", c.name, e.symbol, e.old)
+					}
+					if e.old == "" {
+						src += e.new
+					} else {
+						src = strings.ReplaceAll(src, e.old, e.new)
+					}
+					changed[fn.VA] = src
+				}
+				r := d.score(t, truth, changed)
+				caught := r.litHit < base.litHit || r.calleeHit < base.calleeHit || r.sourceHit < base.sourceHit
+				if caught != (c.limit == "") {
+					t.Errorf("%s: the score drops: %v (%s)", c.name, caught, c.limit)
+				}
+			}
+		})
+	}
+}
+
+// The facts of the sources: the functions, with a block or a => body, a member by its class
+// as its symbol goes, what each calls, and every string that the code can hold, which of an
+// interpolating one are its constant pieces and the literals inside its ${}.
 func TestExtractTruth(t *testing.T) {
 	funcs, lits := extractTruth(map[string]string{"a.dart": `import 'dart:convert';
 @pragma('vm:never-inline')
 String top() => 'arrow';
 abstract class A extends B<C> {
   static int f(int n) {
-    return g('x=${h("inner")} y', "it's", 'ab', top());
+    return g('count=${h("inner")} items', "it's", 'ab', top());
   }
+  String kind(int n) => 'of ${top()}: $n!';
 }
 int g(String s) {
   return const D(name: 'const data').n;
 }
 `})
 	wantFuncs := map[string]truthFunc{
-		"f": {Class: "A", Literals: []string{"inner", "it's"}, Callees: []string{"g"}},
-		"g": {Literals: []string{"const data"}},
+		"top":  {},
+		"f":    {Class: "A", Callees: []string{"g", "top"}},
+		"kind": {Class: "A", Callees: []string{"top"}},
+		"g":    {},
 	}
 	if !reflect.DeepEqual(funcs, wantFuncs) {
 		t.Errorf("functions %+v, want %+v", funcs, wantFuncs)
 	}
-	if want := []string{"arrow", "const data", "inner", "it's"}; !slices.Equal(lits, want) {
+	want := []string{" items", "arrow", "const data", "count=", "inner", "it's", "of "}
+	if !slices.Equal(lits, want) {
 		t.Errorf("literals %q, want %q", lits, want)
 	}
 }

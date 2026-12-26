@@ -14,7 +14,26 @@ import (
 // constant pieces are the three strings it loads, on both architectures and with either
 // calling convention.
 func TestPoolLoads(t *testing.T) {
-	each(t, []string{"2.12.0-arm64", "2.12.0-x64", arm313, x64313, arm314, x64314}, func(t *testing.T, img *facts.Image) {
+	// A method extractor reaches the two objects that it loads through an ADD of a register
+	// that holds the offset (SDK @2.17.6 runtime/vm/compiler/backend/flow_graph_compiler_arm64.cc:250-292,
+	// assembler/assembler_arm64.cc:857-868 and :717-740). In the code of this one, MOVZ X17, #0xfcb0;
+	// ADD X17, X27, X17; LDR X1, [X17] reads the extracted function, entry 8084, and the same with
+	// #0xfca8 reads the Code of the stub that makes the closure, entry 8083.
+	t.Run("method extractor", func(t *testing.T) {
+		img := open(t, "2.17.6-arm64")
+		d, err := Decode(img, funcNamed(t, img, "_HashMapKeyIterable.get:contains"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := d.PoolLoads(); !slices.Equal(got, []int{8083, 8084}) {
+			t.Errorf("loads %v, want [8083 8084]", got)
+		}
+		s, _ := img.Pool(8083)
+		if st, ok := img.StubAt(s.StubVA); !ok || st.Name != "BuildNonGenericMethodExtractor" {
+			t.Errorf("entry 8083 is the stub %q", st.Name)
+		}
+	})
+	each(t, []string{"2.12.0-arm64", "2.12.0-x64", "2.19.0-arm64", "2.19.0-x64", arm313, x64313, arm314, x64314}, func(t *testing.T, img *facts.Image) {
 		d, err := Decode(img, funcNamed(t, img, "bwInterp"))
 		if err != nil {
 			t.Fatal(err)
@@ -34,8 +53,9 @@ func TestPoolLoads(t *testing.T) {
 
 // Every way in which the VM's assembler reads an entry of the pool (SDK @3.9.2
 // runtime/vm/compiler/assembler/assembler_arm64.cc:439-531 and :733-754, assembler_x64.cc:1422-1427
-// and :1574-1649), with what only looks like one. Entry i lies 16+8*i bytes behind the untagged
-// pool pointer, which x86-64 code holds tagged.
+// and :1574-1649; up to 2.17.6 also @2.17.6 assembler_arm64.cc:857-868 with :596-680, an ADD of
+// the offset in a register), with what only looks like one. Entry i lies 16+8*i bytes behind the
+// untagged pool pointer, which x86-64 code holds tagged.
 func TestPoolLoadForms(t *testing.T) {
 	var arm []byte
 	for _, w := range []uint32{
@@ -47,6 +67,10 @@ func TestPoolLoadForms(t *testing.T) {
 		0x91402370, 0x91008210, 0xa9407a05,
 		0xd2800200, 0xf2a00020, 0xf8606b60, // MOVZ X0, #16; MOVK X0, #1, LSL #16; LDR X0, [X27,X0]: 8192
 		0xd2800302, 0xf2a00022, 0xfc626b60, // MOVZ X2, #24; MOVK X2, #1, LSL #16; LDR D0, [X27,X2]: 8193
+		0xd2900311, 0x8b110371, 0xf9400221, // MOVZ X17, #0x8018; ADD X17, X27, X17; LDR X1, [X17]: 4097
+		// MOVZ X17, #40; MOVK X17, #1, LSL #16; ADD X17, X27, X17; LDR X1, [X17]: 8195
+		0xd2800511, 0xf2a00031, 0x8b110371, 0xf9400221,
+		0xb27c33f1, 0x8b110371, 0xf9400221, // MOV X17, #0x1fff0 (ORR); ADD; LDR X1, [X17]: 16380
 		0xf9400820, // LDR X0, [X1,#16]: a field
 		0xf9002360, // STR X0, [X27,#64]: a store
 		0xd65f03c0, // RET
@@ -71,7 +95,7 @@ func TestPoolLoadForms(t *testing.T) {
 		code []byte
 		want []int
 	}{
-		{binfmt.ArchARM64, arm, []int{1, 2, 3, 4, 5, 4098, 4099, 4133, 8192, 8193}},
+		{binfmt.ArchARM64, arm, []int{1, 2, 3, 4, 5, 4097, 4098, 4099, 4133, 8192, 8193, 8195, 16380}},
 		{binfmt.ArchX86_64, x64, []int{1, 2, 3, 4, 6, 512}},
 	} {
 		fn := facts.Func{VA: 0x1000, Size: len(c.code), Code: c.code}
