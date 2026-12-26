@@ -91,17 +91,35 @@ func (ts truthSet) symbol(name string) string {
 }
 
 // qualityFloors are the measured floors per sample (see the log line the test
-// prints). Recall is a percentage (higher is better); defects are ceilings.
+// prints); the defects are ceilings.
 type qualityFloor struct {
 	// The numbers of what is measured, which must match, so that a meter that loses demands
 	// does not pass.
 	funcs, literals, callees, sourceLiterals int
 
-	minLiteralRecall float64
-	minCalleeRecall  float64
-	minSourceRecall  float64 // of the literals of the sources that the binary holds
-	maxDefects       map[string]int
+	maxDefects map[string]int
 }
+
+// The facts that the text does not print, the same on both architectures. The lists are
+// exact: a fact that is newly lost fails the test, and one that is printed again fails it
+// until it is taken off.
+var (
+	// function "literal"
+	lostLiterals = []string{
+		`nestedTryCatch "inner-error: "`, // no catch body is printed
+		`nestedTryCatch "outer-error: "`,
+		`rangeGuardSubstring "hello"`, // the text is substring(6)
+	}
+	// function -> callee xN, of N calls that are not printed
+	lostCalls []string
+	// literals of the sources that no function prints which loads them
+	lostSources = []string{
+		`"Run again"`, // a field of a const Text
+		`"inner-error: "`,
+		`"outer-error: "`,
+		`"prod"`, // a field of a const ConfigData
+	}
+)
 
 // Measured (59 ground-truth functions each). History:
 //
@@ -187,23 +205,22 @@ type qualityFloor struct {
 //	                     what it measured. Missing: "hello", which rangeGuardSubstring passes
 //	                     to substring; "inner-error: " and "outer-error: " of the two catch
 //	                     bodies of nestedTryCatch; "prod", a field of a const ConfigData; and
-//	                     "Run again", of a const Text.
+//	                     "Run again", of a const Text. Both functions of a name are measured:
+//	                     the local_mN count includes 11 of _CompareHomePageState.build.
 var qualityFloors = map[string]qualityFloor{
 	"dart-3.9.2-arm64.so": {
-		funcs: 150, literals: 262, callees: 185, sourceLiterals: 251,
-		minLiteralRecall: 98.8, minCalleeRecall: 100, minSourceRecall: 98.4,
+		funcs: 159, literals: 265, callees: 185, sourceLiterals: 251,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 0, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
-			"goto_block": 4, "interpolate_call": 8, "local_mN": 290, "masked_string_literal": 0, "orphan_block": 2,
+			"goto_block": 4, "interpolate_call": 8, "local_mN": 301, "masked_string_literal": 0, "orphan_block": 2,
 			"raw_register": 3, "runtime_stub_call": 0, "stack_sp_leak": 0,
 		},
 	},
 	"dart-3.9.2-x64.so": {
-		funcs: 150, literals: 262, callees: 185, sourceLiterals: 251,
-		minLiteralRecall: 98.8, minCalleeRecall: 100, minSourceRecall: 98.4,
+		funcs: 159, literals: 265, callees: 185, sourceLiterals: 251,
 		maxDefects: map[string]int{
 			"SubtypeTestCache_arg": 0, "const_masked": 0, "double_mask": 0, "dynamicCall_dispatchTarget": 0,
-			"goto_block": 5, "interpolate_call": 7, "local_mN": 371, "masked_string_literal": 0, "orphan_block": 2,
+			"goto_block": 5, "interpolate_call": 7, "local_mN": 382, "masked_string_literal": 0, "orphan_block": 2,
 			"raw_register": 0, "runtime_stub_call": 0, "stack_sp_leak": 0,
 		},
 	},
@@ -956,15 +973,24 @@ func (fl qualityFloor) violations(r qualityResult) []string {
 			out = append(out, fmt.Sprintf("%d %s, want %d", total.got, total.name, total.want))
 		}
 	}
-	if litR := pct(r.litHit, r.litTotal); litR < fl.minLiteralRecall {
-		out = append(out, fmt.Sprintf("literal recall %.1f%% fell below floor %.1f%%", litR, fl.minLiteralRecall))
-	}
-	if calR := pct(r.calleeHit, r.calleeTotal); calR < fl.minCalleeRecall {
-		out = append(out, fmt.Sprintf("callee recall %.1f%% fell below floor %.1f%%", calR, fl.minCalleeRecall))
-	}
-	if srcR := pct(r.sourceHit, r.sourceTotal); srcR < fl.minSourceRecall {
-		out = append(out, fmt.Sprintf("%.1f%% of the literals of the sources are printed, floor %.1f%%: missing %v",
-			srcR, fl.minSourceRecall, r.missingSource))
+	for _, list := range []struct {
+		what      string
+		got, want []string
+	}{
+		{"literal of a function", r.missingLits, lostLiterals},
+		{"call", r.missingCallee, lostCalls},
+		{"literal of the sources", r.missingSource, lostSources},
+	} {
+		for _, miss := range list.got {
+			if !slices.Contains(list.want, miss) {
+				out = append(out, fmt.Sprintf("newly lost %s: %s", list.what, miss))
+			}
+		}
+		for _, miss := range list.want {
+			if !slices.Contains(list.got, miss) {
+				out = append(out, fmt.Sprintf("%s no longer lost, take it off the list: %s", list.what, miss))
+			}
+		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(fl.maxDefects)) {
 		if r.defects[k] > fl.maxDefects[k] {

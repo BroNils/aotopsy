@@ -284,6 +284,16 @@
   "zero"
  ],
  "funcs": {
+  "AddProcessor.process": {},
+  "Circle.area": {},
+  "Circle.name": {},
+  "CompareApp.build": {},
+  "MulProcessor.process": {},
+  "Square.area": {},
+  "Square.name": {},
+  "Triangle.area": {},
+  "Triangle.name": {},
+  "_CompareHomePageState.build": {},
   "_runAll": {
    "class": "_CompareHomePageState",
    "callees": [
