@@ -205,6 +205,54 @@ func TestChooseIsStable(t *testing.T) {
 	}
 }
 
+// What stands inside a function is as much part of its source as the rest: who may not look at
+// the one may not look at the other.
+func TestHeldOutWithAllThatIsInside(t *testing.T) {
+	held := 0
+	for n := range 80 {
+		for outer, inside := range map[string][]string{
+			"Box%d.open":        {"Box%d.dyn:open", "Box%d.open.<anonymous closure>", "Box%d.open.:async_op", "Box%d.open.<anonymous closure>.:sync_op_gen.<anonymous closure>", "Box%d.open.helper", "Box%d.open.helper.<anonymous closure>"},
+			"_Box%d&A&B.get:x":  {"_Box%d&A&B.dyn:get:x", "_Box%d&A&B.get:x.<anonymous closure>"},
+			"Box%d.<":           {"Box%d.dyn:<", "Box%d.<.<anonymous closure>"},
+			"new Box%d":         {"new Box%d.<anonymous closure>"},
+			"new Box%d.from":    {"new Box%d.from.<anonymous closure>", "new Box%d.from.helper"},
+			"run%d":             {"run%d.<anonymous closure>", "run%d.:async_op", "run%d.helper", "run%d.helper.<anonymous closure>"},
+			"_run%d":            {"_run%d.helper"},
+			"init:_top%d":       {"init:_top%d.<anonymous closure>"},
+			"Box%d.init:onOpen": {"Box%d.init:onOpen.<anonymous closure>"},
+		} {
+			want := IsHeldOut(fmt.Sprintf(outer, n))
+			if want {
+				held++
+			}
+			for _, name := range inside {
+				if name = fmt.Sprintf(name, n); IsHeldOut(name) != want {
+					t.Errorf("%s: %v", name, !want)
+				}
+			}
+		}
+	}
+	if held < 40 || held > 180 {
+		t.Errorf("%d of 720 are held out", held)
+	}
+	// The members of a class are functions of their own, also of one whose name is a type's.
+	members := map[bool]int{}
+	for n := range 200 {
+		for _, name := range []string{"int.m%d", "double.m%d", "num.m%d", "bool.m%d", "Box.m%d", "new Box.m%d"} {
+			members[IsHeldOut(fmt.Sprintf(name, n))]++
+		}
+	}
+	if members[true] < 100 || members[true] > 200 {
+		t.Errorf("%v", members)
+	}
+	// Alignment.+ has been read.
+	for _, name := range []string{"Alignment.dyn:+", "Alignment.+.<anonymous closure>", "Rect.contains.helper"} {
+		if IsHeldOut(name) {
+			t.Errorf("%s", name)
+		}
+	}
+}
+
 func reflectEqual(a, b []facts.Func) bool {
 	return slices.EqualFunc(a, b, func(x, y facts.Func) bool { return x.VA == y.VA && x.Name == y.Name })
 }
@@ -355,7 +403,7 @@ func TestNamesThatHaveBeenReadAreNotHeldOut(t *testing.T) {
 				continue
 			}
 			if IsRealApp(sample) {
-				t.Errorf("%s #%016x stands in a test", sample, Rank(sample, f.VA))
+				t.Errorf("%s %s stands in a test", sample, hiddenKey(sample, f))
 			} else {
 				t.Errorf("%s stands in the rules or in a test", f.Name)
 				stands[f.Name] = false // said once

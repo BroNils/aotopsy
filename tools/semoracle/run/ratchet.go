@@ -213,6 +213,15 @@ func quickPart(sample string, functions map[string]state) map[string]bool {
 	return out
 }
 
+// Scope is what of a population a run was over.
+type Scope int
+
+const (
+	FullTier     Scope = iota
+	QuickTier          // the quick tier of all binaries
+	SomeBinaries       // of bw, that somebody has chosen
+)
+
 // Report is what has changed against a baseline. Every line of Failures is a reason why the
 // gate fails, those of Notes are to be known.
 type Report struct {
@@ -239,7 +248,8 @@ func (r *Report) note(format string, args ...any) {
 // failure, and are counted. Those are, of bw, all of the binaries that are not in bins, and
 // otherwise what is not in the quick tier. A function that it had to look at and has no result
 // for is a failure all the same.
-func (b *Baseline) Compare(bins []Binary, results []Result, whole bool) Report {
+func (b *Baseline) Compare(bins []Binary, results []Result, scope Scope) Report {
+	whole := scope == FullTier
 	var rep Report
 	// Of binaries that are not the recorded ones, the functions say nothing.
 	comparable := map[string]map[string]state{}
@@ -433,9 +443,9 @@ func ReadTiers(r io.Reader) (*Tiers, error) {
 // whole. It fails when the binaries or the number of functions are not the recorded ones. A
 // total that has changed is a note, whichever way it went: a failure would ask somebody to look
 // at the function, and nobody may.
-func (t *Tiers) Compare(bins []Binary, results []Result, whole bool) Report {
+func (t *Tiers) Compare(bins []Binary, results []Result, scope Scope) Report {
 	was := t.Quick
-	if whole {
+	if scope == FullTier {
 		was = t.Full
 	}
 	rep := Report{Judged: len(results), Recorded: t.Full.functions()}

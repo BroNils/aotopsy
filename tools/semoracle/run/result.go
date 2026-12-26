@@ -100,6 +100,7 @@ import (
 	"fmt"
 	"strings"
 
+	"aotopsy/tools/semoracle/facts"
 	"aotopsy/tools/semoracle/judge"
 )
 
@@ -139,12 +140,14 @@ func (r Result) Key() string {
 	case r.ID != "":
 		return r.ID
 	case IsRealApp(r.Sample):
-		return hiddenKey(r.Sample, r.VA)
+		return hiddenKey(r.Sample, facts.Func{VA: r.VA})
 	}
 	return strings.TrimSpace(fmt.Sprintf("%#x %s", r.VA, r.Func))
 }
 
-func hiddenKey(sample string, va uint64) string { return fmt.Sprintf("#%016x", Rank(sample, va)) }
+func hiddenKey(sample string, fn facts.Func) string {
+	return fmt.Sprintf("#%016x", Rank(sample, fn.VA))
+}
 
 // public is what may be shown of a result, to a file, to the terminal or to a reader of the
 // repository. Of a function of a real app that is its key, but no name, address, size, or

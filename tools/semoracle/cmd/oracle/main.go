@@ -381,7 +381,7 @@ func (o oracle) save(populations []string, results []run.Result) error {
 
 // recorded is a baseline, by function or of totals.
 type recorded interface {
-	Compare(bins []run.Binary, results []run.Result, whole bool) run.Report
+	Compare(bins []run.Binary, results []run.Result, scope run.Scope) run.Report
 	Write(w io.Writer) error
 }
 
@@ -420,18 +420,21 @@ func (o oracle) check(r request) error {
 	if err != nil {
 		return err
 	}
-	whole := r.all && len(r.only) == 0
+	scope := run.QuickTier
+	if r.all && len(r.only) == 0 {
+		scope = run.FullTier
+	}
 	failures, judged, all := 0, 0, 0
 	for _, p := range r.populations {
-		report := baselines[p].Compare(bins[p], results[p], whole)
+		report := baselines[p].Compare(bins[p], results[p], scope)
 		fmt.Printf("\n%s against %s", p, cmp.Or(r.baseline, o.baseline(p)))
 		print(os.Stdout, report)
 		failures += len(report.Failures)
 		judged += report.Judged
 		all += report.Recorded
 	}
-	if failures == 0 || !whole {
-		fmt.Println(closing(whole, judged, all))
+	if failures == 0 || scope != run.FullTier {
+		fmt.Println(closing(scope, judged, all))
 	}
 	if failures > 0 {
 		return fmt.Errorf("%w: %d failures", errGate, failures)
@@ -440,8 +443,8 @@ func (o oracle) check(r request) error {
 }
 
 // closing is the last line of a check. One of a part never says that the gate has passed.
-func closing(whole bool, judged, recorded int) string {
-	if whole {
+func closing(scope run.Scope, judged, recorded int) string {
+	if scope == run.FullTier {
 		return "\nthe gate has passed"
 	}
 	return fmt.Sprintf("\nquick tier: %d of %d functions, no proof for a milestone or a merge", judged, recorded)
@@ -481,7 +484,7 @@ func (o oracle) record(r request) error {
 			continue
 		}
 		fmt.Printf("\n%s against the baseline that this one replaces", p)
-		print(os.Stdout, before.Compare(bins[p], results[p], true))
+		print(os.Stdout, before.Compare(bins[p], results[p], run.FullTier))
 	}
 	// All of them or none.
 	for _, path := range slices.Sorted(maps.Keys(files)) {

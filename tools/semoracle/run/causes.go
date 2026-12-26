@@ -35,7 +35,7 @@ func Causes(w io.Writer, results []Result) {
 		if r.Population == HeldOut || r.Finding.Verdict == judge.Equal {
 			continue
 		}
-		c := common{r.Finding.Verdict, r.Finding.Reason, generalize(r.Finding.Detail), IsRealApp(r.Sample)}
+		c := common{r.Finding.Verdict, r.Finding.Reason, generalize(r.Finding.Reason, r.Finding.Detail), IsRealApp(r.Sample)}
 		groups[c] = append(groups[c], r)
 	}
 	rank := func(v judge.Verdict) int { return slices.Index(judge.Verdicts, v) }
@@ -136,7 +136,7 @@ var (
 )
 
 // generalize is a detail with N for each number, S for each string and X for each name in it.
-func generalize(detail string) string {
+func generalize(_, detail string) string {
 	// Spaces are what words are told apart by, so strings and type arguments go first.
 	detail = quoted.ReplaceAllString(detail, "\x01")
 	for {

@@ -105,7 +105,7 @@ func (b *binary) find(name string) (facts.Func, error) {
 		}
 	case strings.HasPrefix(name, "#"):
 		for _, fn := range b.img.Funcs() {
-			if hiddenKey(b.Sample, fn.VA) == name {
+			if hiddenKey(b.Sample, fn) == name {
 				found = append(found, fn)
 			}
 		}

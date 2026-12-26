@@ -216,7 +216,7 @@ func (s *sample) judge(r *Runner, n int) {
 	hidden := t.population == HeldOut || IsRealApp(s.name)
 	what := fmt.Sprintf("%s %#x %s", s.name, t.fn.VA, t.fn.Name)
 	if hidden {
-		what = s.name + " " + hiddenKey(s.name, t.fn.VA)
+		what = s.name + " " + hiddenKey(s.name, t.fn)
 	}
 	s.results[n], s.failed[n] = guarded(r.Limit, what, hidden, func() (Result, error) {
 		out := r.judge(b, t.fn)

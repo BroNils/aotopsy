@@ -376,7 +376,7 @@ func TestErrorsOfHiddenFunctions(t *testing.T) {
 }
 
 func TestFindByKey(t *testing.T) {
-	r := withFuncs(fakes(0, 1, fine), []facts.Func{{VA: 0x1000, Size: 4, Name: "a"}, {VA: 0x5ec2e7, Size: 4, Name: secretName}})
+	r := withFuncs(fakes(0, 1, fine), []facts.Func{{VA: 0x1000, Size: 4, Name: "a"}, {VA: 0x5ec2e7, Size: 4, Name: secretName, Code: []byte("code")}})
 	b, err := r.open(Binary{Sample: realApp})
 	if err != nil {
 		t.Fatal(err)
@@ -384,7 +384,8 @@ func TestFindByKey(t *testing.T) {
 	if fn, err := b.find(secretKey); err != nil || fn.VA != 0x5ec2e7 || fn.Name != secretName {
 		t.Errorf("%+v, %v", fn, err)
 	}
-	for _, key := range []string{"#0000000000000000", "#zz", "#"} {
+	// Whoever has no binary could try out all addresses, if the key were that of the address.
+	for _, key := range []string{"#0000000000000000", "#zz", "#", fmt.Sprintf("#%016x", Rank(realApp, 0x5ec2e7))} {
 		if _, err := b.find(key); err == nil {
 			t.Errorf("%s: found", key)
 		}
@@ -414,10 +415,10 @@ func TestExplainRefusesHeldOut(t *testing.T) {
 			continue
 		}
 		tried++
-		for _, how := range []string{fn.Name, fmt.Sprintf("%#x", fn.VA), fmt.Sprintf("%#x", fn.VA+uint64(fn.Size)-1), fmt.Sprintf("#%016x", Rank(arm313, fn.VA))} {
+		for _, how := range []string{fn.Name, fmt.Sprintf("%#x", fn.VA), fmt.Sprintf("%#x", fn.VA+uint64(fn.Size)-1), hiddenKey(arm313, fn)} {
 			_, err := b.find(how)
 			if !errors.Is(err, ErrHeldOut) {
-				t.Errorf("#%016x is found", Rank(arm313, fn.VA))
+				t.Errorf("%s is found", hiddenKey(arm313, fn))
 			}
 		}
 	}
@@ -432,6 +433,21 @@ func TestExplainRefusesHeldOut(t *testing.T) {
 	// Held out by its hash, but on the list.
 	if err := Explain(&out, path, "Rect.contains"); err != nil || !strings.Contains(out.String(), "Rect.contains") {
 		t.Errorf("%v", err)
+	}
+}
+
+// Nor can anybody judge a text for one.
+func TestSelfTestRefusesHeldOut(t *testing.T) {
+	r := NewRunner(time.Minute, io.Discard)
+	var out bytes.Buffer
+	_, err := r.SelfTest(&out, []Case{{Name: "mine", Sample: "dart-1-arm64", Func: "Box4.open"}}, twoBinaries())
+	if !errors.Is(err, ErrHeldOut) || !strings.Contains(err.Error(), "mine") || out.Len() > 0 {
+		t.Errorf("%v, %q", err, out.String())
+	}
+	for _, name := range []string{"bwFib", "bwDot", "bwHelper", "BwVec.plus", "bwPick", "bwLen", "bwCopy", "bwInterp", "bwCastLen", "bwCodeAt", "Rect.contains"} {
+		if _, err := r.SelfTest(&out, []Case{{Name: "mine", Sample: "dart-9-arm64", Func: name}}, twoBinaries()); err == nil || errors.Is(err, ErrHeldOut) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

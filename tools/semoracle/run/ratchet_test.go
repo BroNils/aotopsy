@@ -123,7 +123,7 @@ func TestRatchet(t *testing.T) {
 		"renamed": {change: func(rs []Result) []Result { rs[0].Func = "bwOther"; return rs }},
 	} {
 		t.Run(name, func(t *testing.T) {
-			report := baselineOf(t, twoBinaries(), recorded()).Compare(twoBinaries(), c.change(recorded()), true)
+			report := baselineOf(t, twoBinaries(), recorded()).Compare(twoBinaries(), c.change(recorded()), FullTier)
 			expect(t, "failures", report.Failures, c.failure)
 			expect(t, "notes", report.Notes, c.note)
 		})
@@ -150,7 +150,7 @@ func TestRatchetBinaries(t *testing.T) {
 	base := baselineOf(t, twoBinaries(), recorded())
 	arm := slices.DeleteFunc(recorded(), func(r Result) bool { return r.Sample == "dart-1-x64" })
 
-	report := base.Compare(twoBinaries()[:1], arm, true)
+	report := base.Compare(twoBinaries()[:1], arm, FullTier)
 	expect(t, "missing", report.Failures, []string{"missing binary", "dart-1-x64.so"})
 	if len(report.Failures) != 1 {
 		t.Errorf("a missing binary is one failure, not one for each function: %q", report.Failures)
@@ -158,10 +158,10 @@ func TestRatchetBinaries(t *testing.T) {
 
 	other := twoBinaries()
 	other[1].SHA256 = hashA
-	expect(t, "changed", base.Compare(other, recorded(), true).Failures, []string{"changed binary", "dart-1-x64.so"})
+	expect(t, "changed", base.Compare(other, recorded(), FullTier).Failures, []string{"changed binary", "dart-1-x64.so"})
 
 	extra := append(twoBinaries(), Binary{Sample: "dart-2-x64", Path: "/bin/dart-2-x64.so", SHA256: hashA})
-	report = base.Compare(extra, append(recorded(), result("dart-2-x64", "bwEqual", 0x1000, judge.Equal, "")), true)
+	report = base.Compare(extra, append(recorded(), result("dart-2-x64", "bwEqual", 0x1000, judge.Equal, "")), FullTier)
 	expect(t, "extra", report.Failures, []string{"extra binary", "dart-2-x64.so"})
 }
 
@@ -195,35 +195,35 @@ func TestQuickAgainstFull(t *testing.T) {
 		t.Fatal(err)
 	}
 	quick := func() []Result { return slices.Clone(full[:n]) }
-	if r := base.Compare(bins, quick(), false); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 20 || r.Recorded != 60 {
+	if r := base.Compare(bins, quick(), QuickTier); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 20 || r.Recorded != 60 {
 		t.Errorf("%+v", r)
 	}
-	if r := base.Compare(bins, slices.Clone(full), true); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 60 || r.Recorded != 60 {
+	if r := base.Compare(bins, slices.Clone(full), FullTier); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 60 || r.Recorded != 60 {
 		t.Errorf("%+v", r)
 	}
-	expect(t, "a full check without a function", base.Compare(bins, full[1:], true).Failures, []string{"no result", full[0].Func})
+	expect(t, "a full check without a function", base.Compare(bins, full[1:], FullTier).Failures, []string{"no result", full[0].Func})
 
 	worse := quick()
 	worse[3].Finding = judge.Finding{Verdict: judge.Honest, Reason: "args"}
-	expect(t, "left equal", base.Compare(bins, worse, false).Failures, []string{"left equal", worse[3].Func})
+	expect(t, "left equal", base.Compare(bins, worse, QuickTier).Failures, []string{"left equal", worse[3].Func})
 	other := append(quick(), result(bins[0].Sample, "C.new", 0x9, judge.Equal, ""))
-	expect(t, "not recorded", base.Compare(bins, other, false).Failures, []string{"not in the baseline", "C.new"})
+	expect(t, "not recorded", base.Compare(bins, other, QuickTier).Failures, []string{"not in the baseline", "C.new"})
 	// The quick choice is the head of the full one, so this is one that it has to look at.
-	expect(t, "a quick check without a function", base.Compare(bins, full[1:n], false).Failures, []string{"no result", full[0].Func})
-	expect(t, "nothing", base.Compare(bins, nil, false).Failures, []string{"no result", full[0].Func})
+	expect(t, "a quick check without a function", base.Compare(bins, full[1:n], QuickTier).Failures, []string{"no result", full[0].Func})
+	expect(t, "nothing", base.Compare(bins, nil, QuickTier).Failures, []string{"no result", full[0].Func})
 
 	changed := slices.Clone(bins)
 	changed[0].SHA256 = hashB
-	expect(t, "changed binary", base.Compare(changed, quick(), false).Failures, []string{"changed binary", bins[0].Sample})
+	expect(t, "changed binary", base.Compare(changed, quick(), QuickTier).Failures, []string{"changed binary", bins[0].Sample})
 
 	// bw: some binaries, and all of their functions.
 	bw := baselineOf(t, twoBinaries(), recorded())
 	x64 := recorded()[3:]
-	if r := bw.Compare(twoBinaries()[1:], x64, false); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 2 || r.Recorded != 5 {
+	if r := bw.Compare(twoBinaries()[1:], x64, SomeBinaries); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 2 || r.Recorded != 5 {
 		t.Errorf("%+v", r)
 	}
-	expect(t, "bw without a binary", bw.Compare(nil, nil, false).Failures, []string{"nothing", "looked at"})
-	expect(t, "bw without a function", bw.Compare(twoBinaries()[1:], x64[:1], false).Failures, []string{"no result", "dart-1-x64", "0x2000"})
+	expect(t, "bw without a binary", bw.Compare(nil, nil, SomeBinaries).Failures, []string{"nothing", "looked at"})
+	expect(t, "bw without a function", bw.Compare(twoBinaries()[1:], x64[:1], SomeBinaries).Failures, []string{"no result", "dart-1-x64", "0x2000"})
 	// Of a binary of bw every function counts, also when it has more than wide would draw.
 	var many []Result
 	for n := range uint64(60) {
@@ -231,17 +231,27 @@ func TestQuickAgainstFull(t *testing.T) {
 	}
 	large := baselineOf(t, twoBinaries()[1:], many)
 	for n := range many {
-		expect(t, "a large binary of bw", large.Compare(twoBinaries()[1:], slices.Delete(slices.Clone(many), n, n+1), false).Failures, []string{"no result"})
+		expect(t, "a large binary of bw", large.Compare(twoBinaries()[1:], slices.Delete(slices.Clone(many), n, n+1), SomeBinaries).Failures, []string{"no result"})
 	}
+	// Without a choice of binaries, a quick check needs all those of the quick tier.
+	pair := []Binary{{Sample: "dart-3.13.0-x64", Path: "/bin/dart-3.13.0-x64.so", SHA256: hashA}, {Sample: "dart-3.9.2-x64", Path: "/bin/dart-3.9.2-x64.so", SHA256: hashB}, {Sample: "dart-2.10.0-x64", Path: "/bin/dart-2.10.0-x64.so", SHA256: hashB}}
+	var both []Result
+	for _, b := range pair {
+		both = append(both, result(b.Sample, "bwF", 0x1000, judge.Equal, ""))
+	}
+	tier := baselineOf(t, pair, both)
+	expect(t, "a quick binary is gone", tier.Compare(pair[2:], both[2:], QuickTier).Failures, []string{"missing binary", "dart-3.13.0-x64.so"})
+	expect(t, "one that is not quick is not there", tier.Compare([]Binary{pair[0], pair[2]}, []Result{both[0], both[2]}, QuickTier).Failures, nil)
+	expect(t, "a choice", tier.Compare(pair[2:], both[2:], SomeBinaries).Failures, nil)
 	// The tiers of wide differ in the functions, so no binary may be missing.
-	expect(t, "wide without a binary", base.Compare(nil, nil, false).Failures, []string{"missing binary", bins[0].Sample})
+	expect(t, "wide without a binary", base.Compare(nil, nil, QuickTier).Failures, []string{"missing binary", bins[0].Sample})
 }
 
 // secret is a function of the real app whose name, address and detail are easy to find again.
-// Its rank was computed with sha256sum.
+// Its key was computed with sha256sum, from sample, address and code ("code").
 const (
 	realApp    = "dart-3.12.2-sampleapp-arm64"
-	secretKey  = "#9dc7d50cb468c57c"
+	secretKey  = "#2acbdf091fac4b47"
 	secretName = "SECRET1"
 	secretText = "SECRET2"
 )
@@ -249,6 +259,7 @@ const (
 func secret(v judge.Verdict, reason string) Result {
 	r := result(realApp, secretName, 0x5ec2e7, v, reason)
 	r.Finding.Detail, r.Finding.PC, r.Population, r.Size = secretText, 0x5ec2e7, Wide, 0x5ec2e7
+	r.ID, r.Quick = secretKey, true
 	return r
 }
 
@@ -259,6 +270,62 @@ func noSecret(t *testing.T, what, text string) {
 		if strings.Contains(strings.ToLower(text), strings.ToLower(s)) {
 			t.Errorf("%s has %s:\n%s", what, s, text)
 		}
+	}
+}
+
+// The key says nothing about the address, so the baseline has to say which functions are of the
+// quick tier.
+func TestQuickTierOfARealApp(t *testing.T) {
+	bins := []Binary{{Sample: realApp, Path: "samples/" + realApp + ".so", SHA256: hashA, Populations: []string{Wide}}}
+	var full []Result
+	for n := range uint64(200) {
+		r := secret(judge.Equal, "")
+		// As if by chance, so that the order of the keys is not that of the choice.
+		r.ID, r.Quick = fmt.Sprintf("#%016x", (n+1)*0x9e3779b97f4a7c15), n < 60
+		full = append(full, r)
+	}
+	made, err := NewBaseline(Wide, bins, full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file bytes.Buffer
+	if err := made.Write(&file); err != nil {
+		t.Fatal(err)
+	}
+	content := file.String()
+	base, err := ReadBaseline(&file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := base.Compare(bins, slices.Clone(full[:60]), QuickTier); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 60 || r.Recorded != 200 {
+		t.Errorf("%+v", r)
+	}
+	for n := range 60 {
+		expect(t, "without one of the quick tier", base.Compare(bins, slices.Delete(slices.Clone(full[:60]), n, n+1), QuickTier).Failures, []string{"no result", full[n].ID})
+	}
+	// A baseline that does not say it would let a quick check pass over nothing.
+	for name, text := range map[string]string{
+		"one less":   strings.Replace(content, `"`+full[0].ID+`",`, "", 1),
+		"no key":     strings.Replace(content, `"`+full[0].ID+`",`, `"#1",`, 1),
+		"none":       strings.Replace(content, `"quick"`, `"slow"`, 1),
+		"one doubly": strings.Replace(content, `"`+full[0].ID+`",`, `"`+full[1].ID+`",`, 1),
+	} {
+		if text == content {
+			t.Fatalf("%s: nothing changed", name)
+		}
+		if _, err := ReadBaseline(strings.NewReader(text)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	full[0].Quick = false
+	if _, err := NewBaseline(Wide, bins, full); err == nil {
+		t.Error("a baseline with 59 functions in the quick tier")
+	}
+	full[0].Quick, full[0].ID = true, ""
+	if _, err := NewBaseline(Wide, bins, full); err == nil {
+		t.Error("a baseline with a function that has no key")
+	} else {
+		noSecret(t, "the error", err.Error())
 	}
 }
 
@@ -295,12 +362,12 @@ func TestRealAppsHaveNoNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, results := range map[string][]Result{"fresh": {now}, "read": read} {
-		report := base.Compare(bins, results, true)
+		report := base.Compare(bins, results, FullTier)
 		noSecret(t, name, strings.Join(slices.Concat(report.Failures, report.Notes), "\n"))
 		expect(t, name, report.Failures, []string{"left equal", realApp, secretKey, "differs result", "explain samples/" + realApp + ".so '" + secretKey + "'"})
 	}
 	for name, results := range map[string][]Result{"vanished": nil, "twice": {now, now}, "no verdict": {secret("", "")}, "unknown": {was, result(realApp, secretName, 0x5ec2e8, judge.Equal, "")}} {
-		report := base.Compare(bins, results, true)
+		report := base.Compare(bins, results, FullTier)
 		if len(report.Failures) == 0 {
 			t.Errorf("%s: no failure", name)
 		}
@@ -373,25 +440,25 @@ func TestHeldOutShowsTotalsOnly(t *testing.T) {
 	if base.Quick.Counts[judge.Equal] != 1 || base.Quick.Counts[judge.Honest] != 1 || base.Full.Counts[judge.Equal] != 2 || base.Full.Population != HeldOut {
 		t.Errorf("%+v", base)
 	}
-	if r := base.Compare(bins, was, true); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 3 || r.Recorded != 3 {
+	if r := base.Compare(bins, was, FullTier); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 3 || r.Recorded != 3 {
 		t.Errorf("%+v", r)
 	}
-	if r := base.Compare(bins, was[:2], false); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 2 || r.Recorded != 3 {
+	if r := base.Compare(bins, was[:2], QuickTier); len(r.Failures)+len(r.Notes) > 0 || r.Judged != 2 || r.Recorded != 3 {
 		t.Errorf("%+v", r)
 	}
 	// Whoever wants to know which function it was must not learn it here.
 	worse := []Result{held(judge.Differs, true), was[1], was[2]}
-	report := base.Compare(bins, worse, true)
+	report := base.Compare(bins, worse, FullTier)
 	expect(t, "worse", report.Notes, []string{"held-out", "equal", "2", "1"})
 	expect(t, "worse", report.Failures, nil)
 	noSecret(t, "the report", strings.Join(report.Notes, "\n"))
 	// But nothing may be left out.
-	expect(t, "a function less", base.Compare(bins, was[1:], true).Failures, []string{"held-out", "2 functions", "3"})
-	expect(t, "nothing", base.Compare(bins, nil, false).Failures, []string{"held-out", "0 functions", "2"})
+	expect(t, "a function less", base.Compare(bins, was[1:], FullTier).Failures, []string{"held-out", "2 functions", "3"})
+	expect(t, "nothing", base.Compare(bins, nil, QuickTier).Failures, []string{"held-out", "0 functions", "2"})
 	other := slices.Clone(bins)
 	other[0].SHA256 = hashB
-	expect(t, "other binaries", base.Compare(other, was, true).Failures, []string{"held-out", "binaries"})
-	expect(t, "no verdict", base.Compare(bins, []Result{held("", true), was[1], was[2]}, true).Failures, []string{"verdict"})
+	expect(t, "other binaries", base.Compare(other, was, FullTier).Failures, []string{"held-out", "binaries"})
+	expect(t, "no verdict", base.Compare(bins, []Result{held("", true), was[1], was[2]}, FullTier).Failures, []string{"verdict"})
 
 	for name, text := range map[string]string{
 		"empty": "", "{}": "{}", "twice": content + content,
