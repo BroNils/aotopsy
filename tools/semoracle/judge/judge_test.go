@@ -363,7 +363,7 @@ func TestMarks(t *testing.T) {
 		if strings.HasPrefix(body, "one(") {
 			w.call(0x2100, 5)
 		}
-		return w.arg(0, w.m.Pointer(3)).arg(1, w.m.Pointer(4)).text(x0, "dynamic arg0, dynamic arg1", body)
+		return w.arg(0, w.m.Pointer(3)).arg(1, w.m.Pointer(4)).arg(2, 12).text(x0, "dynamic arg0, dynamic arg1, dynamic arg2", body)
 	}
 	want(t, "two objects", pair(5, "return arg0 == arg1 ? 3 : 5;"), "honest object-equality")
 	want(t, "two objects, and nothing comes of it", pair(5, "arg0 == arg1; return 5;"), "honest object-equality")
@@ -376,7 +376,8 @@ func TestMarks(t *testing.T) {
 		{"return arg0 == arg1 ? 3 : 5;", false, false},
 		{"return arg0 == arg1 ? 3 : 7;", true, true},
 		{"return identical(arg0, arg1) ? 3 : 7;", true, false},
-		{"one(7); return arg0 == arg1 ? 3 : 5;", true, false}, // in front of the mark
+		{"one(7); return arg0 == arg1 ? 3 : 5;", true, false},                     // in front of the mark
+		{"if (arg2 > 10) { return arg0 == arg1 ? 3 : 7; } return 5;", true, true}, // if arg2 is 12 and not 6
 	} {
 		f := pair(5, c.body)
 		if is, onObjects := f.Difference(); is != c.isDifference || onObjects != c.ifSame {

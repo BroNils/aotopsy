@@ -297,6 +297,26 @@ func TestExplainsManyDoubles(t *testing.T) {
 	}
 }
 
+// An explanation judges a vector as the search has, also where the text has compared objects and
+// differs in one way only: this code compares a field of each.
+func TestExplainsOpenComparisons(t *testing.T) {
+	img, fn := assembled(t, binfmt.ArchARM64, "23b040b844b040b87f00046be100005423f040b844f040b87f00046b61000054800080d2c0035fd6600080d2c0035fd6")
+	s, _ := newSearch(img, "dynamic f(dynamic arg0, dynamic arg1) {\n  return arg0 == arg1 ? 4 : 3;\n}\n", fn, Config{}.withDefaults())
+	s.run()
+	doubted := false
+	for n, j := range s.seen {
+		f := s.findings[n]
+		f.Vector = n + 1
+		doubted = doubted || strings.Contains(f.Detail, "another ==")
+		if err := (&explained{search: s, out: &strings.Builder{}, finding: f}).vector(j); err != nil {
+			t.Errorf("vector %d, %s %s %s: %v", n+1, f.Verdict, f.Reason, f.Detail, err)
+		}
+	}
+	if !doubted {
+		t.Error("no vector differs in one way only")
+	}
+}
+
 // An object that has passed a test for an abstract class is of a class that extends or
 // implements it, whatever its id is. If the program has none, nothing is known.
 func TestClassOfAnAbstractOne(t *testing.T) {

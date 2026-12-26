@@ -257,6 +257,17 @@ func TestObjectsFrom(t *testing.T) {
 			t.Errorf("%s: from %d, want %d", body, o.ObjectsFrom, from)
 		}
 	}
+	// Dart says what is equal to a number.
+	for class, isFP := range map[int]bool{cids("3.13.0").Mint: false, cids("3.13.0").Double: true} {
+		w := newWorld(t)
+		p := w.m.Pointer(6)
+		w.m.SetClass(p, uint32(class))
+		w.m.Set(p+7, 8, 0x4014000000000000)
+		w.reads(p+7, 8, isFP)
+		if o := w.arg(0, p).run("dynamic arg0", "return arg0 == arg0;"); o.ObjectsFrom != -1 {
+			t.Errorf("class %d: from %d", class, o.ObjectsFrom)
+		}
+	}
 }
 
 // Others are all the other ways in which the open comparisons can come out, each of them once,
