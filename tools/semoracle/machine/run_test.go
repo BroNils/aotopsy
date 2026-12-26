@@ -718,6 +718,59 @@ func TestDartCallPoisonsRegisters(t *testing.T) {
 	}
 }
 
+// The memory that a run has touched is what its next call changes, and the oracle has to go
+// through all of it. So the same call counts more behind many pages than behind one.
+func TestACallCostsWhatItChanges(t *testing.T) {
+	const pages = 40
+	// f reads pages words, each a given distance behind the one before, and calls g.
+	arm := words(pushFrame, movFrame,
+		0xf9400023, // loop: LDR X3, [X1]
+		0x8b020021, // ADD X1, X1, X2
+		0xf10004a5, // SUBS X5, X5, #1
+		0x54ffffa1, // B.NE loop
+		armCall(6), leaveFrame, popFrame, retLR)
+	x64 := []byte{
+		0x55, 0x48, 0x89, 0xe5, // push rbp; mov rbp, rsp
+		0x48, 0x8b, 0x07, // loop: mov rax, [rdi]
+		0x48, 0x01, 0xf7, // add rdi, rsi
+		0x48, 0x83, 0xe9, 0x01, // sub rcx, 1
+		0x75, 0xf4, // jne loop
+		0xe8, 0, 0, 0, 0, // call g
+		0x5d, 0xc3, // pop rbp; ret
+	}
+	binary.LittleEndian.PutUint32(x64[17:], gVA-(fVA+21))
+	for _, version := range []string{"2.12.0", "2.19.0", "3.13.0", "3.14.0"} {
+		for arch, code := range map[binfmt.Arch][]byte{binfmt.ArchARM64: arm, binfmt.ArchX86_64: x64} {
+			f := facts.Func{VA: fVA, Size: len(code), Name: "f", Code: code}
+			g := facts.Func{VA: gVA, Size: 4, Name: "g", Code: words(retLR)}
+			img := facts.Synthetic(version, arch, version != "2.12.0", []facts.Func{f, g}, nil, nil)
+			run := func(distance uint64) *Trace {
+				m := memory(img, 1)
+				in := Input{Regs: map[int]uint64{1: m.Pointer(1) + 15, 2: distance, 5: pages}} // X1, X2, X5
+				if arch == binfmt.ArchX86_64 {
+					in.Regs = map[int]uint64{7: m.Pointer(1) + 15, 6: distance, 1: pages} // RDI, RSI, RCX
+				}
+				tr, err := Run(img, f, m, in, steps)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tr.Exit != Returned || len(tr.Events) != 1 {
+					t.Fatalf("%s %s: %s %q, %d events", version, arch, tr.Exit, tr.Reason, len(tr.Events))
+				}
+				return tr
+			}
+			one, many := run(0), run(mem.PageSize)
+			if one.Instructions != many.Instructions {
+				t.Fatalf("%s %s: %d and %d instructions", version, arch, one.Instructions, many.Instructions)
+			}
+			// About half of the 1024 units of a page change, and 64 of them are a step.
+			if more := many.Steps - one.Steps; more < (pages-1)*1024/64/3 || more > (pages-1)*1024/64 {
+				t.Errorf("%s %s: behind %d pages the call counts %d steps more than behind one", version, arch, pages, more)
+			}
+		}
+	}
+}
+
 // f puts 1 into the upper half of V5 or XMM5, calls g and returns that half.
 func TestDartCallPoisonsUpperHalves(t *testing.T) {
 	arm := words(pushFrame, movFrame,

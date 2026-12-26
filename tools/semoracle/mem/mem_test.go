@@ -481,6 +481,79 @@ func TestChangedListsWhatMappedPagesMustRewrite(t *testing.T) {
 	}
 }
 
+// Changed goes through all the memory that a run has touched, behind every call. It may take a
+// short way, but it lists the units that have a byte written in the last epoch, which is
+// what the contents themselves say.
+func TestChangedAsksOnlyForTheLastCall(t *testing.T) {
+	for seed := range uint64(200) {
+		l := compressed
+		if seed%2 == 1 {
+			l = full
+		}
+		m := New(seed, l)
+		m.SetBools(Null+16, Null+24)
+		draw := uint64(0)
+		pick := func(n uint64) uint64 { draw++; return mix(seed, 99, draw) % n }
+		const pages = 5
+		at := func() uint64 { return object(m, uint32(pick(pages))) + pick(PageSize-8) }
+		for range pick(4) {
+			from := at()
+			m.ProtectImage(from, from+pick(3*PageSize))
+		}
+		if pick(3) == 0 {
+			m.MapImage(at()&^7, make([]byte, 8+pick(PageSize)))
+		}
+		for range pick(20) {
+			m.Set(at(), 1+int(pick(8)), pick(1<<40))
+		}
+		for range pick(40) {
+			width := 4 << pick(2)
+			m.SetKind(Loc{Kind: MemSlot, Addr: at() &^ uint64(width-1), Width: width}, SlotKind(pick(7)))
+		}
+		for epoch := range 12 {
+			if pick(2) == 0 {
+				m.Page(object(m, uint32(pick(pages))))
+			}
+			for range pick(3) {
+				from := at()
+				if to := from + pick(2*PageSize); pick(2) == 0 {
+					m.Protect(from, to)
+				} else {
+					m.Unprotect(from, to)
+				}
+			}
+			m.Store(at(), 8, pick(1<<40), m.Epoch(), Machine)
+			m.Mutate()
+			var want []uint64
+			for page := range m.pages {
+				for unit := page; unit < page+PageSize; unit += unitBytes {
+					if _, written := m.shared(unit, m.epoch); slices.Contains(written[:], m.epoch) {
+						want = append(want, unit)
+					}
+				}
+			}
+			slices.Sort(want)
+			if got := m.Changed(); !slices.Equal(got, want) {
+				t.Fatalf("seed %d, epoch %d: %d units, want %d", seed, epoch+1, len(got), len(want))
+			}
+		}
+	}
+}
+
+func BenchmarkChanged(b *testing.B) {
+	m := New(1, compressed)
+	for id := range uint32(40) {
+		m.Page(object(m, id))
+	}
+	for range 30 {
+		m.Protect(object(m, 50), object(m, 51))
+		m.Mutate()
+	}
+	for b.Loop() {
+		m.Changed()
+	}
+}
+
 func TestLoadAtEarlierEpoch(t *testing.T) {
 	early, late := New(17, compressed), New(17, compressed)
 	base := object(early, 10) + 16
