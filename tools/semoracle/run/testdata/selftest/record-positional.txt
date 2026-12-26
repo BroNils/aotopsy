@@ -1,7 +1,8 @@
-# What the decompiler prints. The shape of a record is not compared.
-sample: dart-3.13.0-arm64 dart-3.13.0-x64
+# What the decompiler prints. The source has names, which the code does not say.
+sample: dart-3.0.5-arm64 dart-3.0.5-x64 dart-3.13.0-arm64 dart-3.13.0-x64 dart-3.14.0-bw-arm64 dart-3.14.0-bw-x64
 function: bwRNamed
-verdict: equal
+verdict: honest
+reason: record-shape
 ---
 dynamic bwRNamed(dynamic arg0) {
   return (arg0, arg0 << 1);

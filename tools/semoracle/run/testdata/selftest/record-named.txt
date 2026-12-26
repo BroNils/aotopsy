@@ -1,8 +1,9 @@
 # The source: ({int x, int y}) bwRNamed(int a) => (x: a, y: a * 2). The code returns the two
-# values and does not say what they are called.
-sample: dart-3.13.0-arm64 dart-3.13.0-x64
+# values and does not say what they are called, so nobody knows whether the names are right.
+sample: dart-3.0.5-arm64 dart-3.0.5-x64 dart-3.13.0-arm64 dart-3.13.0-x64 dart-3.14.0-bw-arm64 dart-3.14.0-bw-x64
 function: bwRNamed
-verdict: equal
+verdict: honest
+reason: record-shape
 ---
 dynamic bwRNamed(int arg0) {
   return (x: arg0, y: arg0 << 1);
