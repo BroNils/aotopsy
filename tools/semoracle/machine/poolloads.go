@@ -48,8 +48,9 @@ func (d *Decoded) PoolLoads() []int {
 
 // poolReadsARM64 are the offsets in the pool that the last instruction of line reads. PP is
 // untagged. An entry that the offset of the instruction does not reach is addressed by one
-// or two ADDs to PP, and behind 16 MiB by a register that holds the offset (SDK @3.9.2
-// runtime/vm/compiler/assembler/assembler_arm64.cc:439-531, :950-976).
+// or two ADDs to PP, or by a register that holds the offset, added to PP first or as the
+// index of the load (SDK @3.9.2 runtime/vm/compiler/assembler/assembler_arm64.cc:439-531,
+// :950-976).
 func poolReadsARM64(line []*insn) []int {
 	raw := line[len(line)-1].raw
 	before := line[:len(line)-1]
@@ -65,9 +66,9 @@ func poolReadsARM64(line []*insn) []int {
 			offsets = append(offsets, off+8)
 		}
 	} else if b, rm, _, scaled, ok := arm64.LDR64RegisterOffset(raw); ok && b == sdk.ARM64PP && !scaled {
-		return constantIn(before, rm)
+		return constantReads(before, rm)
 	} else if b, rm, _, _, scaled, ok := arm64.FPLoadRegisterOffset(raw); ok && b == sdk.ARM64PP && !scaled {
-		return constantIn(before, rm)
+		return constantReads(before, rm)
 	} else {
 		return nil
 	}
@@ -75,20 +76,30 @@ func poolReadsARM64(line []*insn) []int {
 		if n < 0 {
 			return nil
 		}
-		rd, rn, imm, ok := arm64.ADD64Immediate(before[n].raw)
-		if !ok || rd != base {
+		add := 0
+		if rd, rn, imm, ok := arm64.ADD64Immediate(before[n].raw); ok && rd == base {
+			base, add = rn, imm
+		} else if rd, rn, rm, _, amount, ok := arm64.ADD64Register(before[n].raw); ok && rd == base && rn == sdk.ARM64PP && amount == 0 {
+			// Up to 2.17.6 an offset that no ADD takes as it stands is loaded first (SDK
+			// @2.17.6 runtime/vm/compiler/assembler/assembler_arm64.cc:717-740, :857-868).
+			value, ok := constantIn(before[:n], rm)
+			if !ok {
+				return nil
+			}
+			base, add = rn, value
+		} else {
 			return nil
 		}
-		base = rn
 		for k := range offsets {
-			offsets[k] += imm
+			offsets[k] += add
 		}
 	}
 	return offsets
 }
 
-// constantIn is the value that the MOVZ, or MOVZ and MOVK, at the end of line leave in reg.
-func constantIn(line []*insn, reg int) []int {
+// constantIn is the value that the MOVZ, MOVZ and MOVK, or ORR at the end of line leave in
+// reg.
+func constantIn(line []*insn, reg int) (int, bool) {
 	n, high := len(line)-1, 0
 	if n >= 0 {
 		if rd, imm, shift, ok := arm64.MOVK64(line[n].raw); ok && rd == reg {
@@ -97,8 +108,19 @@ func constantIn(line []*insn, reg int) []int {
 	}
 	if n >= 0 {
 		if rd, imm, shift, ok := arm64.MOVZ64Shifted(line[n].raw); ok && rd == reg {
-			return []int{imm<<shift + high}
+			return imm<<shift + high, true
 		}
+		if rd, imm, ok := arm64.ORR64ImmediateFromZR(line[n].raw); ok && rd == reg {
+			return int(imm), true
+		}
+	}
+	return 0, false
+}
+
+// constantReads is the one offset that the constant in reg at the end of line is, if any.
+func constantReads(line []*insn, reg int) []int {
+	if value, ok := constantIn(line, reg); ok {
+		return []int{value}
 	}
 	return nil
 }
