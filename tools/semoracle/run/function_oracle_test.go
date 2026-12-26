@@ -406,8 +406,18 @@ func TestVectorsRunOut(t *testing.T) {
 	if r := Function(img, src, fn, Config{}); r.Finding.Verdict != judge.Equal || r.Vectors <= 48 {
 		t.Errorf("%+v", r)
 	}
-	if r := Function(img, src, fn, Config{Vectors: 6}); r.Finding.Verdict != judge.Thin || r.Finding.Reason != "vectors" || r.Covered != r.Reachable || r.Vectors != 6+3*r.Reachable {
-		t.Errorf("with fewer vectors: %+v", r)
+	// Every number that has to be tried brings vectors with it, so bwModVar cannot run out of them.
+	// This one has comparisons above all.
+	all := cases(t)
+	c := all[slices.IndexFunc(all, func(c Case) bool { return c.Name == "record-positional" && c.Sample == x64313 })]
+	for vectors, want := range map[int]string{6: "thin vectors", 48: "equal "} {
+		r, err := c.Run(openSample, Config{Vectors: vectors})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(r.Finding.Verdict) + " " + r.Finding.Reason; got != want || r.Covered != r.Reachable {
+			t.Errorf("%d vectors: %+v, want %s", vectors, r, want)
+		}
 	}
 }
 
